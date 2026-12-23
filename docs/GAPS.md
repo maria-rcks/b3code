@@ -286,3 +286,31 @@ method is registered for any of it, so clients get the "not available" defect:
 - **Windows and macOS** path rules (drive letters beyond WSL's `wslpath`, UNC, `/dev/fd`) are untested here.
 - **Writes** refuse anything that is not a regular file; the TypeScript server would block on a FIFO.
 - **Passive refresh** after a turn: `workspace.refresh(cwd, true)` is exported; orch-run has to call it.
+## providers (settings, secrets, providers, provider_replay)
+
+- **Provider drivers.** The registry only lists what a `providers.Drivers` layer answers; any other instance shows as
+  unavailable ("Driver 'x' is not registered in this build."). Claude, Cursor, OpenCode, Pi, Muse, Antigravity, Kiro,
+  fx and ACP status probes are those packages' to add (docs/PROVIDERS.md).
+- **Maintenance.** `server.updateProvider` refuses: the install-ownership proof and update runners
+  (`providerMaintenanceRunner`, `maintenanceResolver`) are not ported, so snapshots carry no `versionAdvisory`,
+  `compatibilityAdvisory` or `updateState`, and `enableProviderUpdateChecks` does nothing.
+- **Sign-in and installs.** `provider.auth.*`, `provider.install.*`, `provider.chatgpt.*` and reset credits are refused
+  unless a driver implements them in `Drivers.handle`. `provider.chatgpt.handoff.subscribe` fails where TypeScript starts
+  a flow. The provider credential store is not ported.
+- **Model manifest and usage limits.** `model-manifest.json`, `refreshModels`, account usage limits, usage limit
+  sources and the reset-credit coordinator are not ported; `modelCatalogOnly` and `limitsOnly` refreshes answer `[]`.
+- **Workspace snapshots** (`refreshProviders` with a `cwd`, per-project skills and commands) and
+  `getProviderRuntimeModeLimits` (always empty) need driver support in the interface.
+- **Document text** extraction for attachments (`documentTextWorker.ts`: PDF and Office readers) is not ported.
+- **`packages/provider-core`** is ported only as far as the registry needs: snapshot builder, display names, custom
+  models. Process probe helpers, maintenance and turn-usage helpers are left to the drivers.
+- **Providers stream.** Clients that ask for `providerStatusDeltas` get full `providerStatuses`, which they accept.
+- **Managed policy** (locked and defaulted settings, allowed providers) is not applied.
+- **Secret requests** (`secrets.answerRequest`, agent-requested secrets) are not ported; `secretRequestReferences` is
+  not advertised. Saving a secret reference does not rebuild instances until the next probe.
+- **Scopes of `server.updateSettings`.** The reactor requires `settings:write` before the payload rules run, so a
+  session holding only `providers:manage` or `access:write` is refused where TypeScript accepts it.
+- **File watching** is a 250 ms read of both files, not inotify.
+- **Editors.** `availableEditors` is the Linux `PATH` check; the file manager needs `xdg-open` and a display, without
+  TypeScript's directory-handler probe.
+- **Schema messages.** Invalid keybinding entries and undecodable patches report shorter texts than Effect's.
