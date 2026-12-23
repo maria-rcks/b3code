@@ -461,7 +461,6 @@ Everything `packages/source-control-bitbucket` does is ported. What differs:
 - **Milestones:** the hub and workflow milestones exist; the orchestration feeder (run settled, needs input, guest,
   pull request watch) is not ported, and `mcp` does not read the hub yet.
 
-
 ## tracker_linear, tracker_jira
 
 Every operation of the two TypeScript trackers is ported. What differs:
@@ -507,6 +506,7 @@ Every operation of the two TypeScript trackers is ported. What differs:
 
 - paths.blood repeats `absolute_file_path_matches` and the yes or no of `parse_markdown_file_link`. Use those of pkg/file_links
   and delete it once that package is on main. text.blood has JavaScript's letter case, which jstext will have too.
+
 - **File paths.** `remarkLinkAbsoluteFilePaths` and the "is this a file" question of `resolveCodexFileCitationLink` need
   `absolute_file_path_matches` and `parse_markdown_file_link` from `file_links`. Until that package is on main, a bare
   `/tmp/a.ts` in prose stays text, and a citation of a relative path that is no file by its looks lacks the leading `./`.
@@ -526,3 +526,50 @@ Every operation of the two TypeScript trackers is ported. What differs:
 - **Causes.** The three error answers leave out `cause`; TypeScript sends its internal error text there.
 - **Text cut inside a surrogate pair** never holds half a character here. JavaScript can keep a lone half in the middle of a
   final output of more than 256 K units that has no line break near the cut.
+
+## terminal
+
+Proved by parity (`terminal.*`, `subscribeTerminalMetadata`) and `harness/terminal.ts` on Linux. Not ported:
+
+- **Windows.** No ConPTY behavior (initial-clear rewrite, PowerShell and cmd candidates, Windows environment rules).
+- **macOS is unbuilt and untested.** `pty.c` and the poller are cross-platform; without `pidfd` a shell's exit is found by
+  polling `waitpid` every 100 ms, and busy terminals are found with `ps`.
+- **Managed ACP binaries** are not appended to the shell's `PATH` (`acpRegistryManagedBinaryDirectories`).
+- **Worktree recovery** (`prepareTerminalLaunch`): opening a terminal in a thread's deleted worktree fails with
+  `TerminalCwdNotFoundError` instead of restoring it. Needs the `vcs` package's restore.
+- **Workspace lease:** an open does not wait for a running checkout or rollback in the same folder.
+- **Preview port ownership:** process ids of busy terminals are kept (`Session.pids`) but not yet offered to `preview`.
+- **MCP and orchestration calls.** `terminal.Terminals` offers `close_on_settle` and `close_idle`; `writeAuthorized`,
+  `open` with `closeOnInterrupt`, `getShell`, `hasActiveSubprocess` and event subscription have no service method yet.
+- **Provider instance environment** covers configured variables and the Codex and Claude homes; a secret reference is
+  unset, as in TypeScript.
+- **Canonical-mode hold:** `tcgetattr` on the PTY replaces `stty`; the line mode is checked on each write until the shell
+  has read raw once, not on each output burst.
+- **Metrics:** `t3.terminal.sessions.total` is not counted.
+
+## processes
+
+- **Agent scopes** were not exercised: the test machine's server has no systemd user manager of its own. The launch
+  script, unit names, limits and cgroup reads follow `agentScope.ts`.
+- **Orphan reaping** is Linux only, as in TypeScript; proved by a test with a real process and a dead owner's record.
+- **`shell.openInEditor`:** Linux and macOS. No Windows or WSL launches (PowerShell, `wslpath`, Explorer reveal). macOS app
+  bundles are looked up by the editor's label only, not versioned or alternate bundle names. Unbuilt on macOS.
+- The process launcher helper, `NonBlockingSpawner` and `SpawnWorker` are Node workarounds with no counterpart here.
+
+## telemetry_host
+
+The native resource monitor is replaced by reading `/proc` in the server.
+
+- **Linux only:** resource telemetry, process diagnostics and history (`/proc/<pid>/stat`, `status`, `io`). On macOS the
+  process table comes from `ps`, but memory, storage and CPU baselines stay empty; porting needs `proc_pidinfo`.
+  Host resources and pressure read `sysctl` and `vm_stat` there, unbuilt and untested.
+- **Desktop telemetry** (the Electron app's descriptor: power, idle, thermal, speed limit, Electron processes and roots) is
+  not read, so `power` is unknown, `speedLimitPercent` is none, there is no battery-aware sample interval, and macOS memory
+  pressure depends on `sysctl`.
+- **`health`** has no `sidecarVersion` or `sidecarPid`, and `server.retryResourceTelemetry` answers `accepted: false`:
+  there is no sidecar to restart.
+- **Attribution** (`ResourceAttribution`) is empty: no package records its reads and writes yet.
+- **Trace diagnostics** reads the files correctly (identical to TypeScript on 1,500 of its records), but this server writes
+  no spans.
+- **OTLP process group gauges** (`ProcessGroupMetrics`) are not exported.
+- `server.retryResourceTelemetry` names `diagnostics:read` rather than `environment:maintain` to a session that has neither.
