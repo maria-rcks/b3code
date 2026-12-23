@@ -1,3 +1,137 @@
+/// Forks and side chats of a thread, and bringing a fork's conversation back. Both only record a pending
+/// transfer of context: the next turn of the target takes it in, natively or as text.
+///
+/// Covers [[decide_fork]], [[plan_fork]], [[run_for_source_point]].
 namespace orch_core
 
-priv fn decide_fork(mut _d: db.Db, mut p: Plan, _c: contracts.OrchestrationV2ServerCommand) needs { Decides } fails { Refusal, db.SqlError } { fail unported(p) }
+priv fn decide_fork(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2ServerCommand) needs { Decides } fails { Refusal, db.SqlError } {
+    match c {
+        .ThreadFork(x) => fork_thread(mut d, mut p, x)?
+        .ThreadMergeBack(x) => merge_back(mut d, mut p, x)?
+        _ => fail unported(p)
+    }
+}
+
+/// `runForSourcePoint`. The latest stable run is the newest completed one with a checkpoint.
+priv fn run_for_source_point(all: contracts.OrchestrationV2ThreadProjection, at: contracts.OrchestrationV2ThreadForkSourcePoint) -> Option<contracts.OrchestrationV2Run> {
+    match at {
+        .LatestStable(_) => {
+            let best: Option<u64> = .None
+            for i in 0..all.runs.len() { if all.runs[i].status is .Completed && all.runs[i].checkpoint_id.is_some() { best = newer(all.runs, best, i) } }
+            match best { .Some(i) => .Some(all.runs[i].clone()), .None => .None }
+        }
+        .Run(x) => find_run(all.runs, x.run_id.value)
+        .Checkpoint(x) => {
+            for k in all.checkpoints { if k.id == x.checkpoint_id && k.run_id is .Some(id) { return find_run(all.runs, id.value) } }
+            .None
+        }
+    }
+}
+
+priv fn point_name(at: contracts.OrchestrationV2ThreadForkSourcePoint) -> str { match at { .LatestStable(_) => "latest_stable", .Run(_) => "run", .Checkpoint(_) => "checkpoint" } }
+
+/// `waiting` means the provider finished and its checkpoint is pending.
+priv fn is_forkable(s: contracts.OrchestrationV2RunStatus) -> bool { s is .Completed | .Waiting | .Failed | .Interrupted | .Cancelled }
+
+/// `orchestrationV2WorktreePending`: work started now would run in the project checkout, not in the
+/// worktree the thread asked for.
+priv fn worktree_pending(all: contracts.OrchestrationV2ThreadProjection) -> bool {
+    if all.thread.worktree_path.is_some() { return false }
+    let .Some(r) = latest_executed_run(all.runs) else { return false }
+    r.status is .Preparing | .Failed | .Interrupted && r.started_at.is_none() && r.workspace_preparation is .Some(.Worktree(_))
+}
+
+/// The caller may not copy a thread that runs above its own modes.
+priv fn refuse_above_limit(p: Plan, t: contracts.OrchestrationV2AppThread) fails { Refusal } {
+    if p.limit is .Some(l) && above_limit(p, l, t.id.value, t.runtime_mode, t.interaction_mode) is .Some(r) { fail r.clone() }
+}
+
+/// `dispatchThreadFork`
+priv fn fork_thread(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandThreadFork) needs { Decides } fails { Refusal, db.SqlError } {
+    let source = c.source_thread_id.value
+    let target = c.target_thread_id.value
+    let side = c.side_chat == .Some(true)
+    let fields: Vec<orch_model.Field> = [.Runs, .ProviderThreads, .ProviderTurns, .Attempts]
+    if c.source_point is .Checkpoint(_) { fields.push(.Checkpoints) }
+    let all = thread_records(mut d, p, source, fields, orch_model.Filter {})?
+    refuse_above_limit(p, all.thread)?
+    if all.thread.deleted_at.is_some() { fail p.refuse("Thread $source was deleted.") }
+    if side && worktree_pending(all) { fail p.refuse("Thread $source has no worktree yet. Start the side chat once its worktree is set up.") }
+    if find_thread(mut d, target)?.is_some() { fail p.refusal(.ThreadAlreadyExists, "Thread $target already exists. Use a new thread id.") }
+    let run = run_for_source_point(all, c.source_point)
+    // A side chat may open during the parent's first turn; it starts from a digest instead.
+    if run.is_none() && !(side && c.source_point is .LatestStable(_)) { fail p.refuse("No stable source run was found for fork source ${point_name(c.source_point)}.") }
+    if run is .Some(r) && !is_forkable(r.status) { fail p.refuse("Fork source run ${r.id.value} is ${wire(contracts.encode(r.status))}; in-progress and rolled-back runs cannot be forked.") }
+    if side && all.thread.lineage.side_chat == .Some(true) { fail p.refuse("A side chat cannot start another side chat.") }
+    // A task a linked environment delegated here is a subagent of a remote thread.
+    if side && (all.thread.lineage.relationship_to_parent is .Some(.Subagent) || all.thread.delegated_from.is_some()) { fail p.refuse("A subagent cannot start a side chat.") }
+    let now = c.created_at ?? p.now
+    let thread = plan_fork(all.thread, run, c, now)
+
+    let conversation: Option<contracts.OrchestrationV2ProviderThread> = match run { .Some(r) => provider_thread_for_run(all, r), .None => .None }
+    let native = conversation is .Some(t) && t.native_thread_ref is .Some(n) && n.strength is .Strong
+    // Only native forks retain this context; portable handoffs rebuild it.
+    let usage: Option<contracts.OrchestrationV2ProviderTurnTokenUsage> = .None
+    if native && run is .Some(r) && r.status is .Completed | .Waiting && provider_turn_for_run(all, r) is .Some(t) { usage = t.token_usage.clone() }
+    let from = match run { .Some(r) => r.provider_instance_id.clone(), .None => all.thread.provider_instance_id.clone() }
+    p.thread_created(Scope { thread_id: c.target_thread_id.clone(), provider_instance_id: .Some(thread.provider_instance_id.clone()), occurred_at: now }, thread)
+    p.context_transfer_created(Scope { thread_id: c.target_thread_id.clone(), provider_instance_id: .Some(from.clone()), occurred_at: now }, contracts.OrchestrationV2ContextTransfer {
+        id: contracts.ContextTransferId { value: orch_model.new_context_transfer_id(source, target, "fork") }, type_: .Fork, source_thread_id: c.source_thread_id.clone(), target_thread_id: c.target_thread_id.clone(),
+        source_point: match run { .Some(r) => context_source_point(all, r), .None => contracts.OrchestrationV2ContextSourcePoint { thread_id: all.thread.id.clone() } }, base_point: .None,
+        source_provider_instance_id: .Some(from), source_token_usage: usage, target_provider_instance_id: .None, target_run_id: .None, status: .Pending, resolution: .None, created_by: c.created_by,
+        error: if native { .None } else { .Some("Source provider thread does not expose a strong native thread ref.") }, created_at: now, updated_at: now, consumed_at: .None,
+    })
+}
+
+/// `ThreadForkService.plan`: the fork keeps the source's workspace, modes and links, and starts its own
+/// life: nothing of how the source was pinned, snoozed, delegated, moved or shared comes along.
+priv fn plan_fork(source: contracts.OrchestrationV2AppThread, run: Option<contracts.OrchestrationV2Run>, c: contracts.OrchestrationV2CommandThreadFork, now: contracts.DateTime) -> contracts.OrchestrationV2AppThread {
+    // Watching a pull request stays the source thread's responsibility.
+    let links: Option<Vec<contracts.ThreadPullRequestLink>> = match source.pull_requests {
+        .Some(all) => .Some([contracts.ThreadPullRequestLink { watch: .None, ..l.clone() } for l in all])
+        .None => .None
+    }
+    contracts.OrchestrationV2AppThread {
+        delegated_from: .None, workflow_run: .None, handoff: .None, pull_requests: links,
+        created_by: c.created_by, creation_source: c.creation_source, id: c.target_thread_id.clone(), title: (c.title ?? "${source.title} fork").clone(),
+        title_regeneration: .Some(.None), title_renamed: .Some(false), active_provider_thread_id: .None,
+        lineage: contracts.OrchestrationV2AppThreadLineage { parent_thread_id: .Some(source.id.clone()), relationship_to_parent: .Some(.Fork), root_thread_id: source.lineage.root_thread_id.clone(), side_chat: if c.side_chat == .Some(true) { .Some(true) } else { .None } },
+        forked_from: match run { .Some(r) => .Some(.Run(contracts.OrchestrationV2AppThreadForkedFromRun { thread_id: source.id.clone(), run_id: r.id.clone() })), .None => .None },
+        created_at: now, updated_at: now, archived_at: .None, settled_override: .None, settled_at: .None,
+        snoozed_until: .Some(.None), snoozed_at: .Some(.None), last_snooze_wake_at: .Some(.None), pinned_at: .Some(.None), pin_order_key: .Some(.None), active_order_key: .Some(.None),
+        auto_settle_disabled_at: .Some(.None), guest_share: .Some(.None), last_visited_at: .None, opens: .Some(.None), deleted_at: .None,
+        ..source.clone()
+    }
+}
+
+/// `dispatchThreadMergeBack`
+priv fn merge_back(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandThreadMergeBack) needs { Decides } fails { Refusal, db.SqlError } {
+    let source = c.source_thread_id.value
+    let target = c.target_thread_id.value
+    let all = thread_records(mut d, p, source, [.Runs, .Checkpoints, .ProviderThreads, .ProviderTurns, .Attempts, .ContextTransfers], orch_model.Filter {})?
+    refuse_above_limit(p, all.thread)?
+    let into = thread_records(mut d, p, target, [.Runs, .ContextTransfers], orch_model.Filter {})?
+    if !(all.thread.lineage.relationship_to_parent is .Some(.Fork)) || all.thread.lineage.parent_thread_id != .Some(c.target_thread_id.clone()) { fail p.refuse("Thread $source is not a fork of $target.") }
+    if all.thread.deleted_at.is_some() { fail p.refuse("Thread $source was deleted.") }
+    if into.thread.deleted_at.is_some() || into.thread.archived_at.is_some() { fail p.refuse("Thread $target is archived or deleted.") }
+    // Queued runs cannot take the context in, and a pending transfer would hold up ordinary messages.
+    if into.runs.any({ r => is_active_run(r) || r.status is .Queued }) { fail p.refuse("Finish or stop the target thread's active work and clear its queue before merging back.") }
+    let waiting: Vec<contracts.OrchestrationV2ContextTransfer> = [t.clone() for t in into.context_transfers if t.type_ is .MergeBack && t.status is .Pending && t.target_thread_id == c.target_thread_id]
+    if waiting.any({ t => t.source_thread_id != c.source_thread_id }) { fail p.refuse("Thread $target already has pending context from another side chat or fork. Send a message there first.") }
+    let run = run_for_source_point(all, c.source_point) ?? fail p.refuse("No stable source run was found for merge-back source ${point_name(c.source_point)}.")
+    if !(run.status is .Completed | .Waiting) { fail p.refuse("Merge-back source run ${run.id.value} is ${wire(contracts.encode(run.status))}; only provider-finished runs are supported.") }
+    let base: Option<contracts.OrchestrationV2ContextSourcePoint> = .None
+    for t in all.context_transfers { if t.type_ is .Fork && t.source_thread_id == c.target_thread_id && t.target_thread_id == c.source_thread_id { base = .Some(t.source_point.clone()) } }
+    if base.is_none() { fail p.refuse("No fork transfer exists between $target and $source.") }
+
+    let now = c.created_at ?? p.now
+    let id = orch_model.new_context_transfer_id(source, target, "merge_back")
+    let scope = Scope { thread_id: c.target_thread_id.clone(), provider_instance_id: .Some(run.provider_instance_id.clone()), occurred_at: now }
+    for t in waiting { p.context_transfer_updated(scope, contracts.OrchestrationV2ContextTransfer { status: .Superseded, error: .Some("Superseded by merge-back transfer $id."), updated_at: now, ..t.clone() }) }
+    p.context_transfer_created(scope, contracts.OrchestrationV2ContextTransfer {
+        id: contracts.ContextTransferId { value: id }, type_: .MergeBack, source_thread_id: c.source_thread_id.clone(), target_thread_id: c.target_thread_id.clone(),
+        source_point: context_source_point(all, run), base_point: base, source_provider_instance_id: .Some(run.provider_instance_id.clone()), target_provider_instance_id: .Some(into.thread.model_selection.instance_id.clone()),
+        target_run_id: .None, status: .Pending, resolution: .None, created_by: c.created_by,
+        error: if provider_thread_for_run(all, run).is_none() { .Some("Source merge-back run has no provider thread.") } else { .None }, created_at: now, updated_at: now, consumed_at: .None,
+    })
+}

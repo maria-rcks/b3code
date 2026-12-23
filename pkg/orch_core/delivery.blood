@@ -1,0 +1,314 @@
+/// How the result of a delegated task reaches the parent. Each parent run has a cohort: at most one
+/// wake message at a time, with a generation number, carrying the tasks it claimed. A task's result is
+/// `pending` until a wake claims it, then `delivered`, `acknowledged` by a read, or `disposed`.
+///
+/// Covers [[plan_delivery]], [[accept_completion]], [[dispose_cohort]], [[dispose_all_cohorts]],
+/// [[offer_completions]], [[offer_child_completions]].
+namespace orch_core
+
+pub fn ids_of(ids: Vec<contracts.NodeId>) -> Vec<str> { [x.value.clone() for x in ids] }
+
+pub fn delivery_state(t: contracts.OrchestrationV2Subagent) -> Option<contracts.OrchestrationV2DelegatedCompletionTaskDeliveryState> {
+    match t.completion_delivery { .Some(d) => .Some(d.state), .None => .None }
+}
+
+/// The result needs no wake any more.
+priv fn delivery_over(t: contracts.OrchestrationV2Subagent) -> bool { delivery_state(t) is .Some(s) && s is .Acknowledged | .Delivered | .Disposed }
+
+pub fn with_delivery(t: contracts.OrchestrationV2Subagent, state: contracts.OrchestrationV2DelegatedCompletionTaskDeliveryState) -> contracts.OrchestrationV2Subagent {
+    contracts.OrchestrationV2Subagent { completion_delivery: .Some(contracts.OrchestrationV2DelegatedCompletionTaskDelivery { state, observed_by_run_id: .None }), ..t.clone() }
+}
+
+priv fn with_cohort(r: contracts.OrchestrationV2Run, c: contracts.OrchestrationV2DelegatedCompletionCohort) -> contracts.OrchestrationV2Run {
+    contracts.OrchestrationV2Run { delegated_completion: .Some(c.clone()), ..r.clone() }
+}
+
+priv fn is_task_of(t: contracts.OrchestrationV2Subagent, run_id: contracts.RunId) -> bool { t.origin is .AppOwned && t.run_id == .Some(run_id.clone()) }
+
+/// The run the wake message became, once it was sent.
+priv fn delivery_run(all: contracts.OrchestrationV2ThreadProjection, x: Option<contracts.OrchestrationV2DelegatedCompletionDelivery>) -> Option<contracts.OrchestrationV2Run> {
+    let .Some(v) = x else { return .None }
+    let .Some(m) = find_message(all.messages, v.message_id.value) else { return .None }
+    match m.run_id { .Some(id) => find_run(all.runs, id.value), .None => .None }
+}
+
+/// The next wake of a cohort, under a message id of its own.
+priv fn next_delivery(mut d: db.Db, thread_id: str, generation: i64, task_ids: Vec<contracts.NodeId>) -> contracts.OrchestrationV2DelegatedCompletionDelivery needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { db.SqlError } {
+    let id = orch_model.new_message_id(thread_id, message_count(mut d, thread_id)? + 1)
+    contracts.OrchestrationV2DelegatedCompletionDelivery { generation, message_id: contracts.MessageId { value: id }, task_ids: task_ids.clone() }
+}
+
+// ---- a task ended ------------------------------------------------------------------------------
+
+pub struct DeliveryPlan {
+    pub task: contracts.OrchestrationV2Subagent,
+    pub parent_run: Option<contracts.OrchestrationV2Run> = .None,
+    /// The queued wake, rewritten to carry this task too.
+    pub message: Option<contracts.OrchestrationV2ConversationMessage> = .None,
+}
+
+/// `planDelegatedCompletionDelivery`: which wake carries a finished task, if any. `task` is the stored
+/// row and `updated` what it becomes. Needs the parent's `messages`, `runs` and `subagents`.
+pub fn plan_delivery(mut d: db.Db, all: contracts.OrchestrationV2ThreadProjection, parent_run: Option<contracts.OrchestrationV2Run>, task: contracts.OrchestrationV2Subagent, updated: contracts.OrchestrationV2Subagent, now: contracts.DateTime) -> DeliveryPlan needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { db.SqlError } {
+    if delivery_over(updated) { return DeliveryPlan { task: updated.clone() } }
+    let .Some(run) = parent_run else { return DeliveryPlan { task: with_delivery(updated, .Disposed) } }
+    if all.thread.archived_at.is_some() || all.thread.deleted_at.is_some() || (run.delegated_completion is .Some(c) && !(c.disposition is .Open)) {
+        return DeliveryPlan { task: with_delivery(updated, .Disposed) }
+    }
+    // `settled_only` relies on a blocking wait that ends with the spawning turn; later results need
+    // another delivery path.
+    if !(task.completion_wake is .Some(.Always)) && is_live_run(run) { return DeliveryPlan { task: updated.clone() } }
+
+    let cohort = run.delegated_completion ?? contracts.OrchestrationV2DelegatedCompletionCohort { disposition: .Open, next_generation: 1, delivery: .None }
+    let .Some(delivery) = cohort.delivery else {
+        cohort.delivery = .Some(next_delivery(mut d, run.thread_id.value, cohort.next_generation, [task.id.clone()])?)
+        cohort.next_generation += 1
+        return DeliveryPlan { task: with_delivery(updated, .Claimed), parent_run: .Some(with_cohort(run, cohort)) }
+    }
+    let sent = delivery_run(all, cohort.delivery)
+    let waiting = sent is .Some(r) && r.status is .Queued && r.user_message_id == delivery.message_id
+    // The end of the wake's run reserves the next one; keep racing siblings pending until then.
+    if sent.is_some() && !waiting { return DeliveryPlan { task: with_delivery(updated, .Pending) } }
+
+    let ids = delivery.task_ids.clone()
+    if !ids.contains(task.id) { ids.push(task.id.clone()) }
+    let grown = contracts.OrchestrationV2DelegatedCompletionDelivery { task_ids: ids.clone(), ..delivery.clone() }
+    let out = DeliveryPlan { task: with_delivery(updated, .Claimed), parent_run: .Some(with_cohort(run, contracts.OrchestrationV2DelegatedCompletionCohort { delivery: .Some(grown), ..cohort.clone() })) }
+    if waiting && find_message(all.messages, delivery.message_id.value) is .Some(m) {
+        let tasks: Vec<contracts.OrchestrationV2Subagent> = [if t.id == updated.id { updated.clone() } else { t.clone() } for t in all.subagents]
+        out.message = .Some(rewritten_wake(m, run.id, delivery.generation, ids, tasks, now))
+    }
+    out
+}
+
+priv fn rewritten_wake(m: contracts.OrchestrationV2ConversationMessage, parent_run_id: contracts.RunId, generation: i64, ids: Vec<contracts.NodeId>, tasks: Vec<contracts.OrchestrationV2Subagent>, now: contracts.DateTime) -> contracts.OrchestrationV2ConversationMessage {
+    contracts.OrchestrationV2ConversationMessage {
+        text: wake_detail(ids, tasks),
+        delegated_completion: .Some(contracts.OrchestrationV2ConversationMessageDelegatedCompletion { parent_run_id: parent_run_id.clone(), generation, task_ids: ids.clone() }),
+        updated_at: now,
+        ..m.clone()
+    }
+}
+
+/// `delegatedCompletionPlanEvents`: the parent run and the wake. The caller adds the task's own event.
+pub fn emit_delivery(mut p: Plan, x: DeliveryPlan, thread: contracts.OrchestrationV2AppThread) needs { std.sys.Random } {
+    let at = p.now
+    if x.parent_run is .Some(r) { p.run_updated(run_scope(r, at), r) }
+    if x.message is .Some(m) {
+        let instance = match x.parent_run { .Some(r) => r.provider_instance_id.clone(), .None => thread.provider_instance_id.clone() }
+        p.message_updated(Scope { thread_id: thread.id.clone(), run_id: m.run_id.clone(), node_id: m.node_id.clone(), provider_instance_id: .Some(instance), occurred_at: at }, m)
+    }
+}
+
+// ---- the wake arrived --------------------------------------------------------------------------
+
+/// `acceptDelegatedCompletionDelivery`: the provider received the wake `message_id`, so its results are
+/// delivered and the next wake is reserved for siblings that finished meanwhile. Answers the parent run
+/// whose cohort changed, for `p.delegated_completion_only_run`. Needs `runs`, `messages`, `subagents`.
+pub fn accept_completion(mut d: db.Db, mut p: Plan, all: contracts.OrchestrationV2ThreadProjection, message_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { db.SqlError } {
+    let .Some(message) = find_message(all.messages, message_id) else { return .None }
+    let .Some(owner) = message.delegated_completion else { return .None }
+    let .Some(run) = find_run(all.runs, owner.parent_run_id.value) else { return .None }
+    let .Some(cohort) = run.delegated_completion else { return .None }
+    let .Some(delivery) = cohort.delivery else { return .None }
+    if !(cohort.disposition is .Open) || delivery.message_id.value != message_id || delivery.generation != owner.generation { return .None }
+
+    let live = is_live_run(run)
+    let next: Vec<contracts.NodeId> = []
+    if all.thread.archived_at.is_none() && all.thread.deleted_at.is_none() {
+        for t in all.subagents { if is_task_of(t, run.id) && delivery_state(t) is .Some(.Pending) && is_terminal_task(t.status) && (!live || t.completion_wake is .Some(.Always)) { next.push(t.id.clone()) } }
+    }
+    let reserved: Option<contracts.OrchestrationV2DelegatedCompletionDelivery> = if next.is_empty() { .None } else { .Some(next_delivery(mut d, all.thread.id.value, cohort.next_generation, next)?) }
+    let now = p.now
+    for t in all.subagents {
+        let state: contracts.OrchestrationV2DelegatedCompletionTaskDeliveryState = .Claimed
+        if !next.contains(t.id) {
+            if !delivery.task_ids.contains(t.id) || !(delivery_state(t) is .Some(.Claimed)) { continue }
+            state = .Delivered
+        }
+        p.subagent_updated(Scope { thread_id: all.thread.id.clone(), run_id: .Some(run.id.clone()), ..task_scope(t, now) }, contracts.OrchestrationV2Subagent { updated_at: now, ..with_delivery(t, state) })
+    }
+    if reserved.is_some() { cohort.next_generation += 1 }
+    cohort.delivery = reserved
+    p.run_updated(Scope { thread_id: all.thread.id.clone(), node_id: .None, ..run_scope(run, now) }, with_cohort(run, cohort))
+    .Some(run.id.value.clone())
+}
+
+/// `finalizeDelegatedCompletionDelivery`: a wake's run ended. What it carried is delivered, or pending
+/// again when it was cancelled, and the next wake is reserved.
+priv fn settle_delivery(mut d: db.Db, mut p: Plan, thread_id: str, run_id: str) needs { Decides } fails { Refusal, db.SqlError } {
+    // Ordinary turns do not own a delivery: read just their input before the cohort.
+    let .Some(input) = run_message(mut d, thread_id, run_id)? else { return }
+    let .Some(owner) = input.delegated_completion else { return }
+    let all = thread_records(mut d, p, thread_id, [.Runs, .Messages, .Subagents], orch_model.Filter { run_ids: .Some([run_id.clone(), owner.parent_run_id.value.clone()]), message_ids: .Some([input.id.value.clone()]), subagent_run_ids: .Some([owner.parent_run_id.value.clone()]) })?
+    let .Some(ended) = find_run(all.runs, run_id) else { return }
+    let .Some(run) = find_run(all.runs, owner.parent_run_id.value) else { return }
+    let .Some(cohort) = run.delegated_completion else { return }
+    let .Some(delivery) = cohort.delivery else { return }
+    if delivery.message_id != ended.user_message_id || delivery.generation != owner.generation { return }
+
+    let states: Map<str, contracts.OrchestrationV2DelegatedCompletionTaskDeliveryState> = Map.new()
+    let next: Vec<contracts.NodeId> = []
+    for t in all.subagents {
+        if !is_task_of(t, run.id) { continue }
+        let state = delivery_state(t)
+        if delivery.task_ids.contains(t.id) && state is .Some(.Claimed) {
+            state = .Some(if ended.status is .Cancelled { .Pending } else { .Delivered })
+            states.insert(t.id.value.clone(), state ?? .Pending)
+        }
+        if state is .Some(.Pending) && is_terminal_task(t.status) { next.push(t.id.clone()) }
+    }
+    cohort.delivery = .None
+    if cohort.disposition is .Open && all.thread.archived_at.is_none() && all.thread.deleted_at.is_none() && !next.is_empty() {
+        cohort.delivery = .Some(next_delivery(mut d, thread_id, cohort.next_generation, next)?)
+        cohort.next_generation += 1
+        for id in next { states.insert(id.value.clone(), .Claimed) }
+        p.after.push(.OfferCompletions { thread_id: thread_id.clone() })
+    }
+    let now = p.now
+    for t in all.subagents { if states.get_cloned(t.id.value) is .Some(s) { p.subagent_updated(task_scope(t, now), contracts.OrchestrationV2Subagent { updated_at: now, ..with_delivery(t, s) }) } }
+    p.run_updated(run_scope(run, now), with_cohort(run, cohort))
+}
+
+/// `getRunMessage`: the message that started the run.
+pub fn run_message(mut d: db.Db, thread_id: str, run_id: str) -> Option<contracts.OrchestrationV2ConversationMessage> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let r = db.query(mut d, "SELECT message.payload_json FROM orchestration_v2_projection_messages AS message JOIN orchestration_v2_projection_runs AS run ON message.message_id = json_extract(run.payload_json, '$$.userMessageId') WHERE run.thread_id = ?1 AND run.run_id = ?2 AND message.thread_id = ?1", [db.text(thread_id), db.text(run_id)])?
+    let .Some(json) = r.opt_text(0, 0) else { return .None }
+    .Some(contracts.decode(json) catch { contracts.DecodeError { .. } => fail unreadable("message") })
+}
+
+// ---- the results are not wanted any more -------------------------------------------------------
+
+pub struct Disposal {
+    pub parent_run_id: str,
+    pub disposition: contracts.OrchestrationV2DelegatedCompletionCohortDisposition,
+    pub cancel_queued_delivery: bool = true,
+    /// Set when only one wake ends: the results it carried are disposed. The cohort stays open and its
+    /// delivery stays the wake's, so the wake's end reserves any sibling's result.
+    pub interrupted_wake_task_ids: Option<Vec<str>> = .None,
+}
+
+/// `disposeDelegatedCompletionCohort`. Needs `runs`, `subagents`, `messages`, `nodes`, `attempts`.
+pub fn dispose_cohort(mut p: Plan, all: contracts.OrchestrationV2ThreadProjection, x: Disposal) needs { std.sys.Random } {
+    let .Some(run) = find_run(all.runs, x.parent_run_id) else { return }
+    let cohort = run.delegated_completion.clone()
+    if cohort.is_none() && !all.subagents.any({ t => is_task_of(t, run.id) }) { return }
+    let kept: Set<str> = Set.new()
+    if x.interrupted_wake_task_ids is .Some(ended) && cohort is .Some(c) && c.disposition is .Open {
+        for t in all.subagents { if is_task_of(t, run.id) && !ended.contains(t.id.value) && !delivery_over(t) { let _ = kept.insert(t.id.value.clone()) } }
+    }
+    let next: contracts.OrchestrationV2DelegatedCompletionCohort = match cohort {
+        .Some(c) => if kept.len() > 0 { c.clone() } else { contracts.OrchestrationV2DelegatedCompletionCohort { disposition: if c.disposition is .Disposed { .Disposed } else { x.disposition }, next_generation: c.next_generation, delivery: .None } }
+        .None => contracts.OrchestrationV2DelegatedCompletionCohort { disposition: x.disposition, next_generation: 1, delivery: .None }
+    }
+    let now = p.now
+    p.run_updated(run_scope(run, now), with_cohort(run, next))
+    for t in all.subagents {
+        if !is_task_of(t, run.id) || kept.contains(t.id.value) || delivery_over(t) { continue }
+        p.subagent_updated(Scope { thread_id: run.thread_id.clone(), ..task_scope(t, now) }, contracts.OrchestrationV2Subagent { updated_at: now, ..with_delivery(t, .Disposed) })
+    }
+    if kept.len() > 0 || !x.cancel_queued_delivery { return }
+    let delivery: Option<contracts.OrchestrationV2DelegatedCompletionDelivery> = match cohort { .Some(c) => c.delivery.clone(), .None => .None }
+    if delivery_run(all, delivery) is .Some(r) && r.status is .Queued { cancel_queued_events(mut p, all, r) }
+}
+
+/// `disposeAllDelegatedCompletionCohorts`.
+pub fn dispose_all_cohorts(mut p: Plan, all: contracts.OrchestrationV2ThreadProjection, cancel_queued_delivery: bool) needs { std.sys.Random } {
+    let ids: Vec<str> = []
+    for r in all.runs { if r.delegated_completion.is_some() && !ids.contains(r.id.value) { ids.push(r.id.value.clone()) } }
+    for t in all.subagents { if t.origin is .AppOwned && t.run_id is .Some(id) && !ids.contains(id.value) { ids.push(id.value.clone()) } }
+    for id in ids { dispose_cohort(mut p, all, Disposal { parent_run_id: id.clone(), disposition: .Disposed, cancel_queued_delivery }) }
+}
+
+// ---- sending the wake --------------------------------------------------------------------------
+
+/// `offerDelegatedCompletionDeliveries`: sends every wake the thread's runs have reserved.
+priv fn offer_completions(mut d: db.Db, mut p: Plan, thread_id: str) needs { Decides } fails { Refusal, db.SqlError } {
+    let r = db.query(mut d, "SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ? AND json_valid(payload_json) AND json_type(payload_json, '$$.delegatedCompletion.delivery') = 'object' ORDER BY ordinal ASC", [db.text(thread_id)])?
+    for i in 0..r.len() { offer_completion(mut d, mut p, thread_id, r.text(i, 0))? }
+}
+
+/// `offerChildTaskDeliveries`: a task's wake lives on the run that requested it; the parent's other
+/// wakes are not this child's.
+priv fn offer_child_completions(mut d: db.Db, mut p: Plan, child_thread_id: str) needs { Decides } fails { Refusal, db.SqlError } {
+    let .Some(parent) = task_parent_thread(mut d, child_thread_id)? else { return }
+    let r = db.query(mut d, "SELECT run_id FROM orchestration_v2_projection_subagents WHERE thread_id = ? AND child_thread_id = ? AND run_id IS NOT NULL GROUP BY run_id ORDER BY MIN(rowid)", [db.text(parent), db.text(child_thread_id)])?
+    for i in 0..r.len() { offer_completion(mut d, mut p, parent, r.text(i, 0))? }
+}
+
+/// The parent of a thread that works on delegated tasks.
+pub fn task_parent_thread(mut d: db.Db, child_thread_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let .Some(t) = find_thread(mut d, child_thread_id)? else { return .None }
+    if !(t.lineage.relationship_to_parent is .Some(.Subagent)) || !(t.forked_from is .Some(.Node(_))) { return .None }
+    match t.lineage.parent_thread_id { .Some(id) => .Some(id.value.clone()), .None => .None }
+}
+
+/// The wake `run_id` owes: `.None` when there is none, or the provider has it already.
+pub fn owed_wake(mut d: db.Db, thread_id: str, run_id: str) -> Option<contracts.OrchestrationV2DelegatedCompletionDelivery> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let .Some(run) = stored_run(mut d, thread_id, run_id)? else { return .None }
+    let .Some(cohort) = run.delegated_completion else { return .None }
+    let .Some(delivery) = cohort.delivery else { return .None }
+    let .Some(thread) = find_thread(mut d, thread_id)? else { return .None }
+    if !(cohort.disposition is .Open) || delivery.task_ids.is_empty() || thread.archived_at.is_some() || thread.deleted_at.is_some() { return .None }
+    let .Some(all) = records(mut d, thread_id, [.Messages], orch_model.Filter { message_ids: .Some([delivery.message_id.value.clone()]) })? else { return .None }
+    if !all.messages.is_empty() && !undelivered_steer(mut d, thread_id, all.messages[0])? { return .None }
+    // Without a conversation to continue there is nobody to wake.
+    let .Some(conversation) = run.provider_thread_id else { return .None }
+    if stored_payload(mut d, "provider_threads", "provider_thread_id", conversation.value)?.is_none() { return .None }
+    .Some(delivery)
+}
+
+/// `isUndeliveredMailboxSteer`: the wake was steered into a run that ended without reading it.
+/// Acceptance and receipts cannot commit together, so such a wake is sent again under its own id.
+pub fn undelivered_steer(mut d: db.Db, thread_id: str, m: contracts.OrchestrationV2ConversationMessage) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let .Some(id) = m.run_id else { return false }
+    if m.delegated_completion.is_none() { return false }
+    let .Some(run) = stored_run(mut d, thread_id, id.value)? else { return false }
+    if run.user_message_id == m.id { return false }
+    if is_terminal_run(run) { return true }
+    let .Some(attempt) = run.active_attempt_id else { return false }
+    let .Some(all) = records(mut d, thread_id, [.ProviderTurns], orch_model.Filter { provider_turn_attempt_ids: .Some([attempt.value.clone()]) })? else { return false }
+    latest_turn_for_attempt(all.provider_turns, run.active_attempt_id) is .Some(t) && t.status is .Completed
+}
+
+priv fn offer_completion(mut d: db.Db, mut p: Plan, thread_id: str, run_id: str) needs { Decides } fails { Refusal, db.SqlError } {
+    let .Some(delivery) = owed_wake(mut d, thread_id, run_id)? else { return }
+    let thread = thread_row(mut d, p, thread_id)?
+    if !instance_enabled(thread.project_id.value, thread.model_selection.instance_id.value) {
+        // Nobody can be woken, so the results wait to be read instead.
+        for id in delivery.task_ids {
+            p.commands.push(.DelegatedTaskCompletionDeliveryDispose(contracts.OrchestrationV2CommandDelegatedTaskCompletionDeliveryDispose { command_id: wake_command("dispose-disabled"), parent_thread_id: thread.id.clone(), task_id: id.clone() }))
+        }
+        return
+    }
+    let list = std.text.join(ids_of(delivery.task_ids), ", ")
+    p.commands.push(.MessageDispatch(contracts.OrchestrationV2CommandMessageDispatch {
+        command_id: wake_command("dispatch"), thread_id: thread.id.clone(), message_id: delivery.message_id.clone(),
+        text: if delivery.task_ids.len() == 1 { "Delegated task $list reached a terminal state. Use task_status with taskId $list to read the result." } else { "Delegated tasks $list reached terminal states. Use task_status with each taskId to read the results." },
+        attachments: [], dispatch_mode: .QueueAfterActive(contracts.OrchestrationV2CommandMessageDispatchDispatchModeQueueAfterActive {}), created_by: .Agent, creation_source: .Server,
+        delegated_completion: .Some(contracts.OrchestrationV2ConversationMessageDelegatedCompletion { parent_run_id: contracts.RunId { value: run_id.clone() }, generation: delivery.generation, task_ids: delivery.task_ids.clone() }),
+    }))
+}
+
+priv fn wake_command(name: str) -> contracts.CommandId needs { std.sys.Random } { contracts.CommandId { value: orch_model.join_id("command", ["fixture", "delegated-completion", name.clone(), core.uuid()]) } }
+
+/// `resolveProjectProviderInstanceEnabled`: a project can switch an instance on or off for itself.
+pub fn instance_enabled(project_id: str, instance_id: str) -> bool needs { orch_model.Instances, orch_model.DecisionSettings } {
+    let .Some(at) = orch_model.Instances.get(instance_id) else { return false }
+    if at.driver == "grok" { return false }
+    if orch_model.DecisionSettings.setting("projectSettingsOverrides") is .Some(json) && override_of(json, project_id, instance_id) is .Some(on) { return on }
+    at.enabled
+}
+
+priv fn override_of(json: str, project_id: str, instance_id: str) -> Option<bool> {
+    let value: Option<Option<bool>> = try read_override(json, project_id, instance_id)
+    value ?? .None
+}
+
+priv fn read_override(json: str, project_id: str, instance_id: str) -> Option<bool> fails { std.json.Bad } {
+    let .Some(project) = std.json.Cursor.new(json).get_field(project_id)? else { return .None }
+    let .Some(instances) = project.get_field("providerInstances")? else { return .None }
+    let .Some(one) = instances.get_field(instance_id)? else { return .None }
+    let .Some(on) = one.get_field("enabled")? else { return .None }
+    .Some(on.as_bool()?)
+}
