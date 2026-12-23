@@ -20,11 +20,25 @@ const secrets = path.join(state, "secrets");
 for (const d of [tmp, secrets, path.join(base, "home")]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
 const environmentId = crypto.randomUUID();
 fs.writeFileSync(path.join(state, "environment-id"), environmentId + "\n");
-fs.writeFileSync(path.join(state, "settings.json"), JSON.stringify({ providerInstances: { codex: { driver: "codex", config: { setupMode: "managed" } }, plain: { driver: "codex", config: {} } } }));
+fs.writeFileSync(path.join(state, "settings.json"), JSON.stringify({ providerInstances: { codex: { driver: "codex", config: { setupMode: "managed" } }, plain: { driver: "codex", config: {} }, work: { driver: "codex", config: { setupMode: "managed" } } } }));
 const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
 const file = path.join(secrets, `provider-auth-${sha("13:codex-chatgptcodex")}.bin`);
 const account = { clientId: "oaiapp_fake", accessToken: "made-up-token", refreshToken: "made-up-refresh", expiresAt: Date.now() + 3_600_000, earliestRefreshAt: null, scopes: ["chatgpt.tokens.use.direct"], subject: "nobody", email: "nobody@example.test", idToken: "made-up-id" };
 fs.writeFileSync(file, JSON.stringify(account), { mode: 0o600 });
+fs.writeFileSync(path.join(secrets, `provider-auth-${sha("13:codex-chatgptwork")}.bin`), JSON.stringify(account), { mode: 0o600 });
+// A stand-in for the user's own Codex: new enough to be used, and it records how it is started.
+const local = path.join(base, "local");
+const starts = path.join(base, "starts.jsonl");
+const shared = path.join(base, "home", ".codex");
+fs.mkdirSync(local);
+fs.mkdirSync(shared);
+fs.writeFileSync(path.join(shared, "auth.json"), "native-auth-unchanged");
+fs.writeFileSync(path.join(shared, "config.toml"), "# shared\n");
+fs.writeFileSync(path.join(local, "codex"), `#!${process.execPath}
+const a = process.argv.slice(2);
+if (a[0] === "--version") console.log("codex-cli 0.180.0");
+else if (a[1] !== "--help") require("fs").appendFileSync(${JSON.stringify(starts)}, JSON.stringify({ a, env: process.env }) + "\\n");
+`, { mode: 0o755 });
 const profileKey = sha(JSON.stringify([account.clientId, account.subject, account.idToken]));
 
 let failed = 0;
@@ -32,7 +46,8 @@ const check = (name, ok, detail = "") => { if (!ok) failed++; console.log(`${ok 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const port = 20_000 + Math.floor(Math.random() * 20_000);
-const env = { ...process.env, TMPDIR: tmp, HOME: path.join(base, "home") };
+const ambient = { ACCESS_TOKEN: "ambient-bearer", OPENAI_API_KEY: "ambient-key", OPENAI_BASE_URL: "https://proxy.test", T3CODE_CODEX_LAUNCH_ARGS: "--config model_provider=proxy" };
+const env = { ...process.env, ...ambient, CODEX_HOME: "/somewhere/else", TMPDIR: tmp, HOME: path.join(base, "home"), PATH: `${local}:${process.env.PATH}` };
 const server = spawn(bin, ["serve", "--base-dir", base, "--port", String(port), base], { env, stdio: ["ignore", "pipe", "pipe"] });
 let out = "";
 server.stdout.on("data", (d) => (out += d));
@@ -103,13 +118,27 @@ await release();
 check("and goes on once it is released", await until(() => blockedEnd, 5000), `${blockedEnd - freed} ms later`);
 check("leaves no lock behind", !(await locked(file, { realpath: false })) && !fs.existsSync(`${file}.lock`));
 
-// Provider status: asks the real `codex` when there is one, without a network.
-const config = send("server.getConfig", {});
+// Provider status: starts Codex, then cannot reach the model catalog without a network.
 let codex;
-await until(async () => { const e = await call("server.getConfig", {}); codex = e?.value?.providers?.find((p) => p.instanceId === "codex"); return false; }, 100);
 for (let i = 0; i < 60 && !(codex?.auth?.status === "authenticated"); i++) { await sleep(500); codex = (await call("server.getConfig", {}))?.value?.providers?.find((p) => p.instanceId === "codex"); }
-check("provider status", codex?.auth?.status === "authenticated" && codex?.auth?.subscriptionSharing === true && codex?.setup?.canInstall === true, JSON.stringify({ message: codex?.message, version: codex?.version, auth: codex?.auth?.profileId }));
-void config;
+check("provider status", codex?.auth?.status === "authenticated" && codex?.auth?.subscriptionSharing === true && codex?.setup?.canInstall === true && codex?.version === "0.180.0", JSON.stringify({ message: codex?.message, version: codex?.version, auth: codex?.auth?.profileId }));
+
+const own = path.join(state, "providers/codex/work/shadow");
+// What Codex is started with, for the default account and for another one.
+await until(() => fs.existsSync(starts) && fs.existsSync(path.join(own, "sessions")) && fs.readFileSync(starts, "utf8").trim().split("\n").length >= 2, 15_000);
+const runs = fs.readFileSync(starts, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.a[0] === "app-server");
+for (const [who, home] of [["codex", shared], ["work", own]]) {
+  const run = runs.find((r) => r.env.CODEX_HOME === home);
+  const provider = run?.a.find((x) => x.startsWith("model_providers.openai_token_sharing="));
+  check(`${who}: starts in its home, against OpenAI`, provider?.includes('base_url="https://api.openai.com/v1"') && run.a.includes('model_provider="openai_token_sharing"') && run.a.includes("agents.enabled=false"), home.slice(base.length));
+  check(`${who}: ambient overrides are gone`, run && Object.keys(ambient).every((k) => run.env[k] === undefined));
+  check(`${who}: no credential in arguments or environment`, run && !/made-up|ambient/.test(JSON.stringify(run)));
+  const m = /auth=\{command=(.*),args=(\[.*\]),timeout_ms=(\d+),refresh_interval_ms=(\d+)/.exec(provider ?? "");
+  const got = m && helper(JSON.parse(m[1]), JSON.parse(m[2]));
+  check(`${who}: the command Codex runs answers its token`, got?.status === 0 && got.stdout === "made-up-token" && Number(m[4]) === 30_000, m && `${got.ms} ms`);
+}
+check("the other account shares sessions and settings, not the login", fs.readlinkSync(path.join(own, "sessions")) === path.join(shared, "sessions") && fs.readlinkSync(path.join(own, "config.toml")) === path.join(shared, "config.toml") && !fs.existsSync(path.join(own, "auth.json")));
+check("the user's own login is untouched", fs.readFileSync(path.join(shared, "auth.json"), "utf8") === "native-auth-unchanged");
 
 const before = auth.values.length;
 const begun = await call("provider.auth.start", { instanceId: "codex", methodId: "chatgpt" });
