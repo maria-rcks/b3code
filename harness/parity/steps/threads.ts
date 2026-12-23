@@ -8,6 +8,8 @@ const volatileThread = {
   ignore: ["updatedAt", "createdAt", "elapsedMs", "durationMs", "usage", "tokenUsage", "nativeId", "providerThreadId", "sequence", "snapshotSequence", "cursor", "resumeCursor", "costUsd", "totalCostUsd"],
 };
 const shaped = { shape: true };
+// Every server looks for new repositories inside a project at most every 30 s, so when a list shows one is chance.
+const listed = { shape: true, ignore: ["trackedFolders"] };
 const run = (t: Side, type: string, fields: object, label = type) =>
   t.call("orchestration.dispatchCommand", { type, commandId: `cmd-${label.replaceAll(" ", "-")}`, ...fields }, { as: "orchestration.dispatchCommand", label, ignore: ["sequence"] });
 
@@ -19,7 +21,12 @@ export const threadGroups: Group[] = [
       const threadId = thread.id;
       await t.call("orchestration.getThreadProjection", { threadId }, shaped);
       await t.call("orchestration.getThreadProjection", { threadId: "nope" }, { label: "missing" });
-      await t.stream("orchestration.subscribeShell", { requestCompletionMarker: true }, { shape: true, until: (i) => i.kind === "synchronized" });
+      // Repositories resolve in the background; subscribe once the list has stood still.
+      for (let was = "", since = Date.now(), from = since; Date.now() - since < 700 && Date.now() - from < 8_000; await sleep(100)) {
+        const now = JSON.stringify(await (await t.rpc()).call("orchestration.getArchivedShellSnapshot", {}).then((x: any) => x.projects, () => ""));
+        if (now !== was) [was, since] = [now, Date.now()];
+      }
+      await t.stream("orchestration.subscribeShell", { requestCompletionMarker: true }, { ...listed, until: (i) => i.kind === "synchronized" });
       await t.stream("orchestration.subscribeThread", { threadId, requestCompletionMarker: true }, { shape: true, until: (i) => i.kind === "synchronized" });
       await t.stream("orchestration.subscribeThread", { threadId: "nope" }, { label: "missing" });
       await t.call("orchestration.getTurnDiff", { threadId, fromTurnCount: 0, toTurnCount: 1 });
@@ -28,7 +35,7 @@ export const threadGroups: Group[] = [
       await t.call("orchestration.getThreadLinkMetadata", { threadIds: [threadId] }, shaped);
       await t.call("orchestration.getThreadFamily", { threadId }, shaped);
       await t.call("orchestration.getWorktreeThreadIds", { worktreePath: t.project });
-      await t.call("orchestration.getArchivedShellSnapshot", {}, shaped);
+      await t.call("orchestration.getArchivedShellSnapshot", {}, listed);
       await t.call("orchestration.getOlderSettledThreads", { before: { settledAt: "2030-01-01T00:00:00.000Z" }, limit: 10 }, shaped);
       await t.call("orchestration.searchThreads", { query: "Edit a file" }, shaped);
       await t.call("orchestration.searchThread", { threadId, query: "Edit" }, shaped);
