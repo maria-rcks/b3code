@@ -8,6 +8,9 @@ cp "$here/ts/kit.ts" "$checkout/packages/$pkg/forge-proof-kit.ts"
 cp "$here/ts/serve.ts" "$checkout/packages/$pkg/forge-proof-serve.ts"
 cp "$here/ts/git.ts" "$checkout/packages/$pkg/forge-proof-git.ts"
 cp "$here/hosts/$host/driver.ts" "$checkout/packages/$pkg/forge-proof.ts"
+# A package without the Node platform of its own borrows the testing package's.
+node_effect="$checkout/packages/$pkg/node_modules/@effect"
+[ -e "$node_effect/platform-node" ] || { mkdir -p "$node_effect"; ln -s "$checkout/packages/source-control-testing/node_modules/@effect/platform-node" "$node_effect/platform-node"; }
 (cd "$here/../.." && blood build "proof_$host.main" -o "/tmp/forge-proof-$host") >&2
 cases="$here/hosts/$host/cases.json"
 # Cases may be written by a script instead: cases.mjs prints them.
