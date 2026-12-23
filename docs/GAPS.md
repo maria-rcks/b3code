@@ -490,41 +490,28 @@ Expo account or Simlock gateway.
 
 ## mcp
 
-- **Tool handlers.** See the table in [MCP.md](MCP.md). An unported tool answers `OrchestratorMcpFailure`.
-- **Outside MCP clients** cannot sign in: `/oauth/mcp/*` is missing from auth, so `Clients.None` refuses them.
-- **MCP events** (milestones, workflow events, webhooks with their pinned client) and `subscriptions/listen`
-  are not ported and not advertised.
-- **Gateway.** An upstream answer is held whole before it is passed on (32 MB, 5 minutes), so progress
-  arrives with the result; `GET` answers 405, so server-initiated messages do not arrive. Each relay holds
-  one of the 8 HTTP workers, as does each tool call: handlers that wait (`delegate_task`, `t3_thread_wait`)
-  need a bounded pool of their own before they are ported. A sign-in needed mid-turn is only logged, not
-  posted to the timeline. IPv4 and the pre-alpha TLS of `pkg/http` apply.
-- **MCP Apps** (`mcpApps.*`) and an agent's own sign-in (`provider.mcpSignIn.*`) are ported over
-  `mcp.AgentSessions`. Claude's adapter answers them; the server still wires `AgentSessions.None`, so they answer
-  `session-stopped` and "The agent session has ended" until `AgentSessions.Engine` takes its place (docs/STATUS.md).
-  Notes for the model (`updateModelContext`) and signing a gateway server in through T3 work without a live session,
-  but no run sends the notes yet. `McpSignIn.saveServer` (signing out a changed address, asking the thread to sign in)
-  is not ported, nor is ending open relays on sign-out.
-- **Preview tools** work over `mcp.Broker` and the server's own browser (`mcp.BrowserHost.Loops`), proved with
-  `tools/mcp-gen/browser.sh` (a real page in Chrome) and `automation.sh` (byte for byte against TypeScript over a
-  scripted browser). `server.main` registers neither `server_browser` nor the bridge yet, so there they answer
-  `PreviewAutomationNoAvailableHostError`. The bridge does not report live tabs (`focusHost`): with one host they decide
-  nothing. `t3_preview_close` closes a server-rendered tab's session itself when no browser is attached.
-- **Device tools** are ported over `device.Devices` and checked against TypeScript with a scripted device service. A
-  thread counts as idle, and gives up its device, by its runs and pending background work; TypeScript reads the shell,
-  which leaves out silent runs such as idle compaction.
-- **Server icons** find the registrable domain from the common country-code shapes, not the public suffix list.
+- **Tools.** All have handlers; [MCP.md](MCP.md) says which answers are compared and which differ.
+- **MCP events** (milestones, workflow events, webhooks with their pinned client) and
+  `subscriptions/listen` are not ported and not advertised.
+- **`pull_request_create`** cannot ask a client to approve push hooks: below full access it refuses a
+  repository with a `pre-push` hook. Labels and `private` are not passed on (the answer says labels were
+  not added). It needs `git_actions.create_pull_request` to take them and `McpClientInput`.
+- **`t3_thread_launch`** does not move an outside client's default model to the fallback model when the
+  default's usage is spent, and does not release claimed attachments when the launch is refused.
+- **`t3_thread_import`** refuses a handoff that carries a git bundle (`HandoffImport` is not ported).
+- **MCP Apps notes** (`updateModelContext`) are stored; no run sends them to a model until `orch_run`
+  calls `mcp.app_context`.
+- **Gateway.** A sign-in needed mid-turn is only logged, not posted to the timeline. IPv4 and the
+  pre-alpha TLS of `pkg/http` apply.
+- **Preview.** The bridge does not report live tabs (`focusHost`).
+- **Device tools.** A thread counts as idle, and gives up its device, by its runs and pending background
+  work; TypeScript reads the shell, which leaves out silent runs such as idle compaction.
+- **Server icons** find the registrable domain from the common country-code shapes, not the public suffix
+  list.
 - **`${NAME}` references** read the server's environment only, not the login shell's.
-- **Not ported around a call:** analytics, spans, tool result capture for adapters, elicitation
-  (`input_required`), managed-policy runtime ceilings, `T3-Sender-Thread`, `T3-Link-Expires-At`.
+- **Not ported around a call:** tool result capture for adapters, elicitation (`input_required`),
+  `T3-Mode-Limit`, `T3-Sender-Thread`, `T3-Link-Expires-At`.
 - **Credential endpoint** uses the configured port, so `--port 0` gives agents the wrong address.
-- **`pull_request_create`** makes the caller, thread and project checks and then answers that it does not run. It needs
-  `GitManager.createPullRequest` in `git_actions` (push, open with a given title and body, draft, private, labels, push
-  hook digests) and a way to ask the client for approval (`McpClientInput.ts`).
-- **A watched pull request wakes nobody**, and a new link's title, state and stack stay empty, until the watch and sync
-  reactors run: `watch_pull_request` records the watch exactly as TypeScript does.
-- **`write_pull_request_guides`** starts runs that fail until text generation provides `pull_requests.GuideWriter`.
-- **`pull_request_read`** reads the activity and the diff one after the other, not at once.
 
 ## workspace (files, listings, search)
 

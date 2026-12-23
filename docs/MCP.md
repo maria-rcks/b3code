@@ -2,8 +2,8 @@
 
 `pkg/mcp` is the `/mcp` server agents connect to, the gateway at `/mcp/up/<name>` to the user's own
 servers with its OAuth sign-in, the stdio bridge (`t3-blood acp-mcp-bridge`, `acp-mcp-call`) and the
-`mcpGateway.*`, `tools.agentMcpServers`, `mcpApps.*` and `provider.mcpSignIn.*` methods. There is no
-`mcp_apps` package: what exists of MCP Apps is two typed refusals in `pkg/mcp`.
+`mcpGateway.*`, `tools.list`, `tools.agentMcpServers`, `mcpApps.*` and `provider.mcpSignIn.*` methods.
+There is no `mcp_apps` package: MCP Apps live in `pkg/mcp` too (`app_*.blood`).
 
 ## For the other packages
 
@@ -13,34 +13,37 @@ servers with its OAuth sign-in, the stdio bridge (`t3-blood acp-mcp-bridge`, `ac
   applied, and the skills turned off. The credential stays while it still fits, so compare setups to
   decide whether a running process is stale. `sign_in_required`, `keep_app` (an MCP App's page) and
   `pending_wake` are there too. Only a loop needs what these read, so an adapter needs one service.
-- **Orchestration** replaces `mcp.ThreadFacts.None` (project, tool overrides, full access, forge) in
-  `pkg/mcp/mcp.blood`. Until then no thread may change the environment and no route survives the
-  gateway's recheck in the server.
-- **A tool** is ported by a layer that wraps `mcp.Handlers`, answers its names and passes the rest
-  on. The caller is already admitted and the arguments already match the schema. Checks that read the
-  calling thread or the target (a live caller, runtime mode limits) belong to the handler.
+- **Orchestration.** The tools read threads through `orch_model.Records` and `orch_shell`, decide
+  through `orch_model.Orchestrator` (with the caller's modes as the limit) and launch through
+  `orch_threads.ThreadLaunch`. Caller and target checks are in `access.blood` and
+  `thread_common.blood`.
+- **A tool** is a case in one of the layers that wrap `mcp.Handlers` (`Handlers.Threads`, `Work`,
+  `PullRequests`, `Issues`, `Preview`, `Device`, `Html`, `PreviewControls`). The arguments already match
+  the schema. Checks that read the calling thread or the target belong to the handler.
+- **The server is woven:** after adding a service a layer needs, run `node tools/weave/gen.mjs` in a VM
+  and commit `pkg/server/weave`. A service whose operations take functions cannot cross worlds, which is
+  why the browser host sits in `server.BrowserWorld`.
 
-## Live tools
+## Which tools run
 
-The other 93 answer a typed `OrchestratorMcpFailure` (`orchestration_error`,
-`This server does not run <tool> yet.`).
+All 100 have a handler. Successful answers are compared on both real servers for 97:
 
-| Live | Needs |
+| Compared by | Tools |
 |---|---|
-| `tool_search`, `tool_call` | |
-| `t3_environment_read` | settings, environment. `machine` is left out, as the schema allows |
-| `t3_mcp_servers_read` | settings |
-| `t3_mcp_server_update` | settings. Full-access clients only until `ThreadFacts`; no project servers, no `secretRef` |
-| `t3_preview_list`, `t3_preview_close` | preview sessions. No server-rendered tabs |
+| `tools/mcp-work/compare.ts` (outside clients) | projects, worktree list, schedules, workflows, theme, environment, MCP server settings, launch, import, link list and unlink |
+| `tools/mcp-probe/threads.ts` (an agent and clients) | threads, delegation, attachments, queue, questions, secrets, background wait, feedback, `send_to_user`, `t3_environment_link` |
+| `harness/mcp-forge/run.ts` (a fake GitHub) | pull requests, CI, issues, `tool_search`, `tool_call` |
+| `harness/runs/tools.ts` (a real Claude turn) | preview, worktree status and handoff, `html_render`; with `DEVICE=1`, the device tools over stand-in device tools |
 
-| Waiting on | Tools |
-|---|---|
-| orch (threads, runs, projections) | `orchestrator_capabilities`, `delegate_task`, `task_status`, `task_cancel`, `create_threads`, `t3_thread_*`, `t3_queue`, `t3_pending_request`, `t3_submit_output`, `t3_background_wait`, `request_secret`, `send_to_user` |
-| projects | `t3_project_*`, `t3_worktree_*`, `t3_attachment_*` |
-| pull requests, issues | `*pull_request*`, `ci_logs`, `ci_rerun`, `*_issue*` |
-| scheduled, workflows | `schedule_task`, `list_scheduled_tasks`, `delete_scheduled_task`, `run_scheduled_task_now`, `t3_workflow`, `t3_workflow_stop` |
-| preview automation, device, html render | `preview_*`, `device_*`, `html_*` |
-| remote, peer, theme, feedback | `t3_environment_links`, `t3_environment_link`, `t3_environment_unlink`, `t3_environment_preferences_update`, `t3_theme_*`, `t3_feedback` |
+The other three:
+
+- `html_preview` answers, but Blood's page logs `net::ERR_ACCESS_DENIED` for a resource (likely the
+  favicon) that TypeScript's browser does not ask for (`html_render`).
+- `t3_thread_handoff` needs a second, linked environment; only its refusals are compared.
+- `t3_workflow_stop` needs a running workflow of a provider; only its refusals are compared.
+
+`pull_request_create` is compared for a branch that already has a pull request. Opening a new one is
+not compared on both servers.
 
 ## The catalog
 
@@ -53,22 +56,31 @@ generator. Run it in a VM and copy the two generated files back.
 
 ## Proofs
 
+In the VM, with `server.main` built as `/tmp/t3-blood` and `mcp_probe.main` as `/tmp/mcp-probe`:
+
 ```sh
-tools/mcp-gen/parity.sh ~/t3code                              # in the VM, about 15 s
-node tools/mcp-gen/e2e.mjs /tmp/t3-blood /tmp/mcp-probe       # in the VM, about 30 s
+tools/mcp-gen/parity.sh ~/t3code                                 # catalog and protocol bytes
+tools/mcp-gen/automation.sh ~/t3code /tmp/mcp-probe              # preview and device over scripts
+node tools/mcp-gen/e2e.mjs /tmp/t3-blood /tmp/mcp-probe          # gateway, OAuth, bridge, claude CLI
+T3_BLOOD=/tmp/t3-blood node tools/mcp-work/compare.ts
+T3_BLOOD=/tmp/t3-blood node tools/mcp-probe/threads.ts
+T3_BLOOD=/tmp/t3-blood node mcp-forge/run.ts                     # through harness/run.sh
+T3_BLOOD=/tmp/t3-blood node runs/tools.ts                        # through harness/run.sh; DEVICE=1 too
+T3_BLOOD=/tmp/t3-blood node reads/apps.ts                        # through harness/run.sh
 ```
 
-`parity.sh` sends the same requests to the TypeScript rig and to `tools/mcp-probe` (this package
-behind a token that names its caller) and compares status, headers and bytes. Last run: 3455 the
-same, 6 different:
+`parity.sh` gives 3445 answers the same and 6 different:
 
 - five empty answers (403, 204, 400, 405) carry `content-type: text/plain`, which `pkg/http` adds;
 - `server/discover` advertises no `events` capability, since events are not ported.
 
-It also lists 33 tools where TypeScript refused from checks inside the handler, before any service.
-The handler's owner has to make those checks.
+The differences left elsewhere, each with the package it comes from:
 
-`e2e.mjs` runs the real server and the probe against a scripted upstream server (`upstream.mjs`:
-stdio, HTTP without sign-in, HTTP with OAuth) and a fake Messages API: sign-in over RPC, the gateway
-relay with token refresh and sign-out, the `claude` CLI calling a T3 tool, the gateway server and the
-stdio server, and the stdio bridge.
+- `t3_workflow` `signal` takes a value the wait cannot read, where TypeScript refuses it at once
+  (`workflows`, 5 rows of `compare.ts`).
+- `t3_thread_read` leaves out a tool item's `output` where TypeScript keeps a stored `null`
+  (`contracts`).
+- A `restart` send can answer `started` where TypeScript answers `steered`, and the thread then holds
+  one item fewer (`orch_run`).
+- `orchestrator_capabilities` lists a different constraint for a provider without an adapter
+  (`providers`).
