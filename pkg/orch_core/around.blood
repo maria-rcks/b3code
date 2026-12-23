@@ -1,0 +1,105 @@
+/// Two operations made of a command and what must be decided with it (`interruptRunFollowingRestart`,
+/// `cancelDelegatedTask`). Like [[send]], they need no orchestrator beside the services it is made of.
+///
+/// Covers [[interrupt_following_restart]], [[cancel_target]], [[cancel_task]].
+namespace orch_core
+
+pub struct Interrupted {
+    pub run: contracts.OrchestrationV2Run,
+    /// `.None` when nothing was left to stop.
+    pub dispatched: Option<orch_model.Dispatched> = .None,
+}
+
+/// Interrupts the run a user stopped, or the one that continues it since a restart. A continuation still
+/// waiting in the queue leaves the queue instead, and one not queued yet is marked stopped.
+pub fn interrupt_following_restart(c: contracts.OrchestrationV2CommandRunInterrupt) -> Interrupted needs { Lane, orch_model.LiveSessions, store.Store, std.sys.Fs, std.sys.Clock } fails { orch_model.DispatchError } {
+    let x = send_around(.RunInterrupt(c.clone()), .FollowRestart)?
+    let run = x.run ?? fail new_plan(.RunInterrupt(c.clone()), now()).refuse("Run ${c.run_id.value} no longer exists.").error.clone()
+    Interrupted { run, dispatched: if x.idle { .None } else { .Some(orch_model.Dispatched { sequence: x.receipt.sequence, events: x.events.clone(), replayed: x.replayed }) } }
+}
+
+/// The parent's task when a cancel has something to stop. Ask before stopping the child's descendants,
+/// whose end settles the task; then call [[cancel_task]] with it.
+pub fn cancel_target(parent_thread_id: str, task_id: str, child_thread_id: str) -> Option<contracts.OrchestrationV2Subagent> needs { store.Store, std.sys.Fs, std.sys.Clock } fails { orch_model.DispatchError } {
+    let p = Plan { now: now(), command_type: "thread.stop" }
+    match (try store.read { mut d => target_answer(mut d, p, parent_thread_id, task_id, child_thread_id)? }) {
+        .Ok(.Ok(t)) => t.clone()
+        .Ok(.Err(e)) => fail e.clone()
+        .Err(e) => fail orch_model.DispatchError { tag: .Dispatch, command_id: "", message: database_message(e), detail: database_message(e), cause_tag: "SqlError" }
+    }
+}
+
+priv fn target_answer(mut d: db.Db, p: Plan, parent: str, task: str, child: str) -> Result<Option<contracts.OrchestrationV2Subagent>, orch_model.DispatchError> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let found = cancellable_task(mut d, p, parent, task, child)? catch {
+        Refusal { error, .. } => return .Err(error.clone())
+        db.SqlError { code, message } => fail db.SqlError { code, message }
+    }
+    .Ok(found)
+}
+
+/// Stops the child and marks its task cancelled in one commit, then settles the task with the parent.
+/// `task` is [[cancel_target]]'s answer; without one this is a plain Stop.
+pub fn cancel_task(c: contracts.OrchestrationV2CommandThreadStop, task: Option<contracts.OrchestrationV2Subagent>) -> orch_model.Dispatched needs { Lane, orch_model.LiveSessions, store.Store, std.sys.Fs, std.sys.Clock } fails { orch_model.DispatchError } {
+    let x = send_around(.ThreadStop(c.clone()), match task { .Some(t) => .CancelTask(t.clone()), .None => .Nothing })?
+    run_reaction(.SettleTasks(SettleTasks { child_thread_id: c.thread_id.value.clone() })) catch { Refusal { error, .. } => fail error.clone() }
+    orch_model.Dispatched { sequence: x.receipt.sequence, events: x.events.clone(), replayed: x.replayed }
+}
+
+// ---- inside the transaction --------------------------------------------------------------------
+
+priv struct Followed {
+    run: contracts.OrchestrationV2Run,
+    /// What to run instead of the interrupt as sent; `.None` when the run ended.
+    command: Option<contracts.OrchestrationV2ServerCommand> = .None,
+    /// Only mark the run stopped, so its continuation never starts.
+    mark: bool = false,
+}
+
+priv fn follow_restart(mut d: db.Db, p: Plan, c: contracts.OrchestrationV2ServerCommand) -> Followed needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let .RunInterrupt(x) = c else { fail .Refused(unported(p)) }
+    let stop = restart_stop(mut d, p, x)? catch {
+        Refusal { error, recorded } => fail .Refused(Refusal { error, recorded })
+        db.SqlError { code, message } => fail .Database(db.SqlError { code, message })
+    }
+    match stop {
+        .Ended(run) => Followed { run: run.clone() }
+        .CancelQueued(run) => Followed { command: .Some(.QueuedRunCancel(contracts.OrchestrationV2CommandQueuedRunCancel { command_id: x.command_id.clone(), thread_id: x.thread_id.clone(), run_id: run.id.clone() })), run: run.clone() }
+        .Interrupt(run) => Followed { command: .Some(.RunInterrupt(contracts.OrchestrationV2CommandRunInterrupt { run_id: run.id.clone(), ..x.clone() })), run: run.clone() }
+        .Mark(run) => Followed { command: .Some(.RunInterrupt(contracts.OrchestrationV2CommandRunInterrupt { run_id: run.id.clone(), ..x.clone() })), run: run.clone(), mark: true }
+    }
+}
+
+priv fn mark_followed(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2ServerCommand, run: Option<contracts.OrchestrationV2Run>) needs { Decides } fails { Trouble } {
+    let .RunInterrupt(x) = c else { return }
+    let .Some(r) = run else { return }
+    mark_restart_stopped(mut d, mut p, r, x.reason.clone())? catch {
+        Refusal { error, recorded } => fail .Refused(Refusal { error, recorded })
+        db.SqlError { code, message } => fail .Database(db.SqlError { code, message })
+    }
+}
+
+/// The marker goes behind the Stop's own events, under an id that names no command, as in TypeScript.
+priv fn mark_cancelled_task(mut d: db.Db, mut p: Plan, task: contracts.OrchestrationV2Subagent) needs { Decides } fails { Trouble } {
+    let marked = cancelled_task(mut d, p, task)? catch {
+        Refusal { error, recorded } => fail .Refused(Refusal { error, recorded })
+        db.SqlError { code, message } => fail .Database(db.SqlError { code, message })
+    }
+    let .Some(t) = marked else { return }
+    p.emit(.SubagentUpdated(contracts.OrchestrationV2DomainEventSubagentUpdated {
+        id: contracts.EventId { value: orch_model.new_event_id(t.thread_id.value, .None) }, thread_id: t.thread_id.clone(), node_id: .Some(t.id.clone()), occurred_at: t.updated_at, payload: t.clone(),
+    }))
+}
+
+priv fn send_around(command: contracts.OrchestrationV2ServerCommand, around: Around) -> Decided needs { Lane, orch_model.LiveSessions, store.Store, std.sys.Fs, std.sys.Clock } fails { orch_model.DispatchError } {
+    let probed = try probe(command)
+    match probed {
+        .Err(e) => fail database_error(command, e)
+        .Ok(probes) => match (try Lane.dispatch(Order { command: command.clone(), probes: probes.clone(), around: around.clone() })) {
+            .Ok(x) => {
+                send_all(x.then)
+                x.clone()
+            }
+            .Err(r) => fail r.error.clone()
+        }
+    }
+}
