@@ -214,6 +214,16 @@ const scenarios: Record<string, (w: World) => Promise<string>> = {
     if (!fs.existsSync(path.join(w.server.project, "bench"))) throw new Error(`the approved write did not happen: ${JSON.stringify(w.rows("turn_items", t).filter((i) => i.type !== "user_message"))}`);
     return `${waiting} while asking; ${outline(w, t)}`;
   },
+  /** Codex only: a command that outlives its turn starts a run of its own when it ends. */
+  async wake(w) {
+    if (!CODEX) return "only for Codex";
+    const t = await w.thread();
+    const a = await w.send(t, "BACKGROUND[sleep 3; echo woke-up]");
+    expect("run", (await w.ended(t, a)).status, "completed");
+    const next = await w.until("a run of its own", () => w.rows("runs", t).find((r) => r.userMessageId !== a && TERMINAL_RUN.has(r.status)));
+    const message = w.rows("messages", t).find((m) => m.id === next.userMessageId);
+    return `${next.status}; ${message.createdBy}/${message.creationSource} ${JSON.stringify(message.text)} ${JSON.stringify(message.notification)}; ${outline(w, t)}`;
+  },
   async childExit(w) {
     const t = await w.thread();
     const before = new Set(descendants(w.server.pid));

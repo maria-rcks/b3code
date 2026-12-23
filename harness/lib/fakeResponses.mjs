@@ -3,6 +3,7 @@
 //   [[slow:N:MS]]    N paragraphs `para0`, `para1` ..., one every MS
 //   [[edit-files]]   adds the file `bench` with a patch
 //   RUN[command]     runs a command
+//   BACKGROUND[command]  runs a command and answers before it ends
 //   SLOWLY           streams the reply over a second or so
 //   LIMIT            a usage limit, as HTTP 429
 // Anything else is echoed; a compaction request gets a summary.
@@ -40,12 +41,15 @@ export const startFakeResponses = async (codexHome) => {
       response.writeHead(200, { "content-type": "text/event-stream" });
       const send = (type, fields) => response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`);
       send("response.created", { response: { id: `resp_${n}` } });
-      const answered = (body.input ?? []).at(-1)?.type?.endsWith("_output");
-      const command = user.includes("[[edit-files]]") ? PATCH : /RUN\[(.+?)\]/.exec(user)?.[1];
+      // Codex can add a note on its background commands after the output.
+      const input = body.input ?? [];
+      const answered = input.slice(input.findLastIndex((i) => i.type === "message" && i.role === "user") + 1).some((i) => i.type?.endsWith("_output"));
+      const command = user.includes("[[edit-files]]") ? PATCH : /(?:RUN|BACKGROUND)\[(.+?)\]/.exec(user)?.[1];
+      const wait = user.includes("BACKGROUND[") ? { yield_time_ms: 250 } : {};
       const output = [];
       if (!answered && command) {
         const shell = (body.tools ?? []).map((t) => t.name).find((name) => ["exec_command", "shell_command", "shell"].includes(name)) ?? "shell_command";
-        const args = shell === "exec_command" ? { cmd: command } : shell === "shell" ? { command: ["bash", "-lc", command] } : { command };
+        const args = shell === "exec_command" ? { cmd: command, ...wait } : shell === "shell" ? { command: ["bash", "-lc", command] } : { command };
         output.push({ type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name: shell, arguments: JSON.stringify(args) });
       } else {
         const slow = /\[\[slow:(\d+):(\d+)\]\]/.exec(user);
