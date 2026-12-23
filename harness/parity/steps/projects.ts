@@ -120,6 +120,8 @@ export const projectGroups: Group[] = [
       const url = `http://me:secret@127.0.0.1:${(silent.address() as net.AddressInfo).port}/x.git?token=secret`;
       try {
         await t.call("projectClone.start", clone("cl-slow", url, t.path("clones/slow")), { label: "hangs, login hidden" });
+        // What a second start is told depends on whether git has made its `.git` yet, so wait until it has.
+        for (let i = 0; i < 200 && !fs.existsSync(t.path("clones/slow/.git")); i++) await sleep(25);
         await t.call("projectClone.start", clone("cl-slow2", url, t.path("clones/slow")), { label: "folder busy" });
         await t.call("projectClone.retry", { projectId: "cl-slow" }, { label: "running" });
         await t.call("projectClone.cancel", { projectId: "cl-slow" }, { label: "running" });

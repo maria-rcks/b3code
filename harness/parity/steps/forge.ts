@@ -84,6 +84,8 @@ export const forgeGroups: Group[] = [
       await t.call("sourceControl.cloneRepository", { remoteUrl: t.path("source.git"), destinationPath: t.path("cloned") });
       await t.stream("subscribeProjectClones", {}, {});
       await t.call("projectClone.start", { projectId: "clone-project", title: "c", createdAt: "2026-01-01T00:00:00.000Z", remoteUrl: t.path("source.git"), destinationPath: t.path("cloned2") });
+      // A clone of a local folder ends within milliseconds or not yet, on either server; let it end.
+      await new Promise((done) => setTimeout(done, 2_000));
       await t.stream("subscribeProjectClones", {}, { label: "after start", shape: true });
       await t.call("projectClone.cancel", { projectId: "clone-project" });
       await t.call("projectClone.retry", { projectId: "nope" });
