@@ -1,71 +1,21 @@
 // Drives live/main.blood through whole Codex sessions. This process is the orchestrator on its
-// standard input and output, and the model: a Responses API on loopback that says what each prompt asks for.
+// standard input and output, and holds the model: a fake Responses API that does what each prompt asks for.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
-import * as http from "node:http";
 import * as path from "node:path";
 import * as readline from "node:readline";
+
+import { startFakeResponses } from "../../../harness/lib/fakeResponses.mjs";
 
 const [live, codex, dir] = process.argv.slice(2);
 const home = path.join(dir, "codex-home"), cwd = path.join(dir, "work");
 fs.mkdirSync(home, { recursive: true });
 fs.mkdirSync(cwd, { recursive: true });
 
-// ---- the model ----
-const seen = [];
-let calls = 0;
+const model = await startFakeResponses(home);
+const { seen } = model;
 const text = (body) => JSON.stringify(body.input ?? []);
-const lastUser = (body) => {
-  const all = (body.input ?? []).filter((i) => i.type === "message" && i.role === "user");
-  return all.at(-1)?.content?.map((c) => c.text ?? "").join("") ?? "";
-};
-const server = http.createServer((request, response) => {
-  let raw = "";
-  request.on("data", (d) => (raw += d));
-  request.on("end", async () => {
-    if (!request.url.includes("/responses")) return response.writeHead(404).end("{}");
-    const body = JSON.parse(raw);
-    seen.push({ url: request.url, body });
-    if (process.env.DUMP) fs.appendFileSync(path.join(dir, "api.log"), `${request.url} ${raw}\n`);
-    const id = `resp_${++calls}`;
-    const compact = request.url.endsWith("/compact");
-    const user = lastUser(body);
-    if (user.includes("LIMIT")) {
-      response.writeHead(429, { "content-type": "application/json" });
-      return response.end(JSON.stringify({ error: { type: "usage_limit_reached", message: "limit", plan_type: "plus", resets_at: 1893456000 } }));
-    }
-    response.writeHead(200, { "content-type": "text/event-stream" });
-    const send = (type, fields) => response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`);
-    send("response.created", { response: { id } });
-    const answered = (body.input ?? []).at(-1)?.type?.endsWith("_output");
-    const run = /RUN\[(.+?)\]/.exec(user);
-    const output = [];
-    if (run && !answered) {
-      const shell = (body.tools ?? []).map((t) => t.name).find((n) => ["exec_command", "shell_command", "shell"].includes(n));
-      const args = shell === "exec_command" ? { cmd: run[1] } : shell === "shell" ? { command: ["bash", "-lc", run[1]] } : { command: run[1] };
-      output.push({ type: "function_call", id: `fc_${calls}`, call_id: `call_${calls}`, name: shell ?? "shell_command", arguments: JSON.stringify(args) });
-      send("response.output_item.done", { output_index: 0, item: output[0] });
-    } else {
-      const said = compact || /summar/i.test(JSON.stringify(body.input?.at(-1) ?? "")) ? "SUMMARY of the talk" : `ECHO ${user.slice(0, 60)}`;
-      const item = { type: "message", id: `msg_${calls}`, role: "assistant", status: "in_progress", content: [] };
-      send("response.output_item.added", { output_index: 0, item });
-      for (const part of said.match(/.{1,6}/gs) ?? []) {
-        send("response.output_text.delta", { item_id: item.id, output_index: 0, content_index: 0, delta: part });
-        if (user.includes("SLOWLY")) await new Promise((r) => setTimeout(r, 80));
-      }
-      output.push({ ...item, status: "completed", content: [{ type: "output_text", text: said, annotations: [] }] });
-      send("response.output_item.done", { output_index: 0, item: output[0] });
-    }
-    send("response.completed", { response: { id, output, usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 10 }, output_tokens: 20, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 120 } } });
-    response.end();
-  });
-});
-await new Promise((r) => server.listen(0, "127.0.0.1", r));
-fs.writeFileSync(
-  path.join(home, "config.toml"),
-  `model = "gpt-5.4"\nmodel_provider = "fake"\n[model_providers.fake]\nname = "Fake"\nbase_url = "http://127.0.0.1:${server.address().port}/v1"\nwire_api = "responses"\nrequest_max_retries = 0\nstream_max_retries = 0\n`,
-);
 
 // ---- the orchestrator ----
 const selection = { instanceId: "codex", model: "gpt-5.4" };
@@ -273,5 +223,4 @@ try {
   process.exitCode = 1;
 }
 s.child.kill("SIGKILL");
-server.close();
-server.closeAllConnections();
+model.stop();

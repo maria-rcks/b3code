@@ -1,19 +1,24 @@
 // Turn control through a running server, judged by the rows it stored: queue, steer, interrupt,
 // parallel threads, approvals, a killed provider and a restart in the middle of a turn.
-//   node runs/scenarios.ts <server> [name...]
+//   [PROVIDER=codex] node runs/scenarios.ts <server> [name...]
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { createProject, modelSelection, reportActivity, session, TERMINAL_RUN } from "../lib/client.ts";
+import { CODEX, createProject, modelSelection, reportActivity, session, TERMINAL_RUN } from "../lib/client.ts";
 import { sleep } from "../lib/clock.ts";
+import { startFakeResponses } from "../lib/fakeResponses.mjs";
 import { type FakeApi, startFakeApi } from "../lib/fakeApi.ts";
 import { descendants } from "../lib/proc.ts";
 import type { Rpc } from "../lib/rpc.ts";
 import { removeRoot, type Server, start, target } from "../lib/server.ts";
 import * as fs from "node:fs";
+import * as os from "node:os";
 
 const [name = "blood", ...only] = process.argv.slice(2);
+const codexHome = CODEX ? fs.mkdtempSync(path.join(os.homedir(), ".t3h-codex-")) : "";
+const codexApi = CODEX ? await startFakeResponses(codexHome) : undefined;
+const env: Record<string, string> = CODEX ? { CODEX_HOME: codexHome } : {};
 
 class World {
   server: Server;
@@ -27,7 +32,7 @@ class World {
     this.projectId = projectId;
   }
   static async open(api: FakeApi, root?: string) {
-    const server = await start(target(name), api.port, root ? { root } : {});
+    const server = await start(target(name), api.port, root ? { root, env } : { env });
     const { rpc } = await session(server);
     await reportActivity(rpc, server.project);
     return { server, rpc };
@@ -203,7 +208,7 @@ const scenarios: Record<string, (w: World) => Promise<string>> = {
     await w.command("runtime-request.respond", { threadId: t, requestId: request.id, decision: "accept" });
     expect("run", (await w.ended(t, a)).status, "completed");
     expect("request", w.rows("runtime_requests", t).map((r) => r.status), ["resolved"]);
-    if (!fs.existsSync(path.join(w.server.project, "bench"))) throw new Error("the approved write did not happen");
+    if (!fs.existsSync(path.join(w.server.project, "bench"))) throw new Error(`the approved write did not happen: ${JSON.stringify(w.rows("turn_items", t).filter((i) => i.type !== "user_message"))}`);
     return `${waiting} while asking; ${outline(w, t)}`;
   },
   async childExit(w) {
@@ -300,4 +305,6 @@ for (const [title, body] of Object.entries(scenarios)) {
   removeRoot(world.server);
 }
 api.stop();
+codexApi?.stop();
+if (codexHome) fs.rmSync(codexHome, { recursive: true, force: true });
 process.exit(bad === 0 ? 0 : 1);
