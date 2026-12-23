@@ -625,40 +625,27 @@ Everything `packages/source-control-bitbucket` does is ported. What differs:
   State, journal, timers, triggers and agent calls stay in Blood. Without a runtime the server boots and everything else
   works: each definition file reports "Workflows need Node.js 22.18 or newer...", saving is refused with the same text,
   and a run that already exists is paused with it.
-- **Agent steps** pause the run with "Agent steps are not available in this server build yet": `workflows.Agents` has no
-  implementation until orchestration can launch threads and report a turn's end. A workflow with parallel agents has
-  therefore not run.
-- **Not ported from the authoring API:** `within` and `concurrency` (pools), `subject`, run references, `signal`,
-  `signalAll`, `start`, `cancel`, `withdraw` and `runs` from inside a step, `issues.*` and `pullRequests.*` (calls and
-  triggers), agent threads in other environments. A file that uses one fails to load or its step fails, with a message.
-- **Runs the TypeScript server started** are listed with their steps but cannot continue: it keeps the journal in
-  `@effect/cluster` tables. Runs started here are not replayable by it either.
+- **Agent steps in another environment** fail with a message.
+- **Ported but not proved against TypeScript:** `issues.*` and `pullRequests.*` (calls and triggers), pools, `signal`,
+  `start` and `cancel` from inside a step. `tools/workflow-journal/cross.sh` covers pools only.
 - A body must reach the server through the primitives: a bare `Effect.sleep` or other asynchronous wait outside a step
   can be taken for the end of a pass.
 - A payload that does not fit the workflow's schema pauses the run instead of refusing the start. Signal values are
   checked against the wait's schema by the body, not at delivery.
-- **Smaller:** no `progress` on listed runs, no `unlisted` counts, long results are listed whole, no `changes: true`
-  deltas (every update is a full list), no pruning of skipped runs, no single-file `T3CODE_WORKFLOWS`, imports of
-  local helper files are not watched, and `answeredBy` is the session's subject, not its client label.
-- Nothing calls `Engine.signal` or `Engine.start` yet besides triggers, hooks and `invoke`: the MCP workflow tools
-  belong to `mcp`.
+- **Smaller:** no `unlisted` counts, long results are listed whole, no `changes: true` deltas (every update is a full
+  list), no pruning of skipped runs, no single-file `T3CODE_WORKFLOWS`, and imports of local helper files are not watched.
+- The MCP workflow tools do not call `workflows.Engine` yet (`mcp`).
 
 ## scheduled
 
-- **Starting threads.** `scheduled.Launcher` has no real implementation yet: a due task, run now or webhook delivery
-  records "Starting threads is not available in this server build yet" as its last error. `Launcher.Unwired` reads
-  thread existence from the projection. The server's layer needs `dispatch`, `occurrence`, `outcome`, `non_git` and
-  `consume_secret` (tasks bound to a thread queue on it; a new thread is bound after its first run).
 - **Time zones** come from the system's zoneinfo (`TZDIR` honored), where Node uses ICU's copy, so a machine with older
   tzdata computes older rules. Names Debian moved to `tzdata-legacy` (such as `US/Pacific`) need that package.
-  `pkg/time` refuses the all-year daylight-saving footer of `Africa/Casablanca` (tzdata 2026a); the loader drops the
-  footer for such a file, which gives the same offsets.
-- **Webhooks** have no relay URL, relay delivery proof or held receive time (needs `relay`), and the managed policy
-  `webhookTasks` is not applied yet.
-- **Client activity** leases are dropped when they expire, not when their socket closes, and nothing reports host power.
-  Nothing consults `scheduled.BackgroundPolicy` yet.
-- **Milestones:** the hub and workflow milestones exist; the orchestration feeder (run settled, needs input, guest,
-  pull request watch) is not ported, and `mcp` does not read the hub yet.
+  `pkg/time` refuses the all-year daylight-saving footer of `Africa/Casablanca`; the loader drops the footer for such a
+  file, which gives the same offsets (`docs/blood-bugs/time-casablanca.md`).
+- **Host power** is never reported to `scheduled.BackgroundPolicy`, so only what clients report pauses background work.
+- **Milestones:** the hub and both feeders exist, but `mcp` does not read the hub, so no client sees them yet. The
+  orchestration feeder is unit tested and seen to tell settled runs on a live server, not compared with TypeScript.
+- **`secretRef`** on a webhook save is wired to `secret_requests` but has not run end to end.
 
 ## tracker_linear, tracker_jira
 
