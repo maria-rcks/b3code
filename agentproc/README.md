@@ -14,6 +14,8 @@ touches a child `needs { agentproc.Os }`.
 | `p.watches()` | Descriptors to register in your poller. Re-read after every `send` and `pump`. |
 | `p.pump(mut lines)` | Never blocks. Flushes stdin, appends complete stdout lines, keeps the stderr tail, reaps. |
 | `p.finished()` | `Exit { code, signal }` once the child ended and stdout is drained. |
+| `p.exited()`, `p.is_connected()`, `p.release()` | The exit before stdout is drained, whether stdout is open, and letting go of a stdout a detached grandchild holds. |
+| `p.dropped_lines()` | Lines over `max_line`, which were skipped. |
 | `p.stderr_tail()` | The newest `stderr_tail` bytes of stderr. |
 | `p.stop(now_ms)` then `p.tick(now_ms)` | Close stdin, then SIGTERM, then SIGKILL on the group. `tick` returns the next deadline; call it while the child runs too, for the tree reads below. |
 | `p.terminate(now_ms)` | SIGTERM at once with stdin left open, then SIGKILL after `kill_grace_ms`. |
