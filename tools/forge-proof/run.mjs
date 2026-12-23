@@ -47,7 +47,8 @@ const tsDriver = (extra, git) => {
   const lines = readline.createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   return {
     async run(input) {
-      child.stdin.write(`${JSON.stringify(input)}\n`);
+      // readline also ends a line at these two.
+      child.stdin.write(`${JSON.stringify(input).replaceAll("\u2028", "\\u2028").replaceAll("\u2029", "\\u2029")}\n`);
       for (;;) {
         const line = await lines.next();
         if (line.done) throw new Error("the TypeScript driver exited");
@@ -74,7 +75,8 @@ const canon = (value) => {
   // A contract `Option` as it goes on the wire.
   if (value._tag === "Some" && "value" in value) return canon(value.value);
   if (value._tag === "None") return null;
-  return Object.fromEntries(Object.keys(value).sort().filter((k) => value[k] !== null && value[k] !== undefined).map((k) => [k, canon(value[k])]));
+  const kept = Object.keys(value).sort().map((k) => [k, canon(value[k])]);
+  return Object.fromEntries(kept.filter(([, v]) => v !== null && v !== undefined));
 };
 const shell = (script, cwd, extra) =>
   cp.execFileSync("/bin/sh", ["-ec", script], { cwd, env: env(extra, false), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
@@ -82,6 +84,10 @@ const scrub = (value, from) => JSON.parse(JSON.stringify(value).replaceAll(from,
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/g;
 // "unordered": the TypeScript sends some of the case's requests at once, so only their set is compared.
 const ordered = (side, c) => (c.unordered ? { ...side, requests: side.requests.map((r) => JSON.stringify(r)).sort() } : side);
+// "results": a failure interrupts whatever TypeScript still had in flight, so only the results are compared.
+// "ignore": requests containing this text are left out of the comparison; the case says why in "note".
+const heard = (log, c) => (c.ignore ? log.filter((r) => !JSON.stringify(r).includes(c.ignore)) : log);
+const compared = (side, c) => (c.results ? { result: side.result } : side);
 
 const drivers = new Map();
 let failed = 0;
@@ -109,7 +115,7 @@ for (const c of cases) {
       if (!drivers.has(key)) drivers.set(key, tsDriver(extra, c.git));
       result = await drivers.get(key).run(input);
     } else result = await bloodRun(input, extra, c.git);
-    sides[side] = ordered(canon(scrub({ result, requests: fake.log(), ...(c.after ? { after: shell(c.after, cwd, extra) } : {}) }, cwd)), c);
+    sides[side] = compared(ordered(canon(scrub({ result, requests: heard(fake.log(), c), ...(c.after ? { after: shell(c.after, cwd, extra) } : {}) }, cwd)), c), c);
   }
   if (!binary) {
     console.log(`${c.name}: ${JSON.stringify(sides.ts, null, 1)}`);
