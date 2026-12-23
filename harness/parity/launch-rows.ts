@@ -19,7 +19,7 @@ interface Scenario {
   name: string;
   scripts?: object[];
   strategy: (side: Side) => object;
-  setup?: (side: Side) => void;
+  setup?: (side: Side) => unknown;
   /** After the launch answered. */
   then?: (side: Side, id: string) => Promise<unknown>;
 }
@@ -62,6 +62,20 @@ const scenarios: Scenario[] = [
   { name: "root", strategy: () => ({ type: "root" }) },
   { name: "branch", strategy: worktree({ branch: "feature/from-branch" }) },
   { name: "temporary", strategy: worktree() },
+  {
+    // A stand-in claude that names the branch, so the rename itself runs.
+    name: "named",
+    setup: async (side) => {
+      const claude = side.path("claude");
+      const reply = JSON.stringify({ type: "result", subtype: "success", is_error: false, structured_output: { branch: "add todo list" } });
+      fs.writeFileSync(claude, `#!/bin/sh\n[ "$1" = --version ] && { echo "2.1.0 (Claude Code)"; exit 0; }\ntimeout 2 cat >/dev/null\necho '${reply}'\n`, { mode: 0o755 });
+      const rpc = await side.rpc();
+      const settings: any = await rpc.call("server.getSettings", {});
+      const providerInstances = { ...settings.providerInstances, claudeAgent: { driver: "claudeAgent", config: { binaryPath: claude } } };
+      await rpc.call("server.updateSettings", { patch: { providerInstances } });
+    },
+    strategy: worktree(),
+  },
   {
     name: "origin",
     setup: (side) => {
@@ -171,7 +185,7 @@ const run = async (name: string) => {
     const id = `thread-${scenario.name}`;
     try {
       const rpc = await side.rpc();
-      scenario.setup?.(side);
+      await scenario.setup?.(side);
       await rpc.call("projects.mutate", { type: "project.create", commandId: `create-${scenario.name}`, projectId: "launch-project", title: "launch", workspaceRoot: side.project, scripts: scenario.scripts ?? [] });
       const answer = await side.call(
         "orchestration.launchThread",

@@ -318,9 +318,18 @@ Written but nothing calls it yet: the title failure text.
 
 Not ported. Nothing below is blocked by a missing interface; it is unwritten. In the order to do it:
 
-1. **Thread launch** (`ThreadLaunchService.ts`: `orchestration.launchThread`, worktree launches, setup scripts,
-   branch names, retry of a failed preparation) and **ThreadManagementService** operations other packages need
-   (scheduled tasks and workflows ask for a launcher, see STATUS.md). `policy.clamp_mode` applies.
+Thread launch is in (`orch_threads.ThreadLaunch.Live`): `launch`, `retry_preparation`, `prepare_run`,
+`check_worktree_base`, `is_non_git`, `resolve_client_strategy`. `harness/parity/launch-rows.ts` compares the stored
+rows of both servers; the one known difference is `contracts` writing `null` for a provider thread's unset
+`contextUsage`, `nativeMetadata`, `goal` and an empty `pendingBackgroundTasks`.
+
+Launch gaps:
+
+- Checkout progress jumps to 100 and submodule paths are not listed while git runs: only one `vcs.Lines` can be
+  wired and `git_actions` holds it.
+- A cancel does not interrupt the model call that names the branch; its result is dropped.
+- `scheduled.Launcher.consume_secret` answers an error: `workflows` owns that layer.
+
 2. **Rollback**: the `provider-thread.rollback` effect (`CheckpointRollbackService.ts`), the isolation rule
    (`CheckpointRestoreSafety.ts`), worktree recreation, the `checkpoint.rollback.fail` report. It needs a
    provider-session rollback from orch_run: declare a service here for it.
