@@ -1,0 +1,431 @@
+/// The managed Antigravity runtime while the server runs: leases for processes started from it, the
+/// installation in progress and the state the setup page shows.
+///
+/// Covers [[Runtime]], [[Runtime.Live]], [[Validator]], [[Validator.Live]], [[INSTALL_TOPIC]].
+namespace provider_antigravity
+
+pub const INSTALL_TOPIC: str = "provider.install.antigravity"
+const INSTALL_LOOP: str = "antigravity.install"
+const PROGRESS_LOOP: str = "antigravity.install-progress"
+
+const MAX_DOWNLOAD_BYTES: u64 = 536_870_912
+const DOWNLOAD_TIMEOUT_MS: u64 = 2_700_000
+const VALIDATION_TIMEOUT_MS: i64 = 90_000
+const UPDATE_CHECK_MS: i64 = 3_600_000
+const CANCEL_WAIT_MS: i64 = 30_000
+
+/// The machine this server runs on, in Node's names.
+pub fn this_machine() -> Machine needs { std.sys.Fs } {
+    let elf = first_bytes("/proc/self/exe")
+    let arm = elf.len() > 18 && elf[18] == 0xb7
+    let mac = std.os.target() is .MacOs
+    let arch = if mac || arm { "arm64" } else { "x64" }
+    let libc = if arm { "/lib/libc.musl-aarch64.so.1" } else { "/lib/libc.musl-x86_64.so.1" }
+    Machine { platform: if mac { "darwin" } else { "linux" }, arch, musl: !mac && on_disk(libc) }
+}
+
+/// The first bytes of a file; an ELF header names its processor.
+fn first_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.close_quiet(move fd)
+        let into = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, 0, 20, mut into)?
+        std.bytes.Bytes.into_vec(move into)
+    } catch { std.sys.IoError { .. } => [] }
+}
+
+/// Starts a downloaded runtime once to see that it is what it says and runs here.
+pub shareable service Validator {
+    fn check(e: Executable, version: str, cancel: core.Feed) fails { InstallFault }
+}
+
+fn start_fault(e: AgentError) -> InstallFault {
+    let stderr: str = if e is .Exited { stderr, .. } { stderr.clone() } else { "" }
+    if e is .TimedOut { .. } { return fault("verify", "Antigravity runtime verification timed out after 90 seconds. Check this environment's server logs for startup errors, then retry installation.") }
+    if stderr.contains("AF_INET6") || stderr.contains("enforce_kernel_ipv6_support") {
+        return fault("verify", "Antigravity requires IPv6 socket support. Enable IPv6 in this environment. On WSL, remove ipv6.disable=1 from .wslconfig and run wsl --shutdown.")
+    }
+    if stderr.contains("page-size.cc") || stderr.contains("Compile-time page size does not match") {
+        return fault("verify", "Google's linux-arm64 Antigravity runtime needs a kernel with 4 KiB memory pages, and this kernel uses larger pages (as on Asahi Linux or Raspberry Pi 5). Use a remote environment or a custom Antigravity executable.")
+    }
+    fault("verify", "The downloaded Antigravity runtime could not start in this environment.")
+}
+
+/// Whether an agent introduced itself as the expected Google release.
+pub fn is_expected_release(g: Greeting, version: str) -> bool {
+    g.name == "Antigravity ACP Server" && g.version == version && (g.protocol == 1 || g.protocol == 2)
+        && g.loads && g.resumes && g.logs_out && g.methods.contains("oauth-personal")
+}
+
+pub layer Validator.Live: Validator needs { core.Config, core.Bus, agentproc.Os, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    fn check(e: Executable, version: str, cancel: core.Feed) fails { InstallFault } {
+        let folder = "/tmp/t3-antigravity-validate-${core.uuid()}"
+        defer { let _ = remove_quiet(folder) }
+        let base = agentproc.Env { entries: core.Config.environ() }
+        let unlinked: Vec<str> = []
+        let input = ProfileInput { directory: folder.clone(), user_home: base.get("HOME") ?? "/", base: base.clone(), auth: AuthConfig {} }
+        let profile = prepare_profile(input, mut unlinked) catch { SetupFault { detail } => fail fault("verify", detail) }
+        let agent = Agent.open(agent_spec(e.path, profile, folder, base, AuthConfig {})) catch { why => fail start_fault(why) }
+        let greeting = try handshake(mut agent, VALIDATION_TIMEOUT_MS, cancel)
+        agent.close()
+        match greeting {
+            .Err(why) => fail start_fault(why),
+            .Ok(g) => if !is_expected_release(g, version) { fail fault("verify", "The downloaded runtime did not identify as the expected Google Antigravity release.") }
+        }
+    }
+}
+
+// ---- state
+
+enum Plan { Install(CliRelease), Check(Executable) }
+
+struct Lease { release: str, count: u64 }
+
+struct Book {
+    state: contracts.ProviderInstallState
+    leases: Vec<Lease> = []
+    latest: Option<CliRelease> = .None
+    checked_ms: Option<i64> = .None
+    plan: Option<Plan> = .None
+    feed: Option<core.Feed> = .None
+    /// The file being downloaded, for progress.
+    archive: str = ""
+    ready: bool = false
+}
+
+fn new_book() -> std.sync.Shared<std.sync.Mutex<Book>> {
+    std.sync.Shared.new_mutex<Book>(Book { state: contracts.ProviderInstallState {
+        driver: contracts.ProviderDriverKind { value: "antigravity" },
+        operation_id: .None,
+        phase: .Idle,
+        downloaded_bytes: 0,
+        total_bytes: .None,
+        version: .None,
+        installed_version: .None,
+        can_remove: false,
+        message: .None,
+    } })
+}
+
+fn new_gate() -> std.sync.Shared<std.sync.Mutex<bool>> { std.sync.Shared.new_mutex<bool>(false) }
+
+fn is_running(s: contracts.ProviderInstallState) -> bool { s.phase is .Downloading | .Extracting | .Verifying }
+
+fn read_state(book: std.sync.Shared<std.sync.Mutex<Book>>) -> contracts.ProviderInstallState { std.sync.Shared.with_mutex(book, { b => b.state.clone() }) }
+
+/// Changes the state and tells the clients that watch it.
+fn set_state(book: std.sync.Shared<std.sync.Mutex<Book>>, change: (mut contracts.ProviderInstallState) -> ()) needs { core.Bus } {
+    let next = std.sync.Shared.with_mutex(book, { mut b =>
+        change(mut b.state)
+        b.state.clone()
+    })
+    core.Bus.publish(core.Event { topic: INSTALL_TOPIC.clone(), json: contracts.encode(next) })
+}
+
+fn leased(book: std.sync.Shared<std.sync.Mutex<Book>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(book, { b => [l.release.clone() for l in b.leases] })
+}
+
+fn add_lease(mut b: Book, release: str, by: i64) {
+    let found = false
+    for l in mut b.leases {
+        if l.release != release { continue }
+        found = true
+        l.count = (l.count.to_i64() + by).to_u64()
+    }
+    if !found && by > 0 { b.leases.push(Lease { release: release.clone(), count: 1 }) }
+    b.leases.retain { l => l.count > 0 }
+}
+
+fn newer(a: str, b: str) -> bool {
+    let .Some(x) = parse_version(a) else { return false }
+    let .Some(y) = parse_version(b) else { return true }
+    x != y && x.at_least(y)
+}
+
+/// The runtime every instance without its own executable shares.
+pub shareable service Runtime {
+    fn state() -> contracts.ProviderInstallState
+    /// The executable an instance would run now.
+    fn resolve(l: Lookup) -> Executable fails { InstallFault }
+    /// The same, kept from being replaced or removed until [[Runtime]]`.drop_lease`.
+    fn lease(l: Lookup) -> Executable fails { InstallFault }
+    fn drop_lease(e: Executable)
+    /// Downloads and installs the newest release, or checks the installed one again. Does not wait.
+    fn start() -> contracts.ProviderInstallState fails { InstallFault }
+    /// Stops the installation and waits until it stopped.
+    fn cancel(operation_id: str) -> contracts.ProviderInstallState fails { InstallFault }
+    fn remove(protected: Vec<str>) fails { InstallFault }
+    /// Looks for a newer release, at most once an hour unless `now`.
+    fn check_for_update(now: bool)
+    /// The bodies of this package's loops.
+    fn install(operation_id: str)
+    fn report_progress(operation_id: str)
+}
+
+/// Reads what is installed, once.
+fn wake(site: Site, book: std.sync.Shared<std.sync.Mutex<Book>>) needs { std.sys.Fs, std.sys.Clock, core.Bus } {
+    let first = std.sync.Shared.with_mutex(book, { mut b => !std.mem.replace(mut b.ready, true) })
+    if !first { return }
+    let here = present(site.directory)
+    set_state(book) { mut s => s.can_remove = here }
+    if !present(site.active()) { return }
+    let locked = try site.lock("activate")
+    if locked is .Err(why) {
+        // Another server is busy with it and will leave it whole.
+        if !why.busy { set_state(book) { mut s => { s.phase = .Failed; s.message = .Some(why.detail.clone()) } } }
+        return
+    }
+    let found = site.active_id()
+    let seen = if found is .Some(id) && !site.is_linked() { site.inspect(id) } else { broken("The managed Antigravity runtime is incomplete. Remove it and reinstall.") }
+    if seen is .Valid(e) { let _ = try site.seal(e) }
+    site.unlock()
+    match seen {
+        .Valid(e) => {
+            let version = e.version.clone()
+            set_state(book) { mut s => s.installed_version = version.clone() }
+            site.prune(leased(book))
+        }
+        .Broken { why, legacy } => {
+            let detail = why.detail.clone()
+            // A pre-CLI runtime cannot start, but its version lets the update flow offer a replacement.
+            let version = legacy.clone()
+            set_state(book) { mut s => { s.phase = .Failed; s.message = .Some(detail.clone()); s.installed_version = version.clone() } }
+        }
+    }
+}
+
+fn find_latest(m: Machine) -> Option<CliRelease> needs { forge.Net } {
+    let .Some(target) = cli_target(m) else { return .None }
+    let got = try forge.Net.send(forge.HttpRequest { url: "$CLI_MANIFEST_BASE/$target.json", timeout_ms: 10_000, max_bytes: 65_536 })
+    if got is .Ok(r) && r.status >= 200 && r.status < 300 { parse_cli_release(parse(r.text()) ?? .Null, m) } else { .None }
+}
+
+fn refresh_release(site: Site, book: std.sync.Shared<std.sync.Mutex<Book>>, now: bool) needs { forge.Net, core.Bus, std.sys.Clock } {
+    let at_ms = core.now_ms()
+    let due = std.sync.Shared.with_mutex(book, { mut b =>
+        let wait = !now && b.checked_ms is .Some(t) && at_ms - t < UPDATE_CHECK_MS
+        if !wait { b.checked_ms = .Some(at_ms) }
+        !wait
+    })
+    if !due { return }
+    let .Some(found) = find_latest(site.machine) else { return }
+    std.sync.Shared.with_mutex(book, { mut b => b.latest = .Some(found.clone()) })
+    set_state(book) { mut s =>
+        if is_running(s) { return }
+        let keep = s.installed_version is .Some(v) && newer(v, found.version)
+        s.version = if keep { s.installed_version.clone() } else { .Some(found.version.clone()) }
+        s.total_bytes = .None
+    }
+}
+
+fn begin(site: Site, book: std.sync.Shared<std.sync.Mutex<Book>>) -> contracts.ProviderInstallState needs { core.Bus, core.Spawner, std.sys.Fs, std.sys.Random } fails { InstallFault } {
+    let current = read_state(book)
+    if is_running(current) { return current }
+    if cli_target(site.machine).is_none() {
+        fail fault("start", "Google does not publish an Antigravity runtime for ${site.machine.platform}-${site.machine.arch}. Use a supported remote environment or a custom executable.")
+    }
+    let latest = std.sync.Shared.with_mutex(book, { b => b.latest.clone() })
+    let installed = if present(site.active()) { try site.resolve(Lookup { home: "", env: agentproc.Env.empty() }) } else { Result<Executable, InstallFault>.Err(fault("", "")) }
+    let plan: Option<Plan> = if installed is .Ok(e) && (latest.is_none() || (latest is .Some(l) && newer(e.version ?? "", l.version))) {
+        .Some(.Check(Executable { ..e.clone() }))
+    } else if latest is .Some(l) { .Some(.Install(CliRelease { ..l.clone() })) } else { .None }
+    let .Some(chosen) = plan else { fail fault("start", "Could not find a native Antigravity CLI release. Check the network connection and try again.") }
+    let checking = chosen is .Check(_)
+    let version: str = match chosen { .Check(e) => e.version.clone() ?? "", .Install(l) => l.version.clone() }
+    let id = core.uuid()
+    let feed = core.Bus.feed()
+    std.sync.Shared.with_mutex(book, { mut b =>
+        b.plan = .Some(chosen.clone())
+        b.feed = .Some(feed)
+        b.archive = ""
+    })
+    set_state(book) { mut s =>
+        s.operation_id = .Some(id.clone())
+        s.phase = if checking { .Verifying } else { .Downloading }
+        s.downloaded_bytes = 0
+        s.total_bytes = .None
+        s.version = .Some(version.clone())
+        s.message = .Some(if checking { "Checking the installed runtime." } else { "Downloading Google's official Antigravity runtime." })
+    }
+    core.Spawner.start(INSTALL_LOOP, id)
+    if !checking { core.Spawner.start(PROGRESS_LOOP, id) }
+    read_state(book)
+}
+
+fn phase(book: std.sync.Shared<std.sync.Mutex<Book>>, to: contracts.ProviderInstallStatePhase, message: str) needs { core.Bus } {
+    set_state(book) { mut s =>
+        s.phase = to
+        s.message = .Some(message.clone())
+    }
+}
+
+fn check_cancel(feed: core.Feed) needs { core.Bus } fails { InstallFault } { if core.Bus.is_cancelled(feed) { fail fault("cancel", "") } }
+
+const COULD_NOT_INSTALL: str = "Could not install Antigravity. Check free disk space and directory access, then try again."
+
+fn download(r: CliRelease, archive: str, feed: core.Feed) needs { forge.Net } fails { InstallFault } {
+    let got = try forge.Net.send(forge.HttpRequest { url: r.url.clone(), timeout_ms: DOWNLOAD_TIMEOUT_MS, max_bytes: MAX_DOWNLOAD_BYTES, save_to: archive.clone(), cancel: .Some(feed) })
+    match got {
+        .Ok(a) => {
+            if a.truncated { fail fault("download", "The Antigravity download exceeded its allowed size.") }
+            if a.status >= 200 && a.status < 300 { return }
+        }
+        .Err(_) => {}
+    }
+    fail fault("download", "Could not download Antigravity from Google. Check the network connection and any proxy settings, then try again.")
+}
+
+/// Installs a release from nothing, or repairs or reuses the copy that is there.
+fn install_release(site: Site, book: std.sync.Shared<std.sync.Mutex<Book>>, gate: std.sync.Shared<std.sync.Mutex<bool>>, r: CliRelease, feed: core.Feed) needs { Validator, forge.Net, core.Bus, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { InstallFault } {
+    site.require_real("install")?
+    if (try std.sys.Fs.make_dir_all(site.versions())).is_err() { fail fault("install", COULD_NOT_INSTALL) }
+    site.require_real("install")?
+    set_state(book) { mut s => s.can_remove = true }
+    if site.inspect(release_id(r)) is .Valid(e) {
+        if e.version != .Some(r.version.clone()) { fail fault("verify", "The existing managed release has the wrong version. Remove it before reinstalling.") }
+        phase(book, .Verifying, "Checking the installed runtime.")
+        Validator.check(e, r.version, feed)?
+        check_cancel(feed)?
+        let _ = std.sync.Shared.with_mutex(gate, { _ => site.adopt(r, leased(book))? })
+        return
+    }
+    let scratch = "${site.versions()}/.install-${core.uuid()}"
+    if (try std.sys.Fs.create_dir_mode(scratch, 0o700)).is_err() { fail fault("install", COULD_NOT_INSTALL) }
+    defer { let _ = drop_release(scratch) }
+    let archive = "$scratch/download"
+    std.sync.Shared.with_mutex(book, { mut b => b.archive = archive.clone() })
+    download(r, archive, feed)?
+    check_cancel(feed)?
+    phase(book, .Extracting, "Extracting the verified runtime.")
+    let staged = "$scratch/runtime"
+    let e = unpack_release(r, archive, staged)?
+    check_cancel(feed)?
+    phase(book, .Verifying, "Checking the downloaded runtime.")
+    Validator.check(e, r.version, feed)?
+    complete_release(r, e)?
+    check_cancel(feed)?
+    match (std.sync.Shared.with_mutex(gate, { _ => site.publish(r, staged, scratch, leased(book))? })) {
+        .Done(_) => {}
+        .Existing(other) => {
+            Validator.check(other, r.version, feed)?
+            let _ = std.sync.Shared.with_mutex(gate, { _ => site.adopt(r, leased(book))? })
+        }
+    }
+}
+
+fn run_plan(site: Site, book: std.sync.Shared<std.sync.Mutex<Book>>, gate: std.sync.Shared<std.sync.Mutex<bool>>, id: str) needs { Validator, forge.Net, core.Bus, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if read_state(book).operation_id != .Some(id.clone()) { return }
+    let (plan, feed): (Option<Plan>, Option<core.Feed>) = std.sync.Shared.with_mutex(book, { b => (b.plan.clone(), b.feed) })
+    let .Some(p) = plan else { return }
+    let .Some(f) = feed else { return }
+    let version: str = match p { .Install(r) => r.version.clone(), .Check(e) => e.version.clone() ?? "" }
+    let done = try {
+        match p {
+            .Install(r) => install_release(site, book, gate, r, f)?
+            .Check(e) => Validator.check(e, e.version ?? "", f)?
+        }
+    }
+    let stopped = core.Bus.is_cancelled(f)
+    core.Bus.close(f)
+    let why: str = if done is .Err(e) { e.detail.clone() } else { "" }
+    std.sync.Shared.with_mutex(book, { mut b =>
+        b.plan = .None
+        b.feed = .None
+        b.archive = ""
+    })
+    set_state(book) { mut s =>
+        if done.is_ok() {
+            s.phase = .Succeeded
+            s.installed_version = .Some(version.clone())
+            s.message = .None
+        } else if stopped {
+            s.phase = .Cancelled
+            s.message = .Some("Installation cancelled. The previous runtime is unchanged.")
+        } else {
+            s.phase = .Failed
+            s.message = .Some(why.clone())
+        }
+    }
+}
+
+fn follow_download(book: std.sync.Shared<std.sync.Mutex<Book>>, id: str) needs { core.Bus, std.sys.Fs, std.tasks.Tasks } {
+    loop {
+        if (try std.tasks.sleep(std.time.millis(250))).is_err() { return }
+        let s = read_state(book)
+        if s.operation_id != .Some(id.clone()) || !(s.phase is .Downloading) { return }
+        let archive = std.sync.Shared.with_mutex(book, { b => b.archive.clone() })
+        if archive.is_empty() { continue }
+        if (try std.sys.Fs.stat(archive)) is .Ok(st) && st.len.to_i64() != s.downloaded_bytes {
+            let size = st.len.to_i64()
+            set_state(book) { mut now => if now.phase is .Downloading { now.downloaded_bytes = size } }
+        }
+    }
+}
+
+fn stop_install(book: std.sync.Shared<std.sync.Mutex<Book>>, id: str) -> contracts.ProviderInstallState needs { core.Bus, std.sys.Clock } fails { InstallFault } {
+    if read_state(book).operation_id != .Some(id.clone()) { fail fault("cancel", "This installation is no longer current. Refresh its status before cancelling.") }
+    if std.sync.Shared.with_mutex(book, { b => b.feed }) is .Some(f) { core.Bus.cancel(f) }
+    let until = core.now_ms() + CANCEL_WAIT_MS
+    while is_running(read_state(book)) && core.now_ms() < until { std.sys.Clock.sleep(std.time.millis(25)) }
+    read_state(book)
+}
+
+fn uninstall(site: Site, book: std.sync.Shared<std.sync.Mutex<Book>>, protected: Vec<str>) needs { core.Config, core.Bus, std.sys.Fs, std.sys.Clock } fails { InstallFault } {
+    if is_running(read_state(book)) || !leased(book).is_empty() {
+        fail fault("remove", "Stop Antigravity sessions and sign-in flows before removing its managed runtime.")
+    }
+    site.remove_all(protected, core.Config.env("HOME") ?? "/", agentproc.Env { entries: core.Config.environ() })?
+    set_state(book) { mut s =>
+        s.operation_id = .None
+        s.phase = .Idle
+        s.downloaded_bytes = 0
+        s.installed_version = .None
+        s.can_remove = false
+        s.message = .None
+    }
+}
+
+fn site_here() -> Site needs { core.Config, std.sys.Fs } { Site.at(core.Config.paths().base_dir, this_machine()) }
+
+pub layer Runtime.Live: Runtime needs { Validator, core.Config, core.Bus, core.Spawner, forge.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let site: Site = site_here()
+    let book: std.sync.Shared<std.sync.Mutex<Book>> = new_book()
+    /// Held while a release is resolved, published or removed, so a lease never names a folder that is going away.
+    let gate: std.sync.Shared<std.sync.Mutex<bool>> = new_gate()
+
+    fn state() -> contracts.ProviderInstallState {
+        wake(site, book)
+        read_state(book)
+    }
+    fn resolve(l: Lookup) -> Executable fails { InstallFault } {
+        wake(site, book)
+        std.sync.Shared.with_mutex(gate, { _ => site.resolve(l)? })
+    }
+    fn lease(l: Lookup) -> Executable fails { InstallFault } {
+        wake(site, book)
+        std.sync.Shared.with_mutex(gate, { _ =>
+            let e = site.resolve(l)?
+            if e.release is .Some(r) { std.sync.Shared.with_mutex(book, { mut b => add_lease(mut b, r, 1) }) }
+            e
+        })
+    }
+    fn drop_lease(e: Executable) {
+        if e.release is .Some(r) { std.sync.Shared.with_mutex(book, { mut b => add_lease(mut b, r, -1) }) }
+    }
+    fn start() -> contracts.ProviderInstallState fails { InstallFault } {
+        wake(site, book)
+        if is_running(read_state(book)) { return read_state(book) }
+        refresh_release(site, book, true)
+        std.sync.Shared.with_mutex(gate, { _ => begin(site, book)? })
+    }
+    fn cancel(operation_id: str) -> contracts.ProviderInstallState fails { InstallFault } { stop_install(book, operation_id)? }
+    fn remove(protected: Vec<str>) fails { InstallFault } {
+        wake(site, book)
+        std.sync.Shared.with_mutex(gate, { _ => uninstall(site, book, protected)? })
+    }
+    fn check_for_update(now: bool) { refresh_release(site, book, now) }
+    fn install(operation_id: str) { run_plan(site, book, gate, operation_id) }
+    fn report_progress(operation_id: str) { follow_download(book, operation_id) }
+}
