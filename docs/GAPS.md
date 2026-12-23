@@ -489,3 +489,13 @@ Every operation of the two TypeScript trackers is ported. What differs:
 - **Windows** is not handled: POSIX paths and `sh` only.
 - An empty folder where a checkout belongs counts as gone when a task folder is removed. The TypeScript server keeps it and
   its record for good, which happens whenever a layout command is refused in a project that is a repository.
+
+## hast (raw HTML in chat Markdown)
+- Where the JavaScript throws, and thread find fails with it, the port gives a tree: raw HTML that stops inside a tag
+  or comment when an element from Markdown follows and more raw HTML after that (`<div`, blank line, `*x*`, blank line,
+  `<b>`), a `template` inside `svg`, hexadecimal references with hundreds of leading zeros, and a few thousand levels
+  of nesting. There is nothing to compare those with.
+- Misnested formatting elements stop being reopened after 250,000 copies in one document (`<p><b id=1><p><b id=2>…`),
+  where parse5 goes on until memory runs out. Text is not affected.
+- Half of a surrogate pair becomes U+FFFD, since a `str` cannot hold it.
+- links.blood repeats three functions that belong to pkg/file_links. Delete it once that package is on main.
