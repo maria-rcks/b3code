@@ -2,6 +2,7 @@
 //   [THREADS=20] [TURNS=5000] [PER_THREAD=25] node runs/soak.ts <server>
 // A thread is given up after PER_THREAD turns and a new one launched, so sessions keep opening under load.
 import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
 
 import { createProject, dispatch, launchThread, reportActivity, session, watchThread } from "../lib/client.ts";
 import { now } from "../lib/clock.ts";
@@ -21,6 +22,7 @@ let begun = 0;
 let done = 0;
 let threads = 0;
 let failures = 0;
+const memory = (pid: number) => Math.round(Number(/VmRSS:\s+(\d+)/.exec(fs.readFileSync(`/proc/${pid}/status`, "utf8"))![1]) / 1024);
 const from = now();
 const lane = async () => {
   while (begun < wanted) {
@@ -32,7 +34,7 @@ const lane = async () => {
       try {
         await watch.runDone(messageId);
         done++;
-        if (done % 500 === 0) console.log(`${done} turns, ${threads} threads, ${failures} failed, ${Math.round((now() - from) / 1000)} s`);
+        if (done % (Number(process.env.EVERY ?? 500)) === 0) console.log(`${done} turns, ${threads} threads, ${failures} failed, ${Math.round((now() - from) / 1000)} s, server ${memory(server.pid)} MB, harness ${memory(process.pid)} MB`);
         return true;
       } catch (error) {
         failures++;
@@ -56,5 +58,6 @@ await Promise.all(Array.from({ length: Number(process.env.THREADS ?? 20) }, lane
 console.log(`${done} turns completed in ${threads} threads, ${failures} failed, ${Math.round((now() - from) / 1000)} s`);
 await server.stop();
 api.stop();
-removeRoot(server);
+if (failures === 0) removeRoot(server);
+else console.log(`kept ${server.root}`);
 process.exit(failures === 0 ? 0 : 1);
