@@ -530,7 +530,7 @@ Gaps in what is ported:
   sidecar where TypeScript drops it. Four sample files in `extract_tests.blood` extract byte for byte as TypeScript does.
 - **`packages/provider-core`** is ported only as far as the registry needs: snapshot builder, display names, custom
   models. Process probe helpers, maintenance and turn-usage helpers are left to the drivers.
-- **Providers stream.** Clients that ask for `providerStatusDeltas` get full `providerStatuses`, which they accept.
+- **Providers stream.** Status events are sent on every change, without TypeScript's debounce, so there are more of them.
 - **Managed policy** (locked and defaulted settings, allowed providers) is not applied.
 - **Secret requests.** `secrets.answerRequest` and the reference store are in `pkg/secret_requests`. The MCP
   `request_secret` tool (mcp) and `scheduled.Launcher.consume_secret` do not call it yet; pasted secrets have no
