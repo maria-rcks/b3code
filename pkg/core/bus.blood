@@ -1,0 +1,382 @@
+/// The event bus: how work on any thread reaches the clients that watch it.
+///
+/// A [[Feed]] is one consumer's bounded queue of JSON values plus an optional ending. Every RPC
+/// request owns one: the worker that runs the method pushes values, topics it follows append live
+/// ones, and the socket reactor drains it as the client acknowledges. A feed is a plain id, so any
+/// thread can hold it; the bus owns the storage.
+///
+/// Ordering: values pushed with [[Bus.push]] before [[Bus.open]] come first, then live events in
+/// publish order. Follow the topic BEFORE reading the snapshot; events with a sequence at or below
+/// [[Bus.skip_through]] are dropped, so the seam neither loses nor repeats one.
+///
+/// Limits: a feed past [[FEED_MAX_BYTES]] is marked overflowed and stops queueing. The socket layer
+/// closes that connection, and the client reconnects and resubscribes.
+///
+/// Covers [[Feed]], [[Event]], [[Batch]], [[Bus]], [[Bus.Live]].
+namespace core
+
+/// Queued bytes one feed may hold before it counts as a consumer that stopped reading.
+pub const FEED_MAX_BYTES: u64 = 67_108_864
+
+/// Handle to one consumer's queue. `0` is never a live feed.
+@derive(Copy, Eq, Show, Hash)
+pub struct Feed { pub id: u64 }
+
+/// One published event. `seq` is the topic's own sequence, or `0` when it has none.
+@derive(Eq, Show)
+pub struct Event {
+    pub topic: str,
+    pub seq: u64 = 0,
+    /// The event as the JSON value subscribers receive.
+    pub json: str,
+}
+
+/// What [[Bus.take]] drained.
+@derive(Eq, Show)
+pub struct Batch {
+    pub values: Vec<str> = [],
+    /// The feed's ending, once every value before it was taken.
+    pub ending: Option<str> = .None,
+    /// A watched topic fired since the last take.
+    pub dirty: bool = false,
+    /// A pull finished since the last take.
+    pub settled: bool = false,
+    pub overflowed: bool = false,
+}
+
+priv struct FeedState {
+    priv first: Vec<str> = [],
+    priv live: Vec<Event> = [],
+    priv bytes: u64 = 0,
+    priv opened: bool = false,
+    priv skip: u64 = 0,
+    priv dirty: bool = false,
+    priv settled: bool = false,
+    priv overflowed: bool = false,
+    priv cancelled: bool = false,
+    priv ending: Option<str> = .None,
+    priv memo: str = "",
+    priv follows: Vec<str> = [],
+    priv watches: Vec<str> = [],
+    priv in_ready: bool = false,
+}
+
+priv struct BusState {
+    priv next: u64 = 1,
+    priv feeds: Map<u64, FeedState>,
+    priv follow: Map<str, Vec<u64>>,
+    priv watch: Map<str, Vec<u64>>,
+    priv ready: Vec<u64> = [],
+}
+
+/// Publish, subscribe and hand results to the socket reactor. Safe from any thread; no call blocks.
+pub shareable service Bus {
+    /// A new empty feed.
+    fn feed() -> Feed
+    /// Queues one JSON value. `false` once the feed is closed, cancelled or overflowed: stop working.
+    fn push(f: Feed, json: str) -> bool
+    /// Appends every later event on `topic` to the feed as is.
+    fn follow(f: Feed, topic: str)
+    /// Marks the feed dirty when `topic` fires, for a stream that builds its own values (`pull`).
+    fn watch(f: Feed, topic: str)
+    /// Drops live events whose sequence is at or below `seq`.
+    fn skip_through(f: Feed, seq: u64)
+    /// Lets live events flow behind the values pushed so far.
+    fn open(f: Feed)
+    /// Says a pull is over, so the next one may start.
+    fn settle(f: Feed)
+    /// Ends the feed after its queued values. The first ending wins.
+    fn finish(f: Feed, ending: str)
+    /// State a pull stream keeps between pulls.
+    fn memo(f: Feed) -> str
+    fn set_memo(f: Feed, memo: str)
+    /// Sends `event` to everything following or watching its topic.
+    fn publish(event: Event)
+    /// How many feeds follow or watch `topic`, so work nobody watches can be skipped.
+    fn listeners(topic: str) -> u64
+    /// Removes and returns everything queued.
+    fn take(f: Feed) -> Batch
+    /// Asks the work behind the feed to stop. The feed stays until closed.
+    fn cancel(f: Feed)
+    fn is_cancelled(f: Feed) -> bool
+    /// Forgets the feed and its subscriptions.
+    fn close(f: Feed)
+    /// The feeds with something to take since the last call. Only the socket reactor calls this.
+    fn take_ready(mut out: Vec<u64>)
+    /// The waker rung when a feed becomes ready.
+    fn install_waker(move w: std.sys.Waker)
+    fn clear_waker()
+}
+
+pub layer Bus.Live: Bus {
+    let st: std.sync.Shared<std.sync.Mutex<BusState>> = std.sync.Shared.new_mutex<BusState>(BusState { feeds: Map.new(), follow: Map.new(), watch: Map.new() })
+    let bell: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>> = std.sync.Shared.new_mutex<Option<std.sys.Waker>>(.None)
+    defer bell_release(move bell)
+
+    fn feed() -> Feed {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let id = s.next
+            s.next += 1
+            s.feeds.insert(id, FeedState {})
+            Feed { id }
+        })
+    }
+
+    fn push(f: Feed, json: str) -> bool {
+        let (alive, ring): (bool, bool) = std.sync.Shared.with_mutex(st, { mut s => bus_push(mut s, f.id, json) })
+        if ring { bus_ring(bell) }
+        alive
+    }
+
+    fn follow(f: Feed, topic: str) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let added = bus_subscribe(mut s.follow, topic, f.id)
+            if added { bus_note(mut s.feeds, f.id, topic, true) }
+        })
+    }
+
+    fn watch(f: Feed, topic: str) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let added = bus_subscribe(mut s.watch, topic, f.id)
+            if added { bus_note(mut s.feeds, f.id, topic, false) }
+        })
+    }
+
+    fn skip_through(f: Feed, seq: u64) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let _ = with_feed(mut s.feeds, f.id, { mut fs => fs.skip = seq })
+        })
+    }
+
+    fn open(f: Feed) {
+        let ring = std.sync.Shared.with_mutex(st, { mut s => bus_open(mut s, f.id) })
+        if ring { bus_ring(bell) }
+    }
+
+    fn settle(f: Feed) {
+        let ring = std.sync.Shared.with_mutex(st, { mut s => bus_settle(mut s, f.id) })
+        if ring { bus_ring(bell) }
+    }
+
+    fn finish(f: Feed, ending: str) {
+        let ring = std.sync.Shared.with_mutex(st, { mut s => bus_finish(mut s, f.id, ending) })
+        if ring { bus_ring(bell) }
+    }
+
+    fn memo(f: Feed) -> str {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            match s.feeds.get_view(f.id) { .Some(fs) => fs.memo.clone(), .None => "" }
+        })
+    }
+
+    fn set_memo(f: Feed, memo: str) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let _ = with_feed(mut s.feeds, f.id, { mut fs => fs.memo = memo.clone() })
+        })
+    }
+
+    fn publish(event: Event) {
+        let ring = std.sync.Shared.with_mutex(st, { mut s => bus_publish(mut s, event) })
+        if ring { bus_ring(bell) }
+    }
+
+    fn listeners(topic: str) -> u64 {
+        std.sync.Shared.with_mutex(st, { mut s => bus_count(s.follow, topic) + bus_count(s.watch, topic) })
+    }
+
+    fn take(f: Feed) -> Batch { std.sync.Shared.with_mutex(st, { mut s => with_feed(mut s.feeds, f.id, { mut fs => feed_take(mut fs) }) ?? Batch {} }) }
+
+    fn cancel(f: Feed) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let _ = with_feed(mut s.feeds, f.id, { mut fs => fs.cancelled = true })
+        })
+    }
+
+    fn is_cancelled(f: Feed) -> bool {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            match s.feeds.get_view(f.id) { .Some(fs) => fs.cancelled || fs.overflowed, .None => true }
+        })
+    }
+
+    fn close(f: Feed) { std.sync.Shared.with_mutex(st, { mut s => bus_close(mut s, f.id) }) }
+
+    fn take_ready(mut out: Vec<u64>) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let ready: Vec<u64> = std.mem.take(mut s.ready)
+            for id in ready {
+                if with_feed(mut s.feeds, id, { mut fs => fs.in_ready = false }).is_some() { out.push(id) }
+            }
+        })
+    }
+
+    fn install_waker(move w: std.sys.Waker) {
+        let old = std.sync.Shared.with_mutex(bell, { mut b => std.mem.replace(mut b, .Some(move w)) })
+        if move old is .Some(prev) { prev.release() }
+    }
+
+    fn clear_waker() {
+        let old = std.sync.Shared.with_mutex(bell, { mut b => std.mem.replace(mut b, .None) })
+        if move old is .Some(prev) { prev.release() }
+    }
+}
+
+priv fn bell_release(move bell: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>) {
+    std.sync.Shared.release_mutex_with(move bell, { move left => if move left is .Some(w) { w.release() } })
+}
+
+/// Rings outside the mutex: a wake is a syscall.
+priv fn bus_ring(bell: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>) {
+    let mine: Option<std.sys.Waker> = std.sync.Shared.with_mutex(bell, { mut b =>
+        match b { .Some(w) => .Some(w.share()), .None => .None }
+    })
+    if move mine is .Some(w) {
+        w.wake()
+        w.release()
+    }
+}
+
+/// Runs `f` on a live feed where it is stored; `.None` when the feed is gone.
+priv fn with_feed<R>(mut feeds: Map<u64, FeedState>, id: u64, f: (mut FeedState) -> R) -> Option<R> {
+    let .Some(at) = feeds.index_of_opt(id) else { return .None }
+    let all: [FeedState] = feeds.values_view_mut()
+    .Some(f(mut all[at]))
+}
+
+/// Whether the feed newly needs the reactor: it joins the ready list once until taken.
+priv fn feed_mark(mut fs: FeedState) -> bool {
+    if fs.in_ready { return false }
+    fs.in_ready = true
+    true
+}
+
+priv fn bus_push(mut s: BusState, id: u64, json: str) -> (bool, bool) {
+    let (alive, ring): (bool, bool) = with_feed(mut s.feeds, id, { mut fs => feed_push(mut fs, json) }) ?? (false, false)
+    if ring { s.ready.push(id) }
+    (alive, ring)
+}
+
+priv fn feed_push(mut fs: FeedState, json: str) -> (bool, bool) {
+    if fs.cancelled || fs.overflowed || fs.ending.is_some() { return (false, false) }
+    fs.bytes += json.len()
+    if fs.opened { fs.live.push(Event { topic: "", json: json.clone() }) } else { fs.first.push(json.clone()) }
+    (true, feed_mark(mut fs))
+}
+
+/// Whether `id` is newly subscribed.
+priv fn bus_subscribe(mut topics: Map<str, Vec<u64>>, topic: str, id: u64) -> bool {
+    let at = topics.ensure(topic.clone(), [])
+    if topics.values_view()[at].contains(id) { return false }
+    topics.push_at(at, id)
+    true
+}
+
+priv fn bus_note(mut feeds: Map<u64, FeedState>, id: u64, topic: str, follow: bool) {
+    let _ = with_feed(mut feeds, id, { mut fs =>
+        if follow { fs.follows.push(topic.clone()) } else { fs.watches.push(topic.clone()) }
+    })
+}
+
+priv fn feed_open(mut fs: FeedState) -> bool {
+    fs.opened = true
+    let skip = fs.skip
+    fs.live.retain { e => e.seq == 0 || e.seq > skip }
+    feed_mark(mut fs)
+}
+
+priv fn bus_open(mut s: BusState, id: u64) -> bool {
+    let ring = with_feed(mut s.feeds, id, { mut fs => feed_open(mut fs) }) ?? false
+    if ring { s.ready.push(id) }
+    ring
+}
+
+priv fn bus_finish(mut s: BusState, id: u64, ending: str) -> bool {
+    let ring = with_feed(mut s.feeds, id, { mut fs =>
+        if fs.ending.is_none() { fs.ending = .Some(ending.clone()) }
+        fs.opened = true
+        feed_mark(mut fs)
+    }) ?? false
+    if ring { s.ready.push(id) }
+    ring
+}
+
+priv fn bus_settle(mut s: BusState, id: u64) -> bool {
+    let ring = with_feed(mut s.feeds, id, { mut fs =>
+        fs.settled = true
+        feed_mark(mut fs)
+    }) ?? false
+    if ring { s.ready.push(id) }
+    ring
+}
+
+priv fn feed_event(mut fs: FeedState, e: Event) -> bool {
+    if fs.ending.is_some() || fs.overflowed || (e.seq != 0 && e.seq <= fs.skip) { return false }
+    fs.bytes += e.json.len()
+    if fs.bytes > FEED_MAX_BYTES {
+        fs.overflowed = true
+        fs.live.clear()
+    } else {
+        fs.live.push(e.clone())
+    }
+    fs.opened && feed_mark(mut fs)
+}
+
+priv fn bus_publish(mut s: BusState, e: Event) -> bool {
+    let ring = false
+    let following: Vec<u64> = s.follow.get_cloned(e.topic) ?? []
+    for id in following {
+        if with_feed(mut s.feeds, id, { mut fs => feed_event(mut fs, e) }) ?? false {
+            s.ready.push(id)
+            ring = true
+        }
+    }
+    let watching: Vec<u64> = s.watch.get_cloned(e.topic) ?? []
+    for id in watching {
+        let marked = with_feed(mut s.feeds, id, { mut fs =>
+            fs.dirty = true
+            fs.opened && feed_mark(mut fs)
+        }) ?? false
+        if marked {
+            s.ready.push(id)
+            ring = true
+        }
+    }
+    ring
+}
+
+priv fn bus_count(topics: Map<str, Vec<u64>>, topic: str) -> u64 {
+    match topics.get_view(topic) { .Some(ids) => ids.len(), .None => 0 }
+}
+
+priv fn feed_take(mut fs: FeedState) -> Batch {
+    let out = Batch { values: std.mem.take(mut fs.first), overflowed: fs.overflowed }
+    fs.bytes = 0
+    if fs.opened {
+        let live: Vec<Event> = std.mem.take(mut fs.live)
+        for e in move live {
+            let Event { topic: _, seq: _, json } = move e
+            out.values.push(move json)
+        }
+        out.dirty = fs.dirty
+        fs.dirty = false
+        out.settled = fs.settled
+        fs.settled = false
+        out.ending = std.mem.replace(mut fs.ending, .None)
+    } else {
+        for e in fs.live { fs.bytes += e.json.len() }
+    }
+    out
+}
+
+priv fn forget_id(mut ids: Vec<u64>, id: u64) { ids.retain { other => other != id } }
+
+priv fn bus_drop(mut topics: Map<str, Vec<u64>>, topic: str, id: u64) {
+    let .Some(at) = topics.index_of_opt(topic) else { return }
+    topics.with_value_mut(at, { mut ids => forget_id(mut ids, id) })
+    if topics.values_view()[at].is_empty() { let _ = topics.remove(topic) }
+}
+
+priv fn bus_close(mut s: BusState, id: u64) {
+    let .Some(fs) = s.feeds.remove(id) else { return }
+    for topic in fs.follows { bus_drop(mut s.follow, topic, id) }
+    for topic in fs.watches { bus_drop(mut s.watch, topic, id) }
+}

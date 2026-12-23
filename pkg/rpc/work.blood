@@ -1,0 +1,166 @@
+/// Between the socket reactor and the threads that run methods: the job queue, the worker loop,
+/// and the door new sockets come in through.
+///
+/// Covers [[Job]], [[Work]], [[Queue]], [[Queue.Live]], [[run_worker]], [[Incoming]], [[Door]],
+/// [[Door.Live]], [[Presence]], [[Presence.None]].
+namespace rpc
+
+/// Jobs one lane holds before the reactor stops reading requests.
+pub const QUEUE_DEPTH: u64 = 4096
+
+@derive(Copy, Eq, Show)
+pub enum Work {
+    Call
+    Open
+    Pull
+    /// The session's socket opened or closed; `call` carries only the session.
+    Joined
+    Left
+}
+
+pub struct Job { pub work: Work, pub call: Call }
+
+/// The two bounded job queues.
+pub shareable service Queue {
+    /// `.Some(job)` hands it back when the lane is full.
+    fn offer(lane: Lane, move job: Job) -> Option<Job>
+    /// Waits for the next job; `.None` once closed.
+    fn take(lane: Lane) -> Option<Job>
+    fn close()
+}
+
+priv fn jobs_release(move ch: std.sync.Channel<Job>) { std.sync.Channel.release(move ch) }
+
+pub layer Queue.Live: Queue {
+    let fast: std.sync.Channel<Job> = std.sync.Channel.new(4096)
+    defer jobs_release(move fast)
+    let slow: std.sync.Channel<Job> = std.sync.Channel.new(4096)
+    defer jobs_release(move slow)
+
+    fn offer(lane: Lane, move job: Job) -> Option<Job> {
+        let sent = if lane is .Fast { fast.try_send(move job) } else { slow.try_send(move job) }
+        match move sent {
+            .Ok(_) => .None,
+            .Err(.Full { item }) => .Some(move item),
+            .Err(.Closed { item: _ }) => .None,
+        }
+    }
+
+    fn take(lane: Lane) -> Option<Job> { if lane is .Fast { (try fast.recv()).ok() } else { (try slow.recv()).ok() } }
+
+    fn close() {
+        std.sync.Channel.close(fast)
+        std.sync.Channel.close(slow)
+    }
+}
+
+/// Told when a session's sockets come and go. `auth` uses it for "connected now".
+pub service Presence default Presence.None {
+    fn joined(s: core.Session)
+    fn left(s: core.Session)
+}
+
+pub layer Presence.None: Presence {
+    fn joined(_s: core.Session) {}
+    fn left(_s: core.Session) {}
+}
+
+/// Runs jobs from one lane until the queue closes.
+pub fn run_worker(lane: Lane) needs { Queue, Methods, Presence, core.Bus } {
+    while Queue.take(lane) is .Some(job) { run_job(job) }
+}
+
+priv fn run_job(job: Job) needs { Methods, Presence, core.Bus } {
+    let c = job.call
+    match job.work {
+        .Joined => Presence.joined(c.session)
+        .Left => Presence.left(c.session)
+        .Call => core.Bus.finish(c.feed, Methods.call(c).encode())
+        .Open => {
+            // The client may have gone while this waited its turn.
+            if c.cancelled() { return }
+            match Methods.open(c) {
+                .Open => core.Bus.open(c.feed)
+                ended => core.Bus.finish(c.feed, ended.encode())
+            }
+        }
+        .Pull => match Methods.pull(c) {
+            .Open => core.Bus.settle(c.feed)
+            ended => core.Bus.finish(c.feed, ended.encode())
+        }
+    }
+}
+
+/// A WebSocket whose `101` was already sent.
+pub struct Incoming {
+    pub fd: i32,
+    /// Bytes that arrived behind the upgrade request.
+    pub rx: std.bytes.Bytes,
+    pub session: core.Session,
+    pub query: str,
+}
+
+/// Where the HTTP reactor hands sockets over, and where sessions are thrown out.
+pub shareable service Door {
+    fn enter(move socket: Incoming)
+    /// Closes every socket of a revoked session.
+    fn expel(session_id: str)
+    /// Ends the socket reactor.
+    fn stop()
+    fn stopping() -> bool
+    fn collect(mut sockets: Vec<Incoming>, mut expelled: Vec<str>)
+    fn install_waker(move w: std.sys.Waker)
+    fn clear_waker()
+}
+
+priv struct DoorState { sockets: Vec<Incoming> = [], expelled: Vec<str> = [], stop: bool = false }
+
+priv fn waker_release(move bell: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>) {
+    std.sync.Shared.release_mutex_with(move bell, { move left => if move left is .Some(w) { w.release() } })
+}
+
+priv fn ring(bell: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>) {
+    let mine: Option<std.sys.Waker> = std.sync.Shared.with_mutex(bell, { mut b =>
+        match b { .Some(w) => .Some(w.share()), .None => .None }
+    })
+    if move mine is .Some(w) {
+        w.wake()
+        w.release()
+    }
+}
+
+pub layer Door.Live: Door {
+    let st: std.sync.Shared<std.sync.Mutex<DoorState>> = std.sync.Shared.new_mutex<DoorState>(DoorState {})
+    let bell: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>> = std.sync.Shared.new_mutex<Option<std.sys.Waker>>(.None)
+    defer waker_release(move bell)
+
+    fn enter(move socket: Incoming) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            s.sockets.push(Incoming { fd: socket.fd, rx: socket.rx.clone(), session: socket.session.clone(), query: socket.query.clone() })
+        })
+        ring(bell)
+    }
+    fn expel(session_id: str) {
+        std.sync.Shared.with_mutex(st, { mut s => s.expelled.push(session_id.clone()) })
+        ring(bell)
+    }
+    fn stop() {
+        std.sync.Shared.with_mutex(st, { mut s => s.stop = true })
+        ring(bell)
+    }
+    fn stopping() -> bool { std.sync.Shared.with_mutex(st, { mut s => s.stop }) }
+    fn collect(mut sockets: Vec<Incoming>, mut expelled: Vec<str>) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            sockets = std.mem.take(mut s.sockets)
+            expelled = std.mem.take(mut s.expelled)
+        })
+    }
+    fn install_waker(move w: std.sys.Waker) {
+        let old = std.sync.Shared.with_mutex(bell, { mut b => std.mem.replace(mut b, .Some(move w)) })
+        if move old is .Some(prev) { prev.release() }
+    }
+    fn clear_waker() {
+        let old = std.sync.Shared.with_mutex(bell, { mut b => std.mem.replace(mut b, .None) })
+        if move old is .Some(prev) { prev.release() }
+    }
+}

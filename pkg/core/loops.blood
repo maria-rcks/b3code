@@ -1,0 +1,155 @@
+/// Background work. A package lists its loops in a [[Loops]] layer that wraps the one below it, and
+/// the server runs them all inside one task scope that is cancelled at shutdown.
+///
+/// Two kinds: `every_ms > 0` runs again that long after the last run ended and never overlaps
+/// itself; `every_ms == 0` runs once at startup and may loop until cancelled. A loop started while
+/// the server runs (a provider session, a clone) goes through [[Spawner.start]] with a name and one
+/// text argument.
+///
+/// A long-lived loop holds one parked thread, so use it for work with its own lifetime, never per
+/// connection. It must stop promptly: wait with `std.tasks.sleep(d)?` or a channel `recv_timeout`,
+/// and check `std.tasks.scope_cancelled()` in between.
+///
+/// Covers [[Loop]], [[Loops]], [[Loops.None]], [[Spawner]], [[Spawner.Live]], [[run_loops]].
+namespace core
+
+@derive(Eq, Show)
+pub struct Loop {
+    pub name: str,
+    pub every_ms: u64 = 0,
+    /// Delay before the first run of a repeating loop.
+    pub first_ms: u64 = 0,
+    /// Listed only so [[Spawner.start]] can run it.
+    pub on_demand: bool = false,
+}
+
+/// The chain of packages with background work.
+pub service Loops {
+    fn list(mut out: Vec<Loop>)
+    /// Runs the named loop. A layer handles its own names and passes the rest on.
+    fn run(name: str, arg: str)
+}
+
+/// The end of the chain.
+pub layer Loops.None: Loops {
+    fn list(mut _out: Vec<Loop>) {}
+    fn run(_name: str, _arg: str) {}
+}
+
+priv fn starts_release(move ch: std.sync.Channel<Start>) { std.sync.Channel.release(move ch) }
+
+priv struct Start { name: str, arg: str }
+
+/// Starts loops while the server runs. Safe from any thread.
+pub shareable service Spawner {
+    /// Runs `Loops.run(name, arg)` on its own task. Does not wait.
+    fn start(name: str, arg: str)
+    fn next(timeout_ns: u64) -> Option<(str, str)>
+}
+
+pub layer Spawner.Live: Spawner {
+    let starts: std.sync.Channel<Start> = std.sync.Channel.new(0)
+    defer starts_release(move starts)
+
+    fn start(name: str, arg: str) {
+        // The channel is unbounded and closes only with the server, when nothing new should start.
+        let _ = starts.try_send(Start { name: name.clone(), arg: arg.clone() })
+    }
+
+    fn next(timeout_ns: u64) -> Option<(str, str)> {
+        match starts.recv_timeout(timeout_ns) {
+            .Ok(s) => .Some((s.name.clone(), s.arg.clone())),
+            .Err(_) => .None,
+        }
+    }
+}
+
+/// `ticket` is the run in progress, `0` between runs.
+priv struct Timer { name: str, every_ms: u64, due_ms: u64, ticket: u64 = 0 }
+
+priv linear struct Running { id: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+
+/// A forked task cannot take an owned `str`, so it picks its loop up here by ticket.
+priv struct Tickets { next: u64 = 1, waiting: Map<u64, Start>, done: Vec<u64> = [] }
+
+priv fn run_ticket(tickets: std.sync.Shared<std.sync.Mutex<Tickets>>, id: u64) needs { Loops, Spawner } {
+    let mine = std.sync.Shared.with_mutex(tickets, { mut t => t.waiting.remove(id) })
+    if mine is .Some(s) {
+        Loops.run(s.name, s.arg)
+        std.sync.Shared.with_mutex(tickets, { mut t => t.done.push(id) })
+        // Wakes the scheduler, which decides when a repeating loop is due again.
+        Spawner.start("", "")
+    }
+}
+
+priv fn ticket(tickets: std.sync.Shared<std.sync.Mutex<Tickets>>, name: str, arg: str) -> u64 {
+    std.sync.Shared.with_mutex(tickets, { mut t =>
+        let id = t.next
+        t.next += 1
+        t.waiting.insert(id, Start { name: name.clone(), arg: arg.clone() })
+        id
+    })
+}
+
+priv fn mono_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Runs every listed loop until `stop` is set, then cancels and joins them.
+pub fn run_loops(stop: std.sync.WaitFlag) needs { Loops, Spawner, std.sys.Clock, std.tasks.Tasks } {
+    let listed: Vec<Loop> = []
+    Loops.list(mut listed)
+    let tickets = std.sync.Shared.new_mutex<Tickets>(Tickets { waiting: Map.new() })
+    let timers: Vec<Timer> = []
+    scope {
+        let tasks: Vec<Running> = Vec.new_linear<Running>()
+        for l in listed {
+            if l.on_demand { continue }
+            if l.every_ms > 0 {
+                timers.push(Timer { name: l.name.clone(), every_ms: l.every_ms, due_ms: mono_ms() + l.first_ms })
+            } else {
+                let id = ticket(tickets, l.name, "")
+                tasks.push_linear(Running { id, task: fork { run_ticket(tickets, id) } })
+            }
+        }
+        while !stop.is_set() {
+            let now = mono_ms()
+            let done: Vec<u64> = std.sync.Shared.with_mutex(tickets, { mut t => std.mem.take(mut t.done) })
+            if !done.is_empty() { tasks = reap(move tasks, done) }
+            let wait: u64 = 250
+            for t in mut timers {
+                if t.ticket != 0 && done.contains(t.ticket) {
+                    t.ticket = 0
+                    t.due_ms = now + t.every_ms
+                }
+                if t.ticket == 0 && t.due_ms <= now {
+                    let id = ticket(tickets, t.name, "")
+                    t.ticket = id
+                    tasks.push_linear(Running { id, task: fork { run_ticket(tickets, id) } })
+                }
+                if t.ticket == 0 && t.due_ms - now < wait { wait = t.due_ms - now }
+            }
+            if Spawner.next(std.num.max(wait, 1) * 1_000_000) is .Some(s) {
+                if s.0.is_empty() { continue }
+                let id = ticket(tickets, s.0, s.1)
+                tasks.push_linear(Running { id, task: fork { run_ticket(tickets, id) } })
+            }
+        }
+        std.tasks.scope_token().cancel()
+        Vec.drain_with(move tasks) { move t => t.join() }
+    }
+    std.sync.Shared.release_mutex(move tickets)
+}
+
+priv fn Running.join(move r: Running) needs { std.tasks.Tasks } {
+    let Running { id: _, task } = move r
+    std.tasks.Task.join_ok(move task)
+}
+
+/// Joins the tasks that ended, so a server up for months holds only the live ones.
+priv fn reap(move tasks: Vec<Running>, done: Vec<u64>) -> Vec<Running> needs { std.tasks.Tasks } {
+    let kept: Vec<Running> = Vec.new_linear<Running>()
+    while (try tasks.pop_linear()).ok() is .Some(t) {
+        if done.contains(t.id) { t.join() } else { kept.push_linear(move t) }
+    }
+    Vec.drain_with(move tasks) { move t => t.join() }
+    kept
+}
