@@ -1,0 +1,172 @@
+/// `prepared-run.*`: a run that waits for its workspace is released, reports progress, fails, or is
+/// tried again. Rows also start here: [[runtime_cwd]] and [[root_scope]] say where a run works.
+///
+/// Covers [[decide_prepared]], [[runtime_cwd]], [[root_scope]].
+namespace orch_core
+
+const PREPARATION_INPUT: str = "Preparing workspace"
+const PREPARATION_FAILED: str = "workspace_preparation_failed"
+const RUN_ROWS: Vec<orch_model.Field> = [.Runs, .Attempts, .Nodes, .ProviderThreads, .TurnItems]
+
+priv struct PreparedRun {
+    run: contracts.OrchestrationV2Run,
+    attempt: contracts.OrchestrationV2RunAttempt,
+    root: contracts.OrchestrationV2ExecutionNode,
+    provider_thread: contracts.OrchestrationV2ProviderThread,
+    item: contracts.OrchestrationV2TurnItemCommandExecution,
+}
+
+/// The run without its root node in the event, as writers that touch the queue leave it.
+priv fn queue_scope(r: contracts.OrchestrationV2Run, at: contracts.DateTime) -> Scope { Scope { node_id: .None, ..run_scope(r, at) } }
+
+/// Thread records, refused when the thread does not exist.
+priv fn queue_rows(mut d: db.Db, p: Plan, thread_id: str, fields: [orch_model.Field], f: orch_model.Filter) -> contracts.OrchestrationV2ThreadProjection needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    records(mut d, thread_id, fields, f)? ?? fail p.missing_projection(thread_id)
+}
+
+/// Where the thread's turns run (`RuntimePolicyV2.resolve`): its worktree, else its project's folder.
+/// Refused above the organization's ceiling.
+pub fn runtime_cwd(mut d: db.Db, p: Plan, t: contracts.OrchestrationV2AppThread) -> str needs { std.sys.Fs, std.sys.Clock, orch_model.DecisionSettings } fails { Refusal, db.SqlError } {
+    if orch_model.DecisionSettings.ceiling() is .Some(c) && runtime_rank(t.runtime_mode) > runtime_rank(c.runtime_mode) { fail ceiling_refusal(p, c, true) }
+    if t.worktree_path is .Some(w) { return w.clone() }
+    match project_row(mut d, t.project_id.value, false)? {
+        .Some(row) => row.shell.workspace_root.clone()
+        .None => fail p.refuse("Project not found.")
+    }
+}
+
+/// `prepareRootRunScope`: every run of a thread shares the scope's id.
+pub fn root_scope(r: contracts.OrchestrationV2Run, root_node_id: contracts.NodeId, provider_thread_id: contracts.ProviderThreadId, cwd: str, now: contracts.DateTime) -> contracts.OrchestrationV2CheckpointScope {
+    contracts.OrchestrationV2CheckpointScope {
+        id: contracts.CheckpointScopeId { value: orch_model.checkpoint_scope_id(r.thread_id.value, "root") },
+        thread_id: r.thread_id.clone(), run_id: .Some(r.id.clone()), node_id: root_node_id.clone(), parent_scope_id: .None, provider_thread_id: .Some(provider_thread_id.clone()),
+        kind: .RootRun, ordinal_within_parent: 0, advances_app_run_count: true, cwd: cwd.clone(), created_at: now,
+    }
+}
+
+pub fn Plan.scope_created(mut p: Plan, s: Scope, payload: contracts.OrchestrationV2CheckpointScope) needs { std.sys.Random } {
+    let id = p.event_id(s.thread_id.value)
+    p.emit(.CheckpointScopeCreated(contracts.OrchestrationV2DomainEventCheckpointScopeCreated { id, thread_id: s.thread_id.clone(), run_id: s.run_id.clone(), node_id: s.node_id.clone(), driver: s.driver.clone(), provider_instance_id: s.provider_instance_id.clone(), occurred_at: s.occurred_at, payload: payload.clone() }))
+}
+
+priv fn prepared_run(rows: contracts.OrchestrationV2ThreadProjection, run_id: str, retry: bool) -> Option<PreparedRun> {
+    let .Some(run) = find_run(rows.runs, run_id) else { return .None }
+    let waiting = if retry { run.status is .Failed | .Interrupted } else { run.status is .Preparing }
+    if !waiting { return .None }
+    let .Some(attempt) = find_attempt(rows.attempts, run.active_attempt_id) else { return .None }
+    let .Some(root) = find_node(rows.nodes, run.root_node_id) else { return .None }
+    let .Some(provider_thread) = find_provider_thread(rows.provider_threads, run.provider_thread_id) else { return .None }
+    for x in rows.turn_items {
+        if x is .CommandExecution(item) && item.run_id == .Some(run.id.clone()) && item.input == PREPARATION_INPUT {
+            return .Some(PreparedRun { run: run.clone(), attempt: attempt.clone(), root: root.clone(), provider_thread: provider_thread.clone(), item: item.clone() })
+        }
+    }
+    .None
+}
+
+pub fn find_attempt(all: Vec<contracts.OrchestrationV2RunAttempt>, id: Option<contracts.RunAttemptId>) -> Option<contracts.OrchestrationV2RunAttempt> {
+    let .Some(want) = id else { return .None }
+    for a in all { if a.id == want { return .Some(a.clone()) } }
+    .None
+}
+
+pub fn find_node(all: Vec<contracts.OrchestrationV2ExecutionNode>, id: Option<contracts.NodeId>) -> Option<contracts.OrchestrationV2ExecutionNode> {
+    let .Some(want) = id else { return .None }
+    for n in all { if n.id == want { return .Some(n.clone()) } }
+    .None
+}
+
+priv fn preparing(mut d: db.Db, p: Plan, thread_id: str, run_id: str) -> (contracts.OrchestrationV2AppThread, PreparedRun) needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    let rows = queue_rows(mut d, p, thread_id, RUN_ROWS, orch_model.Filter { turn_item_types: .Some(["command_execution"]), turn_item_run_id: .Some(run_id.clone()) })?
+    match prepared_run(rows, run_id, false) {
+        .Some(x) => (rows.thread.clone(), x)
+        .None => fail p.refuse("Run $run_id is not awaiting workspace preparation.")
+    }
+}
+
+priv fn decide_prepared(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2ServerCommand) needs { Decides } fails { Refusal, db.SqlError } {
+    match c {
+        .PreparedRunProgress(x) => {
+            let at = p.now
+            let (_, s) = preparing(mut d, p, x.thread_id.value, x.run_id.value)?
+            let title: str = if x.phase is .Worktree { "Preparing worktree" } else { "Starting setup script" }
+            p.turn_item_updated(run_scope(s.run, at), .CommandExecution(contracts.OrchestrationV2TurnItemCommandExecution { title: .Some(title), updated_at: at, ..s.item.clone() }))
+        }
+        .PreparedRunRelease(x) => release_prepared(mut d, mut p, x)?
+        .PreparedRunFail(x) => fail_prepared(mut d, mut p, x)?
+        .PreparedRunRetry(x) => retry_prepared(mut d, mut p, x)?
+        _ => fail unported(p)
+    }
+}
+
+priv fn release_prepared(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandPreparedRunRelease) needs { Decides } fails { Refusal, db.SqlError } {
+    let at = p.now
+    let (thread, s) = preparing(mut d, p, c.thread_id.value, c.run_id.value)?
+    let scope = root_scope(s.run, s.root.id, s.provider_thread.id, runtime_cwd(mut d, p, thread)?, at)
+    let on = run_scope(s.run, at)
+    p.scope_created(on, scope)
+    p.node_updated(on, contracts.OrchestrationV2ExecutionNode { checkpoint_scope_id: .Some(scope.id.clone()), ..s.root.clone() })
+    p.turn_item_updated(on, .CommandExecution(contracts.OrchestrationV2TurnItemCommandExecution {
+        status: .Completed, title: .Some("Workspace ready"), output: .Some("Workspace preparation completed."), exit_code: .Some(0), completed_at: .Some(at), updated_at: at, ..s.item.clone()
+    }))
+    p.run_updated(on, contracts.OrchestrationV2Run { status: .Starting, ..s.run.clone() })
+    p.effect("effect:${p.command_id}:provider-turn.start:${s.run.id.value}", c.thread_id.value, .ProviderTurnStart(contracts.OrchestrationEffectRequestV2ProviderTurnStart { run_id: s.run.id.clone() }))
+}
+
+priv fn fail_prepared(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandPreparedRunFail) needs { Decides } fails { Refusal, db.SqlError } {
+    let at = p.now
+    let (_, s) = preparing(mut d, p, c.thread_id.value, c.run_id.value)?
+    let on = run_scope(s.run, at)
+    p.run_attempt_updated(on, contracts.OrchestrationV2RunAttempt { status: .Failed, completed_at: .Some(at), ..s.attempt.clone() })
+    p.node_updated(on, contracts.OrchestrationV2ExecutionNode { status: .Failed, completed_at: .Some(at), ..s.root.clone() })
+    p.turn_item_updated(on, .CommandExecution(contracts.OrchestrationV2TurnItemCommandExecution {
+        status: .Failed, title: .Some("Workspace preparation failed"), output: .Some(c.failure.message.clone()), exit_code: .Some(1), completed_at: .Some(at), updated_at: at, ..s.item.clone()
+    }))
+    let failure = contracts.OrchestrationV2ProviderFailure { code: .Some(PREPARATION_FAILED), ..c.failure.clone() }
+    p.turn_item_updated(on, .Error(run_error(s.run, s.provider_thread, "workspace-preparation-failure:${s.run.id.value}", next_turn_item_ordinal(mut d, c.thread_id.value)?, "Workspace preparation failed", failure, at)))
+    p.run_updated(on, contracts.OrchestrationV2Run { status: .Failed, completed_at: .Some(at), ..s.run.clone() })
+}
+
+/// The error row of a run that failed before a provider turn. `native` makes its id.
+priv fn run_error(r: contracts.OrchestrationV2Run, t: contracts.OrchestrationV2ProviderThread, native: str, ordinal: i64, title: str, failure: contracts.OrchestrationV2ProviderFailure, now: contracts.DateTime) -> contracts.OrchestrationV2TurnItemError {
+    contracts.OrchestrationV2TurnItemError {
+        id: contracts.TurnItemId { value: orch_model.native_item_id("turn-item", t.driver.value, native) },
+        thread_id: r.thread_id.clone(), run_id: .Some(r.id.clone()), node_id: r.root_node_id.clone(), provider_thread_id: .Some(t.id.clone()), provider_turn_id: .None, native_item_ref: .None, parent_item_id: .None,
+        ordinal, status: .Failed, title: .Some(title.clone()), started_at: .Some(now), completed_at: .Some(now), updated_at: now, failure: failure.clone(),
+    }
+}
+
+priv fn retry_prepared(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandPreparedRunRetry) needs { Decides } fails { Refusal, db.SqlError } {
+    let at = p.now
+    let run_id = c.run_id.value
+    let rows = queue_rows(mut d, p, c.thread_id.value, RUN_ROWS, orch_model.Filter { turn_item_types: .Some(["command_execution", "error", "run_interrupt_request", "run_interrupt_result"]), turn_item_run_id: .Some(run_id.clone()) })?
+    refuse_moved(p, rows.thread)?
+    let none = p.refuse("Run $run_id has no workspace preparation to retry.")
+    let .Some(s) = prepared_run(rows, run_id, true) else { fail none }
+    let failure: Option<str> = .None
+    for x in rows.turn_items { if failure.is_none() && x is .Error(e) && e.status is .Failed && e.failure.code == .Some(PREPARATION_FAILED) { failure = .Some(e.id.value.clone()) } }
+    let stopped = s.run.status is .Interrupted
+    let retryable = if stopped { s.run.workspace_preparation is .Some(.Worktree(_)) && s.run.started_at.is_none() && s.item.status is .Interrupted } else { s.run.workspace_preparation.is_some() && failure.is_some() }
+    if !retryable || rows.thread.archived_at.is_some() || rows.thread.deleted_at.is_some() { fail none }
+    if rows.runs.any({ r => r.id != s.run.id && is_active_run(r) }) { fail p.refuse("Another run is active on this thread.") }
+    let on = run_scope(s.run, at)
+    // A retry reuses the run, so an earlier Stop must stop applying to it.
+    for x in rows.turn_items {
+        match x {
+            .Error(e) => if failure == .Some(e.id.value.clone()) { p.turn_item_updated(on, .Error(contracts.OrchestrationV2TurnItemError { status: .Cancelled, updated_at: at, ..e.clone() })) }
+            .RunInterruptRequest(i) => if stopped { p.turn_item_updated(on, .RunInterruptRequest(contracts.OrchestrationV2TurnItemRunInterruptRequest { status: .Cancelled, updated_at: at, ..i.clone() })) }
+            .RunInterruptResult(i) => if stopped { p.turn_item_updated(on, .RunInterruptResult(contracts.OrchestrationV2TurnItemRunInterruptResult { status: .Cancelled, updated_at: at, ..i.clone() })) }
+            _ => {}
+        }
+    }
+    p.turn_item_updated(on, .CommandExecution(contracts.OrchestrationV2TurnItemCommandExecution {
+        output: .None, exit_code: .None, output_indicates_failure: .None, status: .Running, title: .Some(PREPARATION_INPUT), completed_at: .None, updated_at: at, ..s.item.clone()
+    }))
+    p.run_attempt_updated(on, contracts.OrchestrationV2RunAttempt { status: .Pending, completed_at: .None, ..s.attempt.clone() })
+    p.node_updated(on, contracts.OrchestrationV2ExecutionNode { status: .Pending, completed_at: .None, ..s.root.clone() })
+    p.run_updated(on, contracts.OrchestrationV2Run { status: .Preparing, completed_at: .None, ..s.run.clone() })
+    // Messages held by this preparation follow the run again. A later run's hold stays in place.
+    if latest_executed_run(rows.runs) is .Some(last) && last.id == s.run.id {
+        for r in rows.runs { if r.status is .Queued && is_held_run(r) { p.run_updated(queue_scope(r, at), contracts.OrchestrationV2Run { queue_held: .Some(false), ..r.clone() }) } }
+    }
+}
