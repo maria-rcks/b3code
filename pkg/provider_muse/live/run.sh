@@ -9,6 +9,7 @@ git -C "$dir/work" init -q
 # fake catalog does not name.
 cat > "$dir/muse" <<W
 #!/bin/sh
+[ "\$1" = serve ] || exec "$muse" "\$@"
 shift
 exec "$muse" serve --model muse-wonder-1.0 -c 'endpoint_transport.base_url="http://127.0.0.1:$port/v1"' "\$@"
 W

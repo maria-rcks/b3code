@@ -46,6 +46,7 @@ async function answer(request, role, send) {
   if (role === "main") {
     if (asked.includes("SAY_ALPHA")) words = "Alpha from the fake model.";
     if (asked.includes("RUN_TOOL")) words = `The tool said ${/live-ok/.exec(JSON.stringify(outputs))?.[0] ?? "nothing"}.`;
+    if (asked.includes("NAME_IT")) words = 'Here it is: {"title": "A live title"}';
     if (asked.includes("SLOW")) words = "tick ".repeat(300);
     if (asked.includes("RESUMED"))
       words = users.some((said) => said.includes("SAY_ALPHA")) ? "You first said SAY_ALPHA." : "I remember nothing.";
