@@ -5,6 +5,7 @@
 //   node tools/weave/gen.mjs           write the files
 //   node tools/weave/gen.mjs --check   fail when they are not what the registry asks for
 //   node tools/weave/gen.mjs --list    the worlds, what each provides, needs and carries
+//   node tools/weave/gen.mjs --unused  layers over a chain or a crossing service that no world has
 import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
@@ -51,6 +52,9 @@ function bare(src) {
   }
   return out.join("")
 }
+
+/** Handles that must be handed on, never dropped: they need `gate.boxed`. */
+const LINEAR = /\b(Shared|Channel|Sink|Waker|Fd|Task|WaitFlag|Db)\b/
 
 const PAIRS = { "(": ")", "{": "}", "[": "]" }
 function closing(s, i) {
@@ -339,7 +343,7 @@ for (const s of [...carried].sort()) {
     if (errs.length === 0) answers += `            let end = ${call}\n`
     else if (errs.length === 1) answers += `            let end: ${ending} = try ${call}\n`
     else answers += `            let end: ${ending} = try { .Ok(${call}?) } catch { ${errs.map((e, i) => again(e, i, s, o)).join(", ")} }\n`
-    answers += `            std.hot.box_new<${backType}>(${back.length > 1 ? `(move end, ${muts.map((x) => `move ${x.name}`).join(", ")})` : "move end"})\n        }\n`
+    answers += `            ${LINEAR.test(backType) ? "gate.boxed" : "std.hot.box_new"}<${backType}>(${back.length > 1 ? `(move end, ${muts.map((x) => `move ${x.name}`).join(", ")})` : "move end"})\n        }\n`
   })
   out += calls
   out += `\npriv layer ${camel(p)}Via(at: u64): ${s} needs { gate.Gates } {\n${via}}\n`
@@ -392,6 +396,15 @@ for (const w of worlds) {
 
 if (mode === "--list") {
   for (const w of order) console.log(`${String(place.get(w)).padStart(3)} ${w.entry}\n      layers ${w.own.length}, carries ${w.carries.join(" ") || "nothing"}\n      from ${[...w.via].map(([s, f]) => `${s} (${f?.entry ?? "all"})`).join(", ") || "nobody"}`)
+  process.exit(0)
+}
+if (mode === "--unused") {
+  const used = new Set(worlds.flatMap((w) => w.own)), chains = new Set([...Object.keys(TABLES), "orch_model.Adapters", "orch_model.Effects", "providers.Drivers", "web.Gate", "web.Sockets"])
+  const none = new Set()
+  for (const [name, l] of layers) if (!used.has(name) && targetsOf(name).some((t) => chains.has(t) || givers.has(t) || carried.has(t)) && !name.endsWith("Via") && l.rel.startsWith("pkg/")) none.add(`${name}  (${targetsOf(name).join(", ")})  ${l.rel}`)
+  console.log([...none].sort().join("\n"))
+  const idle = worlds.flatMap((w) => w.own).filter((l) => /\.(None|Unavailable|Unwired|Off|NoSessions|Refused|Broken)$/.test(l))
+  console.log(`\nstand-ins in the registry: ${idle.join(", ")}`)
   process.exit(0)
 }
 if (mode === "--check") {
