@@ -86,6 +86,8 @@ interface Asked {
 /** What may differ between two servers, or between two moments. */
 const settled = (raw: any, side: Side) => {
   const answer = JSON.parse(JSON.stringify(raw ?? null).replaceAll(side.root, "ROOT"));
+  // The answer of a price refresh, which just happened on both sides: only its moment differs.
+  if (answer?.knownModels !== undefined) return { ...answer, fetchedAt: answer.fetchedAt === null ? null : "set" };
   if (answer?.buckets === undefined) return answer;
   const { readAt: _a, scanDurationMs: _b, ...rest } = answer;
   // Whether the list was fetched by this process or read from its file depends on how long ago the
@@ -98,7 +100,8 @@ const settled = (raw: any, side: Side) => {
 
 const ask = async (rpc: Rpc, label: string, payload: object): Promise<Asked> => {
   const from = performance.now();
-  const exit: any = await rpc.request("server.getUsageSummary", payload).done;
+  const refresh = label.startsWith("refresh prices");
+  const exit: any = await rpc.request(refresh ? "server.refreshUsageRates" : "server.getUsageSummary", payload).done;
   const ms = performance.now() - from;
   return { label, ms, answer: exit._tag === "Success" ? exit.value : exit.cause };
 };
@@ -247,6 +250,19 @@ if (!quick) {
     fs.writeFileSync(cacheOf(b), first);
     for (const side of sides) await phase(side, "swapped caches", [list[0]!, list[3]!], "swapped");
   }
+}
+// The saved price list is two hours old and the published one has grown: a refresh fetches it once, a
+// second one right after does not, and answers use it.
+fakes.setRates(true);
+for (const side of sides) {
+  const file = path.join(side.root, "base/userdata/usage-model-rates.json");
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), fetchedAtMs: Date.now() - 7_200_000 }));
+  const before = fakes.requests.length;
+  await phase(side, "prices", [["refresh prices", {}], ["7 days, new prices", span(7)], ["refresh prices again", {}]], "prices");
+  const asked = fakes.requests.slice(before).filter((r) => /litellm/i.test(r.path)).map((r) => r.host + r.path);
+  side.phases.prices!.push({ label: "requests for prices", ms: 0, answer: { asked } });
+  const [refreshed] = side.phases.prices!;
+  console.log(`${side.name}: ${JSON.stringify(refreshed!.answer)} after ${asked.length} request(s)`);
 }
 fakes.close();
 
