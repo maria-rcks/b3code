@@ -25,6 +25,8 @@ interface Row {
   restart?: boolean;
   /** Never stopped for being quiet. */
   patient?: boolean;
+  /** Plan mode from the second prompt on. */
+  planAfter?: boolean;
   /** The scripted Claude agent (acp/claude.mjs) under the name T3 knows it by. */
   claude?: boolean;
   /** Runs the agent starts by itself after the prompt's. */
@@ -62,6 +64,7 @@ const table: Record<string, Row> = {
   restartReplays: { env: { T3_ACP_EMIT_LOAD_REPLAY: "1" }, prompts: ["hello", "again"], restart: true },
   restartLoadsLate: { patient: true, env: { T3_ACP_DELAY_LOAD_SESSION_AFTER_REPLAY: "1", T3_ACP_EMIT_LOAD_REPLAY: "1" }, prompts: ["hello", "again"], restart: true },
   planMode: { plan: true },
+  planSwitch: { planAfter: true, prompts: ["hello", "now plan", "more"] },
   terminalTail: { env: { T3_ACP_EMIT_TERMINAL_OUTPUT_BYTES: "400000" } },
   editAsked: { env: { T3_ACP_EMIT_EDIT_UPDATES_THEN_REQUEST: JSON.stringify([{ sessionUpdate: "tool_call", toolCallId: "edit-tracked", title: "Edit", kind: "edit", status: "pending", locations: [{ path: "/etc/elsewhere" }] }, { sessionUpdate: "tool_call_update", toolCallId: "edit-tracked", status: "in_progress" }]) }, mode: "auto-accept-edits" },
   editUnread: { env: { T3_ACP_EMIT_EDIT_UPDATES_THEN_REQUEST: JSON.stringify([{ sessionUpdate: "tool_call", toolCallId: "edit-tracked", title: "Edit", kind: "edit", status: "pending" }, { sessionUpdate: "tool_call_update", toolCallId: "edit-tracked", status: 7, locations: [{ path: "/etc/elsewhere" }] }]) }, mode: "auto-accept-edits" },
@@ -75,7 +78,7 @@ const table: Record<string, Row> = {
   claudeHandoff: { claude: true, prompts: ["HANDOFF", "AGAIN"] },
   claudeStop: { claude: true, prompts: ["STOPME", "hello"] },
   claudeExit: { claude: true, patient: true, prompts: ["EXIT"] },
-  claudeStopRefused: { claude: true, prompts: ["KEEP"] },
+  claudeStopRefused: { claude: true, prompts: ["KEEP"], wakes: 0.5 },
   claudeProvisional: { claude: true, prompts: ["PROVISIONAL"] },
 };
 
@@ -110,6 +113,7 @@ async function run(name: string, rowName: string, row: Row) {
   const notes: string[] = [];
   const prompts = row.prompts ?? ["hello"];
   for (const [at, text] of prompts.entries()) {
+    if (at === 1 && row.planAfter) await dispatch("thread.interaction-mode.set", { threadId, interactionMode: "plan" });
     if (at > 0 && row.restart) {
       await server.stop();
       server = await start(target(name), api.port, { root: server.root, settings });
@@ -152,6 +156,7 @@ async function run(name: string, rowName: string, row: Row) {
   }
   // Turns the agent starts by itself, and what they leave.
   if (row.wakes) {
+    if (row.wakes < 1) await sleep(12_000);
     const end = Date.now() + 25_000;
     const answered = new Set<string>();
     let quiet = 0;

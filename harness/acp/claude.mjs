@@ -115,7 +115,7 @@ const scripts = {
     refusals = 1;
     launch();
     say(ROOT, "reply", "Busy.");
-    later(6000, () => {
+    later(15000, () => {
       say("child-1", "kept", "Finished anyway.");
       childState(ROOT, "child-1", { state: "idle" });
       state("end_turn");
