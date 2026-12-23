@@ -95,6 +95,7 @@ const program = (file: string) =>
       yield* ask("messagesById", threadId, { ids: messageIds }, Effect.flatMap(store.getMessagesById(threadId as never, messageIds as never), (m) => messages([...m.values()].sort((a, b) => (a.id < b.id ? -1 : 1)))));
       yield* ask("nested", threadId, {}, store.listLiveNestedThreads(threadId as never));
       for (const shown of [false, true]) yield* ask("files", threadId, { shown }, store.getThreadAttachmentIds(threadId as never, { includeShownByLiveFork: shown }));
+      yield* ask("threadFiles", threadId, {}, store.getThreadAttachmentIds(threadId as never));
       const instances = yield* column("SELECT DISTINCT provider_instance_id AS id FROM orchestration_v2_projection_provider_threads ORDER BY 1 LIMIT 3");
       for (const instance of [undefined, ...instances]) {
         yield* ask("context", threadId, instance === undefined ? {} : { instance }, Effect.flatMap(store.getThreadProviderContext(threadId as never, instance as never), (c) => Effect.all([sessions(c.providerSessions), providerThreads(c.providerThreads)])));
