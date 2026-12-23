@@ -5,9 +5,8 @@
 //   node fuzz/run.ts --only rows --seed 4711 --rounds 1
 // Provider transcripts are `replays/run.ts --fuzz`. Methods that update, install or stop the server are left out.
 import { spawnSync } from "node:child_process";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
-import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -18,8 +17,9 @@ import { sleep } from "../lib/clock.ts";
 import { http, PROTOCOL, Rpc } from "../lib/rpc.ts";
 import { git } from "../lib/server.ts";
 import { replayRoots } from "../reads/replaySeed.ts";
-import { copyRoot, type Death, Rig, scratch, trapIn } from "./rig.ts";
-import { bend, bytes, mutate, number, Rng, text, value } from "./wild.ts";
+import { sendRaw } from "./raw.ts";
+import { copyRoot, type Death, Rig, trapIn } from "./rig.ts";
+import { bend, bytes, mutate, number, Rng, text } from "./wild.ts";
 
 const { values: args } = parseArgs({
   options: {
@@ -224,25 +224,6 @@ const ROUTES = [
 ];
 const HEADERS = ["Cookie", "Range", "If-Range", "If-None-Match", "If-Modified-Since", "Accept-Encoding", "Content-Encoding", "Transfer-Encoding", "Content-Length", "Expect", "Origin", "Host", "DPoP", "User-Agent", "X-Forwarded-For", "Forwarded", "Accept", "Accept-Language", "Upgrade", "Connection", "Sec-WebSocket-Extensions", "Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Protocol", "traceparent", "b3", "Mcp-Session-Id", "Mcp-Protocol-Version", "Last-Event-Id", "X-T3-Orchestration-Protocol", "Content-Type"];
 const line = (s: string) => s.replaceAll(/[\r\n\0]/g, "").toWellFormed();
-const sendRaw = (port: number, data: Buffer | Buffer[], ms = 1200) =>
-  new Promise<string>((resolve) => {
-    let got = "";
-    const socket = net.connect(port, "127.0.0.1", () => {
-      for (const d of [data].flat()) socket.write(d);
-    });
-    const end = () => {
-      clearTimeout(timer);
-      socket.destroy();
-      resolve(got.split("\r\n")[0]!);
-    };
-    const timer = setTimeout(end, ms);
-    socket.on("data", (d) => {
-      got += d.toString("latin1");
-      if (got.includes("\r\n")) end();
-    });
-    socket.on("error", end);
-    socket.on("close", end);
-  });
 const request = (r: Rng, names: Record<string, string[]>, token: string, port: number) => {
   const [method, where] = r.pick(ROUTES).split(" ") as [string, string];
   const url = where.replaceAll(/\{(\w+)\}/g, (_, k) => (names[k]?.length && r.chance(0.7) ? encodeURIComponent(r.pick(names[k]!)) : r.chance(0.5) ? encodeURIComponent(line(text(r)).slice(0, 300)) : line(text(r)).slice(0, 300)));
@@ -569,7 +550,6 @@ if (!args.again) {
     }
   }));
 }
-void [createHash, randomUUID, git, scratch, value];
 fs.writeFileSync(path.join(os.tmpdir(), "fuzz-findings.json"), JSON.stringify(findings, null, 1));
 const places = new Map<string, number>();
 for (const f of findings) {

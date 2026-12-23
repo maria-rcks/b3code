@@ -13,6 +13,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { sleep } from "../lib/clock.ts";
 import { session } from "../lib/client.ts";
 import { SERVER_DIR, start, target } from "../lib/server.ts";
+import { trapIn } from "../fuzz/rig.ts";
+import { bend, mutate, Rng } from "../fuzz/wild.ts";
 
 const flag = (name: string) => (process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : undefined);
 const only = flag("--only")?.split(",");
@@ -30,7 +32,11 @@ const IdAllocator = await load(path.join(SERVER_DIR, "node_modules/@t3tools/prov
 const PROTOCOLS: Record<string, string> = { codex: "codex", claudeAgent: "claude", acpRegistry: "acp", kiro: "acp", fx: "acp", muse: "muse", pi: "pi" };
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), "cli.mjs");
 const DONE = new Set(["completed", "failed", "interrupted", "cancelled", "rolled_back"]);
-const WAIT_MS = 30_000;
+// `--fuzz <rounds>`: only the Blood server, with changed and broken frames in the recording; it must survive them.
+const began = Date.now();
+const fuzz = Number(flag("--fuzz") ?? 0);
+const firstSeed = Number(flag("--seed") ?? 1);
+const WAIT_MS = fuzz ? 2_500 : 30_000;
 
 interface Case { name: string; fixture: any; variant: any }
 
@@ -54,7 +60,16 @@ const versionOf = (driver: string, header: any, entries: any[]) => {
   return own ?? (driver === "claudeAgent" ? "2.1.160" : driver === "acpRegistry" ? "1.0.0" : header.version);
 };
 
-const runServer = async (server: string, c: Case, scenario: any, input: any) => {
+/** Some frames changed, some cut or with bytes no program should print. */
+const broken = (entries: any[], seed: number) => {
+  const r = new Rng(seed);
+  return entries.map((e) => {
+    if (e.type !== "emit_inbound" || !r.chance(0.2)) return e;
+    if (r.chance(0.12)) return { ...e, raw: bend(r, JSON.stringify(e.frame)).replaceAll("\n", " ") };
+    return { ...e, frame: mutate(r, e.frame) };
+  });
+};
+const runServer = async (server: string, c: Case, scenario: any, input: any, seed = 0) => {
   const { variant } = c;
   const driver: string = variant.driver;
   const instanceId: string = variant.modelSelection.instanceId;
@@ -62,9 +77,10 @@ const runServer = async (server: string, c: Case, scenario: any, input: any) => 
   const project = path.join(root, "project");
   const plan = path.join(root, "plan");
   fs.mkdirSync(plan);
-  const { header, entries } = transcriptOf(variant);
+  const { header, entries: recorded } = transcriptOf(variant);
+  const entries = seed ? broken(recorded, seed) : recorded;
   const gates = scenario.steps.filter((s: any) => /^release_replay_gate/.test(s.type)).map((s: any) => s.label);
-  fs.writeFileSync(path.join(plan, "plan.json"), JSON.stringify({ entries, gates, workspace: project, cliVersion: versionOf(driver, header, entries), model: variant.modelSelection.model }));
+  fs.writeFileSync(path.join(plan, "plan.json"), JSON.stringify({ entries, gates, workspace: project, cliVersion: versionOf(driver, header, recorded), model: variant.modelSelection.model }));
   const program = path.join(root, `replay-${driver}`);
   fs.writeFileSync(program, `#!/bin/sh\nexec "${process.execPath}" "${CLI}" ${PROTOCOLS[driver]} "${plan}" "$@"\n`, { mode: 0o755 });
   const config = driver === "acpRegistry" ? { source: "local", commandPath: program, commandArgs: [] } : { enabled: true, binaryPath: program };
@@ -163,7 +179,8 @@ const runServer = async (server: string, c: Case, scenario: any, input: any) => 
     const failure = error.exit?.cause?.[0]?.error;
     problem = `${at}: ${failure ? `${failure._tag}: ${failure.message}` : String(error.message ?? error)}`.slice(0, 500);
   }
-  const rows = dump(all, project, root);
+  const exited = !fs.existsSync(`/proc/${running.pid}`) || /blood (trap|crash)/.test(running.output());
+  const rows = seed ? {} : dump(all, project, root);
   const status = all("SELECT payload_json FROM orchestration_v2_projection_runs ORDER BY rowid").map((r) => JSON.parse(r.payload_json).status).join(",");
   // For looking into a difference; the order of events is not compared here.
   const events = all("SELECT sequence, stream_id, event_type, payload_json FROM orchestration_events ORDER BY sequence");
@@ -173,7 +190,7 @@ const runServer = async (server: string, c: Case, scenario: any, input: any) => 
   const played = fs.existsSync(path.join(plan, "state.json")) ? JSON.parse(fs.readFileSync(path.join(plan, "state.json"), "utf8")).used.length : 0;
   const serverLog = fs.readFileSync(running.logFile, "utf8").slice(-6000);
   fs.rmSync(root, { recursive: true, force: true });
-  return { rows, events, status, problem, log, serverLog, played, of: entries.length };
+  return { rows, events, status, problem, log, serverLog, played, of: entries.length, exited };
 };
 
 const prepare = (root: string, project: string, files: Record<string, string>, settings: object) => {
@@ -259,6 +276,17 @@ const worker = async () => {
         console.log(`skipped ${c.name}: ${why}`);
         continue;
       }
+      if (fuzz) {
+        for (let seed = firstSeed; seed < firstSeed + fuzz; seed++) {
+          if (Date.now() - began > Number(flag("--seconds") ?? 600) * 1000) break;
+          const blood = await runServer("blood", c, scenario, input, seed);
+          count.same += blood.exited ? 0 : 1;
+          if (!blood.exited) continue;
+          count.differ++;
+          console.log(`DIED ${c.name} seed ${seed} at ${blood.problem.slice(0, 120)}\n   ${trapIn(blood.serverLog).replaceAll("\n", "\n   ")}`);
+        }
+        continue;
+      }
       const ts = await runServer("ts-src", c, scenario, input);
       const blood = await runServer(process.env.REPLAY_AGAINST ?? "blood", c, scenario, input);
       if (process.env.REPLAY_OUT) fs.writeFileSync(path.join(process.env.REPLAY_OUT, `${c.name.replaceAll("/", "-")}.json`), JSON.stringify({ ts, blood }));
@@ -278,6 +306,12 @@ const worker = async () => {
 };
 await Promise.all(Array.from({ length: jobs }, worker));
 for (const [driver, n] of [...tally].sort()) console.log(`${driver}: ${n.all} scenarios, ${n.same} same, ${n.differ} differ, ${n.stuck} stuck on both servers' harness, ${n.skipped} not runnable`);
+if (fuzz) {
+  const n = [...tally.values()];
+  const deaths = n.reduce((all, t) => all + t.differ, 0);
+  console.log(`REPLAYS fuzzed ${n.reduce((all, t) => all + t.same, 0) + deaths} runs with changed transcripts, ${deaths} deaths`);
+  process.exit(deaths ? 1 : 0);
+}
 const sum = (key: "all" | "same" | "differ" | "stuck" | "skipped") => [...tally.values()].reduce((n, t) => n + t[key], 0);
 console.log(`REPLAYS ${sum("all")} scenarios: ${sum("same")} same, ${sum("differ")} differ, ${sum("stuck")} stuck, ${sum("skipped")} not runnable`);
 process.exit(0);
