@@ -1,0 +1,232 @@
+/// CommandPolicy.ts: how a message joins a thread's work, and whether a provider can do what a command
+/// asks of it.
+///
+/// Covers [[Mode]], [[resolve_message_dispatch]], [[resolve_dispatch_intent]], [[steering_execution]],
+/// [[fork_execution]], [[Plan.unsupported]], [[adapter_instance]].
+namespace orch_core
+
+/// `/compact` or `/logout` alone: the provider runs it as a turn of its own.
+pub fn is_maintenance_message(m: contracts.OrchestrationV2ConversationMessage) -> bool { is_maintenance(m.text, m.attachments.len()) }
+
+/// `goalCommandStopsActiveRun`: a goal command sent into active work stops it when it starts or replaces
+/// goal work, or ends a goal that is driving the run.
+pub fn goal_stops_active_run(c: Goal, status: Option<contracts.OrchestrationV2ProviderGoalStatus>) -> bool {
+    match c {
+        .Set | .Resume => true
+        .Clear | .Pause => status == .Some(.Active)
+        .Show => false
+    }
+}
+
+// ---- how a message joins active work -----------------------------------------------------------
+
+/// `dispatchMode`, with run ids as text.
+@derive(Eq, Show)
+pub enum Mode { Start, Queue, Defer, Steer { run_id: str }, Restart { run_id: str } }
+
+pub fn Mode.of(m: contracts.OrchestrationV2CommandMessageDispatchDispatchMode) -> Mode {
+    match m {
+        .StartImmediately(_) => .Start
+        .QueueAfterActive(_) => .Queue
+        .DeferStart(_) => .Defer
+        .SteerActive(x) => .Steer { run_id: x.target_run_id.value.clone() }
+        .RestartActive(x) => .Restart { run_id: x.target_run_id.value.clone() }
+    }
+}
+
+/// The run a steer or restart aims at.
+pub fn Mode.target(m: Mode) -> Option<str> { match m { .Steer { run_id } | .Restart { run_id } => .Some(run_id.clone()), _ => .None } }
+
+/// A provider runs a steered command in place of the turn's task, so commands wait.
+pub fn resolve_message_dispatch(p: contracts.OrchestrationV2ThreadProjection, asked: Mode, intent: Option<contracts.OrchestrationV2CommandMessageDispatchDeliveryIntent>, text: str, attachments: u64) -> Mode {
+    let mode = resolve_dispatch_intent(p, asked, intent)
+    if mode is .Steer { .. } && is_slash_command(text, attachments) { .Queue } else { mode }
+}
+
+/// How a message joins active work when it is free to steer.
+pub fn resolve_dispatch_intent(p: contracts.OrchestrationV2ThreadProjection, asked: Mode, intent: Option<contracts.OrchestrationV2CommandMessageDispatchDeliveryIntent>) -> Mode {
+    let mode = delivery_mode(p, asked, intent)
+    let .Steer { run_id } = mode else { return mode }
+    let .Some(target) = find_run(p.runs, run_id) else { return mode }
+    // Compaction and sign-out cannot accept steers.
+    if find_message(p.messages, target.user_message_id.value) is .Some(m) && is_maintenance_message(m) { return .Queue }
+    // A provider that can neither steer nor restart its turn takes the message after the turn.
+    if is_active_run(target) && turn_capabilities(p, target) is .Some(turns) && !turns.supports_active_steering && switch_waits_for_turn(turns) { return .Queue }
+    mode
+}
+
+priv fn delivery_mode(p: contracts.OrchestrationV2ThreadProjection, asked: Mode, intent: Option<contracts.OrchestrationV2CommandMessageDispatchDeliveryIntent>) -> Mode {
+    let .Some(want) = intent else { return asked.clone() }
+    let active: Option<contracts.OrchestrationV2Run> = .None
+    for r in p.runs { if is_active_run(r) { active = .Some(r.clone()) } }
+    let .Some(run) = active else { return .Start }
+    let id = run.id.value.clone()
+    match want {
+        .Steer => return .Steer { run_id: id }
+        .Restart => return .Restart { run_id: id }
+        .Auto => {}
+    }
+    // A run can be active before its provider turn starts or after it finishes: queue in those gaps so
+    // steering cannot reject the message.
+    if run.status is .Preparing | .Starting || running_turn(p.provider_turns, run.active_attempt_id).is_none() { return .Queue }
+    let .Some(turns) = turn_capabilities(p, run) else { return .Queue }
+    if turns.supports_active_steering { return .Steer { run_id: id } }
+    if turns.supports_queued_messages { return .Queue }
+    if turns.supports_steering_by_interrupt_restart { .Restart { run_id: id } } else { .Queue }
+}
+
+/// A provider that cannot restart its turn for new input runs a provider switch after the turn.
+pub fn switch_waits_for_turn(t: contracts.OrchestrationV2TurnCapabilities) -> bool {
+    t.supports_queued_messages && !(t.supports_interrupt && t.supports_steering_by_interrupt_restart)
+}
+
+/// What the run's own session can do, when it has one.
+pub fn turn_capabilities(p: contracts.OrchestrationV2ThreadProjection, r: contracts.OrchestrationV2Run) -> Option<contracts.OrchestrationV2TurnCapabilities> {
+    let .Some(t) = find_provider_thread(p.provider_threads, r.provider_thread_id) else { return .None }
+    let .Some(s) = find_session(p.provider_sessions, t.provider_session_id) else { return .None }
+    .Some(s.capabilities.turns)
+}
+
+/// The running turn of a run's current attempt.
+pub fn running_turn(turns: Vec<contracts.OrchestrationV2ProviderTurn>, attempt: Option<contracts.RunAttemptId>) -> Option<contracts.OrchestrationV2ProviderTurn> {
+    if attempt.is_none() { return .None }
+    for t in turns { if t.run_attempt_id == attempt && t.status is .Running { return .Some(t.clone()) } }
+    .None
+}
+
+pub fn find_session(all: Vec<contracts.OrchestrationV2ProviderSession>, id: Option<contracts.ProviderSessionId>) -> Option<contracts.OrchestrationV2ProviderSession> {
+    let .Some(want) = id else { return .None }
+    for s in all { if s.id == want { return .Some(s.clone()) } }
+    .None
+}
+
+// ---- what a provider can do --------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Capability { QueuedMessages, ActiveSteering, Interrupt, InterruptRestartSteering, NativeFork, ForkFromTurn, Rollback, RollbackSnapshot, ContextHandoff }
+
+/// `CommandPolicyCapabilityUnsupportedError` inside a dispatch error. Receipts and clients get the
+/// sentence UserFacingErrors.ts makes of it.
+pub fn Plan.unsupported(p: Plan, instance_id: str, c: Capability) -> Refusal {
+    let who = provider_name(instance_id)
+    let text: str = match c {
+        .QueuedMessages => "$who cannot queue messages behind an active run."
+        .ActiveSteering | .InterruptRestartSteering => "$who cannot redirect an active run. Stop it first, then send the message."
+        .Interrupt => "$who cannot stop a run once it has started."
+        .NativeFork => "$who cannot fork this thread natively."
+        .ForkFromTurn => "$who cannot fork from an earlier point in this thread."
+        .Rollback => "$who cannot rewind its conversation, so this checkpoint cannot be restored on this thread."
+        .RollbackSnapshot => "$who did not report its rewound conversation state, so the checkpoint was not restored."
+        .ContextHandoff => "$who cannot receive the context handoff needed for this switch."
+    }
+    let r = p.refuse(text)
+    r.error.cause_tag = "CommandPolicyCapabilityUnsupportedError"
+    r
+}
+
+/// `PROVIDER_DISPLAY_NAMES`; an instance the user named keeps its name without a trailing "Agent".
+pub fn provider_name(instance_id: str) -> str {
+    for n in NAMES { if n.0 == instance_id { return n.1.clone() } }
+    let end: u64 = if std.text.lower(instance_id).ends_with("agent") { instance_id.len() - 5 } else { instance_id.len() }
+    let cut: view str = instance_id[0..end]
+    let t: str = contracts.trim_js(cut).to_owned()
+    if t.is_empty() { return instance_id.clone() }
+    let first = std.text.decode_char(t, 0).c
+    if first < 128 { "${std.text.upper(t[0..1])}${t[1..]}" } else { t }
+}
+
+const NAMES: Vec<(str, str)> = [
+    ("antigravity", "Antigravity"), ("codex", "Codex"), ("claudeAgent", "Claude"), ("cursor", "Grok Build"), ("grok", "Grok Build (legacy ACP)"),
+    ("fx", "fx"), ("kiro", "Kiro"), ("muse", "Muse Code"), ("acpRegistry", "ACP Registry"), ("pi", "Pi"), ("opencode", "OpenCode"),
+]
+
+pub fn ensure_queued_messages(p: Plan, instance_id: str, c: contracts.OrchestrationV2ProviderCapabilities) fails { Refusal } {
+    if !c.turns.supports_queued_messages { fail p.unsupported(instance_id, .QueuedMessages) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Steering { Active, InterruptRestart }
+
+pub fn steering_execution(p: Plan, instance_id: str, c: contracts.OrchestrationV2ProviderCapabilities, force_restart: bool) -> Steering fails { Refusal } {
+    if !force_restart && c.turns.supports_active_steering { return .Active }
+    if c.turns.supports_interrupt && c.turns.supports_steering_by_interrupt_restart { return .InterruptRestart }
+    fail p.unsupported(instance_id, if force_restart || c.turns.supports_interrupt { .InterruptRestartSteering } else { .ActiveSteering })
+}
+
+pub fn ensure_interrupt(p: Plan, instance_id: str, c: contracts.OrchestrationV2ProviderCapabilities) fails { Refusal } {
+    if !c.turns.supports_interrupt { fail p.unsupported(instance_id, .Interrupt) }
+}
+
+pub fn ensure_native_fork(p: Plan, instance_id: str, c: contracts.OrchestrationV2ProviderCapabilities, from_specific_turn: bool) fails { Refusal } {
+    if !c.threads.can_fork_thread { fail p.unsupported(instance_id, .NativeFork) }
+    if from_specific_turn && !c.threads.can_fork_from_turn { fail p.unsupported(instance_id, .ForkFromTurn) }
+    if !(c.identity.native_thread_ids is .Strong) { fail p.unsupported(instance_id, .NativeFork) }
+}
+
+/// Without native truncation, the next turn replays the kept conversation as a handoff.
+pub fn ensure_rollback(p: Plan, instance_id: str, c: contracts.OrchestrationV2ProviderCapabilities) fails { Refusal } {
+    if !c.threads.can_rollback_thread || (!c.checkpointing.provider_can_rollback_conversation && !c.context.can_consume_handoff_summaries) { fail p.unsupported(instance_id, .Rollback) }
+    if !c.checkpointing.provider_rollback_returns_snapshot { fail p.unsupported(instance_id, .RollbackSnapshot) }
+}
+
+/// `delta`: a delta since the provider last saw the thread, or a fork's; otherwise the full thread.
+pub fn ensure_context_handoff(p: Plan, instance_id: str, c: contracts.OrchestrationV2ProviderCapabilities, delta: bool) fails { Refusal } {
+    let can = c.context.can_consume_handoff_summaries && c.context.accepts_synthetic_user_context && (if delta { c.context.supports_delta_handoff } else { c.context.supports_full_thread_handoff })
+    if !can { fail p.unsupported(instance_id, .ContextHandoff) }
+}
+
+pub struct ForkQuestion {
+    pub same_provider: bool,
+    pub strong_native_source: bool,
+    pub native_turn_boundary: bool,
+    pub source_status: contracts.OrchestrationV2RunStatus,
+    pub from_specific_turn: bool,
+    /// Later source runs are still active.
+    pub source_busy: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ForkExecution { Native, Portable }
+
+/// Unsuccessful runs may lack native cursors: their forks get a bounded transcript, to leave out later
+/// turns.
+pub fn fork_execution(p: Plan, instance_id: str, c: contracts.OrchestrationV2ProviderCapabilities, q: ForkQuestion) -> ForkExecution fails { Refusal } {
+    let native = q.source_status is .Completed | .Waiting && q.same_provider && q.strong_native_source && (!q.source_busy || can_fork_busy(c, q.native_turn_boundary))
+        && c.threads.can_fork_thread && (!q.from_specific_turn || c.threads.can_fork_from_turn) && c.identity.native_thread_ids is .Strong
+    if native { return .Native }
+    ensure_context_handoff(p, instance_id, c, false)?
+    .Portable
+}
+
+/// Providers that key forks on native turn ids can only fork a busy source from a turn with one: a
+/// synthetic or missing boundary would fork the live conversation with the running turn.
+pub fn can_fork_busy(c: contracts.OrchestrationV2ProviderCapabilities, native_turn_boundary: bool) -> bool {
+    c.threads.can_fork_while_source_running == .Some(true) && (native_turn_boundary || !c.turns.exposes_native_turn_id)
+}
+
+// ---- adapters ----------------------------------------------------------------------------------
+
+/// Which error a missing adapter becomes: `mapDispatchError` or `OrchestratorProviderAdapterError`.
+@derive(Copy, Eq)
+pub enum AdapterRefusal { AsDispatch, AsAdapter }
+
+/// `providerAdapters.get`: the configured instance. Disabled ones have an adapter too.
+pub fn adapter_instance(p: Plan, instance_id: str, how: AdapterRefusal) -> orch_model.Instance needs { orch_model.Instances } fails { Refusal } {
+    orch_model.Instances.get(instance_id) ?? fail adapter_refusal(p, how, missing_adapter(instance_id))
+}
+
+pub fn adapter_capabilities(p: Plan, at: orch_model.Instance, how: AdapterRefusal) -> contracts.OrchestrationV2ProviderCapabilities needs { orch_model.Adapters } fails { Refusal } {
+    orch_model.Adapters.capabilities(at) catch { orch_model.AdapterError { message, .. } => fail adapter_refusal(p, how, message) }
+}
+
+priv fn missing_adapter(instance_id: str) -> str {
+    if instance_id == "grok" { return "The legacy Grok Build ACP integration was retired. Choose another provider to continue." }
+    "No orchestration provider adapter is registered for $instance_id."
+}
+
+pub fn adapter_refusal(p: Plan, how: AdapterRefusal, text: str) -> Refusal {
+    if how is .AsDispatch { return p.refuse(text) }
+    let r = p.refusal(.ProviderAdapter, text)
+    r.error.message = "Provider adapter failed while dispatching orchestration command ${p.command_id}."
+    r
+}
