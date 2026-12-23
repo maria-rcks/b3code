@@ -434,9 +434,18 @@ Gaps in what is ported:
   one of the 8 HTTP workers, as does each tool call: handlers that wait (`delegate_task`, `t3_thread_wait`)
   need a bounded pool of their own before they are ported. A sign-in needed mid-turn is only logged, not
   posted to the timeline. IPv4 and the pre-alpha TLS of `pkg/http` apply.
-- **MCP Apps** and an agent's own sign-in (`provider.mcpSignIn.*`) need a live provider session's MCP
-  connection. They answer `McpAppRequestError provider-unsupported` (TypeScript says `not-an-app` for a
-  thread it does not have, which needs orchestration reads) and `ProviderMcpSignInError`.
+- **MCP Apps** (`mcpApps.*`) and an agent's own sign-in (`provider.mcpSignIn.*`) are ported over
+  `mcp.AgentSessions`. Claude's adapter answers them; the server still wires `AgentSessions.None`, so they answer
+  `session-stopped` and "The agent session has ended" until `AgentSessions.Engine` takes its place (docs/STATUS.md).
+  Notes for the model (`updateModelContext`) and signing a gateway server in through T3 work without a live session,
+  but no run sends the notes yet. `McpSignIn.saveServer` (signing out a changed address, asking the thread to sign in)
+  is not ported, nor is ending open relays on sign-out.
+- **Preview tools** answer `PreviewAutomationNoAvailableHostError`: the only host in TypeScript is the server's own
+  browser (`preview/ServerBrowser*.ts`), which is not ported. `mcp.Broker` and the tools are, checked against
+  TypeScript over a scripted browser (`tools/mcp-gen/automation.sh`). `t3_preview_close` closes a server-rendered tab
+  through the browser when one is attached, else the session alone.
+- **Device tools** answer as TypeScript does with device support off, which is this server's only state.
+  `device_open`, and a screenshot or close of an open device, need the device hosts.
 - **Server icons** find the registrable domain from the common country-code shapes, not the public suffix list.
 - **`${NAME}` references** read the server's environment only, not the login shell's.
 - **Not ported around a call:** analytics, spans, tool result capture for adapters, elicitation
