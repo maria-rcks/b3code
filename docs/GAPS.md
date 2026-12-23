@@ -612,3 +612,16 @@ The native resource monitor is replaced by reading `/proc` in the server.
   `glab` at once. It takes a shared semaphore in a `forge` service that every CLI host's layer needs.
 - **Refining a repository identity.** The TypeScript asks the server's registry, which asks every host's CLI and
   caches the answer. `refine_repository_identity` asks `glab` directly, uncached, until the registry is ported.
+
+## forge_github, transport and pull request reads
+
+- **Event streams** (`changeRequestEvents`, `gitHubPullRequestEvents.ts`). Not ported, and not listed in the host's
+  `optional`, so watches poll. It needs an HTTP client that hands over a response while it is still open; `forge.Net`
+  answers only once a body has ended. GitHub offers it to the app sign-in alone.
+- **`gh config get http_unix_socket`.** The TypeScript server sends GitHub traffic through that socket when gh is
+  configured with one. `forge.Net` has no Unix socket connections, so the setting is ignored.
+- **Cancelling a shared lookup.** Summaries and watch fingerprints asked for within 10 ms share a document. A caller that
+  goes away does not leave it, and requests side by side finish before a failure among them is reported, where the
+  TypeScript interrupts them.
+- **Answer shapes** are checked against the operations' result schemas in a compact form: an actor or check named with a
+  known `__typename` but missing that type's fields passes as another type, where the TypeScript refuses the answer.

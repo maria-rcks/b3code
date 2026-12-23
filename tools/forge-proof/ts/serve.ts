@@ -35,6 +35,8 @@ export const plain = (value: any): any => {
   if (value instanceof Set) return [...value].map(plain);
   if (Array.isArray(value)) return value.map(plain);
   const out: Record<string, unknown> = {};
-  for (const key of Object.keys(value)) if (key !== "cause" && key !== "stack") out[key] = plain(value[key]);
+  // A pull request has a `stack` too.
+  const dropped = value instanceof Error ? ["cause", "stack"] : ["cause"];
+  for (const key of Object.keys(value)) if (!dropped.includes(key)) out[key] = plain(value[key]);
   return out;
 };

@@ -12,6 +12,7 @@ import * as util from "node:util";
 import { startFake } from "./fake.mjs";
 
 export const PACKAGES = {
+  github: "source-control-github",
   gitlab: "source-control-gitlab", azure: "source-control-azure-devops", bitbucket: "source-control-bitbucket",
   forgejo: "source-control-forgejo", gitcafe: "source-control-gitcafe", cursor: "source-control-cursor-origin",
   tanstack: "source-control-tanstack-source", linear: "issue-tracker-linear", jira: "issue-tracker-jira",
