@@ -867,11 +867,8 @@ absence of flaws. Everything else (expiry, one use, revocation, the host check) 
 
 **Not ported or different:**
 
-- **The guest's thread view.** `stream`, `history`, and what a fork shows of its source need a bounded snapshot, wire events
-  and timeline pages. `Threads.opening`, `events`, `history`, `inherited_item` and `inherited_file` fail until the thread view
-  package lands, so today a guest joins, sends messages and files, reads single items and live command output, but the page's
-  stream answers "no longer active". The loop that serves streams is written and tested against a scripted owner. It takes a
-  layer over `Threads` of about 40 lines.
+- **Older turns.** `history` answers "not available" until `orch_thread_view` has history pages (`Threads.history`). The page's opening
+  snapshot, live events, single items, what a fork inherits, and command output work.
 - **T3 Connect.** `Connect.None` reports no tunnel, so `guestShare.create` answers `connect_unavailable`, as the TypeScript server does
   without one. The package that runs the tunnel provides `guest.Connect` with the hostname the tunnel itself reports.
 - **Analytics.** `guest_share.join` and `guest_message.submit` are not recorded.
