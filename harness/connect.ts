@@ -18,8 +18,16 @@ import { freePort, removeRoot, SERVER_DIR, start, target } from "./lib/server.ts
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-connect-"));
 const pem = (name: string) => path.join(dir, name);
-const openssl = spawnSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2", "-subj", "/CN=fake relay", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost", "-keyout", pem("key.pem"), "-out", pem("cert.pem")]);
-if (openssl.status !== 0) throw new Error(String(openssl.stderr));
+const openssl = (...args: string[]) => {
+  const done = spawnSync("openssl", args, { cwd: dir });
+  if (done.status !== 0) throw new Error(String(done.stderr));
+};
+// A root and a certificate it signed, as a real relay has.
+const ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"];
+openssl("req", "-x509", ...ec, "-days", "2", "-subj", "/CN=fake root", "-addext", "keyUsage=critical,keyCertSign", "-keyout", "ca-key.pem", "-out", "ca.pem");
+fs.writeFileSync(pem("leaf.cnf"), "subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n");
+openssl("req", ...ec, "-subj", "/CN=fake relay", "-keyout", "key.pem", "-out", "leaf.csr");
+openssl("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca-key.pem", "-CAcreateserial", "-days", "2", "-extfile", "leaf.cnf", "-out", "cert.pem");
 
 const relayKey = NodeCrypto.generateKeyPairSync("ed25519");
 const b64 = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -98,6 +106,7 @@ const run = async (name: string) => {
       response.end(JSON.stringify(body));
     });
   });
+  relay.on("tlsClientError", (error) => void (seen.at(-1) !== `TLS ${error.message}` && seen.push(`TLS ${error.message}`)));
   await new Promise<void>((resolve) => relay.listen(port, "127.0.0.1", resolve));
 
   const tunnelLog = pem(`tunnel-${name}.log`);
@@ -128,7 +137,7 @@ const run = async (name: string) => {
       T3CODE_RELAY_URL: relayUrl,
       T3CODE_CLERK_PUBLISHABLE_KEY: `pk_test_${Buffer.from("clerk.t3.invalid$").toString("base64")}`,
       T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: "client",
-      NODE_EXTRA_CA_CERTS: pem("cert.pem"),
+      NODE_EXTRA_CA_CERTS: pem("ca.pem"),
       T3CODE_CLOUDFLARED_PATH: program,
       FAKE_TUNNEL_LOG: tunnelLog,
       FAKE_TUNNEL_ORIGIN: "http://127.0.0.1:1",

@@ -1023,7 +1023,8 @@ Missing or different:
   `serviceProtection`, `serviceSelectionLock`, `serviceLauncher*`, `serviceProtocol`, `updateHandoff` and
   `userManagerOom` are the service's, in pkg/lifecycle and pkg/service.
 - **Relay traces** (`traceRelayRequest`, `withRelayClientTracing`) are not sent, and debug lines are not written.
-- **Network:** IPv4 only and no `HTTPS_PROXY`. Relay requests do not follow redirects. A client install that is under way
+- **Network:** IPv4 only and no `HTTPS_PROXY`. Relay requests do not follow redirects. A server certificate that is its own
+  root is refused even when `NODE_EXTRA_CA_CERTS` lists it; node takes it. A client install that is under way
   cannot be stopped in the middle of its download, only between steps.
 - **A signing key that cannot be read** makes T3 Connect fail when it is used. The TypeScript server does not start.
 - **Windows** gets no cloudflared download.
