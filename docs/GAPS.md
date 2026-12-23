@@ -280,7 +280,9 @@ does not use is refused with SQLite error 1 and a message, never ignored, except
 
 Ported and wired: checkpoint capture, restore, diff, authored paths and the all-or-nothing rewind
 (`tools/checkpointproof/compare.ts`); `orchestration.getTurnDiff` and `getFullThreadDiff`; the `checkpoint.capture`
-effect with per-folder locks; `agentSessions.scan` and `import` (`compare-sessions.ts`, parity).
+effect with per-folder locks; `agentSessions.scan` and `import` (`compare-sessions.ts`, parity); the V1 thread
+importer at startup, in the background, before commands and before history reads (`tools/legacyproof`,
+`harness/legacy.ts`); its registry lines wait in STATUS.md for `weave`.
 Written but nothing calls them yet: `capture_baseline` and `root_scope` (orch_run at turn start), `rewind`,
 the title failure text.
 
@@ -298,7 +300,7 @@ Not ported. Nothing below is blocked by a missing interface; it is unwritten. In
    and the native history import of `AgentSessionImporter.ts` (ACP sessions).
 4. **Pull request** sync and watch reactors and `ThreadPullRequestService.ts`, `NotificationMailbox.ts`,
    `DelegatedTaskQuestionReactor.ts`, `delegated-tasks.stop`, `WorktreeBranchSync.ts`,
-   **title generation** (`thread-title.generate`), the **legacy V1 thread importer**.
+   **title generation** (`thread-title.generate`).
 
 Gaps in what is ported:
 
@@ -313,6 +315,8 @@ Gaps in what is ported:
 - Session import: compressed rollouts over 512 MiB expanded are skipped (TypeScript allows 4 GiB); Linux file
   birth times are not read, so they are not compared; a message sent to an imported thread while the import
   refreshes it is not serialized against that refresh; titles are cut at approximate grapheme boundaries.
+- V1 import: a stored time that names a zone only inside an unclosed parenthesis is read as UTC, in TypeScript as
+  the server's local time.
 - Diff file order follows the root collation for ASCII only.
 - Turn diff parity is blocked until threads can be created over RPC; `diff_query_tests.blood` covers them.
 
@@ -538,7 +542,6 @@ Everything `packages/source-control-bitbucket` does is ported. What differs:
 
 - **Error causes.** A failed `threads.moveWorkspace` or project change names what refused, but not the file system's own
   words below it (`NotFound: FileSystem.realPath (...)`). Clients show only `message`.
-- **V1 transcripts.** Deleting a project does not first copy its threads' V1 transcripts (`ensureTranscript`).
 - **Setup and settle scripts** have no caller yet. `projects.begin_script` opens the terminal and `projects.finish_script`
   types the command and waits for its exit code; a launch or settle runs them from a loop and provides
   `projects.ScriptWatch` for the output lines and the permission check. `ScriptTerminal.Live` is in `projects.Live`. When the
@@ -653,8 +656,6 @@ Every operation of the two TypeScript trackers is ported. What differs:
   threads), but reading a whole thread is `orch_model.Reads.projection`, which nothing implements yet, so an existing thread
   answers 500 `orchestration_thread_snapshot_failed`. Swap `Histories.Unavailable` for `Histories.FromReads` in `orch_output.Live`
   when it lands, then compare with `harness/reads/output.ts` (add an existing thread to its transcript cases).
-- **V1 transcripts.** `orch_read.Transcripts.Migrated` fails for a V1 thread whose messages are not imported yet, where TypeScript
-  imports them on that read. Needs `LegacyV1ThreadImporter` as a layer of the same service.
 - **`thread-content.purge`.** The handler (`Output.Effects`) is not in `orch_output.Live`: the server has no outbox worker and no
   `orch_model.Effects.None` to wrap. Until then a deleted thread is purged by the next history pass, within six hours.
 - **Nobody appends live output yet**, and nothing watches `orch_read.viewing_topic`: `subscribeCommandOutput` shows stored output

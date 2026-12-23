@@ -1,0 +1,249 @@
+/// Threads of V1, made threads here (`orchestration-v2/legacy/LegacyV1ThreadImporter.ts`). Startup makes every
+/// thread with its last messages, which is what lists show; the rest of a thread's messages follow in the
+/// background, or at once when somebody opens or changes it. V1's own rows are only read.
+///
+/// Covers [[LegacyImporter]], [[LegacyImporter.Live]], [[LegacyTurns]], [[LegacySummary]], [[LegacyImportError]].
+namespace orch_threads
+
+@derive(Copy, Eq, Show)
+pub struct LegacySummary { pub threads: i64 = 0, pub messages: i64 = 0 }
+
+@derive(Eq, Show)
+pub struct LegacyImportError {
+    pub operation: str,
+    pub thread_id: Option<str> = .None,
+    pub cause: str,
+    /// The server is stopping; the thread is imported next time.
+    pub stopped: bool = false,
+}
+pub fn LegacyImportError.message(e: LegacyImportError) -> str {
+    match e.thread_id { .Some(t) => "Failed to ${e.operation} legacy v1 thread $t.", .None => "Failed to ${e.operation} legacy v1 threads." }
+}
+
+pub shareable service LegacyImporter {
+    /// Threads that are not here yet or still lack messages.
+    fn pending() -> i64 fails { LegacyImportError }
+    /// Makes the threads V1 has and this server does not, and fills in fields newer than an earlier import.
+    fn reconcile() -> LegacySummary fails { LegacyImportError }
+    /// Brings in the rest of a thread's messages. Returns at once for a thread that has them or is not V1's.
+    fn ensure(thread_id: str) -> LegacySummary fails { LegacyImportError }
+    /// [[ensure]] for every thread that waits. One that fails is logged and stays waiting.
+    fn import_pending() -> LegacySummary
+}
+
+/// Half of the 100 events one transaction of a transcript holds: a message is two.
+const MESSAGES_PER_WRITE: u64 = 50
+
+/// Whether the caller may import this thread now, already has it, or waits for who does.
+@derive(Copy, Eq)
+pub enum Turn { Mine, Done, Wait }
+
+/// Who imports which transcript, and which are known to be complete. A service of its own, so commands can ask
+/// for a transcript without everything the importer needs being tracked twice.
+pub shareable service LegacyTurns {
+    fn take(thread_id: str) -> Turn
+    fn end(thread_id: str, done: bool)
+}
+
+priv struct Turns {
+    /// Complete or not from V1. Neither changes while the server runs.
+    done: Set<str>,
+    busy: Set<str>,
+}
+priv fn new_turns() -> std.sync.Shared<std.sync.Mutex<Turns>> { std.sync.Shared.new_mutex<Turns>(Turns { done: Set.new(), busy: Set.new() }) }
+
+pub layer LegacyTurns.Live: LegacyTurns {
+    let state: std.sync.Shared<std.sync.Mutex<Turns>> = new_turns()
+    fn take(thread_id: str) -> Turn { std.sync.Shared.with_mutex(state, { mut s => take_turn(mut s, thread_id) }) }
+    fn end(thread_id: str, done: bool) { std.sync.Shared.with_mutex(state, { mut s => end_turn(mut s, thread_id, done) }) }
+}
+
+priv fn take_turn(mut s: Turns, thread_id: str) -> Turn {
+    if s.done.contains(thread_id) { return .Done }
+    if s.busy.insert(thread_id.clone()) { .Mine } else { .Wait }
+}
+priv fn end_turn(mut s: Turns, thread_id: str, done: bool) {
+    let _ = s.busy.remove(thread_id)
+    if done { let _ = s.done.insert(thread_id.clone()) }
+}
+
+priv bundle LegacyNeeds = { LegacyTurns, orch_core.Lane, store.Store, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+
+pub layer LegacyImporter.Live: LegacyImporter needs { LegacyNeeds } {
+    fn pending() -> i64 fails { LegacyImportError } {
+        match (try store.read { mut d => count_pending(mut d)? }) { .Ok(n) => n, .Err(e) => fail database_fault("inspect pending", .None, e) }
+    }
+    fn reconcile() -> LegacySummary fails { LegacyImportError } { import_shells()? }
+    fn ensure(thread_id: str) -> LegacySummary fails { LegacyImportError } { open_transcript(thread_id)? }
+    fn import_pending() -> LegacySummary { import_waiting() }
+}
+
+priv fn database_fault(operation: str, thread_id: Option<str>, e: db.SqlError) -> LegacyImportError {
+    LegacyImportError { operation: operation.clone(), thread_id: thread_id.clone(), cause: orch_core.database_message(e) }
+}
+
+/// An id that is only spaces cannot name anything here.
+priv fn check_id(value: str, what: str) fails { db.SqlError } {
+    if js_trim(value).is_empty() { fail db.SqlError { code: orch_core.UNREADABLE, message: "A V1 row has a blank $what id." } }
+}
+
+priv fn message_events_of(rows: [LegacyMessage], now: contracts.DateTime) -> Vec<contracts.OrchestrationV2DomainEvent> fails { db.SqlError } {
+    let out: Vec<contracts.OrchestrationV2DomainEvent> = Vec.with_capacity(rows.len() * 2)
+    for m in rows {
+        check_id(m.id, "message")?
+        for e in legacy_message_events(m, now) { out.push(e.clone()) }
+    }
+    out
+}
+
+// ---- threads -----------------------------------------------------------------------------------
+
+priv fn import_shells() -> LegacySummary needs { LegacyNeeds } fails { LegacyImportError } {
+    match (try reconcile_threads()) { .Ok(s) => s, .Err(e) => fail database_fault("import", .None, e) }
+}
+
+priv fn reconcile_threads() -> LegacySummary needs { LegacyNeeds } fails { db.SqlError } {
+    let now = contracts.DateTime { epoch_ms: core.now_ms() }
+    let out = LegacySummary {}
+    let repairs = store.read { mut d => select_repairs(mut d)? }?
+    for row in repairs {
+        let .Ok(current) = try contracts.decode<contracts.OrchestrationV2AppThread>(row.stored) else { continue }
+        // A later version can add a field again, so each repair has an id of its own.
+        let event = legacy_metadata(repaired_thread(current, row, now), "$LEGACY_PREFIX:thread:${row.id}:metadata-repair:${core.uuid()}", now)
+        let _ = orch_core.Lane.commit(.Writes([orch_model.Write { events: [event] }]))?
+        out.threads += 1
+    }
+    let rows = store.read { mut d => select_new_threads(mut d)? }?
+    for row in rows {
+        out.messages += import_shell(row, now)?.to_i64()
+        out.threads += 1
+    }
+    out
+}
+
+/// One thread with its preview messages, its record and the places of those messages, or nothing of it.
+priv fn import_shell(row: LegacyThread, now: contracts.DateTime) -> u64 needs { LegacyNeeds } fails { db.SqlError } {
+    check_id(row.id, "thread")?
+    check_id(row.project_id, "project")?
+    let thread = legacy_app_thread(row, now)
+    let previews = store.read { mut d => select_previews(mut d, row.id)? }?
+    let events: Vec<contracts.OrchestrationV2DomainEvent> = [legacy_created(thread)]
+    events.append_move(message_events_of(previews, now)?)
+    // Messages move a thread's update time; this puts V1's back.
+    events.push(legacy_metadata(thread, "$LEGACY_PREFIX:thread:${row.id}:shell", thread.updated_at))
+    let _ = orch_core.Lane.commit(.Beside(orch_core.BesideWrite {
+        before: [position_statement(row.id, m) for m in previews],
+        write: orch_model.Write { events },
+        after: [import_statement(row.id, row.updated_at, core.iso(now.epoch_ms), previews.len())],
+    }))?
+    previews.len()
+}
+
+// ---- transcripts -------------------------------------------------------------------------------
+
+/// For somebody who waits for it: a failure is logged here, whatever the caller makes of it.
+priv fn open_transcript(thread_id: str) -> LegacySummary needs { LegacyNeeds } fails { LegacyImportError } {
+    match (try ensure_transcript(thread_id)) {
+        .Ok(s) => s
+        .Err(e) => {
+            std.Log.warn("Unable to hydrate migrated v1 thread transcript", [std.log.Field.Str("threadId", thread_id), std.log.Field.Str("cause", e.cause)])
+            fail e.clone()
+        }
+    }
+}
+
+priv fn ensure_transcript(thread_id: str) -> LegacySummary needs { LegacyNeeds } fails { LegacyImportError } {
+    loop {
+        match LegacyTurns.take(thread_id) {
+            .Done => return LegacySummary {}
+            .Mine => break
+            .Wait => { let _ = try std.tasks.sleep(std.time.millis(10)) }
+        }
+    }
+    let imported = try hydrate(thread_id)
+    LegacyTurns.end(thread_id, imported.is_ok())
+    match imported { .Ok(s) => s, .Err(e) => fail e.clone() }
+}
+
+priv fn hydrate(thread_id: str) -> LegacySummary needs { LegacyNeeds } fails { LegacyImportError } {
+    match (try hydrate_rows(thread_id)) {
+        .Ok(.Some(s)) => s
+        .Ok(.None) => fail LegacyImportError { operation: "hydrate transcript for", thread_id: .Some(thread_id.clone()), cause: "The server is stopping.", stopped: true }
+        .Err(e) => fail database_fault("hydrate transcript for", .Some(thread_id.clone()), e)
+    }
+}
+
+priv fn waits_for_transcript(mut d: db.Db, thread_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let r = db.query(mut d, "SELECT transcript_imported_at FROM orchestration_v2_legacy_imports WHERE thread_id = ? LIMIT 1", [db.text(thread_id)])?
+    !r.is_empty() && r.is_null(0, 0)
+}
+
+/// `.None` when the server stops half way. Batches are transactions of their own, so others can write in
+/// between and what is in stays in.
+priv fn hydrate_rows(thread_id: str) -> Option<LegacySummary> needs { LegacyNeeds } fails { db.SqlError } {
+    let waits = store.read { mut d => waits_for_transcript(mut d, thread_id)? }?
+    if !waits { return .Some(LegacySummary {}) }
+    let now = contracts.DateTime { epoch_ms: core.now_ms() }
+    let missing = store.read { mut d => select_messages(mut d, thread_id)? }?
+    let total = missing.len()
+    let present = store.read { mut d => select_imported(mut d, thread_id)? }?
+    missing.retain { m => !present.contains("$LEGACY_PREFIX:message:${m.id}") }
+    let from: u64 = 0
+    while from < missing.len() {
+        if std.tasks.scope_cancelled() { return .None }
+        let to = std.num.min(from + MESSAGES_PER_WRITE, missing.len())
+        let batch = missing.view_of()[from..to]
+        store.write { mut d => reserve_places(mut d, thread_id, batch)? }?
+        let _ = orch_core.Lane.commit(.Writes([orch_model.Write { events: message_events_of(batch, now)? }]))?
+        from = to
+    }
+    store.write { mut d => record_transcript_import(mut d, thread_id, total.to_i64())? }?
+    .Some(LegacySummary { threads: 1, messages: missing.len().to_i64() })
+}
+
+priv fn reserve_places(mut d: db.Db, thread_id: str, batch: [LegacyMessage]) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    for m in batch {
+        let q = position_statement(thread_id, m)
+        orch_core.exec(mut d, q.text, q.args)?
+    }
+}
+
+priv fn record_transcript_import(mut d: db.Db, thread_id: str, messages: i64) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    orch_core.exec(mut d, "UPDATE orchestration_v2_legacy_imports SET transcript_imported_at = ?, imported_message_count = ?, last_error = NULL WHERE thread_id = ?", [db.text(core.now_iso()), db.int(messages), db.text(thread_id)])?
+}
+
+priv fn select_waiting(mut d: db.Db) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let r = db.query(mut d, "SELECT thread_id FROM orchestration_v2_legacy_imports WHERE transcript_imported_at IS NULL ORDER BY shell_imported_at ASC, thread_id ASC", [])?
+    [r.text(i, 0) for i in 0..r.len()]
+}
+
+priv fn note_failure(mut d: db.Db, thread_id: str) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    orch_core.exec(mut d, "UPDATE orchestration_v2_legacy_imports SET last_error = 'Transcript hydration failed; retry on next open.' WHERE thread_id = ?", [db.text(thread_id)])?
+}
+
+priv fn import_waiting() -> LegacySummary needs { LegacyNeeds } {
+    let waiting: Vec<str> = []
+    match (try store.read { mut d => select_waiting(mut d)? }) {
+        .Ok(ids) => waiting = ids.clone()
+        .Err(e) => {
+            std.Log.warn("Legacy v1 transcript background import stopped", [std.log.Field.Str("cause", e.message)])
+            return LegacySummary {}
+        }
+    }
+    let out = LegacySummary {}
+    for id in waiting {
+        if std.tasks.scope_cancelled() { return out }
+        match (try ensure_transcript(id)) {
+            .Ok(s) => {
+                out.threads += s.threads
+                out.messages += s.messages
+            }
+            .Err(e) => {
+                if e.stopped { return out }
+                std.Log.warn("Failed to hydrate migrated v1 thread transcript", [std.log.Field.Str("threadId", id), std.log.Field.Str("cause", e.cause)])
+                let _ = try store.write { mut d => note_failure(mut d, id)? }
+            }
+        }
+    }
+    out
+}

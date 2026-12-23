@@ -55,6 +55,12 @@ about 2300 generated policies and 12000 writes.
 `getTurnItem`, `subscribeCommandOutput`, the preview theme stream and the transcript route, with bytes and latency:
 `harness/run.sh <vm> 'T3_BLOOD=~/t3-blood node reads/output.ts --items 600'`, about a minute.
 
+## Moving from V1
+
+`legacy.ts` starts both servers on one V1 home (300 threads of 40 messages) and compares the lifecycle stream, a read and a
+command that arrive during the import, every stored row, a second start, a start stopped half way and a V1 database that cannot be imported:
+`harness/run.sh <vm> 'T3_BLOOD=~/t3-blood node legacy.ts'`, about 75 seconds.
+
 ## Benchmark
 
 ```sh
