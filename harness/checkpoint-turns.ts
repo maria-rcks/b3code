@@ -13,12 +13,17 @@ import { git, makeRepo, SERVER_DIR, start, target } from "./lib/server.ts";
 
 const names = process.argv.slice(2);
 const script = path.join(SERVER_DIR, "scripts/dev-replay-agent.ts");
+// Relays the agent's messages one at a time, so a turn is still running when its files are changed:
+// a replayed turn can otherwise end before the change, on the faster server.
+const slowly =
+  "let queue = Promise.resolve(); require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => { queue = queue.then(() => new Promise((done) => setTimeout(() => process.stdout.write(line + String.fromCharCode(10), done), 500))); });";
+
 const settings = {
   providerInstances: {
     devReplay: {
       driver: "acpRegistry",
       displayName: "Replay (dev)",
-      config: { source: "local", commandPath: process.execPath, commandArgs: [script] },
+      config: { source: "local", commandPath: "bash", commandArgs: ["-c", `"${process.execPath}" "${script}" | "${process.execPath}" -e "${slowly}"`] },
     },
   },
 };
@@ -42,13 +47,9 @@ const answers = async (name: string) => {
       }
     };
     const run = `orchestration_v2_projection_runs r WHERE r.thread_id = ? AND json_extract(r.payload_json, '$.userMessageId') = ?`;
-    /** Changes files once the provider has answered something, which is after the turn's baseline. */
+    /** Changes files once the turn runs, which is after its baseline. */
     const turn = async (messageId: string, change: () => void) => {
-      await until(
-        "the provider never answered",
-        `SELECT 1 FROM ${run} AND EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items i WHERE i.run_id = r.run_id AND json_extract(i.payload_json, '$.type') <> 'user_message')`,
-        messageId,
-      );
+      await until("the run never started", `SELECT 1 FROM ${run} AND json_extract(r.payload_json, '$.status') IN ('running', 'waiting', 'completed')`, messageId);
       change();
       await until("the run got no checkpoint", `SELECT 1 FROM ${run} AND json_extract(r.payload_json, '$.checkpointId') IS NOT NULL`, messageId);
     };
@@ -73,8 +74,11 @@ const answers = async (name: string) => {
       fs.writeFileSync(path.join(clone, "lib.txt"), "one\ntwo\nthree\n");
     });
     const second = randomUUID();
+    // The second turn starts from the first one's checkpoint, so its change can be made before it is
+    // sent. A replayed turn can end before a change made after its first answer.
+    fs.writeFileSync(path.join(project, "mine.txt"), "mine\nmore\n");
     await send(second, "second");
-    await turn(second, () => fs.writeFileSync(path.join(project, "mine.txt"), "mine\nmore\n"));
+    await turn(second, () => {});
     const clean = (value: unknown) =>
       JSON.stringify(value).replaceAll(threadId, "<thread>").replaceAll(project, "<project>");
     for (const [from, to] of [[0, 1], [1, 2]])
