@@ -1,0 +1,468 @@
+/// `GitHubApi.Live`: `GitHubRequestPolicy`, `GitHubQuota`, `GitHubRest` and `gitHubGraphQlClient`.
+namespace forge_github
+
+const CONCURRENCY: u64 = 8
+
+pub const NOT_FOUND: str = "GitHub could not find the requested resource, or the credential cannot see it."
+
+pub struct ApiUrls { pub rest: str, pub graphql: str }
+
+/// `gitHubApiUrls`
+pub fn api_urls(host: str) -> ApiUrls {
+    let at = normalize_host(host)
+    if at == "github.com" { return ApiUrls { rest: "https://api.github.com", graphql: "https://api.github.com/graphql" } }
+    if at.ends_with(".ghe.com") { return ApiUrls { rest: "https://api.$at", graphql: "https://api.$at/graphql" } }
+    ApiUrls { rest: "https://$at/api/v3", graphql: "https://$at/api/graphql" }
+}
+
+@derive(Copy)
+priv struct Snapshot { priv limit: f64, priv remaining: f64, priv reset_at: f64 }
+priv struct Quota { priv snapshots: Map<str, Snapshot> }
+
+priv fn fresh_quota() -> std.sync.Shared<std.sync.Mutex<Quota>> { std.sync.Shared.new_mutex<Quota>(Quota { snapshots: Map.new() }) }
+priv fn request_slots() -> std.sync.Shared<std.sync.Semaphore> { std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(CONCURRENCY)) }
+priv fn lookup_gate() -> std.sync.Shared<std.sync.Semaphore> { std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(1)) }
+
+/// `Number(header)`; `.None` for NaN.
+priv fn number_header(response: forge.HttpResponse, name: str) -> Option<f64> {
+    let raw: str = (response.header(name) ?? return .None).trim()
+    if raw.is_empty() { return .Some(0.0) }
+    let value: Option<f64> = try std.num.parse_f64(raw)
+    if value is .Some(v) && std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+priv fn snapshot_of(response: forge.HttpResponse) -> Option<(str, Snapshot)> {
+    let resource: str = (response.header("x-ratelimit-resource") ?? "").trim()
+    if resource.is_empty() { return .None }
+    let limit = number_header(response, "x-ratelimit-limit") ?? return .None
+    let remaining = number_header(response, "x-ratelimit-remaining") ?? return .None
+    let reset = number_header(response, "x-ratelimit-reset") ?? return .None
+    if limit <= 0.0 || remaining < 0.0 { return .None }
+    .Some((resource, Snapshot { limit, remaining, reset_at: reset * 1000.0 }))
+}
+
+priv fn note_quota(mut q: Quota, key: str, next: Snapshot) {
+    if q.snapshots.get_view(key) is .Some(held) && next.reset_at < held.reset_at { return }
+    q.snapshots.insert(key.clone(), next)
+}
+
+/// When the quota is spent down to its reserve, the time it resets.
+priv fn exhausted_until(q: Quota, key: str, allow_reserve: bool, now: i64) -> Option<i64> {
+    let held = q.snapshots.lookup(key.clone()) ?? return .None
+    if held.reset_at <= now.to_f64() { return .None }
+    let floor: f64 = if allow_reserve { 1.0 } else { held.limit * 0.1 }
+    if held.remaining >= floor { .None } else { .Some(held.reset_at.to_i64()) }
+}
+
+priv enum Answer {
+    Done { withheld: bool }
+    RateLimited
+    Unauthorized
+    NotFound
+    Failed { messages: Vec<str> }
+}
+
+fn contains_ignoring_case(text: str, part: str) -> bool { forge.ascii_lower(text).contains(part) }
+
+priv fn names_limit(text: str) -> bool { contains_ignoring_case(text, "rate limit") || contains_ignoring_case(text, "abuse detection mechanism") }
+
+/// `isRateLimited` for a REST answer. A 403 is a limit only when its quota or body names one: a proxy in
+/// front of GitHub Enterprise can refuse with `Retry-After` alone.
+priv fn rest_limited(response: forge.HttpResponse, body: str) -> bool {
+    if response.status == 429 { return true }
+    response.status == 403 && ((response.header("x-ratelimit-remaining") ?? "") == "0" || names_limit(body))
+}
+
+priv fn rest_messages(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let v = forge.parse_json(body) ?? return out
+    if !(v is .Object { .. }) { return out }
+    let message = forge.jget(v, "message")
+    if forge.jhas(v, "message") && !message.is_str() { return out }
+    if message.as_str() is .Some(text) { out.push(text) }
+    for e in forge.jlist_at(v, "errors") {
+        if e.as_str() is .Some(text) {
+            out.push(text)
+        } else if forge.jstr_at(e, "message") is .Some(text) {
+            out.push(text)
+        } else if forge.jstr_at(e, "field") is .Some(field) && forge.jstr_at(e, "code") is .Some(code) {
+            out.push("$field $code")
+        }
+    }
+    out
+}
+
+priv fn classify_rest(response: forge.HttpResponse, accept_not_modified: bool) -> Answer {
+    let s = response.status
+    let good = (s >= 200 && s < 300) || (s == 304 && accept_not_modified)
+    if good { return .Done { withheld: false } }
+    let body = body_text(response)
+    if rest_limited(response, body) { return .RateLimited }
+    if s == 401 { return .Unauthorized }
+    if s == 404 { return .NotFound }
+    .Failed { messages: rest_messages(body) }
+}
+
+/// The body with invalid UTF-8 replaced, as JavaScript reads it.
+pub fn body_text(response: forge.HttpResponse) -> str {
+    match (try response.body.to_str()) { .Ok(text) => text.clone(), .Err(_) => std.text.from_utf8_lossy(response.body.view_of()) }
+}
+
+/// What the protocol made of a GraphQL answer before any schema.
+priv struct GraphQlRead {
+    /// Not a GraphQL body: the HTTP status says what happened.
+    priv refused: bool = false,
+    /// A GraphQL body that breaks the response format.
+    priv malformed: bool = false,
+    priv has_errors: bool = false,
+    priv errors: Vec<GraphQlError> = [],
+    priv data: std.json.Value = .Null,
+    priv body: str = "",
+}
+
+priv fn graphql_error(v: std.json.Value) -> GraphQlError {
+    let path = forge.jget(v, "path")
+    GraphQlError {
+        message: forge.jtext(v, "message"),
+        type_: forge.jtext(v, "type"),
+        path: if path.is_array() { .Some(forge.jitems(path)) } else { .None },
+    }
+}
+
+priv fn read_graphql(response: forge.HttpResponse) -> GraphQlRead {
+    if response.truncated { return GraphQlRead { refused: true } }
+    let body = body_text(response)
+    let kind = forge.ascii_lower(response.header("content-type") ?? "")
+    let official = kind.contains("application/graphql-response+json")
+    if !official && !kind.contains("application/json") { return GraphQlRead { refused: true, body } }
+    let v = forge.parse_json(body) ?? return GraphQlRead { refused: true, body }
+    let errors = forge.jget(v, "errors")
+    let data = forge.jget(v, "data")
+    let has_errors = forge.jhas(v, "errors")
+    let shaped = v.is_object() && (has_errors || forge.jhas(v, "data")) && (!has_errors || errors.is_array()) && (data.is_null() || data.is_object())
+    if !shaped {
+        let good = response.status >= 200 && response.status < 300
+        return if official || good { GraphQlRead { malformed: true, body } } else { GraphQlRead { refused: true, body } }
+    }
+    GraphQlRead { has_errors, errors: [graphql_error(e) for e in forge.jitems(errors)], data }
+}
+
+priv fn classify_graphql(response: forge.HttpResponse, read: GraphQlRead) -> Answer {
+    let spent = (response.header("x-ratelimit-remaining") ?? "") == "0"
+    if response.status == 429 || (response.status == 403 && (spent || names_limit(read.body))) { return .RateLimited }
+    if read.has_errors {
+        if spent { return .RateLimited }
+        for e in read.errors {
+            if e.type_ == "RATE_LIMITED" || contains_ignoring_case(e.message, "rate limit exceeded") || contains_ignoring_case(e.message, "rate limit already exceeded") { return .RateLimited }
+            if response.status == 403 && names_limit(e.message) { return .RateLimited }
+        }
+    }
+    if read.refused {
+        if response.status == 401 { return .Unauthorized }
+        if response.status == 404 { return .NotFound }
+        return .Failed { messages: [] }
+    }
+    let withheld = false
+    for e in read.errors { if e.type_ == "NOT_FOUND" || e.type_ == "FORBIDDEN" { withheld = true } }
+    .Done { withheld }
+}
+
+/// The app reaches only repositories where it is installed; its refusals are worth one more try with
+/// the user's own credential.
+priv fn refused_to_app(answer: Answer, status: u64) -> bool {
+    match answer {
+        .NotFound => true,
+        .Done { withheld } => withheld,
+        .Failed { messages } => {
+            if status != 403 { return false }
+            for m in messages { if contains_ignoring_case(m, "not accessible by integration") { return true } }
+            false
+        }
+        .RateLimited | .Unauthorized => false,
+    }
+}
+
+priv fn retry_at_from(response: forge.HttpResponse, now: i64) -> Option<i64> {
+    if forge.retry_at_from_header(response.header("retry-after"), now) is .Some(at) { return .Some(at) }
+    let reset = number_header(response, "x-ratelimit-reset") ?? return .None
+    let at = (reset * 1000.0).to_i64()
+    if at > now { .Some(at) } else { .None }
+}
+
+pub fn joined(parts: Vec<str>, by: str) -> str { std.text.join(parts, by) }
+
+/// `isNotFoundOnly`: every error is a NOT_FOUND on a lookup (a root field with its list items,
+/// `repository.pullRequest` or `repository.issueOrPullRequest`), not one field GitHub could not resolve.
+pub fn is_not_found_only(errors: Vec<GraphQlError>) -> bool {
+    for e in errors {
+        if e.type_ != "NOT_FOUND" { return false }
+        let path = e.path ?? []
+        let only_items = true
+        for i in 1..std.num.max<u64>(path.len(), 1) { if !path[i].is_number() { only_items = false } }
+        if only_items { continue }
+        let second: str = path[1].as_str() ?? ""
+        if path.len() != 2 || (path[0].as_str() ?? "") != "repository" || (second != "pullRequest" && second != "issueOrPullRequest") { return false }
+    }
+    true
+}
+
+pub fn path_text(path: Vec<std.json.Value>) -> str { joined([if p.is_str() { p.as_str() ?? "" } else { std.json.encode(p) } for p in path], ".") }
+
+/// `describeErrors`
+pub fn describe_errors(errors: Vec<GraphQlError>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in errors {
+        let path = e.path ?? []
+        out.push(if path.is_empty() { e.message.clone() } else { "${e.message} (at ${path_text(path)})" })
+    }
+    out
+}
+
+/// `fromClientError` for an answer that carried `errors`.
+pub fn response_error(call: GraphQlCall, answer: GraphQlAnswer) -> ApiError {
+    let said = describe_errors(answer.errors)
+    let host = normalize_host(call.host)
+    if is_not_found_only(answer.errors) {
+        return ApiError {
+            kind: .NotFound,
+            host,
+            operation: call.operation.clone(),
+            message: "$NOT_FOUND GitHub said: ${joined(said, "; ")}",
+            github_errors: said,
+            credential: answer.credential.clone(),
+        }
+    }
+    ApiError {
+        kind: .Response,
+        host,
+        operation: call.operation.clone(),
+        message: "GitHub returned an error: ${joined(said, "; ")}",
+        status: answer.status,
+        github_errors: said,
+        github_error_types: [e.type_.clone() for e in answer.errors],
+    }
+}
+
+priv struct Outbound {
+    priv host: str,
+    priv operation: str,
+    priv resource: str,
+    priv allow_reserve: bool,
+    priv request: forge.HttpRequest,
+    priv graphql: bool,
+    priv accept_not_modified: bool = false,
+    priv ctx: forge.Ctx,
+    priv pin: Option<Credential>,
+}
+
+priv struct Reply { priv response: forge.HttpResponse, priv read: GraphQlRead, priv source: str }
+
+priv struct Chosen { priv credential: Credential, priv from_app: bool = false }
+
+
+priv fn app_credential_of(host: str) -> Option<Credential> needs { AppSession } fails { ApiError } {
+    let token = AppSession.token(host)? ?? return .None
+    .Some(made_credential(host, token, "app"))
+}
+
+priv fn authentication_error(host: str, operation: str) -> ApiError {
+    ApiError { kind: .Authentication, host: host.clone(), operation: operation.clone(), message: "GitHub refused the credential for $host. Run `gh auth login --hostname $host` and retry." }
+}
+
+pub layer GitHubApi.Live: GitHubApi
+    needs { forge.Net, forge.Settings, forge.RateLimit, AppSession, GitHubCli, core.Config, std.sys.Clock } {
+    let credentials: std.sync.Shared<std.sync.Mutex<CredentialState>> = fresh_credentials()
+    let quota: std.sync.Shared<std.sync.Mutex<Quota>> = fresh_quota()
+    let slots: std.sync.Shared<std.sync.Semaphore> = request_slots()
+    let gate: std.sync.Shared<std.sync.Semaphore> = lookup_gate()
+
+    fn rest(call: RestCall) -> forge.HttpResponse fails { ApiError } {
+        let reply = send(credentials, quota, slots, gate, rest_outbound(call))?
+        reply.response.clone()
+    }
+
+    fn graphql(call: GraphQlCall) -> GraphQlAnswer fails { ApiError } {
+        let reply = send(credentials, quota, slots, gate, graphql_outbound(call))?
+        graphql_answer(call, reply)?
+    }
+
+    fn credential(host: str) -> Credential fails { ApiError } { choose(credentials, gate, normalize_host(host), forge.Ctx {}, .None, false)?.credential }
+    fn held_credential(host: str, ctx: forge.Ctx, personal: bool) -> Credential fails { ApiError } { choose(credentials, gate, normalize_host(host), ctx, .None, personal)?.credential }
+    fn app_credential(host: str) -> Option<Credential> fails { ApiError } { app_credential_of(normalize_host(host))? }
+    fn invalidate_credential(host: str) { forget_credential(credentials, normalize_host(host)) }
+    fn pin(credential: Credential) { remember_pin(credentials, credential) }
+}
+
+priv fn rest_outbound(call: RestCall) -> Outbound {
+    let headers: Vec<forge.Header> = [forge.Header { name: "accept", value: call.accept.clone() }]
+    if call.if_none_match is .Some(etag) { headers.push(forge.Header { name: "if-none-match", value: etag.clone() }) }
+    if !call.body.is_empty() { headers.push(forge.Header { name: "content-type", value: "application/json" }) }
+    for h in call.headers { headers.push(h.clone()) }
+    let path: str = call.path.clone()
+    while path.starts_with("/") { path = path[1..path.len()].clone() }
+    Outbound {
+        host: normalize_host(call.host),
+        operation: call.operation.clone(),
+        resource: "core",
+        allow_reserve: call.allow_reserve ?? call.ctx.interactive,
+        request: forge.HttpRequest {
+            method: call.method.clone(),
+            url: "${api_urls(call.host).rest}/$path",
+            headers,
+            body: call.body.clone(),
+            timeout_ms: call.timeout_ms,
+            max_bytes: call.max_bytes,
+            cancel: call.ctx.cancel,
+        },
+        graphql: false,
+        accept_not_modified: call.if_none_match.is_some(),
+        ctx: call.ctx.clone(),
+        pin: call.pin.clone(),
+    }
+}
+
+priv fn graphql_outbound(call: GraphQlCall) -> Outbound {
+    let body = forge.jobj()
+    body.s("query", call.query)
+    body.s("operationName", call.operation_name)
+    body.v("variables", call.variables)
+    Outbound {
+        host: normalize_host(call.host),
+        operation: call.operation.clone(),
+        resource: "graphql",
+        allow_reserve: call.allow_reserve ?? call.ctx.interactive,
+        request: forge.HttpRequest {
+            method: "POST",
+            url: api_urls(call.host).graphql,
+            headers: [
+                forge.Header { name: "accept", value: "application/graphql-response+json, application/json" },
+                forge.Header { name: "content-type", value: "application/json" },
+            ],
+            body: std.json.encode(body.done()),
+            max_bytes: call.max_bytes,
+            cancel: call.ctx.cancel,
+        },
+        graphql: true,
+        ctx: call.ctx.clone(),
+        pin: call.pin.clone(),
+    }
+}
+
+/// `decodeStrict`, or `decodePartial` for a partial call, without the operation's own schema.
+priv fn graphql_answer(call: GraphQlCall, reply: Reply) -> GraphQlAnswer fails { ApiError } {
+    let status: u64 = reply.response.status.to_u64()
+    let good = status >= 200 && status < 300
+    let answer = GraphQlAnswer { data: reply.read.data.clone(), errors: reply.read.errors.clone(), status, headers: reply.response.headers.clone(), credential: reply.source.clone() }
+    if !answer.errors.is_empty() && (!call.partial || !good) { fail response_error(call, answer) }
+    if reply.read.malformed || !good || (answer.data.is_null() && answer.errors.is_empty()) { fail unreadable(call.host, call.operation) }
+    answer
+}
+
+priv fn choose(credentials: std.sync.Shared<std.sync.Mutex<CredentialState>>, gate: std.sync.Shared<std.sync.Semaphore>, host: str, ctx: forge.Ctx, pin: Option<Credential>, personal: bool) -> Chosen
+    needs { core.Config, forge.Settings, AppSession, GitHubCli, std.sys.Clock } fails { ApiError } {
+    let held: Option<Credential> = pin.clone()
+    if !held.is_some() && !ctx.credential_scope.is_empty() {
+        held = pinned(credentials, ctx.credential_scope)
+        if !held.is_some() { fail authentication_error(host, "credential") }
+    }
+    if held is .Some(c) {
+        if c.host != host { fail authentication_error(host, "credential") }
+        return Chosen { credential: c.clone() }
+    }
+    if saved_credential(host)? is .Some(c) { return Chosen { credential: c.clone() } }
+    if personal { return Chosen { credential: personal_credential(credentials, gate, host)? } }
+    match (try app_credential_of(host)) {
+        .Ok(found) => match found {
+            .Some(c) => Chosen { credential: c.clone(), from_app: true },
+            .None => Chosen { credential: personal_credential(credentials, gate, host)? },
+        },
+        // An app session that cannot refresh right now steps aside for the user's own credential.
+        .Err(e) => match (try personal_credential(credentials, gate, host)) {
+            .Ok(c) => Chosen { credential: c.clone() },
+            .Err(_) => fail e.clone(),
+        },
+    }
+}
+
+priv struct Attempt { priv reply: Option<Reply>, priv again: Option<Credential> }
+
+priv fn send(credentials: std.sync.Shared<std.sync.Mutex<CredentialState>>, quota: std.sync.Shared<std.sync.Mutex<Quota>>, slots: std.sync.Shared<std.sync.Semaphore>, gate: std.sync.Shared<std.sync.Semaphore>, o: Outbound) -> Reply
+    needs { forge.Net, forge.Settings, forge.RateLimit, AppSession, GitHubCli, core.Config, std.sys.Clock } fails { ApiError } {
+    let held = choose(credentials, gate, o.host, o.ctx, o.pin, false)?
+    // Only an app credential is handed on, so this runs at most twice.
+    loop {
+        std.sync.Shared.with(slots) { s => s.acquire(1) }
+        let outcome = try attempt(credentials, quota, gate, o, held)
+        std.sync.Shared.with(slots) { s => s.release(1) }
+        match outcome {
+            .Err(e) => fail e.clone(),
+            .Ok(a) => {
+                if a.reply is .Some(r) { return r.clone() }
+                if a.again is .Some(c) { held = Chosen { credential: c.clone() } }
+            }
+        }
+    }
+}
+
+priv fn paused(host: str, operation: str, retry_at: i64) -> ApiError {
+    ApiError { kind: .RateLimit, host: host.clone(), operation: operation.clone(), message: "github requests to $host are paused until the rate limit resets.", retry_at: .Some(retry_at) }
+}
+
+priv fn attempt(credentials: std.sync.Shared<std.sync.Mutex<CredentialState>>, quota: std.sync.Shared<std.sync.Mutex<Quota>>, gate: std.sync.Shared<std.sync.Semaphore>, o: Outbound, held: Chosen) -> Attempt
+    needs { forge.Net, forge.Settings, forge.RateLimit, AppSession, GitHubCli, core.Config, std.sys.Clock } fails { ApiError } {
+    // A pause on one account never blocks another.
+    let scope: str = if o.ctx.credential_scope.is_empty() { held.credential.fingerprint.clone() } else { o.ctx.credential_scope.clone() }
+    let key = forge.RateKey { provider: "github", host: o.host.clone(), scope: scope.clone() }
+    let now = core.now_ms()
+    let spent = std.sync.Shared.with_mutex(quota) { mut q => exhausted_until(q, "${o.host}\n${o.resource}\n$scope", o.allow_reserve, now) }
+    if spent is .Some(at) { fail paused(o.host, o.operation, at) }
+    let lease: u64 = match (try forge.RateLimit.check(key, o.allow_reserve)) { .Ok(l) => l, .Err(p) => fail paused(o.host, o.operation, p.retry_at) }
+
+    let request = o.request.clone()
+    request.headers.push(forge.Header { name: "x-github-api-version", value: "2022-11-28" })
+    request.headers.push(forge.Header { name: "user-agent", value: "t3code" })
+    request.headers.push(forge.Header { name: "authorization", value: "Bearer ${held.credential.token}" })
+    let response: forge.HttpResponse = match (try forge.Net.send(request)) {
+        .Ok(r) => r.clone(),
+        .Err(_) => fail ApiError { kind: .Request, host: o.host.clone(), operation: o.operation.clone(), message: "Could not reach GitHub at ${o.host}." },
+    }
+    let read = if o.graphql { read_graphql(response) } else { GraphQlRead {} }
+    let answer = if o.graphql { classify_graphql(response, read) } else { classify_rest(response, o.accept_not_modified) }
+    let status: u64 = response.status.to_u64()
+    if snapshot_of(response) is .Some(seen) {
+        std.sync.Shared.with_mutex(quota) { mut q => note_quota(mut q, "${o.host}\n${seen.0}\n$scope", seen.1) }
+    }
+
+    if held.from_app && refused_to_app(answer, status) {
+        if (try personal_credential(credentials, gate, o.host)) is .Ok(own) {
+            forge.RateLimit.record_success(key, lease)
+            return Attempt { reply: .None, again: .Some(own.clone()) }
+        }
+    }
+    match answer {
+        .Done { .. } => {
+            forge.RateLimit.record_success(key, lease)
+            Attempt { reply: .Some(Reply { response, read, source: held.credential.source.clone() }), again: .None }
+        }
+        .RateLimited => {
+            let retry_at = retry_at_from(response, core.now_ms())
+            forge.RateLimit.record_rate_limit(key, lease, retry_at)
+            fail ApiError { kind: .RateLimit, host: o.host.clone(), operation: o.operation.clone(), message: "GitHub API rate limit exceeded.", status, retry_at }
+        }
+        .Unauthorized => {
+            // The source may hold a newer token than the one that was refused.
+            AppSession.invalidate(o.host, held.credential.token)
+            forget_credential(credentials, o.host)
+            fail authentication_error(o.host, o.operation)
+        }
+        .NotFound => fail ApiError { kind: .NotFound, host: o.host.clone(), operation: o.operation.clone(), message: NOT_FOUND, status, credential: held.credential.source.clone() },
+        .Failed { messages } => fail ApiError {
+            kind: .Response,
+            host: o.host.clone(),
+            operation: o.operation.clone(),
+            message: if messages.is_empty() { "GitHub returned HTTP $status." } else { "GitHub returned an error: ${joined(messages, "; ")}" },
+            status,
+            github_errors: messages.clone(),
+        },
+    }
+}

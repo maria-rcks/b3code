@@ -91,3 +91,15 @@ Projects and git code persist `repository_key_from_remote`, never `normalize_git
 A package that depends on `tls` directly needs the `http` -> `tls` grants removed from
 `workspace.blood` (done), and dependencies resolve to the `v0.0.19` release, which is older than
 `~/blood-src`: it has no `tls.Client`.
+
+## GitHub transport
+
+`GitHubApi.rest` and `GitHubApi.graphql` (`pkg/forge_github/api.blood`) carry the credential, the quota reserve,
+the pause and the eight slots. Below them sit `GitHubCli` (every `gh` run, four at once) and `AppSession` (the
+GitHub App's token, `.None` without the app); `AppAccess` says which repositories the app reaches.
+
+- `ctx.credential_scope` is a fingerprint that must have been handed to `GitHubApi.pin` (or a call's own `pin`).
+  An unknown one fails as an authentication error rather than falling back to another account.
+- Documents come from `op_<name>()` in the generated `queries.blood`: `tools/gql-gen/run.sh ~/t3code` rewrites it.
+  Check `data` with `has_shape(data, op.shape)`; a mismatch is `unreadable(host, operation)`.
+- Several lookups in one document: `sliced_document`, `sliced_variables`, a `partial` call, `split_slices`.
