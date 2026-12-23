@@ -28,7 +28,8 @@ process; nobody else touches it. Everything else goes through `SessionHost`:
 - `next` gives the next `Ticket { id, op }` or `.None` at once. `wake_fd` is readable while there is
   one: poll it beside the child's descriptors.
 - `reply` exactly once per ticket, later and from another thread if the operation is slow.
-- `emit` commits events on the calling thread. `false` means stop the runtime and return.
+- `emit` queues events, which are stored in order, and waits while too many are queued. `false` means
+  stop the runtime and return.
 
 Optional operations are announced in `SessionTraits`; without the flag they fail `Unsupported`. The
 operations of `Adapters` other than `run` are called inside command decisions: answer from memory.
