@@ -68,6 +68,16 @@ snapshots, history pages and jumps, by value and by bytes before compression; th
 `--only transcript`, `--time`. `reads/live.ts` watches Replay turns and checks every live frame against the TypeScript server
 reading the same log.
 
+`lifecycle-cross.ts` gives both servers the same threads and runs one sequence of commands and turns on each (rewinds, forks, provider
+switches, restored worktrees, restarts), then compares every row, file, git ref and request: `node lifecycle-cross.ts [--only a,b]`,
+about 25 minutes for all. `LC_OUT=<folder>` keeps both results, `LC_ROOT=<name>` lets two run at once.
+
+`replays/run.ts` runs the TypeScript repo's recorded provider fixtures through both whole servers: `replays/cli.mjs` stands in for the
+provider's program and plays the transcript, and the final projections are compared. `node replays/run.ts [--only codex/,simple]`, about
+12 minutes for all. Not run: Cursor and OpenCode (recorded below their process) and scenarios that move the test clock.
+
+`telemetry/run-metrics.ts` compares what both count for finished runs.
+
 ## Benchmark
 
 ```sh

@@ -1,7 +1,8 @@
 // The TypeScript repo's replay fixtures through both whole servers: each scenario's own steps over RPC, with
 // `cli.mjs` playing the recorded transcript as the provider's program, and the final projections compared.
 //   T3_BLOOD=<binary> node replays/run.ts [--only name,driver/] [--jobs 6] [--verbose]
-// REPLAY_OUT=<folder> keeps what both servers left.
+// REPLAY_OUT=<folder> keeps what both servers left, REPLAY_REST=<ms> looks that much later, and
+// REPLAY_AGAINST=ts-src compares TypeScript with itself: what differs there too is timing.
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -110,6 +111,8 @@ const runServer = async (server: string, c: Case, scenario: any, input: any) => 
   let at = "";
   try {
     const { rpc } = await session(running);
+    // Which modes fx takes is known from its first check; a turn sent before that is refused once and retried.
+    if (driver === "fx") await sleep(3000);
     const send = (command: any) => rpc.call("orchestration.dispatchCommand", command);
     const existing = all("SELECT project_id FROM projection_projects WHERE deleted_at IS NULL")[0]?.project_id;
     if (existing) await rpc.call("projects.mutate", { type: "project.delete", commandId: "drop-project", projectId: existing }).catch(() => {});
@@ -155,7 +158,7 @@ const runServer = async (server: string, c: Case, scenario: any, input: any) => 
       }
     }
     for (const id of scenario.projectionThreadIds) await idle(id);
-    await sleep(400);
+    await sleep(Number(process.env.REPLAY_REST ?? 400));
   } catch (error: any) {
     const failure = error.exit?.cause?.[0]?.error;
     problem = `${at}: ${failure ? `${failure._tag}: ${failure.message}` : String(error.message ?? error)}`.slice(0, 500);
@@ -206,7 +209,9 @@ const dump = (all: (sql: string) => any[], project: string, root: string) => {
         .replaceAll(encodeURIComponent(project), "<workspace>")
         .replaceAll(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, "<time>")
         .replaceAll(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<uuid>")
-        .replaceAll(/(\\?"(?:durationMs|elapsedMs)\\?":)[\d.]+/g, "$10"),
+        // A plan step done within its first millisecond has no duration at all.
+        .replaceAll(/,\\?"durationMs\\?":[\d.]+/g, "")
+        .replaceAll(/(\\?"elapsedMs\\?":)[\d.]+/g, "$10"),
     ).sort();
   }
   return out;
@@ -255,7 +260,7 @@ const worker = async () => {
         continue;
       }
       const ts = await runServer("ts-src", c, scenario, input);
-      const blood = await runServer("blood", c, scenario, input);
+      const blood = await runServer(process.env.REPLAY_AGAINST ?? "blood", c, scenario, input);
       if (process.env.REPLAY_OUT) fs.writeFileSync(path.join(process.env.REPLAY_OUT, `${c.name.replaceAll("/", "-")}.json`), JSON.stringify({ ts, blood }));
       const found = differences(ts, blood);
       // The recording did not carry TypeScript through either: the comparison says little.
