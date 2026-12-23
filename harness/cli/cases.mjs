@@ -324,7 +324,95 @@ const fake = (dir, programs) => {
   for (const [name, body] of Object.entries(programs)) fs.writeFileSync(path.join(dir, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
 };
 
+/**
+ * Clerk's device sign-in and the relay on one https port of this machine: `serve` starts it, and its
+ * answers follow from the user code it handed out. Both CLIs reach it through `NODE_EXTRA_CA_CERTS`.
+ */
+const cloud = async (root, port) => {
+  const { createServer } = await import("node:https");
+  const pem = (name) => path.join(root, name);
+  fs.mkdirSync(root, { recursive: true });
+const openssl = (...argv) => execFileSync("openssl", argv, { stdio: "ignore" });
+  const ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"];
+  // A server certificate of its own: Blood's TLS refuses one that is also an authority.
+  openssl("req", "-x509", ...ec, "-days", "2", "-subj", "/CN=stand-in authority", "-addext", "keyUsage=critical,keyCertSign", "-keyout", pem("ca-key.pem"), "-out", pem("ca.pem"));
+  openssl("req", ...ec, "-subj", "/CN=stand-in", "-keyout", pem("key.pem"), "-out", pem("request.pem"));
+  fs.writeFileSync(pem("extensions"), "subjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n");
+  openssl("x509", "-req", "-in", pem("request.pem"), "-CA", pem("ca.pem"), "-CAkey", pem("ca-key.pem"), "-CAcreateserial", "-days", "2", "-extfile", pem("extensions"), "-out", pem("cert.pem"));
+  const state = { answers: [], relay: 200, lifetime: 600, refresh: 400, seen: [], asked: {} };
+  const claims = (who) => `x.${Buffer.from(JSON.stringify(who)).toString("base64url")}.y`;
+  const server = createServer({ key: fs.readFileSync(pem("key.pem")), cert: fs.readFileSync(pem("cert.pem")) }, async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const form = Object.fromEntries(new URLSearchParams(body));
+    const say = (status, value) => (res.writeHead(status, { "content-type": "application/json" }), res.end(JSON.stringify(value)));
+    if (req.url === "/oauth/device_authorization") {
+      const code = `d${Object.keys(state.asked).length}`;
+      state.asked[code] = [...state.answers];
+      return say(200, { device_code: code, user_code: "WXYZ-1234", verification_uri: "https://sign.in/device", ...(state.complete ? { verification_uri_complete: "https://sign.in/device?code=WXYZ-1234" } : {}), expires_in: state.lifetime, interval: 1 });
+    }
+    if (req.url === "/oauth/token") {
+      state.seen.push(`${form.grant_type} ${form.client_id}`);
+      if (form.grant_type === "refresh_token") return state.refresh === 200 ? say(200, { access_token: "again", expires_in: 3600, token_type: "Bearer" }) : say(state.refresh, { error: "invalid_grant" });
+      const next = state.asked[form.device_code].shift();
+      if (next === 500) return say(500, {});
+      return typeof next === "string" ? say(400, { error: next }) : say(200, { access_token: "tok", refresh_token: "ref", expires_in: 3600, token_type: "Bearer", ...(next && { id_token: claims(next) }) });
+    }
+    state.seen.push(`${req.method} ${req.url.replace(/[0-9a-f-]{36}/, "<id>")} ${req.headers.authorization}`);
+    return say(state.relay, state.relay === 200 ? { ok: true } : state.relay === 201 ? { ok: false } : { error: "no" });
+  });
+  await new Promise((r) => server.listen(port, "127.0.0.1", r));
+  return { state, close: () => (server.closeAllConnections(), new Promise((r) => server.close(r))), env: {
+    NODE_EXTRA_CA_CERTS: pem("ca.pem"), T3CODE_RELAY_URL: `https://127.0.0.1:${port}`, T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: "cli",
+    T3CODE_CLERK_PUBLISHABLE_KEY: `pk_test_${Buffer.from(`127.0.0.1:${port}$`).toString("base64").replace(/=+$/, "")}`,
+  } };
+};
+
 export const groups = {
+  async connect(context) {
+    const at = ["--base-dir", "<base>"];
+    // Each side has a stand-in of its own, so neither uses up the other's answers.
+    const sides = { ts: await cloud(path.join(context.root, "cloud-a"), 4917), blood: await cloud(path.join(context.root, "cloud-b"), 4918) };
+    const client = path.join(context.root, "cloudflared");
+    fs.writeFileSync(client, '#!/bin/sh\necho "cloudflared version 2026.10.4 (built 2026-10-01-00:00 UTC)"\n', { mode: 0o755 });
+    const set = (value) => (vars, side) => void Object.assign(sides[side].state, value);
+    const withClient = (vars) => ({ ...sides[vars.side].env, T3CODE_CLOUDFLARED_PATH: client });
+    const without = (vars) => sides[vars.side].env;
+    const c = (...argv) => step(["connect", ...argv, ...at], { pathOf: withClient });
+    const bare = (...argv) => step(["connect", ...argv, ...at], { pathOf: without });
+    const secrets = (vars) => path.join(vars.base, "userdata/secrets");
+    const put = (name, value) => (vars) => (fs.mkdirSync(secrets(vars), { recursive: true }), fs.writeFileSync(path.join(secrets(vars), `${name}.bin`), value));
+    const kept = { note: "secrets", value: (vars) => {
+      const dir = secrets(vars);
+      return fs.readdirSync(dir).filter((f) => f.startsWith("cloud")).sort().map((f) => `${f} ${fs.readFileSync(path.join(dir, f), "utf8").replace(/\d{13}(\.0)?/, "<ms>")}`).join("\n");
+    } };
+    const heard = { note: "requests", value: (vars) => sides[vars.side].state.seen.splice(0).join("\n") };
+    const status = [c("status"), c("status", "--json")];
+    const s = (kind, port, base) => server(context, kind, port, base);
+    const expired = JSON.stringify({ accessToken: "old", refreshToken: "ref", expiresAtEpochMs: 5, identity: "me" });
+    const offline = [
+      ...status, bare("status"), bare("status", "--json"), bare("link"), c("publish"), c("publish", "--disable"), kept, c("unlink"), c("logout"), heard,
+      set({ answers: ["authorization_pending", { email: "a@b.c", sub: "s" }], complete: true }), c("login"), kept, heard, ...status, c("login"), c("publish"), ...status, c("publish"), c("publish", "--disable"), kept,
+      c("link", "--publish-only"), kept, ...status, c("link"), kept, ...status, c("link", "--headless"),
+      put("cloud-linked-user-id", "user_1"), put("cloud-relay-url", "https://relay.example.com"), ...status, put("cloud-link-revoked", "1"), ...status, c("link"), kept,
+      put("cloud-linked-user-id", "user_1"), c("publish"), c("publish", "--disable"), c("unlink"), kept, heard, ...status,
+      set({ relay: 201 }), c("unlink"), set({ relay: 500 }), c("unlink"), set({ relay: 200 }),
+      put("cloud-cli-oauth-token", expired), c("link"), heard, set({ answers: [{ sub: "s" }] }), c("login"), kept,
+      put("cloud-cli-oauth-token", expired), set({ refresh: 200 }), c("login"), kept, c("logout"), kept, heard,
+      set({ answers: ["access_denied"], complete: false }), c("login"), set({ answers: ["expired_token"] }), c("login"), set({ answers: ["odd"] }), c("login"), set({ answers: ["authorization_pending", "authorization_pending", "authorization_pending"], lifetime: 2 }), c("login"),
+      put("cloud-cli-oauth-token", "nope"), ...status, c("unlink"), c("logout"),
+      (vars) => fs.writeFileSync(path.join(vars.base, "userdata/server-runtime.json"), JSON.stringify({ version: 1, pid: 4194300, port: 1, origin: "http://127.0.0.1:1", startedAt: "2026-01-01T00:00:00.000Z" })), c("unlink"),
+    ];
+    const live = (kind, port) => {
+      const up = s(kind, port);
+      return session(context, `connect-${kind}`, [set({ answers: [{ email: "a@b.c" }] }), up.start, c("login"), c("link"), ...status, c("unlink"), up.stop])();
+    };
+    const out = [...(await session(context, "connect-offline", offline)())];
+    out.push(...(await live("ts", 4936)), ...(await live("blood", 4938)));
+    await Promise.all(Object.values(sides).map((x) => x.close()));
+    return out;
+  },
+
   async theme(context) {
     const at = ["--base-dir", "<base>"];
     const show = step(["theme", "show", ...at]);
