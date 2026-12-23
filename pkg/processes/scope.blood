@@ -1,0 +1,448 @@
+/// Agent scopes (`process/agentScope.ts`): on Linux with a systemd user manager each agent runs in
+/// its own scope under the server's slice, so its memory can be capped, read and reclaimed, and so
+/// what a dead server left running can be stopped. Without one only the OOM score is raised.
+///
+/// Covers [[Wrap]], [[Launch]], [[AgentScope]], [[AgentScope.Live]], [[ControlGroups]],
+/// [[owned_slice]], [[scope_command]].
+namespace processes
+
+pub const AGENT_SLICE: str = "app-t3code-agents.slice"
+const PARENT_SLICE: str = "app-t3code.slice"
+/// Above the user manager's default so agents die before the session.
+pub const OOM_SCORE_ADJ: u64 = 300
+const RAISE_OOM: str = "{ echo 300 >/proc/self/oom_score_adj; } 2>/dev/null"
+const MAX_TRACKED: u64 = 500
+const GIB: u64 = 1_073_741_824
+
+/// What to run in a scope.
+pub struct Wrap {
+    pub command: str,
+    pub args: Vec<str> = [],
+    /// Part of the unit's name, such as `claude` or `terminal`.
+    pub name: str,
+    pub thread_id: str = "",
+    /// `PATH` to find `command` on; empty means the server's.
+    pub path: str = "",
+    /// Terminals outlive a restart; agents stay eligible for orphan cleanup.
+    pub survives_restart: bool = false,
+    /// A process several threads share keeps running after a tool's OOM.
+    pub shared: bool = false,
+}
+
+pub struct Launch {
+    pub command: str,
+    pub args: Vec<str> = [],
+    /// The systemd scope the command runs in, or `""`.
+    pub unit: str = "",
+}
+
+pub struct ScopeInfo {
+    /// Relative to the cgroup root.
+    pub path: str,
+    /// `""` for a process several threads share.
+    pub thread_id: str = "",
+    pub agent: str,
+}
+
+pub struct ControlGroups {
+    pub slice: str,
+    pub scopes: Vec<ScopeInfo> = [],
+}
+
+pub shareable service AgentScope {
+    fn wrap(request: Wrap) -> Launch
+    fn oom_killed(thread_id: str) -> bool
+    /// Reaps what is left after the owning agent exits, including `setsid` descendants.
+    fn stop(unit: str)
+    /// Kills everything in the thread's own scope; `true` when one was killed.
+    fn kill(thread_id: str) -> bool
+    fn control_groups() -> Option<ControlGroups>
+    fn clear(thread_id: str)
+    /// Probes systemd, stops the agents a dead server left and applies the limits. Idempotent.
+    fn prepare()
+}
+
+priv fn start_script(scoped: bool) -> str {
+    if scoped {
+        "$RAISE_OOM\n: \"$${XDG_RUNTIME_DIR:=$$1}\"\nexport XDG_RUNTIME_DIR\nshift\nexec \"$$@\""
+    } else {
+        "$RAISE_OOM\nexec \"$$@\""
+    }
+}
+
+/// `exec` at every step keeps the pid, stdio and signals.
+pub fn scope_command(command: str, args: [str], runtime_dir: str, systemd_run: str, slice: str, unit: str, options: [str]) -> Launch {
+    let out: Vec<str> = ["-c", start_script(!unit.is_empty()), "t3-agent"]
+    if !unit.is_empty() {
+        out.push(runtime_dir.clone())
+        out.push(systemd_run.clone())
+        out.push("--user")
+        out.push("--scope")
+        out.push("--quiet")
+        out.push("--slice=$slice")
+        out.push("--unit=$unit")
+        for o in options { out.push(o.clone()) }
+        out.push("--")
+    }
+    out.push(command.clone())
+    for a in args { out.push(a.clone()) }
+    Launch { command: "/bin/sh", args: out, unit: unit.clone() }
+}
+
+/// The slice that only this state folder's agents run in.
+pub fn owned_slice(state_dir: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(state_dir).view_of())
+    let hex = std.enc.hex_str(digest)
+    "app-t3code-agents-${hex[0..12]}.slice"
+}
+
+pub struct Systemd {
+    pub systemd_run: str,
+    pub systemctl: str,
+    pub runtime_dir: str,
+    pub oom_policy: bool,
+}
+
+priv struct Tracked { thread_id: str, unit: str, oom_killed: bool = false, shared: bool = false }
+
+priv struct ScopeData {
+    probed: bool = false,
+    systemd: Option<Systemd> = .None,
+    tracked: Vec<Tracked> = [],
+    slice_group: str = "",
+    applied_total: u64 = 0,
+    applied_swap: bool = false,
+}
+
+priv struct Ctl { code: u64, stdout: str, stderr: str }
+
+priv fn run_tool(program: str, args: Vec<str>, timeout_ms: u64) -> Option<Ctl> needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    c.timeout_ns = timeout_ms * 1_000_000
+    match (try std.sys.Process.run_status(c)) {
+        .Err(_) => .None,
+        .Ok(out) => {
+            if out.timed_out { return .None }
+            let code: u64 = match out.status {
+                .Code { code } => code.to_u64(),
+                .Signal { number } => 128 + number.to_u64(),
+                .Unknown => 1,
+            }
+            .Some(Ctl { code, stdout: out.stdout.clone(), stderr: out.stderr.clone() })
+        }
+    }
+}
+
+priv fn key_values(text: str, key: str) -> str {
+    for line in text.split("\n") {
+        if line.starts_with(key) && line.len() > key.len() && line.byte(key.len()) == '=' { return line[key.len() + 1..line.len()].clone().trim().clone() }
+    }
+    ""
+}
+
+priv fn counter(text: str, key: str) -> Option<u64> {
+    for line in text.split("\n") {
+        if line.starts_with(key) && line.len() > key.len() && line.byte(key.len()) == ' ' { return (try std.num.parse_u64(line[key.len() + 1..line.len()].clone().trim().clone())).ok() }
+    }
+    .None
+}
+
+priv fn cgroup_text(group: str, file: str) -> str needs { std.sys.Fs } {
+    (try read_proc("/sys/fs/cgroup$group/$file")).ok() ?? ""
+}
+
+priv fn scope_options() -> Vec<str> { ["--property=TimeoutStopSec=10s", "--property=Delegate=yes"] }
+
+/// `ownedByAnother` is true while another live server uses this state folder.
+priv fn stop_leftovers(systemctl: str, slice: str, owned_by_another: bool) needs { std.sys.Process, std.sys.Fs, std.Log } {
+    if owned_by_another { return }
+    let .Some(shown) = run_tool(systemctl, ["--user", "show", slice.clone(), "--property=ActiveState,ControlGroup"], 5000) else { return }
+    if key_values(shown.stdout, "ActiveState") != "active" { return }
+    let group = key_values(shown.stdout, "ControlGroup")
+    if !group.is_empty() && (counter(cgroup_text(group, "cgroup.events"), "populated") ?? 1) == 0 { return }
+    std.Log.warn("Stopping agents left by a previous server", [std.log.Field.Str("slice", slice)])
+    let stopped = run_tool(systemctl, ["--user", "stop", slice.clone()], 30_000)
+    let ok = match stopped { .Some(c) => c.code == 0, .None => false }
+    if !ok { std.Log.warn("Could not stop agents left by a previous server", [std.log.Field.Str("slice", slice)]) }
+}
+
+priv fn probe(systemd_run: str, options: Vec<str>) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = ["--user", "--scope", "--quiet", "--collect", "--slice=$AGENT_SLICE"]
+    for o in options { args.push(o.clone()) }
+    args.push("--")
+    args.push("true")
+    match run_tool(systemd_run, args, 5000) { .Some(c) => c.code == 0, .None => false }
+}
+
+priv fn find_systemd(runtime_dir: str, path: str, state_dir: str, owned_by_another: bool) -> Option<Systemd> needs { std.sys.Process, std.sys.Fs, std.Log } {
+    if !std.os.linux() || runtime_dir.is_empty() { return .None }
+    let .Some(systemd_run) = resolve_command("systemd-run", path) else { return .None }
+    let .Some(systemctl) = resolve_command("systemctl", path) else { return .None }
+    stop_leftovers(systemctl, owned_slice(state_dir), owned_by_another)
+    let with_policy = scope_options()
+    with_policy.push("--property=OOMPolicy=stop")
+    // Scopes take OOMPolicy from systemd 253; older managers still get scopes.
+    let oom_policy = probe(systemd_run, with_policy)
+    if !oom_policy && !probe(systemd_run, scope_options()) {
+        std.Log.info("Agent scopes are off: no systemd user manager")
+        return .None
+    }
+    let _ = set_properties(systemctl, PARENT_SLICE, ["CPUWeight=10", "IOWeight=10", "TasksMax=25%"])
+    .Some(Systemd { systemd_run, systemctl, runtime_dir: runtime_dir.clone(), oom_policy })
+}
+
+priv fn set_properties(systemctl: str, slice: str, properties: Vec<str>) -> bool needs { std.sys.Process, std.Log } {
+    let args: Vec<str> = ["--user", "set-property", "--runtime", slice.clone()]
+    for p in properties { args.push(p.clone()) }
+    let ok = match run_tool(systemctl, args, 5000) { .Some(c) => c.code == 0, .None => false }
+    if !ok { std.Log.warn("Could not set resource limits on an agents slice", [std.log.Field.Str("slice", slice)]) }
+    ok
+}
+
+priv struct MemInfo { total: u64, swap: bool }
+
+priv fn meminfo() -> MemInfo needs { std.sys.Fs } {
+    let text = (try read_proc("/proc/meminfo")).ok() ?? ""
+    let out = MemInfo { total: 0, swap: true }
+    for line in text.split("\n") {
+        let parts: Vec<str> = []
+        for p in line.split(" ") { if p.len() > 0 { parts.push(p.clone()) } }
+        if parts.len() < 2 { continue }
+        if parts[0] == "MemTotal:" { out.total = (std.num.parse_u64(parts[1]) ?? 0) * 1024 }
+        if parts[0] == "SwapTotal:" { out.swap = (std.num.parse_u64(parts[1]) ?? 1) != 0 }
+    }
+    out
+}
+
+/// Agents leave about 6 GB free before throttling and 4 GB before an OOM kill. Without swap,
+/// `MemoryHigh` stalls every agent and never reaches the kill.
+pub fn memory_limits(total: u64, swap: bool) -> Vec<str> {
+    let high: str = if swap { "${std.num.max(if total > 6 * GIB { total - 6 * GIB } else { 0 }, total / 2)}" } else { "infinity" }
+    let max = std.num.max(if total > 4 * GIB { total - 4 * GIB } else { 0 }, total / 4 * 3)
+    ["MemoryHigh=$high", "MemoryMax=$max"]
+}
+
+/// `"gone"`, `"oom-killed"`, `"running"` or `"stopping"`.
+priv fn classify(systemctl: str, unit: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let .Some(shown) = run_tool(systemctl, ["--user", "show", unit.clone(), "--property=LoadState,ActiveState,Result,OOMPolicy,ControlGroup"], 5000) else { return "unknown" }
+    if shown.code != 0 { return "unknown" }
+    if key_values(shown.stdout, "Result") == "oom-kill" { return "oom-killed" }
+    let active = key_values(shown.stdout, "ActiveState")
+    if key_values(shown.stdout, "LoadState") != "loaded" || active == "inactive" || active == "failed" { return "gone" }
+    let group = key_values(shown.stdout, "ControlGroup")
+    let ooms: u64 = if group.is_empty() { 0 } else { counter(cgroup_text(group, "memory.events"), "oom_kill") ?? 0 }
+    let populated: u64 = if group.is_empty() { 1 } else { counter(cgroup_text(group, "cgroup.events"), "populated") ?? 1 }
+    if active == "deactivating" || ooms > 0 || populated == 0 { return "stopping" }
+    "running"
+}
+
+priv fn forget_unit(systemctl: str, unit: str) needs { std.sys.Process } {
+    let .Some(shown) = run_tool(systemctl, ["--user", "show", unit.clone(), "--property=ActiveState"], 5000) else { return }
+    if key_values(shown.stdout, "ActiveState") == "failed" { let _ = run_tool(systemctl, ["--user", "reset-failed", unit.clone()], 5000) }
+}
+
+pub layer AgentScope.Live: AgentScope needs { core.Config, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.Log, ProviderProcesses } {
+    let data: std.sync.Shared<std.sync.Mutex<ScopeData>> = std.sync.Shared.new_mutex<ScopeData>(ScopeData {})
+
+    fn prepare() { let _ = systemd_of(data) }
+
+    fn wrap(request: Wrap) -> Launch {
+        let path: str = if request.path.is_empty() { core.Config.env("PATH") ?? "" } else { request.path.clone() }
+        let .Some(resolved) = resolve_command(request.command, path) else {
+            return Launch { command: request.command.clone(), args: request.args.clone() }
+        }
+        let .Some(sd) = systemd_of(data) else {
+            return scope_command(resolved, request.args, "", "", "", "", [])
+        }
+        apply_limits(data, sd.systemctl)
+        let id = core.uuid()
+        let unit = "t3code-${request.name}-${id[0..8]}.scope"
+        let continuing = request.shared && sd.oom_policy
+        let owned = !request.thread_id.is_empty() && !continuing
+        if !request.thread_id.is_empty() {
+            let previous = track(data, request.thread_id, if owned { unit.clone() } else { "" }, request.shared)
+            if !previous.is_empty() { forget_unit(sd.systemctl, previous) }
+        }
+        let options = scope_options()
+        if sd.oom_policy { options.push("--property=OOMPolicy=${if continuing { "continue" } else { "stop" }}") }
+        // Without an owning thread nothing reads the result, so systemd unloads a failed unit.
+        if !owned { options.push("--collect") }
+        let slice: str = if request.survives_restart { AGENT_SLICE } else { owned_slice(core.Config.paths().state_dir) }
+        scope_command(resolved, request.args, sd.runtime_dir, sd.systemd_run, slice, unit, options)
+    }
+
+    fn oom_killed(thread_id: str) -> bool {
+        let .Some(found) = tracked(data, thread_id) else { return false }
+        if found.1 { return true }
+        let .Some(sd) = systemd_of(data) else { return false }
+        for _attempt in 0..20 {
+            let status = classify(sd.systemctl, found.0)
+            if status == "running" || status == "unknown" { return false }
+            if status == "stopping" {
+                std.time.sleep(std.time.millis(100))
+                continue
+            }
+            forget_unit(sd.systemctl, found.0)
+            if status == "gone" { return false }
+            std.Log.warn("Agent scope was killed: out of memory", [std.log.Field.Str("unit", found.0)])
+            mark_killed(data, thread_id)
+            return true
+        }
+        false
+    }
+
+    fn stop(unit: str) {
+        if !unit.starts_with("t3code-") || !unit.ends_with(".scope") { return }
+        let .Some(sd) = systemd_of(data) else { return }
+        let .Some(shown) = run_tool(sd.systemctl, ["--user", "show", unit.clone(), "--property=LoadState,ActiveState,Result,OOMPolicy,ControlGroup"], 5000) else { return }
+        if key_values(shown.stdout, "LoadState") != "loaded" || key_values(shown.stdout, "ActiveState") != "active" || key_values(shown.stdout, "Result") == "oom-kill" { return }
+        let group = key_values(shown.stdout, "ControlGroup")
+        if !group.is_empty() && (counter(cgroup_text(group, "cgroup.events"), "populated") ?? 1) == 0 { return }
+        // The kernel counts OOM kills before signalling the victim: let OOMPolicy record the result.
+        if sd.oom_policy && key_values(shown.stdout, "OOMPolicy") != "continue" {
+            let ooms: Option<u64> = if group.is_empty() { .None } else { counter(cgroup_text(group, "memory.events"), "oom_kill") }
+            if ooms is .Some(n) && n == 0 {} else { return }
+        }
+        let _ = run_tool(sd.systemctl, ["--user", "stop", "--no-block", unit.clone()], 5000)
+    }
+
+    fn kill(thread_id: str) -> bool {
+        let .Some(found) = tracked(data, thread_id) else { return false }
+        if found.2 { return false }
+        let .Some(sd) = systemd_of(data) else { return false }
+        let .Some(shown) = run_tool(sd.systemctl, ["--user", "show", found.0.clone(), "--property=ActiveState,ControlGroup"], 5000) else { return false }
+        if shown.code != 0 || key_values(shown.stdout, "ActiveState") != "active" { return false }
+        let group = key_values(shown.stdout, "ControlGroup")
+        // cgroup.kill (Linux 5.14+) kills the whole tree at once; systemd's kill is the fallback.
+        if !group.is_empty() && (try std.sys.Fs.write("/sys/fs/cgroup$group/cgroup.kill", std.bytes.of_str("1"))).is_ok() { return true }
+        match run_tool(sd.systemctl, ["--user", "kill", "--signal=SIGKILL", found.0.clone()], 5000) { .Some(c) => c.code == 0, .None => false }
+    }
+
+    fn control_groups() -> Option<ControlGroups> {
+        let .Some(sd) = systemd_of(data) else { return .None }
+        let slice = slice_group(data)
+        if slice.is_empty() {
+            let .Some(shown) = run_tool(sd.systemctl, ["--user", "show", AGENT_SLICE, "--property=ControlGroup"], 5000) else { return .None }
+            slice = key_values(shown.stdout, "ControlGroup")
+            // Empty until the first agent starts the slice.
+            if slice.is_empty() { return .None }
+            set_slice_group(data, slice)
+        }
+        let owned = "$slice/${owned_slice(core.Config.paths().state_dir)}"
+        let out = ControlGroups { slice: slice.clone() }
+        if (try std.sys.Fs.list("/sys/fs/cgroup$owned")) is .Ok(entries) {
+            for d in entries {
+                let .Some(agent) = scope_agent(d.name) else { continue }
+                out.scopes.push(ScopeInfo { path: "$owned/${d.name}", thread_id: thread_of(data, d.name), agent })
+            }
+        }
+        .Some(out)
+    }
+
+    fn clear(thread_id: str) {
+        if tracked(data, thread_id).is_none() { return }
+        let .Some(sd) = systemd_of(data) else { return }
+        let previous = track(data, thread_id, "", false)
+        if !previous.is_empty() { forget_unit(sd.systemctl, previous) }
+    }
+}
+
+/// `t3code-<agent>-<8 hex>.scope`.
+pub fn scope_agent(unit: str) -> Option<str> {
+    if !unit.starts_with("t3code-") || !unit.ends_with(".scope") || unit.len() < 7 + 1 + 1 + 8 + 6 { return .None }
+    let body: str = unit[7..unit.len() - 6].clone()
+    if body.len() < 10 || body.byte(body.len() - 9) != '-' { return .None }
+    for i in body.len() - 8..body.len() {
+        let b = body.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return .None }
+    }
+    .Some(body[0..body.len() - 9].clone())
+}
+
+/// One probe for the life of the process.
+priv fn systemd_of(data: std.sync.Shared<std.sync.Mutex<ScopeData>>) -> Option<Systemd> needs { core.Config, std.sys.Process, std.sys.Fs, std.Log, ProviderProcesses } {
+    let known: Option<Option<Systemd>> = std.sync.Shared.with_mutex(data, { mut d => if d.probed { .Some(copy_systemd(d.systemd)) } else { .None } })
+    if known is .Some(s) { return copy_systemd(s) }
+    let found = find_systemd(core.Config.env("XDG_RUNTIME_DIR") ?? "", core.Config.env("PATH") ?? "", core.Config.paths().state_dir, ProviderProcesses.other_owner_alive())
+    let kept = copy_systemd(found)
+    std.sync.Shared.with_mutex(data, { mut d =>
+        d.probed = true
+        d.systemd = copy_systemd(kept)
+    })
+    if found is .Some(sd) { apply_limits(data, sd.systemctl) }
+    found
+}
+
+priv fn copy_systemd(s: Option<Systemd>) -> Option<Systemd> {
+    match s {
+        .None => .None,
+        .Some(v) => .Some(Systemd { systemd_run: v.systemd_run.clone(), systemctl: v.systemctl.clone(), runtime_dir: v.runtime_dir.clone(), oom_policy: v.oom_policy }),
+    }
+}
+
+/// VMs and containers can resize RAM, so each launch re-checks the total the limits came from.
+priv fn apply_limits(data: std.sync.Shared<std.sync.Mutex<ScopeData>>, systemctl: str) needs { std.sys.Process, std.sys.Fs, std.Log } {
+    let memory = meminfo()
+    if memory.total == 0 { return }
+    let same: bool = std.sync.Shared.with_mutex(data, { mut d => d.applied_total == memory.total && d.applied_swap == memory.swap })
+    if same { return }
+    if !set_properties(systemctl, AGENT_SLICE, memory_limits(memory.total, memory.swap)) { return }
+    std.sync.Shared.with_mutex(data, { mut d =>
+        d.applied_total = memory.total
+        d.applied_swap = memory.swap
+    })
+}
+
+priv fn swap_tracked(mut d: ScopeData, thread_id: str, unit: str, shared: bool) -> str {
+    let previous: str = ""
+    let kept: Vec<Tracked> = []
+    let old = std.mem.take(mut d.tracked)
+    for t in old {
+        if t.thread_id == thread_id { previous = t.unit.clone() } else { kept.push(Tracked { thread_id: t.thread_id.clone(), unit: t.unit.clone(), oom_killed: t.oom_killed, shared: t.shared }) }
+    }
+    if !unit.is_empty() { kept.push(Tracked { thread_id: thread_id.clone(), unit: unit.clone(), shared }) }
+    if kept.len() > MAX_TRACKED { let _ = try kept.remove(0) }
+    d.tracked = kept
+    previous
+}
+
+/// Remembers the thread's scope, answering the one it replaced.
+priv fn track(data: std.sync.Shared<std.sync.Mutex<ScopeData>>, thread_id: str, unit: str, shared: bool) -> str {
+    std.sync.Shared.with_mutex(data, { mut d => swap_tracked(mut d, thread_id, unit, shared) })
+}
+
+/// `(unit, oom_killed, shared)`.
+priv fn find_tracked(d: ScopeData, thread_id: str) -> Option<(str, bool, bool)> {
+    for t in d.tracked { if t.thread_id == thread_id { return .Some((t.unit.clone(), t.oom_killed, t.shared)) } }
+    .None
+}
+
+priv fn tracked(data: std.sync.Shared<std.sync.Mutex<ScopeData>>, thread_id: str) -> Option<(str, bool, bool)> {
+    std.sync.Shared.with_mutex(data, { mut d => find_tracked(d, thread_id) })
+}
+
+priv fn mark_in(mut d: ScopeData, thread_id: str) {
+    for i in 0..d.tracked.len() { if d.tracked[i].thread_id == thread_id { d.tracked[i].oom_killed = true } }
+}
+
+priv fn mark_killed(data: std.sync.Shared<std.sync.Mutex<ScopeData>>, thread_id: str) {
+    std.sync.Shared.with_mutex(data, { mut d => mark_in(mut d, thread_id) })
+}
+
+priv fn owner_in(d: ScopeData, unit: str) -> str {
+    for t in d.tracked { if t.unit == unit && !t.shared { return t.thread_id.clone() } }
+    ""
+}
+
+priv fn thread_of(data: std.sync.Shared<std.sync.Mutex<ScopeData>>, unit: str) -> str {
+    std.sync.Shared.with_mutex(data, { mut d => owner_in(d, unit) })
+}
+
+priv fn slice_group(data: std.sync.Shared<std.sync.Mutex<ScopeData>>) -> str {
+    std.sync.Shared.with_mutex(data, { mut d => d.slice_group.clone() })
+}
+
+priv fn set_slice_group(data: std.sync.Shared<std.sync.Mutex<ScopeData>>, group: str) {
+    std.sync.Shared.with_mutex(data, { mut d => d.slice_group = group.clone() })
+}

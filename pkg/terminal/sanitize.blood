@@ -1,0 +1,417 @@
+/// What history keeps of the shell's output (`sanitizeTerminalHistoryChunk`): control sequences
+/// that ask the terminal for a reply are dropped, so replaying history does not ask again, and a
+/// sequence cut by a chunk boundary is held until the rest arrives.
+///
+/// Covers [[sanitize]], [[unfinished_replay]], [[Sanitized]].
+namespace terminal
+
+/// Clients keep this much output and drop a sequence their trim cuts through.
+pub const MAX_HELD_SEQUENCE: u64 = 524_288
+/// ESC and four intermediates: libghostty ignores every intermediate past the fourth.
+const MAX_HELD_ESCAPE: u64 = 5
+/// Leads the held text of a string or CSI that outgrew its limit and stays out of history.
+const OVERSIZED: u8 = 0x18
+/// Stands in for the ESC of an oversized sequence, which ended any string history left open.
+pub const STRING_TERMINATOR: str = "\u{1b}\\"
+/// Bound the unfinished sequence in snapshots so it cannot push history out of the client's budget.
+const MAX_SNAPSHOT_SEQUENCE: u64 = 4096
+
+pub struct Sanitized {
+    pub visible: str,
+    pub pending: str = "",
+}
+
+priv fn push_range(mut out: std.bytes.Bytes, s: [u8], start: u64, end: u64) {
+    if end > start { out.push_bytes(s[start..end]) }
+}
+
+priv fn done(mut out: std.bytes.Bytes, pending: str) -> Sanitized {
+    Sanitized { visible: std.text.from_utf8_lossy(out.view_of()), pending: pending.clone() }
+}
+
+priv fn text_of(s: [u8], start: u64, end: u64) -> str {
+    if end > start { std.text.from_utf8_lossy(s[start..end]) } else { "" }
+}
+
+/// Inside a CSI the terminal runs 0x00-0x0F; only those survive a strip.
+priv fn executed(s: [u8], start: u64, end: u64, mut out: std.bytes.Bytes) {
+    for i in start..end { if s[i] <= 0x0f { out.push_byte(s[i]) } }
+}
+
+priv fn all_of(s: str, from: u64, to: u64, extra: str) -> bool {
+    for i in from..to {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' { continue }
+        let found = false
+        for j in 0..extra.len() { if extra.byte(j) == b { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn strips_csi(body: str, final_byte: u8) -> bool {
+    let n = body.len()
+    match final_byte {
+        'n' => true
+        'R' => all_of(body, 0, n, ";?")
+        'c' => all_of(body, 0, n, ">=;?")
+        // DECRQM and DECRPM; the `$` keeps the setters.
+        'p' | 'y' => n > 0 && body.byte(n - 1) == '$' && all_of(body, 0, n - 1, ";?")
+        // XTVERSION (`>q`); DECSCUSR has a space intermediate and stays.
+        'q' => body.starts_with(">") && all_of(body, 1, n, ";")
+        // Kitty keyboard query and reply; a bare `u` restores the cursor and stays.
+        'u' => body.starts_with("?")
+        _ => false
+    }
+}
+
+/// DECRQSS and XTGETTCAP queries.
+priv fn strips_dcs(content: str) -> bool {
+    let at: u64 = 0
+    if content.len() > 0 && (content.byte(0) == '0' || content.byte(0) == '1') { at = 1 }
+    content.len() >= at + 2 && (content.byte(at) == '$' || content.byte(at) == '+') && (content.byte(at + 1) == 'q' || content.byte(at + 1) == 'r')
+}
+
+priv fn is_hex(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+
+/// `hex{1,4}/hex{1,4}/hex{1,4}`; `full` asks for four digits each.
+priv fn rgb_triple(s: str, full: bool) -> bool {
+    let parts = s.split("/")
+    if parts.len() != 3 { return false }
+    for p in parts {
+        if p.len() < 1 || p.len() > 4 || (full && p.len() != 4) { return false }
+        for i in 0..p.len() { if !is_hex(p.byte(i)) { return false } }
+    }
+    true
+}
+
+/// Ghostty reports colours as `rgb:rrrr/gggg/bbbb`; a lone shorter `rgb:` value only sets one.
+priv fn lone_short_rgb_setter(content: str) -> bool {
+    let at: u64 = 0
+    while at < content.len() && content.byte(at) >= '0' && content.byte(at) <= '9' { at += 1 }
+    if at == 0 || at + 5 > content.len() || content.byte(at) != ';' { return false }
+    let head: str = content[at + 1..at + 5].clone()
+    if (head.byte(0) | 0x20) != 'r' || (head.byte(1) | 0x20) != 'g' || (head.byte(2) | 0x20) != 'b' || head.byte(3) != ':' { return false }
+    let value: str = content[at + 5..content.len()].clone()
+    rgb_triple(value, false) && !rgb_triple(value, true)
+}
+
+priv fn strips_osc(content: str) -> bool {
+    let colour = content.starts_with("10;?") || content.starts_with("11;?") || content.starts_with("12;?")
+        || content.starts_with("10;rgb:") || content.starts_with("11;rgb:") || content.starts_with("12;rgb:")
+    colour && !lone_short_rgb_setter(content)
+}
+
+/// An OSC 4 whose every colour is `?` reports palette entries and sets none.
+priv fn is_palette_query(content: str) -> bool {
+    let at: u64 = 0
+    while at < content.len() && content.byte(at) < 0x20 { at += 1 }
+    if at >= content.len() || content.byte(at) != '4' || !content.contains("?") { return false }
+    let clean = std.bytes.Bytes.new()
+    for i in 0..content.len() { if content.byte(i) >= 0x20 { clean.push_byte(content.byte(i)) } }
+    let joined: str = std.text.from_utf8_lossy(clean.view_of())
+    let fields: Vec<str> = []
+    for f in joined.split(";") { if f.len() > 0 { fields.push(f.clone()) } }
+    if fields.is_empty() { return false }
+    if fields[0] != "4" || fields.len() < 3 || (fields.len() - 1) % 2 != 0 { return false }
+    for i in 1..fields.len() { if (i - 1) % 2 == 1 && fields[i] != "?" { return false } }
+    true
+}
+
+priv fn strip_terminator(value: str) -> str {
+    let n = value.len()
+    if value.ends_with("\u{1b}\\") { return value[0..n - 2].clone() }
+    if value.ends_with("\u{07}") { return value[0..n - 1].clone() }
+    if value.ends_with("\u{9c}") { return value[0..n - 2].clone() }
+    value.clone()
+}
+
+priv struct C1 {
+    /// ESC form of the sequence the code point starts, or `""` when it returns to ground.
+    next: str
+    /// Its 0x9A byte ran DECID, which replies with device attributes.
+    query: bool
+    /// What replays its visible effect from ground.
+    safe: str
+}
+
+/// Outside ground and OSC, libghostty parses a code point's UTF-8 bytes one at a time.
+priv fn c1_effect(cp: u32) -> Option<C1> {
+    let next: str = ""
+    let have = false
+    let query = false
+    let safe: str = ""
+    let shift: u32 = if cp > 0xffff { 18 } else if cp > 0x7ff { 12 } else { 6 }
+    while shift > 0 {
+        shift -= 6
+        let byte: u8 = (0x80 | ((cp >> shift) & 0x3f)).to_u8()
+        if have && next.is_empty() {
+            safe.push("\u{fffd}")
+        } else if have && next.starts_with("\u{1b}]") {
+            next.push("\u{fffd}")
+        } else if byte == 0x9b {
+            next = "\u{1b}["
+            have = true
+        } else if byte == 0x9d {
+            next = "\u{1b}]"
+            have = true
+        } else if byte == 0x90 {
+            next = "\u{1b}P"
+            have = true
+        } else if byte == 0x98 || byte == 0x9e || byte == 0x9f {
+            next = "\u{1b}_"
+            have = true
+        } else if byte < 0xa0 {
+            next = ""
+            have = true
+            query = byte == 0x9a
+            // Any other C1 control but ST runs as ESC plus the byte less 0x40.
+            safe = if query || byte == 0x9c { "" } else { "\u{1b}${std.text.from_utf8_lossy([byte - 0x40])}" }
+        }
+    }
+    if !have { return .None }
+    .Some(C1 { next, query, safe })
+}
+
+priv struct StringEnd {
+    end: u64
+    /// Where the C1 code point that ended the string starts.
+    c1_at: u64 = 0
+    c1: Option<C1> = .None
+}
+
+/// BEL ends only OSC; inside the other strings it is payload. Non-ASCII is the reverse.
+priv fn find_string_end(input: [u8], start: u64, is_osc: bool) -> Option<StringEnd> {
+    let at = start
+    while at < input.len() {
+        let b = input[at]
+        if (is_osc && b == 0x07) || b == 0x18 || b == 0x1a { return .Some(StringEnd { end: at + 1 }) }
+        // Like xterm.js, an ESC that does not start ST ends the string and begins the next sequence.
+        if b == 0x1b {
+            if at + 1 >= input.len() { return .None }
+            return .Some(StringEnd { end: if input[at + 1] == '\\' { at + 2 } else { at } })
+        }
+        if b >= 0x80 && !is_osc {
+            let width = utf8_width(b)
+            if c1_effect(code_point(input, at)) is .Some(e) {
+                return .Some(StringEnd { end: std.num.min(at + width, input.len()), c1_at: at, c1: .Some(C1 { next: e.next.clone(), query: e.query, safe: e.safe.clone() }) })
+            }
+            at += width
+            continue
+        }
+        at += 1
+    }
+    .None
+}
+
+/// Where an escape sequence that is not a CSI or a string ends, or `.None` for more input.
+priv fn escape_end(input: [u8], start: u64) -> Option<u64> {
+    let at = start
+    while at < input.len() && input[at] >= 0x20 && input[at] <= 0x2f { at += 1 }
+    if at >= input.len() { return .None }
+    // A second ESC restarts the sequence, so leave it for the next pass.
+    if input[at] == 0x1b { return .Some(at) }
+    .Some(if input[at] >= 0x30 && input[at] <= 0x7e { at + 1 } else { start + 1 })
+}
+
+/// The printable bytes of a CSI body.
+priv fn csi_body(s: [u8], start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in start..end { if s[i] >= 0x20 && s[i] <= 0x7e { out.push_byte(s[i]) } }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The last byte of `s` when it is an ESC, which may begin the end of an oversized string.
+priv fn trailing_escape(s: [u8], start: u64) -> str {
+    if s.len() > start && s[s.len() - 1] == 0x1b { "\u{1b}" } else { "" }
+}
+
+/// Splits one chunk of output into what history keeps and what it has to hold.
+pub fn sanitize(pending: str, data: str) -> Sanitized {
+    if pending.is_empty() && !data.contains("\u{1b}") { return Sanitized { visible: data.clone() } }
+
+    let resumes_oversized = pending.len() > 0 && pending.byte(0) == OVERSIZED
+    let held: str = if resumes_oversized { pending[1..pending.len()].clone() } else { pending.clone() }
+    let buffer = std.bytes.Bytes.with_capacity(held.len() + data.len())
+    buffer.push_str(held)
+    buffer.push_str(data)
+    let input: [u8] = buffer.view_of()
+    // Only the held text's final byte can begin an end split across chunks.
+    let scan_from: u64 = if held.len() > 0 { held.len() - 1 } else { 0 }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let index: u64 = 0
+    // Set when a C1 code point began the sequence at `index`: the ESC form that stands in for it.
+    let introducer: str = ""
+
+    while index < input.len() {
+        if introducer.len() > 0 || input[index] == 0x1b {
+            let prefix: str = introducer.clone()
+            introducer = ""
+            let oversized = resumes_oversized && index == 0
+            let content = if prefix.len() > 0 { index } else { index + 2 }
+            if prefix.len() == 0 && index + 1 >= input.len() { return done(mut out, text_of(input, index, input.len())) }
+            let next: u8 = if prefix.len() > 0 { prefix.byte(1) } else { input[index + 1] }
+
+            if next == '[' {
+                // A held CSI has not ended, so only its last byte is scanned again.
+                let at: u64 = if index == 0 { std.num.max(content, scan_from) } else { content }
+                while at < input.len() {
+                    let b = input[at]
+                    let cancelled = b == 0x18 || b == 0x1a
+                    if cancelled || (b >= 0x40 && b <= 0x7e) {
+                        let body = csi_body(input, content, at)
+                        if !oversized && (cancelled || !strips_csi(body, b)) {
+                            out.push_str(prefix)
+                            push_range(mut out, input, index, at + 1)
+                        } else {
+                            executed(input, content, at, mut out)
+                        }
+                        index = at + 1
+                        break
+                    }
+                    if b >= 0x80 {
+                        let end = std.num.min(at + utf8_width(b), input.len())
+                        if c1_effect(code_point(input, at)) is .Some(c1) {
+                            // The CSI ends here undispatched, so it is kept only when the terminal
+                            // is back in ground with nothing to answer.
+                            if !oversized && c1.next.len() == 0 && !c1.query {
+                                out.push_str(prefix)
+                                push_range(mut out, input, index, end)
+                            } else {
+                                executed(input, content, at, mut out)
+                                out.push_str(c1.safe)
+                            }
+                            introducer = c1.next.clone()
+                            index = end
+                            break
+                        }
+                        at = end
+                        continue
+                    }
+                    // An ESC abandons the CSI and starts the next sequence.
+                    if b == 0x1b {
+                        executed(input, content, at, mut out)
+                        index = at
+                        break
+                    }
+                    at += 1
+                }
+                if at >= input.len() {
+                    let length = prefix.len() + (input.len() - index)
+                    if oversized || length > MAX_HELD_SEQUENCE {
+                        // The terminal has run these controls already, so history takes them now.
+                        if !oversized { out.push_str(STRING_TERMINATOR) }
+                        executed(input, content, at, mut out)
+                        return done(mut out, "\u{18}\u{1b}[")
+                    }
+                    return done(mut out, "$prefix${text_of(input, index, input.len())}")
+                }
+                continue
+            }
+
+            if next == ']' || next == 'P' || next == '^' || next == '_' {
+                let found = find_string_end(input, std.num.max(content, scan_from), next == ']')
+                let .Some(end) = move found else {
+                    let length = prefix.len() + (input.len() - index)
+                    if oversized || length > MAX_HELD_SEQUENCE {
+                        if !oversized { out.push_str(STRING_TERMINATOR) }
+                        let unfinished: str = "$prefix${text_of(input, index, input.len())}"
+                        let lead: str = unfinished[0..2].clone()
+                        return done(mut out, "\u{18}$lead${trailing_escape(input, index)}")
+                    }
+                    return done(mut out, "$prefix${text_of(input, index, input.len())}")
+                }
+                let stop: u64 = if end.c1.is_some() { end.c1_at } else { end.end }
+                let head: str = if prefix.len() > 2 { prefix[2..prefix.len()].clone() } else { "" }
+                let content_text = strip_terminator("$head${text_of(input, content, stop)}")
+                // ST ends what the query's ESC cut short and leaves ground, as the query does with
+                // its own terminator. Without one, the query stays.
+                if !oversized && next == ']' && is_palette_query(content_text) && end.end > index {
+                    let last = input[end.end - 1]
+                    if last == 0x07 || last == 0x18 || last == 0x1a || (last == '\\' && end.end >= index + 2 && input[end.end - 2] == 0x1b) {
+                        out.push_str("\u{1b}\\")
+                        index = end.end
+                        continue
+                    }
+                }
+                let strip = oversized || (next == ']' && strips_osc(content_text)) || (next == 'P' && strips_dcs(content_text))
+                match end.c1 {
+                    .Some(c1) => {
+                        if !strip && c1.next.len() == 0 && !c1.query {
+                            out.push_str(prefix)
+                            push_range(mut out, input, index, end.end)
+                        } else {
+                            // ST stands in for a code point that cannot be replayed as it came.
+                            if !strip {
+                                out.push_str(prefix)
+                                push_range(mut out, input, index, end.c1_at)
+                                out.push_str("\u{9c}")
+                            }
+                            out.push_str(c1.safe)
+                            introducer = c1.next.clone()
+                        }
+                    }
+                    .None => {
+                        if !strip {
+                            out.push_str(prefix)
+                            push_range(mut out, input, index, end.end)
+                        }
+                    }
+                }
+                index = end.end
+                continue
+            }
+
+            let .Some(end) = escape_end(input, index + 1) else {
+                return done(mut out, text_of(input, index, std.num.min(input.len(), index + MAX_HELD_ESCAPE)))
+            }
+            // ESC Z (DECID) is the legacy primary device attributes query.
+            if next != 'Z' { push_range(mut out, input, index, end) }
+            index = end
+            continue
+        }
+
+        // One slice per printable run.
+        let at = index + 1
+        while at < input.len() && input[at] != 0x1b { at += 1 }
+        push_range(mut out, input, index, at)
+        index = at
+    }
+    done(mut out, introducer)
+}
+
+/// History leaves out the sequence the terminal is still inside. A client that starts from a
+/// snapshot needs it, or it prints the rest of the sequence as text.
+pub fn unfinished_replay(held: str) -> str {
+    if held.len() > 0 && held.byte(0) == OVERSIZED { return held[1..held.len()].clone() }
+    if held.len() <= MAX_SNAPSHOT_SEQUENCE { return held.clone() }
+    let introducer: str = held[0..2].clone()
+    let tail: str = if held.ends_with("\u{1b}") { "\u{1b}" } else { "" }
+    if introducer != "\u{1b}[" { return "$introducer$tail" }
+    // Only intermediates, parameters and executed non-NUL controls affect a CSI's replay.
+    let body = std.bytes.Bytes.new()
+    for i in 2..held.len() - tail.len() {
+        let b = held.byte(i)
+        if (b >= 1 && b <= 0x0f) || (b >= 0x20 && b <= 0x3f) {
+            if b == '\r' && body.len() > 0 && body.view_of()[body.len() - 1] == '\r' { continue }
+            body.push_byte(b)
+        }
+    }
+    let budget = MAX_SNAPSHOT_SEQUENCE - introducer.len() - tail.len()
+    if body.len() <= budget {
+        let text: str = std.text.from_utf8_lossy(body.view_of())
+        return "$introducer$text$tail"
+    }
+    // Controls run as they arrive, independently of the parameters dispatched at the end.
+    let parameters = std.bytes.Bytes.new()
+    let controls = std.bytes.Bytes.new()
+    for i in 0..body.len() {
+        let b = body.view_of()[i]
+        if b >= 0x20 { parameters.push_byte(b) } else { controls.push_byte(b) }
+    }
+    let replay: str = if parameters.len() <= budget { std.text.from_utf8_lossy(parameters.view_of()) } else { "" }
+    let room = budget - replay.len()
+    let skip: u64 = if controls.len() > room { controls.len() - room } else { 0 }
+    let kept: str = std.text.from_utf8_lossy(controls.view_of()[skip..controls.len()])
+    "$introducer$replay$kept$tail"
+}

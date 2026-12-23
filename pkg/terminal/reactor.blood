@@ -1,0 +1,472 @@
+/// The terminal thread. It owns every PTY and session, so nothing here is locked: commands arrive
+/// in the mailbox, shell output and exits arrive as readiness, and timers cover the rest. Idle
+/// terminals cost a blocked `epoll_wait`.
+///
+/// Covers [[run_terminals]].
+namespace terminal
+
+/// Read at most this much from one shell before looking at the others.
+const READ_TURN: u64 = 65_536
+const SWEEP_MS: u64 = 200
+const HELD_CHECK_MS: u64 = 100
+const WAKE: u64 = 0
+
+priv fn launch_of(input: contracts.TerminalOpenInput) -> Launch {
+    let cols: Option<u64> = match input.cols { .Some(v) => .Some(v.to_u64()), .None => .None }
+    let rows: Option<u64> = match input.rows { .Some(v) => .Some(v.to_u64()), .None => .None }
+    let instance: Option<str> = match input.provider_instance_id { .Some(p) => .Some(p.value.clone()), .None => .None }
+    Launch {
+        thread_id: input.thread_id.clone(),
+        terminal_id: input.terminal_id.clone(),
+        cwd: input.cwd.clone(),
+        worktree_path: input.worktree_path.clone(),
+        cols,
+        rows,
+        env: input.env.clone(),
+        provider_instance_id: instance,
+        stop_on_settle: input.stop_on_settle,
+    }
+}
+
+priv fn bad_payload(feed: core.Feed, e: contracts.DecodeError) needs { core.Bus } {
+    core.Bus.finish(feed, rpc.Exit.encode(.Die { message: "Expected ${e.expected} at byte ${e.at}" }))
+}
+
+priv fn add_sub(mut m: Manager, move sub: Sub) needs { Outputs } {
+    Outputs.register(sub.feed.id, MAX_QUEUED_OUTPUT, 1_000_000)
+    m.subs.push(move sub)
+}
+
+priv fn open_command(mut m: Manager, mut ptys: Vec<Running>, mut poll: std.sys.Poller, c: Command) needs { Outputs, core.Bus, core.Config, processes.AgentScope, settings.Settings, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, ExitWatchSys, std.Log } {
+    let input: contracts.TerminalOpenInput = contracts.decode<contracts.TerminalOpenInput>(c.payload) catch {
+        contracts.DecodeError { at, expected } => return bad_payload(c.feed, contracts.DecodeError { at, expected })
+    }
+    match (try open_session(mut m, mut ptys, mut poll, launch_of(input))) {
+        .Err(refused) => finish_refused(c.feed, refused)
+        .Ok(key) => {
+            let .Some(at) = find_session(m, key) else { return finish_refused(c.feed, unknown_session(input.thread_id, input.terminal_id)) }
+            let shot = snapshot(m.sessions[at], false, .None)
+            core.Bus.finish(c.feed, rpc.Exit.encode(.Ok { json: contracts.encode(shot) }))
+        }
+    }
+}
+
+/// `openOrAttachForStream`: the key to snapshot, or `""` for a terminal that was closed meanwhile.
+priv fn open_or_attach(mut m: Manager, mut ptys: Vec<Running>, mut poll: std.sys.Poller, input: contracts.TerminalAttachInput) -> str needs { Outputs, core.Bus, core.Config, processes.AgentScope, settings.Settings, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, ExitWatchSys, std.Log } fails { Refused } {
+    let key = key_of(input.thread_id, input.terminal_id)
+    let want_cols: Option<u64> = match input.cols { .Some(v) => .Some(v.to_u64()), .None => .None }
+    let want_rows: Option<u64> = match input.rows { .Some(v) => .Some(v.to_u64()), .None => .None }
+    if shared_grid(m, key) is .Some(grid) {
+        want_cols = .Some(grid.0)
+        want_rows = .Some(grid.1)
+    }
+    let resume = input.resume ?? false
+    let cwd: str = match input.cwd { .Some(c) => c.clone(), .None => "" }
+    let found = find_session(m, key)
+    let create = match found {
+        .None => {
+            if resume && m.closed.contains(key) { return "" }
+            if cwd.is_empty() { fail unknown_session(input.thread_id, input.terminal_id) }
+            true
+        }
+        .Some(at) => !resume && m.sessions[at].slot == 0 && !cwd.is_empty() && (input.restart_if_not_running ?? false)
+    }
+    if create {
+        let instance: Option<str> = match input.provider_instance_id { .Some(p) => .Some(p.value.clone()), .None => .None }
+        return open_session(mut m, mut ptys, mut poll, Launch {
+            thread_id: input.thread_id.clone(),
+            terminal_id: input.terminal_id.clone(),
+            cwd,
+            worktree_path: input.worktree_path.clone(),
+            cols: want_cols,
+            rows: want_rows,
+            env: input.env.clone(),
+            provider_instance_id: instance,
+            stop_on_settle: input.stop_on_settle,
+        })?
+    }
+    let .Some(at) = found else { fail unknown_session(input.thread_id, input.terminal_id) }
+    let cols = want_cols ?? m.sessions[at].cols
+    let rows = want_rows ?? m.sessions[at].rows
+    if m.sessions[at].slot != 0 && status_is_running(m.sessions[at].status) && (m.sessions[at].cols != cols || m.sessions[at].rows != rows) {
+        resize_session(mut m, mut ptys, at, cols, rows)?
+    }
+    // Resuming replays the original attach input, which can predate a newer setting.
+    if !resume && input.stop_on_settle is .Some(v) { m.sessions[at].stop_on_settle = v }
+    key
+}
+
+priv fn closed_event(thread_id: str, terminal_id: str) -> str {
+    encode_event(.Closed(contracts.TerminalAttachStreamEventClosed { thread_id: thread_id.clone(), terminal_id: terminal_id.clone() }))
+}
+
+priv fn attach_command(mut m: Manager, mut ptys: Vec<Running>, mut poll: std.sys.Poller, c: Command) needs { Outputs, core.Bus, core.Config, processes.AgentScope, settings.Settings, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, ExitWatchSys, std.Log } {
+    let input: contracts.TerminalAttachInput = contracts.decode<contracts.TerminalAttachInput>(c.payload) catch {
+        contracts.DecodeError { at, expected } => return bad_payload(c.feed, contracts.DecodeError { at, expected })
+    }
+    if core.Bus.is_cancelled(c.feed) { return }
+    let key = key_of(input.thread_id, input.terminal_id)
+    let cols: u64 = if input.cols.is_some() && input.rows.is_some() { (input.cols ?? 0).to_u64() } else { 0 }
+    let rows: u64 = if cols != 0 { (input.rows ?? 0).to_u64() } else { 0 }
+    retain_viewer(mut m, key, c.viewer, cols, rows)
+    match (try open_or_attach(mut m, mut ptys, mut poll, input)) {
+        .Err(refused) => {
+            if release_viewer(mut m, key, c.viewer) { apply_shared_grid(mut m, mut ptys, key) }
+            finish_refused(c.feed, refused)
+        }
+        .Ok(found) => {
+            let max: Option<u64> = match input.max_history_bytes { .Some(v) => .Some(v.to_u64()), .None => .None }
+            add_sub(mut m, Sub { feed: c.feed, key: key.clone(), viewer: c.viewer.clone(), supports_state: input.supports_snapshot_sequence_state ?? false, max_history: max })
+            let sub = m.subs.len() - 1
+            if found.is_empty() {
+                let json = closed_event(input.thread_id, input.terminal_id)
+                deliver(mut m, sub, json, EVENT_OVERHEAD + key.len())
+            } else if find_session(m, key) is .Some(at) {
+                push_snapshot(mut m, sub, at)
+            }
+        }
+    }
+}
+
+priv fn observe_command(mut m: Manager, c: Command) needs { Outputs, core.Bus } {
+    let input: contracts.TerminalObserveInput = contracts.decode<contracts.TerminalObserveInput>(c.payload) catch {
+        contracts.DecodeError { at, expected } => return bad_payload(c.feed, contracts.DecodeError { at, expected })
+    }
+    if core.Bus.is_cancelled(c.feed) { return }
+    let key = key_of(input.thread_id, input.terminal_id)
+    let .Some(at) = find_session(m, key) else { return finish_refused(c.feed, unknown_session(input.thread_id, input.terminal_id)) }
+    add_sub(mut m, Sub { feed: c.feed, key: key.clone(), supports_state: input.supports_snapshot_sequence_state ?? false })
+    push_snapshot(mut m, m.subs.len() - 1, at)
+}
+
+/// A stream that fell behind starts again from a snapshot.
+priv fn resync_command(mut m: Manager, c: Command) needs { Outputs, core.Bus } {
+    if m.metadata.contains(c.feed) {
+        let json = metadata_snapshot(m)
+        let _ = Outputs.push(c.feed.id, json, 1)
+        core.Bus.publish(core.Event { topic: topic_of(c.feed), json: "" })
+        return
+    }
+    for i in 0..m.subs.len() {
+        if m.subs[i].feed != c.feed { continue }
+        m.subs[i].behind = false
+        if find_session(m, m.subs[i].key) is .Some(at) {
+            push_snapshot(mut m, i, at)
+        } else {
+            let cut: u64 = (try m.subs[i].key.find("\u{0}")).ok() ?? 0
+            let thread_id: str = m.subs[i].key[0..cut].clone()
+            let terminal_id: str = m.subs[i].key[cut + 1..m.subs[i].key.len()].clone()
+            deliver(mut m, i, closed_event(thread_id, terminal_id), EVENT_OVERHEAD)
+        }
+        return
+    }
+}
+
+priv fn metadata_command(mut m: Manager, c: Command) needs { Outputs, core.Bus } {
+    if core.Bus.is_cancelled(c.feed) { return }
+    Outputs.register(c.feed.id, MAX_QUEUED_OUTPUT, MAX_METADATA_CHANGES)
+    m.metadata.push(c.feed)
+    let json = metadata_snapshot(m)
+    let _ = Outputs.push(c.feed.id, json, 1)
+    core.Bus.publish(core.Event { topic: topic_of(c.feed), json: "" })
+}
+
+priv fn resize_command(mut m: Manager, mut ptys: Vec<Running>, c: Command) needs { Outputs, core.Bus, std.sys.Clock, pty.PtySys, std.Log } {
+    let input: contracts.TerminalResizeInput = contracts.decode<contracts.TerminalResizeInput>(c.payload) catch {
+        contracts.DecodeError { at, expected } => return bad_payload(c.feed, contracts.DecodeError { at, expected })
+    }
+    let key = key_of(input.thread_id, input.terminal_id)
+    let cols = input.cols.to_u64()
+    let rows = input.rows.to_u64()
+    if find_viewer(m, key, c.viewer) is .Some(v) {
+        m.viewers[v].cols = cols
+        m.viewers[v].rows = rows
+        apply_shared_grid(mut m, mut ptys, key)
+        return finish_void(c.feed)
+    }
+    // A caller that is not attached cannot override the viewers that are.
+    if shared_grid(m, key).is_some() { return finish_void(c.feed) }
+    let .Some(at) = find_session(m, key) else { return finish_void(c.feed) }
+    if m.sessions[at].slot == 0 || !status_is_running(m.sessions[at].status) || (m.sessions[at].cols == cols && m.sessions[at].rows == rows) { return finish_void(c.feed) }
+    match (try resize_session(mut m, mut ptys, at, cols, rows)) {
+        .Ok(_) => finish_void(c.feed)
+        .Err(refused) => finish_refused(c.feed, refused)
+    }
+}
+
+priv fn close_command(mut m: Manager, mut ptys: Vec<Running>, c: Command) needs { Outputs, core.Bus, std.sys.Fs, std.sys.Clock, std.sys.Process, std.Log } {
+    let input: contracts.TerminalCloseInput = contracts.decode<contracts.TerminalCloseInput>(c.payload) catch {
+        contracts.DecodeError { at, expected } => return bad_payload(c.feed, contracts.DecodeError { at, expected })
+    }
+    let delete = input.delete_history ?? false
+    if input.terminal_id is .Some(terminal_id) {
+        close_session(mut m, mut ptys, input.thread_id, terminal_id, delete)
+    } else {
+        for terminal_id in terminals_of(m, input.thread_id) { close_session(mut m, mut ptys, input.thread_id, terminal_id, false) }
+        if delete { delete_thread_history(m.logs_dir, input.thread_id) }
+    }
+    finish_void(c.feed)
+}
+
+priv fn handle(mut m: Manager, mut ptys: Vec<Running>, mut poll: std.sys.Poller, c: Command) needs { Outputs, core.Bus, core.Config, processes.AgentScope, settings.Settings, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, ExitWatchSys, std.Log } {
+    match c.ask {
+        .Open => open_command(mut m, mut ptys, mut poll, c)
+        .Attach => attach_command(mut m, mut ptys, mut poll, c)
+        .Observe => observe_command(mut m, c)
+        .Resync => resync_command(mut m, c)
+        .Metadata => metadata_command(mut m, c)
+        .Resize => resize_command(mut m, mut ptys, c)
+        .Close => close_command(mut m, mut ptys, c)
+        .Write => {
+            match (try contracts.decode<contracts.TerminalWriteInput>(c.payload)) {
+                .Ok(input) => write_input(mut m, mut ptys, mut poll, c.feed, c.viewer, input)
+                .Err(e) => bad_payload(c.feed, e)
+            }
+        }
+        .Clear => {
+            match (try contracts.decode<contracts.TerminalClearInput>(c.payload)) {
+                .Ok(input) => match (try clear_session(mut m, input.thread_id, input.terminal_id)) {
+                    .Ok(_) => finish_void(c.feed)
+                    .Err(refused) => finish_refused(c.feed, refused)
+                }
+                .Err(e) => bad_payload(c.feed, e)
+            }
+        }
+        .CloseOnSettle => close_idle(mut m, mut ptys, c.payload, "", true)
+        .CloseIdle => close_idle(mut m, mut ptys, c.payload, c.viewer, false)
+    }
+}
+
+/// Forgets streams whose client is gone. A viewer that leaves can grow the shared grid.
+priv fn sweep(mut m: Manager, mut ptys: Vec<Running>) needs { Outputs, core.Bus, std.sys.Clock, pty.PtySys, std.Log } {
+    let at: u64 = 0
+    while at < m.metadata.len() {
+        if core.Bus.is_cancelled(m.metadata[at]) {
+            Outputs.remove(m.metadata[at].id)
+            let _ = try m.metadata.remove(at)
+        } else {
+            at += 1
+        }
+    }
+    at = 0
+    while at < m.subs.len() {
+        if !core.Bus.is_cancelled(m.subs[at].feed) {
+            at += 1
+            continue
+        }
+        Outputs.remove(m.subs[at].feed.id)
+        let key = m.subs[at].key.clone()
+        let viewer = m.subs[at].viewer.clone()
+        let _ = try m.subs.remove(at)
+        if !viewer.is_empty() && release_viewer(mut m, key, viewer) { apply_shared_grid(mut m, mut ptys, key) }
+    }
+}
+
+/// Reads what a shell printed. `false` once it can produce no more.
+priv fn drain_shell(mut m: Manager, mut ptys: Vec<Running>, index: u64, mut buffer: std.bytes.Bytes, limit: u64) -> bool needs { Outputs, core.Bus, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let open = true
+    buffer.clear()
+    while buffer.len() < limit {
+        match (try pty.Pty.read_some(mut ptys[index].p, mut buffer)) {
+            .Ok(n) => {
+                if n == 0 {
+                    open = false
+                    break
+                }
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { open = false }
+                break
+            }
+        }
+    }
+    if buffer.len() > 0 && !ptys[index].dying {
+        let id = ptys[index].id
+        for at in 0..m.sessions.len() {
+            if m.sessions[at].slot != id { continue }
+            take_output(mut m, at, buffer.view_of())
+            break
+        }
+    }
+    open
+}
+
+/// The shell of `ptys[index]` is reaped: take what is left of its output, tell, and close.
+priv fn retire(mut m: Manager, mut ptys: Vec<Running>, mut poll: std.sys.Poller, index: u64, mut buffer: std.bytes.Bytes) needs { Outputs, core.Bus, std.sys.Clock, std.sys.Fs, std.sys.Poll, pty.PtySys, std.os.Libc, std.Log } {
+    if !ptys[index].eof {
+        // Everything the shell wrote is in the kernel by now; a background job may keep writing.
+        for _turn in 0..64 {
+            let open = drain_shell(mut m, mut ptys, index, mut buffer, READ_TURN)
+            if !open || buffer.len() < READ_TURN { break }
+        }
+    }
+    if !ptys[index].dying {
+        let id = ptys[index].id
+        let status = ptys[index].status ?? (0, 0)
+        for at in 0..m.sessions.len() {
+            if m.sessions[at].slot != id { continue }
+            finish_exit(mut m, at, status.0, status.1)
+            break
+        }
+    }
+    discard(mut ptys, index, mut poll)
+}
+
+priv fn on_pty_event(mut m: Manager, mut ptys: Vec<Running>, mut poll: std.sys.Poller, ev: std.sys.PollEvent, mut buffer: std.bytes.Bytes) needs { Outputs, core.Bus, std.sys.Clock, std.sys.Fs, std.sys.Poll, pty.PtySys, std.os.Libc, std.Log } {
+    let id = ev.token.raw / 2
+    let .Some(index) = index_of_shell(ptys, id) else { return }
+    if ev.token.raw % 2 == 1 {
+        if try_reap(mut ptys, index) { retire(mut m, mut ptys, mut poll, index, mut buffer) }
+        return
+    }
+    if ev.writable {
+        for at in 0..m.sessions.len() {
+            if m.sessions[at].slot != id { continue }
+            flush_input(mut m, mut ptys, mut poll, at)
+            break
+        }
+    }
+    if (ev.readable || ev.hangup) && !ptys[index].eof {
+        if !drain_shell(mut m, mut ptys, index, mut buffer, READ_TURN) {
+            ptys[index].eof = true
+            // The exit watch says when the shell itself is gone.
+            let _ = try std.sys.Poll.deregister(mut poll, ptys[index].fd)
+        }
+    }
+}
+
+priv fn soonest(best: Option<u64>, at: u64) -> Option<u64> {
+    match best {
+        .None => .Some(at)
+        .Some(b) => .Some(std.num.min(b, at))
+    }
+}
+
+/// Runs what is due and answers when the next thing is, in monotonic milliseconds.
+priv fn run_timers(mut m: Manager, mut ptys: Vec<Running>, mut poll: std.sys.Poller, mut pace: Poller, mut buffer: std.bytes.Bytes) -> Option<u64> needs { Outputs, core.Bus, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Poll, pty.PtySys, std.os.Libc, std.Log } {
+    let now = clock_ms()
+    let next: Option<u64> = .None
+    let index: u64 = 0
+    while index < ptys.len() {
+        let watched = ptys[index].exit_fd >= 0
+        if !watched && try_reap(mut ptys, index) {
+            retire(mut m, mut ptys, mut poll, index, mut buffer)
+            continue
+        }
+        if ptys[index].dying && ptys[index].kill_at_ms != 0 && ptys[index].kill_at_ms <= now {
+            kill_shell(mut ptys, index)
+            ptys[index].kill_at_ms = 0
+        }
+        if ptys[index].dying && ptys[index].kill_at_ms != 0 { next = soonest(next, ptys[index].kill_at_ms) }
+        if !watched { next = soonest(next, now + (if ptys[index].dying { 20 } else { 100 })) }
+        index += 1
+    }
+    for at in 0..m.sessions.len() {
+        if m.sessions[at].persist_at_ms != 0 {
+            if m.sessions[at].persist_at_ms <= now { persist_due(mut m, at) } else { next = soonest(next, m.sessions[at].persist_at_ms) }
+        }
+        if m.sessions[at].paste.is_some() {
+            expire_paste(mut m, mut ptys, mut poll, at, now)
+            if m.sessions[at].paste is .Some(p) { next = soonest(next, p.last_write_ms + PASTE_IDLE_MS) }
+        }
+        if !m.sessions[at].waiting.is_empty() && m.sessions[at].waiting[0].hold_until_ms != 0 {
+            pump_waiting(mut m, mut ptys, mut poll, at)
+            if !m.sessions[at].waiting.is_empty() { next = soonest(next, now + HELD_CHECK_MS) }
+        }
+    }
+    if any_running(m) {
+        if pace.next_ms <= now { poll_subprocesses(mut m, mut pace) }
+        next = soonest(next, pace.next_ms)
+    }
+    if !m.subs.is_empty() || !m.metadata.is_empty() { next = soonest(next, now + SWEEP_MS) }
+    next
+}
+
+/// Ends every shell the way a close does, and saves what history is pending.
+priv fn shutdown(mut m: Manager, mut ptys: Vec<Running>, mut poll: std.sys.Poller) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Poll, pty.PtySys, std.os.Libc, std.Log } {
+    for at in 0..m.sessions.len() {
+        if m.sessions[at].persist_at_ms != 0 { persist_due(mut m, at) }
+    }
+    let ids: Vec<u64> = [ptys[i].id for i in 0..ptys.len()]
+    for id in ids { stop_shell(mut ptys, id, clock_ms()) }
+    let deadline = clock_ms() + KILL_GRACE_MS
+    while !ptys.is_empty() {
+        let index: u64 = 0
+        let late = clock_ms() >= deadline
+        while index < ptys.len() {
+            if late { kill_shell(mut ptys, index) }
+            if try_reap(mut ptys, index) || clock_ms() >= deadline + 500 {
+                discard(mut ptys, index, mut poll)
+            } else {
+                index += 1
+            }
+        }
+        if !ptys.is_empty() { std.time.sleep(std.time.millis(5)) }
+    }
+}
+
+priv fn serve_terminals(mut m: Manager, mut ptys: Vec<Running>, mut poll: std.sys.Poller) needs { Mailbox, Outputs, core.Bus, core.Config, processes.AgentScope, settings.Settings, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, ExitWatchSys, std.Log } {
+    let events: Vec<std.sys.PollEvent> = []
+    let buffer = std.bytes.Bytes.with_capacity(READ_TURN + 4096)
+    let pace = Poller {}
+    let commands: Vec<Command> = []
+    let swept: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        Mailbox.drain(mut commands)
+        // Departed viewers are gone before anything decides by them.
+        if !commands.is_empty() || clock_ms() >= swept + SWEEP_MS {
+            sweep(mut m, mut ptys)
+            swept = clock_ms()
+        }
+        for c in commands { handle(mut m, mut ptys, mut poll, c) }
+        commands.clear()
+        let next = run_timers(mut m, mut ptys, mut poll, mut pace, mut buffer)
+        let timeout: Option<u64> = match next {
+            .None => .None
+            .Some(at) => {
+                let now = clock_ms()
+                .Some(if at > now { (at - now) * 1_000_000 } else { 0 })
+            }
+        }
+        if (try std.sys.Poll.wait(mut poll, mut events, timeout)) is .Err(_) { break }
+        for ev in events {
+            if ev.token.raw == WAKE { continue }
+            on_pty_event(mut m, mut ptys, mut poll, ev, mut buffer)
+        }
+    }
+    shutdown(mut m, mut ptys, mut poll)
+}
+
+/// Runs until the loop's scope is cancelled.
+pub fn run_terminals(environment: Vec<str>) needs { Mailbox, Outputs, core.Bus, core.Config, processes.AgentScope, settings.Settings, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, ExitWatchSys, std.Log } {
+    let .Ok(opened) = try std.sys.Poll.open() else {
+        std.Log.error("terminals cannot start: no readiness queue")
+        return
+    }
+    let poll = opened
+    let .Ok(waker) = try poll.waker(std.sys.Token { raw: WAKE }) else {
+        std.Log.error("terminals cannot start: no waker")
+        return
+    }
+    Mailbox.install_waker(move waker)
+    let logs_dir = core.Config.paths().terminal_logs_dir
+    let _ = try std.sys.Fs.make_dir_all(logs_dir)
+    let m = Manager {
+        closed: Set.new(),
+        manager_id: core.uuid(),
+        environment: [line.clone() for line in environment],
+        home: core.Config.env("HOME") ?? "",
+        logs_dir,
+    }
+    let ptys: Vec<Running> = Vec.new_linear<Running>()
+    serve_terminals(mut m, mut ptys, mut poll)
+    Mailbox.clear_waker()
+    let _ = try std.sys.Poll.close(mut poll)
+    Vec.drain_with(move ptys) { move live => abandon(move live) }
+}
+
+/// Only reached with shells that survived the shutdown.
+priv fn abandon(move live: Running) needs { pty.PtySys, std.os.Libc } {
+    let Running { p, id: _, key: _, pid: _, fd: _, exit_fd: _, status: _, dying: _, kill_at_ms: _, eof: _, writable_watched: _ } = move live
+    let _ = pty.Pty.kill_and_close(move p)
+}

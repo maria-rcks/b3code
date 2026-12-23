@@ -1,0 +1,518 @@
+/// Session lifecycle (`terminal/Manager.ts`): open, attach, start, stop, close, resize, clear and
+/// the viewers that share a grid. One thread runs all of it, so there are no per-thread locks.
+///
+/// Covers [[Launch]], [[Refused]], [[open_session]], [[close_session]], [[resize_session]],
+/// [[apply_shared_grid]], [[drain_output]], [[finish_exit]].
+namespace terminal
+
+/// An open or an attach that may have to create the session.
+pub struct Launch {
+    pub thread_id: str,
+    pub terminal_id: str,
+    pub cwd: str,
+    pub worktree_path: Option<Option<str>> = .None,
+    pub cols: Option<u64> = .None,
+    pub rows: Option<u64> = .None,
+    pub env: Option<Map<str, str>> = .None,
+    pub provider_instance_id: Option<str> = .None,
+    pub stop_on_settle: Option<bool> = .None,
+}
+
+/// The contract's `TerminalError`, already encoded.
+pub struct Refused { pub json: str }
+
+pub fn refuse(error: contracts.TerminalError) -> Refused { Refused { json: contracts.encode(error) } }
+
+pub fn unknown_session(thread_id: str, terminal_id: str) -> Refused {
+    refuse(.TerminalSessionLookupError(contracts.TerminalSessionLookupError { thread_id: thread_id.clone(), terminal_id: terminal_id.clone() }))
+}
+
+pub fn not_running(thread_id: str, terminal_id: str) -> Refused {
+    refuse(.TerminalNotRunningError(contracts.TerminalNotRunningError { thread_id: thread_id.clone(), terminal_id: terminal_id.clone() }))
+}
+
+pub fn clock_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn check_cwd(cwd: str) needs { std.sys.Fs } fails { Refused } {
+    let opened = try std.sys.Fs.open(cwd, .Read)
+    match move opened {
+        .Ok(fd) => {
+            let meta = try std.sys.Fs.stat_fd(fd)
+            std.sys.Fs.close_quiet(move fd)
+            if meta is .Ok(s) && s.kind is .Dir { return }
+            fail refuse(.TerminalCwdNotDirectoryError(contracts.TerminalCwdNotDirectoryError { cwd: cwd.clone() }))
+        }
+        .Err(e) => {
+            if e.kind is .NotFound { fail refuse(.TerminalCwdNotFoundError(contracts.TerminalCwdNotFoundError { cwd: cwd.clone() })) }
+            let why = e.kind.message()
+            fail refuse(.TerminalCwdStatError(contracts.TerminalCwdStatError { cwd: cwd.clone(), cause: contracts.Json { text: contracts.encode(why) } }))
+        }
+    }
+}
+
+priv fn sorted_env(env: Option<Map<str, str>>) -> Env {
+    let out = Env {}
+    if env is .Some(values) {
+        let names: Vec<str> = values.keys()
+        names.sort_by { a, b => compare_text(a, b) }
+        for name in names { out.set(name, values.get_cloned(name) ?? "") }
+    }
+    out
+}
+
+priv fn sorted_unique(names: Vec<str>) -> Vec<str> {
+    let sorted: Vec<str> = [n.clone() for n in names]
+    sorted.sort_by { a, b => compare_text(a, b) }
+    let out: Vec<str> = []
+    for n in sorted { if out.is_empty() || out[out.len() - 1] != n { out.push(n.clone()) } }
+    out
+}
+
+priv fn same_list(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// What the provider instance adds to the client's environment.
+priv struct Resolved { env: Env, unset: Vec<str> = [] }
+
+priv fn resolve_env(m: Manager, launch: Launch) -> Resolved needs { settings.Settings } fails { Refused } {
+    let requested = sorted_env(launch.env)
+    let .Some(instance) = launch.provider_instance_id else { return Resolved { env: requested } }
+    let provider = contracts.ProviderInstanceId { value: instance.clone() }
+    match (try settings.Settings.current()) {
+        .Err(_) => fail refuse(.TerminalProviderEnvironmentError(contracts.TerminalProviderEnvironmentError { provider_instance_id: provider, cause: contracts.Json { text: "\"The server settings could not be read.\"" } }))
+        .Ok(current) => {
+            let normalized = settings.normalize_instances(current)
+            let .Some(found) = instance_env(normalized, instance, requested, m.home) else {
+                fail refuse(.TerminalProviderInstanceNotFoundError(contracts.TerminalProviderInstanceNotFoundError { provider_instance_id: provider }))
+            }
+            let names = sorted_env_of(found.set)
+            Resolved { env: names, unset: sorted_unique(found.unset) }
+        }
+    }
+}
+
+priv fn sorted_env_of(e: Env) -> Env {
+    let names: Vec<str> = [n.clone() for n in e.names]
+    names.sort_by { a, b => compare_text(a, b) }
+    let out = Env {}
+    for name in names { out.set(name, e.get(name) ?? "") }
+    out
+}
+
+/// The smallest attached viewer bounds each axis, so every viewer can draw the whole grid.
+pub fn shared_grid(m: Manager, key: str) -> Option<(u64, u64)> {
+    let cols: u64 = 0
+    let rows: u64 = 0
+    for v in m.viewers {
+        if v.key != key || v.cols == 0 { continue }
+        cols = if cols == 0 { v.cols } else { std.num.min(cols, v.cols) }
+        rows = if rows == 0 { v.rows } else { std.num.min(rows, v.rows) }
+    }
+    if cols == 0 { .None } else { .Some((cols, rows)) }
+}
+
+pub fn find_viewer(m: Manager, key: str, id: str) -> Option<u64> {
+    for i in 0..m.viewers.len() { if m.viewers[i].key == key && m.viewers[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn retain_viewer(mut m: Manager, key: str, id: str, cols: u64, rows: u64) {
+    if find_viewer(m, key, id) is .Some(at) {
+        m.viewers[at].streams += 1
+        // After a viewer's first size, resizes own it; attach retries resend the original size.
+        if m.viewers[at].cols == 0 {
+            m.viewers[at].cols = cols
+            m.viewers[at].rows = rows
+        }
+        return
+    }
+    m.viewers.push(Viewer { key: key.clone(), id: id.clone(), cols, rows })
+}
+
+/// Whether the viewer left, which can grow the shared grid.
+pub fn release_viewer(mut m: Manager, key: str, id: str) -> bool {
+    let .Some(at) = find_viewer(m, key, id) else { return false }
+    if m.viewers[at].streams > 1 {
+        m.viewers[at].streams -= 1
+        return false
+    }
+    let _ = try m.viewers.remove(at)
+    true
+}
+
+/// Whether some stream of the viewer overflowed and has not resumed.
+priv fn viewer_behind(m: Manager, key: str, id: str) -> bool {
+    for s in m.subs { if s.behind && s.key == key && s.viewer == id { return true } }
+    false
+}
+
+/// The first attached viewer to answer a query keeps answering until it detaches or falls behind.
+pub fn accepts_reply(mut m: Manager, key: str, id: str) -> bool {
+    let viewer: Option<u64> = if id.is_empty() { .None } else { find_viewer(m, key, id) }
+    if !id.is_empty() && (viewer.is_none() || viewer_behind(m, key, id)) { return false }
+    if viewer is .Some(at) && m.viewers[at].answers_queries { return true }
+    for v in m.viewers {
+        if v.key == key && v.answers_queries && !viewer_behind(m, key, v.id) { return false }
+    }
+    for i in 0..m.viewers.len() { if m.viewers[i].key == key { m.viewers[i].answers_queries = false } }
+    if viewer is .Some(at) { m.viewers[at].answers_queries = true }
+    true
+}
+
+pub fn resize_session(mut m: Manager, mut ptys: Vec<Running>, at: u64, cols: u64, rows: u64) needs { Outputs, core.Bus, std.sys.Clock, pty.PtySys } fails { Refused } {
+    if index_of_shell(ptys, m.sessions[at].slot) is .Some(shell) {
+        let done = try pty.Pty.resize(ptys[shell].p, pty.WinSize.new(rows.to_u16(), cols.to_u16()))
+        if done is .Err(e) {
+            let why = e.kind.message()
+            fail refuse(.TerminalResizeError(contracts.TerminalResizeError {
+                thread_id: m.sessions[at].thread_id.clone(),
+                terminal_id: m.sessions[at].terminal_id.clone(),
+                terminal_pid: m.sessions[at].pid.to_f64(),
+                cols: cols.to_i64(),
+                rows: rows.to_i64(),
+                cause: contracts.Json { text: contracts.encode(why) },
+            }))
+        }
+    }
+    m.sessions[at].cols = cols
+    m.sessions[at].rows = rows
+    // Renderers draw the PTY grid, so every size change reaches them.
+    let sequence = advance(mut m.sessions[at])
+    let key = m.sessions[at].key.clone()
+    let json = activity_event(m.sessions[at], sequence, true)
+    emit(mut m, key, json, json.len())
+    metadata_changed(mut m, key)
+}
+
+pub fn apply_shared_grid(mut m: Manager, mut ptys: Vec<Running>, key: str) needs { Outputs, core.Bus, std.sys.Clock, pty.PtySys, std.Log } {
+    let .Some(at) = find_session(m, key) else { return }
+    let .Some(grid) = shared_grid(m, key) else { return }
+    if m.sessions[at].slot == 0 || !status_is_running(m.sessions[at].status) || (grid.0 == m.sessions[at].cols && grid.1 == m.sessions[at].rows) { return }
+    let _ = try resize_session(mut m, mut ptys, at, grid.0, grid.1)
+}
+
+/// Drops everything that belonged to the running shell, without an event.
+pub fn detach_shell(mut m: Manager, mut ptys: Vec<Running>, at: u64) needs { std.sys.Clock, std.sys.Process, Outputs, core.Bus } {
+    let slot = m.sessions[at].slot
+    if slot == 0 { return }
+    stop_shell(mut ptys, slot, clock_ms())
+    release_shell_state(mut m, at)
+    m.sessions[at].status = .Exited
+    m.sessions[at].updated_at = core.now_iso()
+}
+
+/// What `stopProcess` and an exit share: the session no longer has a shell.
+priv fn release_shell_state(mut m: Manager, at: u64) needs { core.Bus } {
+    m.sessions[at].slot = 0
+    m.sessions[at].pid = 0
+    m.sessions[at].busy = false
+    m.sessions[at].child = ""
+    m.sessions[at].held = ""
+    m.sessions[at].partial = std.bytes.Bytes.new()
+    m.sessions[at].paste = .None
+    m.sessions[at].input = std.bytes.Bytes.new()
+    m.sessions[at].pids = []
+    let waiting = std.mem.take(mut m.sessions[at].waiting)
+    for w in waiting { finish_not_running(w.feed, m.sessions[at].thread_id, m.sessions[at].terminal_id) }
+}
+
+priv fn finish_not_running(feed: core.Feed, thread_id: str, terminal_id: str) needs { core.Bus } {
+    let refused = not_running(thread_id, terminal_id)
+    core.Bus.finish(feed, rpc.Exit.encode(.Fail { json: refused.json }))
+}
+
+pub fn persist_now(mut m: Manager, at: u64) needs { std.sys.Fs, std.Log } {
+    let path = history_path(m.logs_dir, m.sessions[at].thread_id, m.sessions[at].terminal_id)
+    let cursor = write_history(path, m.sessions[at].history, .None)
+    m.sessions[at].cursor = cursor
+    m.sessions[at].persist_at_ms = 0
+}
+
+pub fn persist_due(mut m: Manager, at: u64) needs { std.sys.Fs, std.Log } {
+    let path = history_path(m.logs_dir, m.sessions[at].thread_id, m.sessions[at].terminal_id)
+    let cursor = write_history(path, m.sessions[at].history, m.sessions[at].cursor)
+    m.sessions[at].cursor = cursor
+    m.sessions[at].persist_at_ms = 0
+}
+
+priv fn evict_inactive(mut m: Manager, keep: str) needs { Outputs, core.Bus, std.sys.Fs, std.Log } {
+    loop {
+        let inactive: u64 = 0
+        let oldest: Option<u64> = .None
+        for i in 0..m.sessions.len() {
+            if !status_is_inactive(m.sessions[i].status) || m.sessions[i].key == keep { continue }
+            inactive += 1
+            let older = match oldest {
+                .None => true
+                .Some(o) => session_older(m.sessions[i], m.sessions[o])
+            }
+            if older { oldest = .Some(i) }
+        }
+        let .Some(at) = oldest else { break }
+        if inactive <= MAX_INACTIVE { break }
+        if m.sessions[at].persist_at_ms != 0 { persist_due(mut m, at) }
+        let thread_id = m.sessions[at].thread_id.clone()
+        let terminal_id = m.sessions[at].terminal_id.clone()
+        m.closed.insert(m.sessions[at].key.clone())
+        let _ = try m.sessions.remove(at)
+        metadata_removed(mut m, thread_id, terminal_id)
+    }
+}
+
+priv fn session_older(a: Session, b: Session) -> bool {
+    if a.updated_at != b.updated_at { return compare_text(a.updated_at, b.updated_at) is .Less }
+    compare_text(a.key, b.key) is .Less
+}
+
+/// Starts the shell of the session at `at`, which has none.
+priv fn start_session(mut m: Manager, mut ptys: Vec<Running>, mut poll: std.sys.Poller, at: u64, cwd: str, worktree_path: Option<str>, cols: u64, rows: u64) needs { Outputs, core.Bus, core.Config, processes.AgentScope, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Process, ExitWatchSys, std.Log } {
+    detach_shell(mut m, mut ptys, at)
+    m.sessions[at].status = .Starting
+    m.sessions[at].error = ""
+    m.sessions[at].shell = ""
+    m.sessions[at].cwd = cwd.clone()
+    m.sessions[at].worktree_path = worktree_path.clone()
+    m.sessions[at].cols = cols
+    m.sessions[at].rows = rows
+    m.sessions[at].exit_code = .None
+    m.sessions[at].exit_signal = .None
+    m.sessions[at].busy = false
+    m.sessions[at].child = ""
+    m.sessions[at].raw_seen = false
+    m.sessions[at].updated_at = core.now_iso()
+
+    let runtime = Env { names: m.sessions[at].env_names.clone(), values: m.sessions[at].env_values.clone() }
+    let configured: str = runtime.get("T3CODE_TERMINAL_SHELL") ?? core.Config.env("T3CODE_TERMINAL_SHELL") ?? ""
+    let candidates = shell_candidates(configured, core.Config.env("SHELL") ?? "")
+    let env = spawn_env(m.environment, runtime, m.sessions[at].unset, m.home, m.sessions[at].thread_id)
+    let key = m.sessions[at].key.clone()
+    let id = m.next_slot
+    m.next_slot += 1
+    match (try spawn_shell(mut ptys, mut poll, id, key, candidates, env, cwd, cols, rows)) {
+        .Ok(started) => {
+            m.sessions[at].slot = started.id
+            m.sessions[at].pid = started.pid
+            m.sessions[at].shell = started.shell.clone()
+            m.sessions[at].status = .Running
+            let sequence = advance(mut m.sessions[at])
+            emit_started(mut m, at, sequence)
+            metadata_changed(mut m, key)
+        }
+        .Err(e) => {
+            m.sessions[at].status = .Error
+            m.sessions[at].error = e.message.clone()
+            let sequence = advance(mut m.sessions[at])
+            let thread_id = m.sessions[at].thread_id.clone()
+            let terminal_id = m.sessions[at].terminal_id.clone()
+            evict_inactive(mut m, key)
+            let json = encode_event(.Error(contracts.TerminalAttachStreamEventError {
+                thread_id,
+                terminal_id,
+                sequence: .Some(sequence.to_i64()),
+                message: e.message.clone(),
+            }))
+            emit(mut m, key, json, e.message.len())
+            metadata_changed(mut m, key)
+            std.Log.error("failed to start terminal", [std.log.Field.Str("error", e.message)])
+        }
+    }
+}
+
+/// Attach streams see a start as a fresh snapshot, shaped for what each asked.
+priv fn emit_started(mut m: Manager, at: u64, sequence: u64) needs { Outputs, core.Bus } {
+    for i in 0..m.subs.len() {
+        if m.subs[i].key != m.sessions[at].key { continue }
+        push_snapshot(mut m, i, at)
+    }
+}
+
+pub fn push_snapshot(mut m: Manager, sub: u64, at: u64) needs { Outputs, core.Bus } {
+    let shot = snapshot(m.sessions[at], m.subs[sub].supports_state, m.subs[sub].max_history)
+    let size = EVENT_OVERHEAD + shot.history.len() + shot.cwd.len() + shot.label.len() + 64
+    let json = encode_event(.Snapshot(contracts.TerminalAttachStreamEventSnapshot { snapshot: shot }))
+    deliver(mut m, sub, json, size)
+}
+
+/// `open`: creates the session, or reuses it, restarting when its folder or environment changed.
+/// Answers the session's key.
+pub fn open_session(mut m: Manager, mut ptys: Vec<Running>, mut poll: std.sys.Poller, launch: Launch) -> str needs { Outputs, core.Bus, core.Config, processes.AgentScope, settings.Settings, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, ExitWatchSys, std.Log } fails { Refused } {
+    let resolved = resolve_env(m, launch)?
+    check_cwd(launch.cwd)?
+    let key = key_of(launch.thread_id, launch.terminal_id)
+    let want_cols = launch.cols
+    let want_rows = launch.rows
+    if shared_grid(m, key) is .Some(grid) {
+        want_cols = .Some(grid.0)
+        want_rows = .Some(grid.1)
+    }
+    let found = find_session(m, key)
+    let .Some(at) = found else {
+        let inherited = read_history(m.logs_dir, launch.thread_id, launch.terminal_id) catch {
+            ReadFailed { operation, cause } => fail refuse(.TerminalHistoryError(contracts.TerminalHistoryError {
+                operation: if operation == "migrate" { .Migrate } else { .Read },
+                thread_id: launch.thread_id.clone(),
+                terminal_id: launch.terminal_id.clone(),
+                cause: .Some(contracts.Json { text: contracts.encode(cause) }),
+            }))
+        }
+        let history = History.new()
+        let neutral = neutralize_inherited(inherited.value(), HISTORY_LINES, std.num.min(HISTORY_BYTES, MAX_HELD_SEQUENCE))
+        history.append(std.bytes.of_str(neutral).view_of())
+        let cols = want_cols ?? DEFAULT_COLS
+        let rows = want_rows ?? DEFAULT_ROWS
+        let worktree: Option<str> = launch.worktree_path ?? .None
+        m.closed.remove(key)
+        m.sessions.push(Session {
+            key: key.clone(),
+            thread_id: launch.thread_id.clone(),
+            terminal_id: launch.terminal_id.clone(),
+            cwd: launch.cwd.clone(),
+            worktree_path: worktree.clone(),
+            history,
+            updated_at: core.now_iso(),
+            cols,
+            rows,
+            env_names: resolved.env.names.clone(),
+            env_values: resolved.env.values.clone(),
+            unset: sorted_unique(resolved.unset),
+            stop_on_settle: launch.stop_on_settle ?? false,
+        })
+        start_session(mut m, mut ptys, mut poll, m.sessions.len() - 1, launch.cwd, worktree, cols, rows)
+        return key
+    }
+
+    if launch.stop_on_settle is .Some(v) { m.sessions[at].stop_on_settle = v }
+    let target_cols = want_cols ?? m.sessions[at].cols
+    let target_rows = want_rows ?? m.sessions[at].rows
+    let env_changed = !same_list(m.sessions[at].env_names, resolved.env.names)
+        || !same_list(m.sessions[at].env_values, resolved.env.values)
+        || !same_list(m.sessions[at].unset, resolved.unset)
+    let next_worktree: Option<str> = match launch.worktree_path {
+        .Some(w) => w.clone()
+        .None => m.sessions[at].worktree_path.clone()
+    }
+    let context_changed = m.sessions[at].cwd != launch.cwd || env_changed || m.sessions[at].worktree_path != next_worktree
+    if context_changed {
+        detach_shell(mut m, mut ptys, at)
+        m.sessions[at].cwd = launch.cwd.clone()
+    }
+    if context_changed || status_is_inactive(m.sessions[at].status) {
+        m.sessions[at].worktree_path = next_worktree.clone()
+        m.sessions[at].env_names = resolved.env.names.clone()
+        m.sessions[at].env_values = resolved.env.values.clone()
+        m.sessions[at].unset = sorted_unique(resolved.unset)
+        m.sessions[at].history.clear()
+        m.sessions[at].held = ""
+        persist_now(mut m, at)
+    }
+    if m.sessions[at].slot == 0 {
+        let worktree = m.sessions[at].worktree_path.clone()
+        start_session(mut m, mut ptys, mut poll, at, launch.cwd, worktree, target_cols, target_rows)
+        return key
+    }
+    if m.sessions[at].cols != target_cols || m.sessions[at].rows != target_rows { resize_session(mut m, mut ptys, at, target_cols, target_rows)? }
+    key
+}
+
+/// Closes one terminal and forgets it.
+pub fn close_session(mut m: Manager, mut ptys: Vec<Running>, thread_id: str, terminal_id: str, delete: bool) needs { Outputs, core.Bus, std.sys.Fs, std.sys.Clock, std.sys.Process, std.Log } {
+    let key = key_of(thread_id, terminal_id)
+    m.closed.insert(key.clone())
+    if find_session(m, key) is .Some(at) {
+        let sequence = m.sessions[at].sequence + 1
+        detach_shell(mut m, mut ptys, at)
+        persist_now(mut m, at)
+        let _ = try m.sessions.remove(at)
+        metadata_removed(mut m, thread_id, terminal_id)
+        let json = encode_event(.Closed(contracts.TerminalAttachStreamEventClosed { thread_id: thread_id.clone(), terminal_id: terminal_id.clone(), sequence: .Some(sequence.to_i64()) }))
+        emit(mut m, key, json, 0)
+    }
+    if delete { delete_history(m.logs_dir, thread_id, terminal_id) }
+}
+
+pub fn terminals_of(m: Manager, thread_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in m.sessions { if s.thread_id == thread_id { out.push(s.terminal_id.clone()) } }
+    out
+}
+
+/// Takes bytes the shell printed: history keeps the replayable part, every stream gets the text.
+pub fn take_output(mut m: Manager, at: u64, bytes: [u8]) needs { Outputs, core.Bus, std.sys.Clock } {
+    m.sessions[at].partial.push_bytes(bytes)
+    let whole = complete_length(m.sessions[at].partial.view_of())
+    if whole == 0 { return }
+    let data: str = std.text.from_utf8_lossy(m.sessions[at].partial.view_of()[0..whole])
+    m.sessions[at].partial.consume(whole)
+    let sanitized = sanitize(m.sessions[at].held, data)
+    m.sessions[at].held = sanitized.pending.clone()
+    if sanitized.visible.len() > 0 {
+        m.sessions[at].history.append(std.bytes.of_str(sanitized.visible).view_of())
+        if m.sessions[at].persist_at_ms == 0 { m.sessions[at].persist_at_ms = clock_ms() + PERSIST_DEBOUNCE_MS }
+    }
+    let sequence = advance(mut m.sessions[at])
+    let key = m.sessions[at].key.clone()
+    if !has_subscribers(m, key) { return }
+    let size = data.len()
+    let json = encode_event(.Output(contracts.TerminalAttachStreamEventOutput {
+        thread_id: m.sessions[at].thread_id.clone(),
+        terminal_id: m.sessions[at].terminal_id.clone(),
+        sequence: .Some(sequence.to_i64()),
+        data,
+    }))
+    emit(mut m, key, json, size)
+}
+
+/// The shell was reaped and its output drained.
+pub fn finish_exit(mut m: Manager, at: u64, code: i64, number: i64) needs { Outputs, core.Bus, std.sys.Clock, std.sys.Fs, std.Log } {
+    if m.sessions[at].partial.len() > 0 {
+        // A code point that never completed.
+        let rest: str = std.text.from_utf8_lossy(m.sessions[at].partial.view_of())
+        m.sessions[at].partial = std.bytes.Bytes.new()
+        take_output(mut m, at, std.bytes.of_str(rest).view_of())
+    }
+    release_shell_state(mut m, at)
+    m.sessions[at].status = .Exited
+    m.sessions[at].exit_code = .Some(code)
+    m.sessions[at].exit_signal = .Some(number)
+    let sequence = advance(mut m.sessions[at])
+    let key = m.sessions[at].key.clone()
+    let json = encode_event(.Exited(contracts.TerminalAttachStreamEventExited {
+        thread_id: m.sessions[at].thread_id.clone(),
+        terminal_id: m.sessions[at].terminal_id.clone(),
+        sequence: .Some(sequence.to_i64()),
+        exit_code: .Some(code),
+        exit_signal: .Some(number),
+    }))
+    emit(mut m, key, json, 0)
+    metadata_changed(mut m, key)
+    evict_inactive(mut m, key)
+}
+
+/// `clear`: empties history and keeps the parser in step with the PTY.
+pub fn clear_session(mut m: Manager, thread_id: str, terminal_id: str) needs { Outputs, core.Bus, std.sys.Clock, std.sys.Fs, std.Log } fails { Refused } {
+    let key = key_of(thread_id, terminal_id)
+    let .Some(at) = find_session(m, key) else { fail unknown_session(thread_id, terminal_id) }
+    // Controls inside an unfinished CSI have already run before the clear.
+    if m.sessions[at].held.starts_with("\u{1b}[") {
+        let kept = std.bytes.Bytes.new()
+        for i in 0..m.sessions[at].held.len() {
+            let b = m.sessions[at].held.byte(i)
+            if b > 0x0f { kept.push_byte(b) }
+        }
+        m.sessions[at].held = std.text.from_utf8_lossy(kept.view_of())
+    }
+    m.sessions[at].history.clear()
+    let sequence = advance(mut m.sessions[at])
+    let pending = unfinished_replay(m.sessions[at].held)
+    persist_now(mut m, at)
+    let json = encode_event(.Cleared(contracts.TerminalAttachStreamEventCleared {
+        thread_id: thread_id.clone(),
+        terminal_id: terminal_id.clone(),
+        sequence: .Some(sequence.to_i64()),
+        pending_control_sequence: if pending.is_empty() { .None } else { .Some(pending.clone()) },
+    }))
+    emit(mut m, key, json, pending.len())
+}

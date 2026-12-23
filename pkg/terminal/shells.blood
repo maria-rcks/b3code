@@ -1,0 +1,171 @@
+/// The PTYs: spawning a shell, watching it, and ending it (`SIGHUP`, `SIGTERM`, a grace period,
+/// `SIGKILL`). Only the terminal thread touches them.
+///
+/// Covers [[Running]], [[spawn_shell]], [[stop_shell]], [[reap_shells]].
+namespace terminal
+
+pub linear struct Running {
+    pub p: pty.Pty,
+    pub id: u64,
+    pub key: str,
+    pub pid: u64,
+    /// The PTY's master, for readiness.
+    pub fd: i32,
+    /// Readable when the shell exits (Linux `pidfd`), or `-1`.
+    pub exit_fd: i32 = -1,
+    /// The reaped status, as `(exit code, signal)`.
+    pub status: Option<(i64, i64)> = .None,
+    /// The session let go of it; output is discarded and it is being killed.
+    pub dying: bool = false,
+    /// When a dying shell gets `SIGKILL`; `0` once sent.
+    pub kill_at_ms: u64 = 0,
+    pub eof: bool = false,
+    pub writable_watched: bool = false,
+}
+
+/// Poller tokens: the PTY and the exit watch of shell `id`.
+pub fn pty_token(id: u64) -> std.sys.Token { std.sys.Token { raw: id * 2 } }
+pub fn exit_token(id: u64) -> std.sys.Token { std.sys.Token { raw: id * 2 + 1 } }
+
+pub struct Started {
+    pub pid: u64,
+    pub id: u64,
+    pub shell: str,
+}
+
+const SYS_PIDFD_OPEN: i64 = 434
+
+/// `pidfd_open(2)`, the same number on x86-64 and arm64.
+pub shareable extern service ExitWatchSys {
+    fn pidfd_open(nr: i64, ...pid: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall";
+}
+
+priv fn open_pidfd(pid: u64) -> i32 needs { ExitWatchSys } {
+    if !std.os.linux() { return -1 }
+    match (try ExitWatchSys.pidfd_open(SYS_PIDFD_OPEN, pid.to_i64(), 0i64)) {
+        .Ok(fd) => fd.to_i32()
+        .Err(_) => -1
+    }
+}
+
+priv fn close_raw(fd: i32) needs { std.os.Libc } {
+    if fd < 0 { return }
+    let _ = try std.os.close(std.os.from_raw(fd))
+}
+
+priv fn lookup(shell: Shell, cwd: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    if shell.path.contains("/") {
+        let at: str = if shell.path.starts_with("/") { shell.path.clone() } else { std.path.join(cwd, shell.path) }
+        return if processes.is_executable(at) { .Some(at) } else { .None }
+    }
+    // PATH lookup is relative to the child's working directory; an empty entry means that folder.
+    for entry in path.split(":") {
+        let dir: str = if entry.starts_with("/") { entry.clone() } else { std.path.join(cwd, entry) }
+        let at = std.path.join(dir, shell.path)
+        if processes.is_executable(at) { return .Some(at) }
+    }
+    .None
+}
+
+pub struct SpawnFailed { pub message: str }
+
+/// Tries each candidate in order.
+pub fn spawn_shell(mut ptys: Vec<Running>, mut poll: std.sys.Poller, id: u64, key: str, candidates: Vec<Shell>, env: Env, cwd: str, cols: u64, rows: u64) -> Started needs { processes.AgentScope, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll, ExitWatchSys, std.Log } fails { SpawnFailed } {
+    let path = env.get("PATH") ?? "/bin:/usr/bin"
+    let tried: Vec<str> = []
+    for candidate in candidates {
+        tried.push(candidate.label())
+        let .Some(program) = lookup(candidate, cwd, path) else { continue }
+        let launch = processes.AgentScope.wrap(processes.Wrap {
+            command: program.clone(),
+            args: candidate.args.clone(),
+            name: "terminal",
+            path: path.clone(),
+            survives_restart: true,
+        })
+        // `node-pty` sets both, and shells rely on them.
+        let child = Env { names: env.names.clone(), values: env.values.clone() }
+        child.set("PWD", cwd)
+        child.set("TERM", "xterm-256color")
+        let spawned = try pty.Pty.spawn(launch.command, launch.args, pty.SpawnOptions {
+            cwd: cwd.clone(),
+            env: .Clear(child.pairs()),
+            size: pty.WinSize.new(rows.to_u16(), cols.to_u16()),
+        })
+        match move spawned {
+            .Err(e) => {
+                let why = e.kind.message()
+                std.Log.warn("failed to spawn a shell", [std.log.Field.Str("shell", program), std.log.Field.Str("error", why)])
+                if e.kind is .NotFound { continue }
+                fail SpawnFailed { message: "Failed to spawn PTY process with blood-pty." }
+            }
+            .Ok(p) => {
+                let pid = pty.ProcessId.raw(p.process_id()).to_u64()
+                let fd: i32 = p.wait_handle().as_raw_fd() ?? -1
+                let _ = try std.os.fcntl_nonblocking(fd, true)
+                let exit_fd = open_pidfd(pid)
+                let _ = try std.sys.Poll.register(mut poll, fd, pty_token(id), std.sys.Interest.of(.Readable))
+                if exit_fd >= 0 { let _ = try std.sys.Poll.register(mut poll, exit_fd, exit_token(id), std.sys.Interest.of(.Readable)) }
+                ptys.push_linear(Running { p: move p, id, key: key.clone(), pid, fd, exit_fd })
+                return Started { pid, id, shell: candidate.label() }
+            }
+        }
+    }
+    fail SpawnFailed { message: "Failed to spawn PTY process with terminal-manager. Tried shells: ${std.text.join(tried, ", ")}." }
+}
+
+pub fn index_of_shell(ptys: Vec<Running>, id: u64) -> Option<u64> {
+    for i in 0..ptys.len() { if ptys[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// One signal to the shell itself, not its groups: interactive shells pass `SIGHUP` on to their
+/// jobs and skip `nohup`'d and disowned ones.
+priv fn signal(pid: u64, number: i32) needs { std.sys.Process } {
+    let _ = try std.sys.Process.kill(pid, number)
+}
+
+/// Begins the escalation. The shell stays in the list until it is reaped.
+pub fn stop_shell(mut ptys: Vec<Running>, id: u64, now_ms: u64) needs { std.sys.Process } {
+    let .Some(at) = index_of_shell(ptys, id) else { return }
+    if ptys[at].dying { return }
+    ptys[at].dying = true
+    ptys[at].kill_at_ms = now_ms + KILL_GRACE_MS
+    if ptys[at].status.is_none() {
+        signal(ptys[at].pid, 1)
+        signal(ptys[at].pid, 15)
+    }
+}
+
+pub fn kill_shell(mut ptys: Vec<Running>, at: u64) needs { std.sys.Process } {
+    if ptys[at].status.is_none() { signal(ptys[at].pid, 9) }
+}
+
+/// Reaps without waiting.
+pub fn try_reap(mut ptys: Vec<Running>, at: u64) -> bool needs { pty.PtySys } {
+    if ptys[at].status.is_some() { return true }
+    match pty.Pty.try_wait(mut ptys[at].p) {
+        .None => false
+        .Some(status) => {
+            ptys[at].status = match status {
+                .Exited(code) => .Some((code.to_i64(), 0))
+                .Signaled(number) => .Some((0, number.to_i64()))
+                .Unknown => .Some((0, 0))
+            }
+            true
+        }
+    }
+}
+
+/// Unwatches and closes a reaped shell's PTY.
+pub fn discard(mut ptys: Vec<Running>, at: u64, mut poll: std.sys.Poller) needs { pty.PtySys, std.os.Libc, std.sys.Poll } {
+    let .Ok(live) = try ptys.swap_remove(at) else { return }
+    let Running { p, id: _, key: _, pid: _, fd, exit_fd, status: _, dying: _, kill_at_ms: _, eof: _, writable_watched: _ } = move live
+    let _ = try std.sys.Poll.deregister(mut poll, fd)
+    if exit_fd >= 0 {
+        let _ = try std.sys.Poll.deregister(mut poll, exit_fd)
+        close_raw(exit_fd)
+    }
+    // A shell that could not be reaped is killed with its session.
+    let _ = pty.Pty.close(move p)
+}
