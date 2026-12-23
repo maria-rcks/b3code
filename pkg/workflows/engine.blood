@@ -1,0 +1,681 @@
+/// The engine: starting runs, one pass of the runner over a run, waking, pausing, resuming,
+/// cancelling and the timers.
+///
+/// Covers [[Engine]], [[Engine.Live]], [[Agents]], [[Agents.Unavailable]], [[WorkflowError]].
+namespace workflows
+
+priv const MAX_PASSES_AT_ONCE: u64 = 8
+priv const ACTIVATE_LOOP: str = "workflows.pass"
+
+/// What a client is told.
+pub struct WorkflowError { pub message: str }
+
+pub fn refusal(message: str) -> WorkflowError { WorkflowError { message: message.clone() } }
+
+/// An agent step: what orchestration does for a run. A step is asked again after each wake until it
+/// is done or failed, so `run` must be idempotent by run and step.
+pub enum AgentState { Pending, Done { json: str }, Failed { reason: str } }
+
+pub shareable service Agents {
+    fn run(run_id: str, step: str, request_json: str) -> AgentState
+    fn interrupt(run_id: str)
+}
+
+pub layer Agents.Unavailable: Agents {
+    fn run(_run_id: str, _step: str, _request_json: str) -> AgentState {
+        .Failed { reason: "Agent steps are not available in this server build yet." }
+    }
+    fn interrupt(_run_id: str) {}
+}
+
+priv struct Passes {
+    running: Set<str>,
+    /// Woken while running: pass over again.
+    again: Set<str>,
+    queued: Vec<str>,
+    /// A cancel asked for these; their processes are killed.
+    stopped: Set<str>,
+}
+
+priv fn no_passes() -> std.sync.Shared<std.sync.Mutex<Passes>> {
+    std.sync.Shared.new_mutex<Passes>(Passes { running: Set.new(), again: Set.new(), queued: [], stopped: Set.new() })
+}
+priv fn done_passes(move s: std.sync.Shared<std.sync.Mutex<Passes>>) { std.sync.Shared.release_mutex(move s) }
+
+/// Whether the caller should start a pass now.
+priv fn admit_pass(mut p: Passes, id: str) -> bool {
+    if p.running.contains(id) {
+        let _ = p.again.insert(id.clone())
+        return false
+    }
+    if p.running.len() >= MAX_PASSES_AT_ONCE {
+        if !p.queued.contains(id) { p.queued.push(id.clone()) }
+        return false
+    }
+    let _ = p.running.insert(id.clone())
+    true
+}
+
+/// What to start next after the pass of `id` ended.
+priv fn leave_pass(mut p: Passes, id: str) -> Vec<str> {
+    let _ = p.running.remove(id.clone())
+    let _ = p.stopped.remove(id.clone())
+    let next: Vec<str> = []
+    if p.again.remove(id.clone()) { next.push(id.clone()) }
+    if !p.queued.is_empty() {
+        next.push(p.queued[0].clone())
+        p.queued = std.Vec.slice(p.queued, 1, p.queued.len())
+    }
+    next
+}
+
+priv fn is_stopped(passes: std.sync.Shared<std.sync.Mutex<Passes>>, id: str) -> bool {
+    std.sync.Shared.with_mutex(passes, { mut p => p.stopped.contains(id) })
+}
+
+pub shareable service Engine {
+    /// A key is one run of the workflow: starting it again answers the run it has.
+    fn start(workflow: str, input_json: str, key: str, parent: Option<(str, str)>) -> str fails { WorkflowError }
+    fn wake(run_id: str)
+    /// One pass of the runner over the run, on the calling thread.
+    fn pass(run_id: str)
+    fn answer(run_id: str, name: str, choice: str, reason: Option<str>, answered_by: str, session: str) fails { WorkflowError }
+    /// Delivers a value to the open wait `name` of a run.
+    fn signal(run_id: str, name: str, value_json: str) fails { WorkflowError }
+    fn resume(run_id: str) fails { WorkflowError }
+    fn cancel(run_id: str, reason: Option<str>) fails { WorkflowError }
+    /// Schedules, timers, automatic resumes and runs left without a pass.
+    fn sweep()
+    fn hook_path(workflow: str, name: str) -> str
+    /// `.None` for an unknown hook or a wrong token.
+    fn deliver(hook_id: str, token: str, headers: Vec<scheduled.Header>, request_json: str) -> Option<str> fails { WorkflowError }
+}
+
+/// `wf-<workflow>.<name>`.
+pub fn hook_id(workflow: str, name: str) -> str {
+    "wf-${scheduled.percent(workflow).replace(".", "%2E")}.${scheduled.percent(name).replace(".", "%2E")}"
+}
+
+pub fn run_id_of(workflow: str, version: i64, key: str) -> str {
+    let tag = "$workflow@$version"
+    core.hex(std.crypto.sha256(std.bytes.of_str("${tag.len()}:$tag:$key").view_of()))[0..32].clone()
+}
+
+priv fn changed() needs { core.Bus } { core.Bus.publish(core.Event { topic: CHANGED_TOPIC, json: "null" }) }
+
+pub layer Engine.Live: Engine needs { Definitions, Runner, Agents, scheduled.Milestones, scheduled.Clockwork, core.Spawner, core.Bus, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random, agentproc.Os, std.Log } {
+    let passes: std.sync.Shared<std.sync.Mutex<Passes>> = no_passes()
+    defer done_passes(move passes)
+    let hook_starts: std.sync.Shared<std.sync.Mutex<Map<str, Vec<i64>>>> = no_hooks()
+    defer done_hooks(move hook_starts)
+
+    fn start(workflow: str, input_json: str, key: str, parent: Option<(str, str)>) -> str fails { WorkflowError } {
+        let id = start_run(workflow, input_json, key, parent)?
+        request_pass(passes, id)
+        id
+    }
+
+    fn wake(run_id: str) { request_pass(passes, run_id) }
+
+    fn pass(run_id: str) {
+        run_pass(passes, run_id)
+        let next = std.sync.Shared.with_mutex(passes, { mut p => leave_pass(mut p, run_id) })
+        for id in next { request_pass(passes, id) }
+    }
+
+    fn answer(run_id: str, name: str, choice: str, reason: Option<str>, answered_by: str, session: str) fails { WorkflowError } {
+        answer_wait(run_id, name, choice, reason, answered_by, session)?
+        request_pass(passes, run_id)
+    }
+
+    fn signal(run_id: str, name: str, value_json: str) fails { WorkflowError } {
+        if !deliver_value(run_id, name, value_json) { fail refusal("$name is not waiting for a value.") }
+        request_pass(passes, run_id)
+    }
+
+    fn resume(run_id: str) fails { WorkflowError } {
+        let .Some(run) = run_row(run_id) else { fail refusal("Workflow run $run_id was not found.") }
+        if run.ended_at is .Some(_) { return }
+        if Definitions.find(run.workflow, .Some(run.version)) is .None { fail refusal("No workflow named ${run.workflow}@${run.version} is registered.") }
+        unpause(run_id)
+        milestone(run, "workflow.run_resumed", "")
+        request_pass(passes, run_id)
+    }
+
+    fn cancel(run_id: str, reason: Option<str>) fails { WorkflowError } {
+        let .Some(run) = run_row(run_id) else { fail refusal("Workflow run $run_id was not found.") }
+        if run.ended_at is .Some(_) { return }
+        cancel_tree(passes, run, reason)
+    }
+
+    fn sweep() {
+        fire_schedules(passes)
+        for id in due_runs() { request_pass(passes, id) }
+        auto_resume(passes)
+        // A run that says it is running and has no pass lost it to a restart.
+        for id in column("SELECT run_id FROM workflow_runs WHERE status = 'running' AND ended_at IS NULL LIMIT 100", []) {
+            if !std.sync.Shared.with_mutex(passes, { mut p => p.running.contains(id) || p.queued.contains(id) }) { request_pass(passes, id) }
+        }
+    }
+
+    fn hook_path(workflow: str, name: str) -> str {
+        let id = hook_id(workflow, name)
+        "/api/hooks/${scheduled.percent(id)}/${hook_token(id)}"
+    }
+
+    fn deliver(hook: str, token: str, headers: Vec<scheduled.Header>, request_json: str) -> Option<str> fails { WorkflowError } {
+        for meta in Definitions.all() {
+            for t in meta.triggers {
+                if t.kind != "webhook" || hook_id(meta.name, t.id) != hook { continue }
+                if !scheduled.constant_time_equals(token, hook_token(hook)) { return .None }
+                return .Some(deliver_hook(passes, hook_starts, meta, t.id, hook, headers, request_json)?)
+            }
+        }
+        .None
+    }
+}
+
+priv fn no_hooks() -> std.sync.Shared<std.sync.Mutex<Map<str, Vec<i64>>>> { std.sync.Shared.new_mutex<Map<str, Vec<i64>>>(Map.new()) }
+priv fn done_hooks(move s: std.sync.Shared<std.sync.Mutex<Map<str, Vec<i64>>>>) { std.sync.Shared.release_mutex(move s) }
+
+priv fn request_pass(passes: std.sync.Shared<std.sync.Mutex<Passes>>, id: str) needs { core.Spawner } {
+    if std.sync.Shared.with_mutex(passes, { mut p => admit_pass(mut p, id) }) { core.Spawner.start(ACTIVATE_LOOP, id) }
+}
+
+priv fn start_run(workflow: str, input_json: str, key: str, parent: Option<(str, str)>) -> str needs { Definitions, scheduled.Milestones, core.Bus, store.Store, std.sys.Fs, std.sys.Clock, std.Log } fails { WorkflowError } {
+    let existing = runs("WHERE workflow = ? AND idempotency_key = ?", [db.text(workflow), db.text(key)])
+    if !existing.is_empty() { return existing[0].run_id.clone() }
+    let .Some(meta) = Definitions.find(workflow, .None) else { fail refusal("No workflow named $workflow is registered.") }
+    let id = run_id_of(workflow, meta.version, key)
+    let now = core.now_iso()
+    let parent_id: Option<str> = match parent { .Some(p) => .Some(p.0.clone()), .None => .None }
+    let parent_wait: Option<str> = match parent { .Some(p) => .Some(p.1.clone()), .None => .None }
+    let wrote = exec("INSERT OR IGNORE INTO workflow_runs (run_id, workflow, version, engine_tag, idempotency_key, title, status, started_at, updated_at, input_json, parent_run_id, parent_wait) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)",
+        [db.text(id), db.text(workflow), db.int(meta.version), db.text("$workflow@${meta.version}"), db.text(key), db.text(workflow), db.text(now), db.text(now), db.text(input_json), db.opt_text(parent_id), db.opt_text(parent_wait)])
+    if wrote < 0 { fail refusal("Could not store the run.") }
+    if wrote > 0 {
+        if run_row(id) is .Some(run) { milestone(run, "workflow.run_started", "") }
+        changed()
+    }
+    id
+}
+
+/// Publishes the run's milestone. `extra` is more JSON members, each starting with a comma.
+priv fn milestone(run: Run, kind: str, extra: str) needs { scheduled.Milestones, std.sys.Clock } {
+    let now = core.now_ms()
+    let id = "$kind:${run.run_id}:${run.pauses}:$extra"
+    let parent: str = match run.parent_run_id { .Some(p) => quote(p), .None => "null" }
+    let json = "{\"type\":\"$kind\",\"id\":${quote(id)},\"occurredAt\":\"${core.iso(now)}\",\"projectId\":null,\"threadId\":null,\"parentThreadId\":null,\"actor\":{\"type\":\"system\"},\"isSubagentChild\":${run.parent_run_id is .Some(_)},\"workflowRunId\":${quote(run.run_id)},\"workflow\":${quote(run.workflow)},\"runTitle\":${quote(run.title)},\"parentWorkflowRunId\":$parent$extra}"
+    scheduled.Milestones.publish(scheduled.Milestone {
+        id, type_: kind.clone(), occurred_ms: now, project_id: "", thread_id: "", workflow: run.workflow.clone(),
+        workflow_run_id: run.run_id.clone(), subagent_child: run.parent_run_id is .Some(_), json,
+    })
+}
+
+// --- a pass --------------------------------------------------------------------------------
+
+priv fn run_pass(passes: std.sync.Shared<std.sync.Mutex<Passes>>, run_id: str) needs { Definitions, Runner, Agents, scheduled.Milestones, core.Spawner, core.Bus, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random, agentproc.Os, std.Log } {
+    let .Some(run) = run_row(run_id) else { return }
+    let cancelled = run.status == "cancelled"
+    if (run.ended_at is .Some(_) && !cancelled) || run.status == "paused" { return }
+    if cancelled && step_row(run_id, "onEnd") is .Some(_) { return }
+    // A folder not read yet would look like a workflow nobody defines.
+    Definitions.reload()
+    if Definitions.find(run.workflow, .Some(run.version)) is .None {
+        if !cancelled { pause(run, "${run.workflow}@${run.version} is not defined by any file.") }
+        return
+    }
+    let .Some(node) = Runner.node() else {
+        if !cancelled { pause(run, NEEDS_NODE) }
+        return
+    }
+    if !cancelled { run_status(run_id, "running", .None) }
+    let ending: str = if cancelled {
+        ",\"ending\":{\"id\":${quote(run_id)},\"outcome\":\"cancelled\"${match run.detail { .Some(d) => ",\"reason\":${quote(d)}", .None => "" }}}"
+    } else {
+        ""
+    }
+    let init = "{\"op\":\"run\",\"files\":${std.json.encode(Definitions.paths())},\"workflow\":${quote(run.workflow)},\"version\":${run.version},\"runId\":${quote(run_id)},\"input\":${run.input_json ?? "null"}$ending}"
+    let outcome = converse(passes, node, init, run)
+    let .Some(message) = outcome else {
+        if !is_stopped(passes, run_id) && !cancelled { pause(run, "The workflow runtime stopped before the run did.") }
+        return
+    }
+    if !cancelled { finished(passes, run, message) }
+}
+
+/// Answers the runner's requests until it says it is done.
+priv fn converse(passes: std.sync.Shared<std.sync.Mutex<Passes>>, node: Node, init: str, run: Run) -> Option<std.json.Value> needs { agentproc.Os, Definitions, Agents, scheduled.Milestones, core.Spawner, core.Bus, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let proc = open_session(node, init)?
+    let out: Option<std.json.Value> = .None
+    let lines: Vec<str> = []
+    while out is .None {
+        proc.pump(mut lines)
+        for line in lines {
+            let .Some(message) = parse(line) else { continue }
+            if text_of(message, "op") == "finish" {
+                out = .Some(message.clone())
+                continue
+            }
+            let id = number_of(message, "id") ?? 0
+            let body = handle(passes, run, message)
+            let sent = try proc.send("{\"id\":$id$body}")
+            if sent is .Err(_) { std.Log.warn("The workflow runtime stopped reading", [std.log.Field.Str("runId", run.run_id.clone())]) }
+        }
+        lines.clear()
+        if out is .None && (proc.finished() is .Some(_) || is_stopped(passes, run.run_id) || std.tasks.scope_cancelled()) { break }
+        if out is .None { proc.wait(250) }
+    }
+    proc.kill()
+    out
+}
+
+/// The members of one reply, each starting with a comma.
+priv fn handle(passes: std.sync.Shared<std.sync.Mutex<Passes>>, run: Run, m: std.json.Value) -> str needs { Definitions, Agents, scheduled.Milestones, core.Spawner, core.Bus, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let op = text_of(m, "op")
+    let name = text_of(m, "name")
+    let id = run.run_id.clone()
+    let reply: str = match op {
+        "step.begin" => step_begin(id, name, text_of(m, "kind")),
+        "step.stored" => stored(id, name),
+        "step.end" => {
+            step_ended(id, name, "completed", .None, .Some(json_of(m, "value")))
+            ""
+        }
+        "step.fail" => {
+            step_ended(id, name, "failed", .Some(text_of(m, "reason")), .None)
+            ""
+        }
+        "sleep" => sleep_step(id, name, number_of(m, "ms") ?? 0),
+        "wait" => wait_step(run, name, m),
+        "title" => {
+            let _ = exec("UPDATE workflow_runs SET title = ? WHERE run_id = ?", [db.text(text_of(m, "value")), db.text(id)])
+            ""
+        }
+        "tags" => {
+            let _ = exec("UPDATE workflow_runs SET tags_json = ? WHERE run_id = ?", [db.text(json_of(m, "value")), db.text(id)])
+            ""
+        }
+        "store.get" => store_get(text_of(m, "key")),
+        "store.set" => {
+            let _ = exec("INSERT INTO workflow_store (key, value_json, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT (key) DO UPDATE SET value_json = ?2, updated_at = ?3", [db.text(text_of(m, "key")), db.text(json_of(m, "value")), db.text(core.now_iso())])
+            ""
+        }
+        "store.delete" => {
+            let _ = exec("DELETE FROM workflow_store WHERE key = ?", [db.text(text_of(m, "key"))])
+            ""
+        }
+        "agent" => agent_step(id, name, std.json.encode(m)),
+        "invoke" => invoke_step(passes, run, name, m),
+        _ => ",\"error\":\"This server does not know the request $op.\"",
+    }
+    changed()
+    reply
+}
+
+priv fn done_with(value_json: str) -> str { ",\"done\":true,\"value\":$value_json" }
+
+priv fn stored(run_id: str, name: str) -> str needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    if step_row(run_id, name) is .Some(step) {
+        if step.status == "completed" { return done_with(step.result_json ?? "null") }
+    }
+    ",\"done\":false"
+}
+
+priv fn step_begin(run_id: str, name: str, kind: str) -> str needs { store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    if step_row(run_id, name) is .Some(step) {
+        if step.status == "completed" { return done_with(step.result_json ?? "null") }
+    }
+    // A wake can pass over a paused run; only a resume runs its failed step again.
+    if run_row(run_id) is .Some(run) {
+        if run.status == "paused" { return ",\"done\":false,\"paused\":true" }
+    }
+    step_started(run_id, name, kind, .None)
+    ",\"done\":false"
+}
+
+priv fn sleep_step(run_id: str, name: str, ms: i64) -> str needs { store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    let now = core.now_ms()
+    match (step_row(run_id, name)) {
+        .Some(step) => {
+            if step.status == "completed" { return ",\"done\":true" }
+            let wakes: i64 = scheduled.parse_instant(step.detail) ?? now
+            if now >= wakes {
+                step_ended(run_id, name, "completed", .Some(step.detail), .None)
+                return ",\"done\":true"
+            }
+        }
+        .None => step_started(run_id, name, "sleep", .Some(core.iso(now + ms))),
+    }
+    run_status(run_id, "waiting", .Some("sleep $name"))
+    ",\"done\":false"
+}
+
+priv struct Wait { woke: Option<str>, deadline: Option<str> }
+
+priv fn wait_row(run_id: str, name: str) -> Option<Wait> needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    let got = try store.read { mut d => db.query(mut d, "SELECT woke_json, deadline FROM workflow_waits WHERE run_id = ? AND name = ?", [db.text(run_id), db.text(name)])? }
+    let .Ok(rows) = got else { return .None }
+    if rows.len() == 0 { return .None }
+    .Some(Wait { woke: rows.opt_text(0, 0), deadline: rows.opt_text(0, 1) })
+}
+
+priv fn close_wait(run_id: str, name: str, detail: Option<str>, result: str) needs { store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    step_ended(run_id, name, "completed", detail, .Some(result.clone()))
+    let _ = exec("DELETE FROM workflow_waits WHERE run_id = ? AND name = ?", [db.text(run_id), db.text(name)])
+}
+
+priv fn wait_step(run: Run, name: str, m: std.json.Value) -> str needs { scheduled.Milestones, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let id = run.run_id.clone()
+    let now = core.now_ms()
+    if step_row(id, name) is .Some(step) {
+        if step.status == "completed" {
+            if step.detail == "timed out" { return ",\"done\":true,\"expired\":true" }
+            return done_with(step.result_json ?? "null")
+        }
+    }
+    let problem = text_of(m, "problem")
+    match (wait_row(id, name)) {
+        .Some(wait) => {
+            if wait.woke is .Some(woke) {
+                if !problem.is_empty() {
+                    let _ = exec("UPDATE workflow_waits SET woke_json = NULL, signalled_at = NULL WHERE run_id = ? AND name = ?", [db.text(id), db.text(name)])
+                    let _ = exec("UPDATE workflow_steps SET detail = ? WHERE run_id = ? AND name = ?", [db.text(problem), db.text(id), db.text(name)])
+                } else {
+                    let value: str = match parse(woke) { .Some(w) => json_of(w, "value"), .None => "null" }
+                    close_wait(id, name, .None, value)
+                    return done_with(value)
+                }
+            } else {
+                let deadline: Option<i64> = match wait.deadline { .Some(t) => scheduled.parse_instant(t), .None => .None }
+                if deadline is .Some(at) {
+                    if now >= at {
+                        close_wait(id, name, .Some("timed out"), "null")
+                        return ",\"done\":true,\"expired\":true"
+                    }
+                }
+            }
+        }
+        .None => open_wait(run, name, m, now),
+    }
+    run_status(id, "waiting", .Some(name.clone()))
+    ",\"done\":false"
+}
+
+priv fn open_wait(run: Run, name: str, m: std.json.Value, now: i64) needs { scheduled.Milestones, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let id = run.run_id.clone()
+    let kind = text_of(m, "kind")
+    let channel = text_of(m, "channel")
+    let asked: Option<str> = if field(m, "request") is .Some(r) { .Some(std.json.encode(r)) } else { .None }
+    let deadline: Option<str> = match number_of(m, "timeoutMs") { .Some(ms) => .Some(core.iso(now + ms)), .None => .None }
+    step_started(id, name, kind, .None)
+    let _ = exec("INSERT OR IGNORE INTO workflow_waits (run_id, name, workflow, token, key, schema_json, request_json, deadline, opened_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [db.text(id), db.text(name), db.text(run.workflow), db.text(core.uuid()), db.opt_text(if channel.is_empty() { .None } else { .Some(channel.clone()) }), db.text(json_of(m, "schema")), db.opt_text(asked), db.opt_text(deadline), db.text(core.iso(now))])
+    if asked is .Some(_) { milestone(run, "workflow.needs_input", ",\"name\":${quote(name)}") }
+}
+
+priv fn store_get(key: str) -> str needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    let found = column("SELECT value_json FROM workflow_store WHERE key = ?", [db.text(key)])
+    if found.is_empty() { ",\"found\":false" } else { ",\"found\":true,\"value\":${found[0]}" }
+}
+
+priv fn agent_step(run_id: str, name: str, request: str) -> str needs { Agents, store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    if step_row(run_id, name) is .Some(step) {
+        if step.status == "completed" { return done_with(step.result_json ?? "null") }
+    } else {
+        step_started(run_id, name, "agent", .None)
+    }
+    match (Agents.run(run_id, name, request)) {
+        .Pending => {
+            run_status(run_id, "waiting", .Some(name.clone()))
+            ",\"done\":false"
+        }
+        .Done { json } => {
+            step_ended(run_id, name, "completed", .None, .Some(json.clone()))
+            done_with(json)
+        }
+        .Failed { reason } => {
+            step_ended(run_id, name, "failed", .Some(reason.clone()), .None)
+            ",\"done\":true,\"failed\":${quote(reason)}"
+        }
+    }
+}
+
+/// How an ended run reads to the run that invoked it.
+priv fn child_end(run: Run) -> str {
+    "{\"outcome\":${quote(run.status)},\"value\":${run.result_json ?? "null"}${match run.detail { .Some(d) => ",\"reason\":${quote(d)}", .None => "" }}}"
+}
+
+priv fn invoke_step(passes: std.sync.Shared<std.sync.Mutex<Passes>>, run: Run, name: str, m: std.json.Value) -> str needs { Definitions, scheduled.Milestones, core.Spawner, core.Bus, store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    let id = run.run_id.clone()
+    if step_row(id, name) is .Some(step) {
+        if step.status == "completed" { return done_with(step.result_json ?? "null") }
+    } else {
+        step_started(id, name, "wait", .None)
+    }
+    let given = text_of(m, "key")
+    let key: str = if given.is_empty() { "$id/$name" } else { given.clone() }
+    let started = try start_run(text_of(m, "workflow"), json_of(m, "input"), key, .Some((id.clone(), name.clone())))
+    match move started {
+        .Err(e) => ",\"error\":${quote(e.message)}",
+        .Ok(child_id) => {
+            let .Some(child) = run_row(child_id) else { return ",\"error\":\"The invoked run could not be read.\"" }
+            if child.parent_run_id != .Some(id.clone()) || child.parent_wait != .Some(name.clone()) {
+                return ",\"error\":${quote("Run ${child.run_id} was started by something else under this key, so it cannot be invoked. Give the invoke a key of its own.")}"
+            }
+            if child.ended_at is .Some(_) {
+                let end = child_end(child)
+                step_ended(id, name, "completed", .None, .Some(end.clone()))
+                return done_with(end)
+            }
+            request_pass(passes, child_id)
+            run_status(id, "waiting", .Some(name.clone()))
+            ",\"done\":false"
+        }
+    }
+}
+
+// --- ends, pauses and wakes -------------------------------------------------------------------
+
+priv fn pause(run: Run, reason: str) needs { scheduled.Milestones, core.Bus, store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    let n = exec("UPDATE workflow_runs SET status = 'paused', detail = ?, pauses = pauses + 1, updated_at = ? WHERE run_id = ? AND ended_at IS NULL AND status <> 'paused'", [db.text(reason), db.text(core.now_iso()), db.text(run.run_id)])
+    if n > 0 {
+        if run_row(run.run_id) is .Some(after) { milestone(after, "workflow.run_paused", ",\"reason\":${quote(reason)}") }
+        changed()
+    }
+}
+
+priv fn unpause(run_id: str) needs { core.Bus, store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    let _ = exec("UPDATE workflow_runs SET status = 'running', detail = NULL, held = 0, updated_at = ? WHERE run_id = ? AND status = 'paused'", [db.text(core.now_iso()), db.text(run_id)])
+    changed()
+}
+
+priv fn end_run(passes: std.sync.Shared<std.sync.Mutex<Passes>>, run: Run, status: str, detail: Option<str>, result: Option<str>) needs { scheduled.Milestones, core.Spawner, core.Bus, store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    let now = core.now_iso()
+    let n = exec("UPDATE workflow_runs SET status = ?, detail = ?, result_json = ?, updated_at = ?, ended_at = ? WHERE run_id = ? AND ended_at IS NULL",
+        [db.text(status), db.opt_text(detail), db.opt_text(result), db.text(now), db.text(now), db.text(run.run_id)])
+    if n <= 0 { return }
+    let _ = exec("DELETE FROM workflow_waits WHERE run_id = ?", [db.text(run.run_id)])
+    milestone(run, "workflow.run_ended", ",\"outcome\":${quote(status)}")
+    changed()
+    if run.parent_run_id is .Some(parent) { request_pass(passes, parent) }
+}
+
+priv fn finished(passes: std.sync.Shared<std.sync.Mutex<Passes>>, run: Run, m: std.json.Value) needs { scheduled.Milestones, core.Spawner, core.Bus, store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    let outcome = text_of(m, "outcome")
+    let reason = text_of(m, "reason")
+    let why: Option<str> = if reason.is_empty() { .None } else { .Some(reason.clone()) }
+    if outcome == "completed" {
+        let value = json_of(m, "value")
+        end_run(passes, run, "completed", .None, if value == "null" { .None } else { .Some(value.clone()) })
+    } else if outcome == "stopped" || outcome == "skipped" {
+        end_run(passes, run, outcome, why, .None)
+    } else if outcome == "paused" {
+        pause(run, reason)
+    } else {
+        changed()
+    }
+}
+
+priv fn cancel_tree(passes: std.sync.Shared<std.sync.Mutex<Passes>>, run: Run, reason: Option<str>) needs { Agents, scheduled.Milestones, core.Spawner, core.Bus, store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    std.sync.Shared.with_mutex(passes, { mut p =>
+        if p.running.contains(run.run_id) { let _ = p.stopped.insert(run.run_id.clone()) }
+    })
+    Agents.interrupt(run.run_id)
+    end_run(passes, run, "cancelled", reason, .None)
+    // The body is gone, so its `onEnd` runs as a pass of its own.
+    request_pass(passes, run.run_id)
+    for child in runs("WHERE parent_run_id = ? AND ended_at IS NULL", [db.text(run.run_id)]) {
+        cancel_tree(passes, child, .Some("the run that invoked it was cancelled"))
+    }
+}
+
+/// Fills an open wait, once.
+priv fn deliver_value(run_id: str, name: str, value_json: str) -> bool needs { store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    exec("UPDATE workflow_waits SET woke_json = ?, signalled_at = ? WHERE run_id = ? AND name = ? AND signalled_at IS NULL",
+        [db.text("{\"expired\":false,\"value\":$value_json}"), db.text(core.now_iso()), db.text(run_id), db.text(name)]) > 0
+}
+
+/// Why this answer does not fit the question.
+pub fn answer_problem(request_json: str, choice: str, reason: Option<str>) -> Option<str> {
+    let request = parse(request_json)?
+    let offered = items_of(request, "choices")
+    let known = false
+    for c in offered {
+        if c is .Str { value } {
+            if value == choice { known = true }
+        }
+    }
+    if !known { return .Some("\"$choice\" is not one of the choices.") }
+    for detail in items_of(request, "choiceDetails") {
+        if text_of(detail, "value") != choice || !flag_of(detail, "requireReason") { continue }
+        let given: str = reason ?? ""
+        if given.trim().is_empty() { return .Some("\"$choice\" needs a reason. Send one with the answer.") }
+    }
+    .None
+}
+
+priv fn answer_wait(run_id: str, name: str, choice: str, reason: Option<str>, answered_by: str, session: str) needs { scheduled.Milestones, core.Bus, store.Store, std.sys.Fs, std.sys.Clock, std.Log } fails { WorkflowError } {
+    let asked = column("SELECT request_json FROM workflow_waits WHERE run_id = ? AND name = ? AND request_json IS NOT NULL AND signalled_at IS NULL", [db.text(run_id), db.text(name)])
+    if asked.is_empty() { fail refusal("$name is not an open question of this run.") }
+    if answer_problem(asked[0], choice, reason) is .Some(problem) { fail refusal(problem) }
+    let why: str = match reason { .Some(r) => ",\"reason\":${quote(r)}", .None => "" }
+    let value = "{\"choice\":${quote(choice)}$why,\"answeredBy\":${quote(answered_by)},\"answeredBySession\":${quote(session)},\"answeredAt\":\"${core.now_iso()}\"}"
+    if !deliver_value(run_id, name, value) { fail refusal("$name was answered already.") }
+    if run_row(run_id) is .Some(run) { milestone(run, "workflow.input_resolved", ",\"name\":${quote(name)},\"resolution\":\"answered\"") }
+    changed()
+}
+
+// --- timers and triggers ----------------------------------------------------------------------
+
+/// Waiting runs with a sleep or a timeout that is over, or a child that ended.
+priv fn due_runs() -> Vec<str> needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    let now = core.now_iso()
+    let out = column("SELECT DISTINCT s.run_id FROM workflow_steps s JOIN workflow_runs r ON r.run_id = s.run_id WHERE r.status = 'waiting' AND s.kind = 'sleep' AND s.status = 'running' AND s.detail <= ?", [db.text(now)])
+    for id in column("SELECT DISTINCT w.run_id FROM workflow_waits w JOIN workflow_runs r ON r.run_id = w.run_id WHERE r.status = 'waiting' AND (w.woke_json IS NOT NULL OR (w.deadline IS NOT NULL AND w.deadline <= ?))", [db.text(now)]) { out.push(id.clone()) }
+    for id in column("SELECT DISTINCT s.run_id FROM workflow_steps s JOIN workflow_runs r ON r.run_id = s.run_id JOIN workflow_runs c ON c.parent_run_id = s.run_id AND c.parent_wait = s.name WHERE r.status = 'waiting' AND s.status = 'running' AND c.ended_at IS NOT NULL", []) { out.push(id.clone()) }
+    out
+}
+
+/// A paused run goes on by itself after each of its workflow's `resumeAfter` rests.
+priv fn auto_resume(passes: std.sync.Shared<std.sync.Mutex<Passes>>) needs { Definitions, scheduled.Milestones, core.Spawner, core.Bus, store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    let now = core.now_ms()
+    for run in runs("WHERE status = 'paused' AND held = 0 AND ended_at IS NULL ORDER BY updated_at LIMIT 100", []) {
+        let .Some(meta) = Definitions.find(run.workflow, .Some(run.version)) else { continue }
+        let at: u64 = run.pauses.to_u64()
+        if run.pauses < 1 || at > meta.resume_after.len() { continue }
+        let since: i64 = scheduled.parse_instant(run.updated_at) ?? now
+        if now - since < meta.resume_after[at - 1] { continue }
+        unpause(run.run_id)
+        milestone(run, "workflow.run_resumed", "")
+        request_pass(passes, run.run_id)
+    }
+}
+
+/// Starts what each schedule is due for, once, however long ago that was.
+priv fn fire_schedules(passes: std.sync.Shared<std.sync.Mutex<Passes>>) needs { Definitions, scheduled.Milestones, scheduled.Clockwork, core.Spawner, core.Bus, store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    let now = core.now_ms()
+    for meta in Definitions.all() {
+        for t in meta.triggers {
+            if t.kind != "schedule" { continue }
+            let decoded: Option<contracts.ScheduledTaskSchedule> = try contracts.decode<contracts.ScheduledTaskSchedule>(t.schedule)
+            let .Some(schedule) = decoded else { continue }
+            let id = "${meta.name}/${t.id}"
+            let saved = column("SELECT next_at FROM workflow_triggers WHERE trigger_id = ?", [db.text(id)])
+            if !saved.is_empty() {
+                let due: i64 = scheduled.parse_instant(saved[0]) ?? now
+                if now < due { continue }
+                let missed = scheduled.is_missed(schedule, due, now)
+                // A missed daily time does not skip a later one the server is back in time for.
+                let slot: Option<i64> = if missed { scheduled.Clockwork.slot(schedule, now) } else { .Some(due) }
+                if slot is .Some(at) {
+                    let stamp: str = if missed { core.iso(at) } else { saved[0].clone() }
+                    // Keyed by the time it was due, so a crash before the next line starts no second run.
+                    let started = try start_run(meta.name, "{\"scheduledAt\":${quote(stamp)}}", "trigger:$id:$stamp", .None)
+                    match move started {
+                        .Ok(run) => request_pass(passes, run),
+                        .Err(e) => {
+                            std.Log.warn("A scheduled workflow run did not start", [std.log.Field.Str("trigger", id.clone()), std.log.Field.Str("cause", e.message.clone())])
+                            continue
+                        }
+                    }
+                }
+            }
+            if scheduled.Clockwork.next(schedule, now) is .Some(next) {
+                let _ = exec("INSERT INTO workflow_triggers (trigger_id, next_at) VALUES (?1, ?2) ON CONFLICT (trigger_id) DO UPDATE SET next_at = ?2", [db.text(id), db.text(core.iso(next))])
+            }
+        }
+    }
+}
+
+priv fn hook_token(id: str) -> str needs { store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let _ = exec("INSERT OR IGNORE INTO workflow_hooks (hook_id, token) VALUES (?, ?)", [db.text(id), db.text(core.uuid())])
+    let found = column("SELECT token FROM workflow_hooks WHERE hook_id = ?", [db.text(id)])
+    // With no stored token no request can match.
+    if found.is_empty() { core.uuid() } else { found[0].clone() }
+}
+
+priv const HOOK_RUNS_PER_MINUTE: u64 = 60
+
+priv fn take_hook(mut starts: Map<str, Vec<i64>>, id: str, now: i64) -> bool {
+    let recent: Vec<i64> = []
+    if starts.get_view(id) is .Some(list) {
+        for i in 0..list.len() { if now - list[i] < 60_000 { recent.push(list[i]) } }
+    }
+    if recent.len() >= HOOK_RUNS_PER_MINUTE { return false }
+    recent.push(now)
+    starts.insert(id.clone(), recent)
+    true
+}
+
+priv fn deliver_hook(passes: std.sync.Shared<std.sync.Mutex<Passes>>, hook_starts: std.sync.Shared<std.sync.Mutex<Map<str, Vec<i64>>>>, meta: Meta, hook_name: str, hook: str, headers: Vec<scheduled.Header>, request_json: str) -> str needs { Definitions, Runner, scheduled.Milestones, core.Spawner, core.Bus, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random, agentproc.Os, std.Log } fails { WorkflowError } {
+    let authored: str = ""
+    if Runner.node() is .Some(node) {
+        let answer = converse_once(node, "{\"op\":\"key\",\"files\":${std.json.encode(Definitions.paths())},\"workflow\":${quote(meta.name)},\"hook\":${quote(hook_name)},\"request\":$request_json}", 20_000)
+        if answer is .Some(a) {
+            if !text_of(a, "problem").is_empty() { fail refusal("The key of hook $hook_name could not be read from the request: ${text_of(a, "problem")}") }
+            authored = text_of(a, "key")
+        }
+    }
+    // A sender's own delivery id is kept on its retry, so the retry is the same run.
+    let key = authored
+    if key.is_empty() {
+        for wanted in ["x-github-delivery", "x-gitea-delivery", "x-gitlab-event-uuid", "linear-delivery", "webhook-id", "idempotency-key"] {
+            for h in headers {
+                if key.is_empty() && h.name == wanted && !h.value.is_empty() { key = "$wanted:${h.value}" }
+            }
+        }
+    }
+    if key.is_empty() { key = core.uuid() }
+    let idempotency = "hook:$hook:$key"
+    // A retry of a run that exists starts nothing, so it takes none of the minute.
+    if runs("WHERE workflow = ? AND idempotency_key = ?", [db.text(meta.name), db.text(idempotency)]).is_empty() {
+        let now = core.now_ms()
+        if !std.sync.Shared.with_mutex(hook_starts, { mut s => take_hook(mut s, hook, now) }) {
+            fail refusal("Hook $hook_name has started as many runs as it may in a minute.")
+        }
+    }
+    let id = start_run(meta.name, request_json, idempotency, .None)?
+    request_pass(passes, id)
+    id
+}
