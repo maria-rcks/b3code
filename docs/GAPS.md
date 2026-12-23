@@ -391,7 +391,6 @@ Gaps in what is ported:
 - **Automation, recordings, browser artifacts** (`PreviewAutomationBroker`, `DesktopBrowserChannel`) sit on that
   browser: the broker's only client is the server browser, and the desktop app reaches it over `--bootstrap-fd`
   descriptors, which `serve` does not accept. No RPC carries automation.
-- **Terminal attribution** of local servers needs the terminal package to call `preview.Ports.register_terminal`.
 - **Local servers** are found on Linux only (`/proc`); Stop signals each process of the job rather than its group.
 - **Preview tabs** are not closed when their thread is deleted.
 
@@ -677,7 +676,7 @@ Every operation of the two TypeScript trackers is ported. What differs:
 
 ## folders
 
-- **Thread launches, turn start and terminals do not call it yet.** `vcs.createWorktree` and `vcs.removeWorktree` make and
+- **Thread launches and turn start do not call it yet** (opening a terminal restores through it). `vcs.createWorktree` and `vcs.removeWorktree` make and
   remove task folders. A worktree launch has to call `folders.plan` and `folders.create`, storage cleanup and thread
   deletion `folders.remove`, turn start and terminal launch `folders.restore`, a branch rename
   `TaskFolders.rename_branch`, and a provider session `TaskFolders.for_thread` for the folders to grant.
@@ -719,50 +718,38 @@ Nothing is known to be missing or different.
 
 ## terminal
 
-Proved by parity (`terminal.*`, `subscribeTerminalMetadata`) and `harness/terminal.ts` on Linux. Not ported:
+`terminal/Manager.test.ts` is ported as `pkg/terminal/manager_tests.blood` (real PTYs, a shell that records what it
+reads), and `harness/terminal.ts` compares what clients see on both servers: shared size, query replies, split writes,
+held long lines, settlement. Not ported:
 
 - **Windows.** No ConPTY behavior (initial-clear rewrite, PowerShell and cmd candidates, Windows environment rules).
-- **macOS is unbuilt and untested.** `pty.c` and the poller are cross-platform; without `pidfd` a shell's exit is found by
-  polling `waitpid` every 100 ms, and busy terminals are found with `ps`.
-- **Managed ACP binaries** are not appended to the shell's `PATH` (`acpRegistryManagedBinaryDirectories`).
-- **Worktree recovery** (`prepareTerminalLaunch`): opening a terminal in a thread's deleted worktree fails with
-  `TerminalCwdNotFoundError` instead of restoring it. Needs the `vcs` package's restore.
-- **Workspace lease:** an open does not wait for a running checkout or rollback in the same folder.
-- **Preview port ownership:** process ids of busy terminals are kept (`Session.pids`) but not yet offered to `preview`.
-- **MCP and orchestration calls.** `terminal.Terminals` offers `close_on_settle` and `close_idle`; `writeAuthorized`,
-  `open` with `closeOnInterrupt`, `getShell`, `hasActiveSubprocess` and event subscription have no service method yet.
-- **Provider instance environment** covers configured variables and the Codex and Claude homes; a secret reference is
-  unset, as in TypeScript.
-- **Canonical-mode hold:** `tcgetattr` on the PTY replaces `stty`; the line mode is checked on each write until the shell
-  has read raw once, not on each output burst.
-- **Metrics:** `t3.terminal.sessions.total` is not counted.
+- **macOS is unverified.** A shell's exit is watched with `kqueue` (`EVFILT_PROC`); busy terminals are found with `ps`.
+  `blood check` cannot check for another target, and `blood build --target` was not run to the end, so nothing of
+  this has been compiled for macOS.
+- **Workspace lease:** an open waits for the worktree's lease, not for a restore of an overlapping folder.
+- **Canonical-mode watch:** `tcgetattr` on the PTY replaces `stty`.
 
 ## processes
 
-- **Agent scopes** were not exercised: the test machine's server has no systemd user manager of its own. The launch
-  script, unit names, limits and cgroup reads follow `agentScope.ts`.
-- **Orphan reaping** is Linux only, as in TypeScript; proved by a test with a real process and a dead owner's record.
-- **`shell.openInEditor`:** Linux and macOS. No Windows or WSL launches (PowerShell, `wslpath`, Explorer reveal). macOS app
-  bundles are looked up by the editor's label only, not versioned or alternate bundle names. Unbuilt on macOS.
-- The process launcher helper, `NonBlockingSpawner` and `SpawnWorker` are Node workarounds with no counterpart here.
+- **Agent scopes** run for terminals, OpenCode and Pi, and are tested against a real systemd user manager
+  (`scope_tests.blood`). Claude and Codex do not start in one, and nothing calls `AgentScope.oom_killed`, `kill` or
+  `clear` yet (TypeScript: `ProviderEventIngestor`, `ThreadManagementService`, `ProviderSessionManager`).
+- **Orphan reaping** is Linux only, as in TypeScript. Proven through the server: a CLI that survived `SIGKILL` of the
+  server was stopped by the next start.
 
 ## telemetry_host
 
 The native resource monitor is replaced by reading `/proc` in the server.
 
-- **Linux only:** resource telemetry, process diagnostics and history (`/proc/<pid>/stat`, `status`, `io`). On macOS the
-  process table comes from `ps`, but memory, storage and CPU baselines stay empty; porting needs `proc_pidinfo`.
-  Host resources and pressure read `sysctl` and `vm_stat` there, unbuilt and untested.
+- **macOS is unverified** (never compiled for it): `ps` for the process table, memory and start times, `top` and
+  `sysctl` for CPU and load, `vm_stat` for memory. No storage counters without `proc_pid_rusage`.
 - **Desktop telemetry** (the Electron app's descriptor: power, idle, thermal, speed limit, Electron processes and roots) is
   not read, so `power` is unknown, `speedLimitPercent` is none, there is no battery-aware sample interval, and macOS memory
   pressure depends on `sysctl`.
-- **`health`** has no `sidecarVersion` or `sidecarPid`, and `server.retryResourceTelemetry` answers `accepted: false`:
-  there is no sidecar to restart.
-- **Attribution** (`ResourceAttribution`) is empty: no package records its reads and writes yet.
-- **Trace diagnostics** reads the files correctly (identical to TypeScript on 1,500 of its records), but this server writes
-  no spans.
-- **OTLP process group gauges** (`ProcessGroupMetrics`) are not exported.
-- `server.retryResourceTelemetry` names `diagnostics:read` rather than `environment:maintain` to a session that has neither.
+- **No sidecar.** `health` has no `sidecarVersion` or `sidecarPid`, `server.retryResourceTelemetry` answers
+  `accepted: false`, and the process lists have no monitor or spawn worker among the server's children.
+- **Attribution** has the server's trace appends. TypeScript also counts its provider event log, which this server
+  does not write.
 
 ## forge_gitlab
 
