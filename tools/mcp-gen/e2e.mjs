@@ -96,7 +96,7 @@ try {
   const mine = { authorization };
   const init = await post(gateway, rpc(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "e2e", version: "1" } }), mine);
   const upstreamSession = init.headers.get("mcp-session-id");
-  check("gateway initialize", init.status === 200 && upstreamSession && init.text.includes("private-server") && init.headers.get("cache-control") === "no-store, no-transform", `${init.status}`);
+  check("gateway initialize", init.status === 200 && upstreamSession && init.text.includes("private-server") && init.headers.get("cache-control") === "no-store, no-transform", `${init.status} ${JSON.stringify([...init.headers])} ${init.text}`);
   const called = await post(gateway, rpc(2, "tools/call", { name: "echo", arguments: { text: "hi" } }), { ...mine, "mcp-session-id": upstreamSession });
   check("gateway tools/call over SSE", called.status === 200 && called.headers.get("content-type").startsWith("text/event-stream") && called.text.includes("private-server says hi"));
   const seenByPeer = peer.log.filter((e) => e.path === "/private" && e.method);
@@ -108,6 +108,62 @@ try {
   await fetch(`${peer.origin}/_revoke-access`);
   const refreshed = await post(gateway, rpc(4, "tools/call", { name: "echo", arguments: { text: "again" } }), { ...mine, "mcp-session-id": upstreamSession });
   check("revoked access token is refreshed once", refreshed.text.includes("says again") && peer.log.some((e) => e.grant === "refresh_token"));
+
+  // Streaming: what the upstream sends first arrives first.
+  const sessionHeaders = { ...mine, "mcp-session-id": upstreamSession };
+  const sse = (body, headers = sessionHeaders, method = "POST", url = gateway) =>
+    fetch(url, { method, headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers }, ...(body ? { body: JSON.stringify(body) } : {}) });
+  const timed = async (response, until) => {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let text = "";
+    const started = performance.now();
+    const at = [];
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+      at.push(performance.now() - started);
+      if (until?.(text)) break;
+    }
+    return { text, first: at[0], last: at.at(-1), cancel: () => reader.cancel() };
+  };
+  const slow = await timed(await sse(rpc(10, "tools/call", { name: "echo", arguments: { text: "slow:1500" } })));
+  check("progress arrives before the result", slow.text.includes("notifications/progress") && slow.text.includes("says slow:1500") && slow.last - slow.first > 1000, `${Math.round(slow.first)} ms, then ${Math.round(slow.last)} ms`);
+  const silent = await sse(rpc(11, "tools/call", { name: "echo", arguments: { text: "silent:2500" } }));
+  const late = await timed(silent);
+  check("a call the upstream is slow to answer becomes an event stream", silent.status === 200 && silent.headers.get("content-type").startsWith("text/event-stream") && late.text.includes("says silent:2500"), late.text.slice(0, 80));
+  if (process.env.LONG) {
+    // Longer than the server's 95 s connection idle limit, with nothing sent meanwhile.
+    const long = await (await sse(rpc(12, "tools/call", { name: "echo", arguments: { text: "slow:110000" } }))).text();
+    check("a 110 s silent wait is not cut off", long.includes("says slow:110000"), long.slice(-80));
+  }
+  const standing = await sse(undefined, sessionHeaders, "GET");
+  const stream = await timed(standing, (t) => (t.match(/notifications\/message/g)?.length ?? 0) >= 4);
+  check("GET opens the upstream's standing stream", standing.status === 200 && stream.text.includes("é€😀"), `${stream.text.match(/notifications\/message/g)?.length} messages`);
+  await stream.cancel();
+  await new Promise((r) => setTimeout(r, 1500));
+  check("leaving closes the upstream stream", peer.streams.open === 0, `${peer.streams.open} open`);
+
+  // Waiting relays hold no HTTP worker: 40 of them, then an ordinary request.
+  const waiting = Array.from({ length: 40 }, (_, i) => sse(rpc(100 + i, "tools/call", { name: "echo", arguments: { text: "slow:4000" } })).then((r) => r.text()));
+  await new Promise((r) => setTimeout(r, 500));
+  const asked = performance.now();
+  const ping = await post(`http://127.0.0.1:${probePort}/mcp`, rpc(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "e2e", version: "1" } }), mine);
+  const took = performance.now() - asked;
+  const page = await fetch(`${origin}/.well-known/t3/environment`);
+  const answered = await Promise.all(waiting);
+  check("40 waiting relays leave the HTTP workers free", ping.status === 200 && took < 500 && page.ok && answered.every((t) => t.includes("says slow:4000")), `${Math.round(took)} ms, ${answered.filter((t) => t.includes("says slow")).length}/40 answered`);
+
+  const revoked = await sse(undefined, sessionHeaders, "GET");
+  const reading = timed(revoked);
+  const settingsFile = path.join(base, "userdata", "settings.json");
+  const original = fs.readFileSync(settingsFile, "utf8");
+  await client.call("server.updateSettings", { patch: { mcpGatewayEnabled: false } });
+  const ended = await Promise.race([reading.then(() => true), new Promise((r) => setTimeout(() => r(false), 15_000))]);
+  check("turning the gateway off ends an open stream", ended);
+  await client.call("server.updateSettings", { patch: { mcpGatewayEnabled: true } });
+  await new Promise((r) => setTimeout(r, 6000));
 
   const model = await anthropic([
     ["mcp__t3-code__t3_environment_read", {}],
@@ -167,7 +223,8 @@ try {
   client.close();
 } catch (error) {
   failed++;
-  console.log(`FAIL ${error.stack}`);
+  console.log(`FAIL ${error.stack} ${error.cause?.code ?? ""} ${error.cause?.message ?? ""}`);
+  for (const child of children) console.log(`${child.spawnfile} ${child.exitCode} ${child.signalCode}`);
 } finally {
   for (const child of children) child.kill();
   peer.server.close();

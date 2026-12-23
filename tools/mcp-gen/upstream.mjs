@@ -23,6 +23,7 @@ export const serve = ({ oauth = true } = {}) =>
   new Promise((resolve) => {
     const log = [];
     const sessions = new Set();
+    const streams = { open: 0 };
     const codes = new Map();
     let access = new Set();
     let refresh = new Set();
@@ -87,6 +88,21 @@ export const serve = ({ oauth = true } = {}) =>
             log.push({ path: url.pathname, status: 401 });
             return json(401, { error: "unauthorized" }, { "www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/private"` });
           }
+          if (request.method === "GET" && request.headers["mcp-session-id"]) {
+            // The standing stream: two messages at once, more while the client stays.
+            streams.open++;
+            response.writeHead(200, { "content-type": "text/event-stream" });
+            let n = 0;
+            const push = () => response.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/message", params: { n: ++n, text: "é€😀" } })}\n\n`);
+            push();
+            push();
+            const timer = setInterval(push, 300);
+            response.on("close", () => {
+              streams.open--;
+              clearInterval(timer);
+            });
+            return;
+          }
           if (request.method === "HEAD" || request.method === "GET") return json(405);
           if (request.method === "DELETE") {
             sessions.delete(request.headers["mcp-session-id"]);
@@ -95,6 +111,16 @@ export const serve = ({ oauth = true } = {}) =>
           const message = JSON.parse(raw);
           log.push({ path: url.pathname, method: message.method, authorization: request.headers.authorization ?? null, custom: request.headers["x-custom"] ?? null, session: request.headers["mcp-session-id"] ?? null });
           const reply = answer(message, url.pathname === "/open" ? "open-server" : "private-server");
+          const delay = Number(/^slow:(\d+)$/.exec(message.params?.arguments?.text ?? "")?.[1] ?? 0);
+          const silent = Number(/^silent:(\d+)$/.exec(message.params?.arguments?.text ?? "")?.[1] ?? 0);
+          if (message.method === "tools/call" && delay) {
+            // Headers and a progress message first, the result later.
+            response.writeHead(200, { "content-type": "text/event-stream" });
+            response.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: 1, progress: 1 } })}\n\n`);
+            return setTimeout(() => response.end(`event: message\ndata: ${JSON.stringify(reply)}\n\n`), delay);
+          }
+          // Nothing at all for a while, then plain JSON.
+          if (message.method === "tools/call" && silent) return setTimeout(() => json(200, reply), silent);
           const headers = {};
           if (message.method === "initialize") {
             const session = randomUUID();
@@ -109,7 +135,7 @@ export const serve = ({ oauth = true } = {}) =>
         return json(404, {});
       });
     });
-    server.listen(0, "127.0.0.1", () => resolve({ server, origin: `http://127.0.0.1:${server.address().port}`, log }));
+    server.listen(0, "127.0.0.1", () => resolve({ server, origin: `http://127.0.0.1:${server.address().port}`, log, streams }));
   });
 
 if (process.argv[2] === "stdio") {
