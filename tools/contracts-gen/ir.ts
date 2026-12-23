@@ -42,7 +42,8 @@ export type IR =
   | { k: "lenientNull"; inner: IR }
   | { k: "array"; elem: IR; checks: Check[]; drop?: { mode: "fail" | "tag" | "rowTag" | "nonString"; key?: string; known?: string[] } }
   | { k: "record"; key: IR; value: IR; checks: Check[] }
-  | { k: "struct"; fields: Field[]; checks: Check[] }
+  /** `rest`: the value of an index signature beside the properties. */
+  | { k: "struct"; fields: Field[]; checks: Check[]; rest?: IR }
   | { k: "union"; members: IR[]; checks: Check[] }
   | { k: "jsonString"; inner: IR }
   /** Hand-written JSON-to-JSON step around a generated codec (legacy wire shapes). */
@@ -183,16 +184,20 @@ export function build(ast: any, path: string): IR {
 function buildNode(ast: any, path: string): IR {
   if (ast._tag === "Suspend") return build(ast.thunk(), path);
   if (!ast.encoding) return buildBase(ast, path);
-  const links = ast.encoding;
-  const base = strip(ast);
-  let cur = build(links[links.length - 1].to, path);
-  for (let i = links.length - 1; i >= 0; i--) {
-    const target = i > 0 ? links[i - 1].to : base;
-    cur = apply(links[i].transformation, cur, target, path);
-  }
+  let cur = decodeLinks(build(ast.encoding.at(-1).to, path), ast, path);
   const brand = brandOf(ast);
   const shape = deref(cur);
   if (brand && (shape.k === "str" || shape.k === "int" || shape.k === "num") && shape.brand !== brand) return { ...shape, brand };
+  return cur;
+}
+
+/** Each link's `to` decodes with its own links before the link's transformation applies. */
+function decodeLinks(cur: IR, ast: any, path: string): IR {
+  const links = ast.encoding;
+  for (let i = links.length - 1; i >= 0; i--) {
+    if (i < links.length - 1 && links[i].to.encoding) cur = decodeLinks(cur, links[i].to, path);
+    cur = apply(links[i].transformation, cur, i > 0 ? links[i - 1].to : strip(ast), path);
+  }
   return cur;
 }
 
@@ -232,8 +237,14 @@ function apply(t: any, cur: IR, target: any, path: string): IR {
   // `undefined` travels as `null`, and `Schema.Number` spells non-finite values as strings.
   if (d === "Transform() => undefined") return { k: "undef" };
   if (d.includes("function Number()")) return { k: "num", brand: brandOf(target), checks: checksOf(target, path) };
-  // `Schema.Option` travels as its tagged union.
-  if (has('e._tag === "None"')) return cur;
+  // `Schema.Option` travels as its tagged union; the value keeps its own schema.
+  if (has('e._tag === "None"')) {
+    const members = (c as Extract<IR, { k: "union" }>).members.map((m) => {
+      const member = deref(m) as Extract<IR, { k: "struct" }>;
+      return { ...member, fields: member.fields.map((f) => (f.wire === "value" ? { ...f, ir: withChecks(f.ir, target.typeParameters[0], path) } : f)) } as IR;
+    });
+    return { ...(c as Extract<IR, { k: "union" }>), members };
+  }
   if (has("Base64.decode")) return { k: "base64" };
   if (has("trim(value)")) return withChecks(addOp(c, "js"), target, path);
   if (has("trimAsciiWhitespace(value)")) return withChecks(addOp(c, "ascii"), target, path);
@@ -244,14 +255,20 @@ function apply(t: any, cur: IR, target: any, path: string): IR {
     const effect = runGetter(t.decode, noneOption());
     const value = effectValue(effect);
     const def = JSON.stringify(value === undefined ? null : value);
-    const inner = c.k === "maybe" ? c.inner : c;
-    return { k: "maybe", inner: withChecks(inner, target, path), def };
+    // `decodeTo(self)` runs after the default, so the target's members keep their own transforms.
+    let inner: IR;
+    // Either side may carry the field's own transforms.
+    if (hasNestedEncoding(target)) inner = buildBase(target, path);
+    else inner = withChecks(c.k === "maybe" ? c.inner : c, target, path);
+    const shape = deref(inner);
+    return { k: "maybe", inner: shape.k === "maybe" ? shape.inner : inner, def };
   }
   if (has("values.filter((value) => value !== undefined)")) return dropArray(c, target, path, "fail");
   if (has("!isUnknownUnionMember((projected")) return dropArray(c, target, path, "rowTag");
   if (has("!isUnknownUnionMember(value)")) return dropArray(c, target, path, "tag");
   if (has('typeof value === "string")')) return dropArray(c, target, path, "nonString");
-  if (has("Option.some(t)")) return cur;
+  // `UnknownArrayElement` only marks an element to drop.
+  if (has("Option.some(t)")) return target._tag === "Undefined" ? { k: "never" } : cur;
   if (has("Redacted_.make")) return cur;
   if (has("Duration_.millis")) return { k: "duration" };
   if (has("DateTime.make(s)") || tag === "effect/DateTime.Utc") return { k: "datetime" };
@@ -267,7 +284,11 @@ function apply(t: any, cur: IR, target: any, path: string): IR {
   if (has("Option.isSome(decodeValue(raw))")) return { k: "lenientNull", inner: own() };
   if (has("value || fallback")) {
     const fallback = effectValue(runGetter(t.decode, "")) as string;
-    return { ...(c as any), defaultIfEmpty: fallback };
+    const orElse = (ir: IR): IR => {
+      const x = deref(ir);
+      return x.k === "maybe" ? { ...x, inner: orElse(x.inner) } : ({ ...x, defaultIfEmpty: fallback } as IR);
+    };
+    return orElse(c);
   }
   if (has("Math.min(value, maximum)")) {
     const n = c as Extract<IR, { k: "int" }>;
@@ -323,6 +344,14 @@ function effectValue(effect: any): unknown {
   return result?._tag === "Some" ? result.value : result;
 }
 
+function hasNestedEncoding(ast: any, seen = new Set<any>()): boolean {
+  if (seen.has(ast)) return false;
+  seen.add(ast);
+  const children =
+    ast._tag === "Union" ? ast.types : ast._tag === "Arrays" ? ast.rest : ast._tag === "Objects" ? [...ast.propertySignatures, ...ast.indexSignatures].map((p: any) => p.type) : [];
+  return children.some((c: any) => c.encoding !== undefined || hasNestedEncoding(c, seen));
+}
+
 function addOp(ir: IR, op: string): IR {
   if (ir.k === "maybe") return { ...ir, inner: addOp(deref(ir.inner), op) };
   if (ir.k !== "str") return ir;
@@ -337,7 +366,9 @@ function dropArray(c: IR, target: any, path: string, mode: "fail" | "tag" | "row
   if (mode === "nonString") return { ...c, checks, drop: { mode } };
   if (mode === "fail") {
     // Union[element, UnknownArrayElement]: the second member only marks a dropped element.
-    const real = elem.k === "maybe" ? elem.inner : elem.k === "union" ? rebuildWithout(elem) : elem;
+    let real: IR = elem.k === "union" ? rebuildWithout(elem) : elem;
+    if (deref(real).k === "maybe") real = (deref(real) as Extract<IR, { k: "maybe" }>).inner;
+    if (deref(real).k === "union") real = rebuildWithout(deref(real) as Extract<IR, { k: "union" }>);
     return { k: "array", elem: real, checks, drop: { mode } };
   }
   const members = mode === "tag" ? (elem as any).members : unknownRow(elem);
@@ -365,7 +396,8 @@ function dropArray(c: IR, target: any, path: string, mode: "fail" | "tag" | "row
 const unknownRow = (elem: IR) => (elem.k === "union" ? elem.members : [elem]);
 
 function rebuildWithout(u: Extract<IR, { k: "union" }>): IR {
-  const real = u.members.filter((m) => !["never", "undef"].includes(deref(m).k));
+  // `raw` is the placeholder's wire side: anything at all.
+  const real = u.members.filter((m) => !["never", "undef", "raw"].includes(deref(m).k));
   return real.length === 1 ? real[0]! : { ...u, members: real };
 }
 
@@ -376,7 +408,7 @@ export function tagValues(ir: IR, key: string): string[] {
   const f = d.fields.find((x) => x.wire === key);
   if (!f) return [];
   const t = deref(f.ir);
-  return t.k === "lit" ? t.wire.filter((v): v is string => typeof v === "string") : [];
+  return t.k === "lit" ? t.wire.filter((v) => typeof v === "string" || typeof v === "boolean").map(String) : [];
 }
 
 function buildBase(ast: any, path: string): IR {
@@ -436,7 +468,8 @@ function buildBase(ast: any, path: string): IR {
         const canonical = fields.map((f) => (f.wire === "kind" ? { ...f, ir: { k: "lit", values: ["command"], wire: ["command"] } as IR } : f));
         return { k: "rewrite", dec: "rw_background_command", inner: { k: "struct", fields: canonical, checks: checks() } };
       }
-      return { k: "struct", fields, checks: checks() };
+      const [index] = ast.indexSignatures;
+      return { k: "struct", fields, checks: checks(), ...(index ? { rest: build(index.type, `${path}{}`) } : {}) };
     }
     case "Union": {
       const members: IR[] = [];

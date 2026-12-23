@@ -64,7 +64,7 @@ export function signature(ir: IR, stack: IR[] = []): string {
   let body: unknown;
   switch (d.k) {
     case "struct":
-      body = [d.fields.map((f) => [f.wire, sub(f.ir), f.absent, f.nullAbsent, f.def, f.omitNull, f.lenient]), d.checks];
+      body = [d.fields.map((f) => [f.wire, sub(f.ir), f.absent, f.nullAbsent, f.def, f.omitNull, f.lenient]), d.checks, d.rest && sub(d.rest)];
       break;
     case "union":
       body = [d.members.map(sub), d.checks];
@@ -190,6 +190,7 @@ export class Emitter {
     switch (d.k) {
       case "struct":
         for (const f of d.fields) this.collectEdges(owner, f.ir, `${owner.name} ${f.wire}`, inline, seen);
+        if (d.rest) this.collectEdges(owner, d.rest, `${owner.name} Rest`, false, seen);
         break;
       case "union":
         for (const m of d.members) if (!isAlias(m, d)) this.collectEdges(owner, m, this.memberHint(owner.name, d, m), inline, seen);
@@ -772,15 +773,7 @@ export class Emitter {
       let arm: string;
       let write: string;
       const set = (expr: string) => `${v} = .Some(${expr})`;
-      if (f.def !== undefined) {
-        // Absent (or null, for `optional`) decodes the declared wire default.
-        locals.push(`        let ${v}: Option<${type}> = .None`);
-        const skipNull = f.nullAbsent && !nullable ? "if !contracts.take_null(s, mut at) { " : "";
-        arm = `${skipNull}${set(read)}${skipNull ? " }" : ""}`;
-        finals.push(`        let v_${prop}: ${type} = if move ${v} is .Some(got) { got } else ${this.sub(lit(f.def), ir, hint)}`);
-        inits.push(`${prop}: v_${prop}`);
-        write = `        out.push_str(${key})\n        ${this.write(ir, `x.${prop}`, hint)}`;
-      } else if (f.omitNull || f.lenient) {
+      if (f.omitNull || f.lenient) {
         type = `Option<${base}>`;
         locals.push(`        let ${v}: ${type} = .None`);
         arm =
@@ -790,6 +783,14 @@ export class Emitter {
         finals.push("");
         inits.push(`${prop}: ${v}`);
         write = `        if x.${prop} is .Some(v) {\n            out.push_str(${key})\n            ${this.write(ir, "v", hint)}\n        }`;
+      } else if (f.def !== undefined) {
+        // Absent (or null, for `optional`) decodes the declared wire default.
+        locals.push(`        let ${v}: Option<${type}> = .None`);
+        const skipNull = f.nullAbsent && !nullable ? "if !contracts.take_null(s, mut at) { " : "";
+        arm = `${skipNull}${set(read)}${skipNull ? " }" : ""}`;
+        finals.push(`        let v_${prop}: ${type} = if move ${v} is .Some(got) { got } else ${this.sub(lit(f.def), ir, hint)}`);
+        inits.push(`${prop}: v_${prop}`);
+        write = `        out.push_str(${key})\n        ${this.write(ir, `x.${prop}`, hint)}`;
       } else if (f.absent) {
         type = `Option<${base}>`;
         locals.push(`        let ${v}: ${type} = .None`);
@@ -817,6 +818,29 @@ export class Emitter {
       arms.push(`${lit(f.wire)}\u0000${arm}`);
       writes.push(write);
     }
+    let other = "contracts.skip(s, mut at)";
+    if (d.rest) {
+      // `rest` cannot also be a property's name.
+      const value = this.typeOf(d.rest, `${t.name} Rest`, t);
+      const inner = deref(d.rest).k === "maybe" ? (deref(d.rest) as Extract<IR, { k: "maybe" }>).inner : d.rest;
+      decls.push(`    /// Members beyond the ones above.\n    pub rest: Map<str, ${value}>,`);
+      locals.push(`        let f_rest: Map<str, ${value}> = Map.new()`);
+      inits.push("rest: f_rest");
+      other = `let name: str = contracts.key_str(k)?\n            f_rest.insert(move name, ${this.read(inner, `${t.name} Rest`)})`;
+      if (value.startsWith("Option<")) other = `let name: str = contracts.key_str(k)?\n            if contracts.take_null(s, mut at) { f_rest.insert(move name, .None) } else { f_rest.insert(move name, .Some(${this.read(inner, `${t.name} Rest`)})) }`;
+      writes.push(
+        [
+          "        for k in x.rest.keys_view() {",
+          "            if x.rest.get_view(k) is .Some(v) {",
+          "                out.push_byte(',')",
+          "                std.json.push_str(mut out, k)",
+          "                out.push_byte(':')",
+          `                ${this.write(d.rest, "v", `${t.name} Rest`)}`,
+          "            }",
+          "        }",
+        ].join("\n"),
+      );
+    }
     const custom = d.checks.filter((c) => c.c === "custom");
     const read: string[] = [];
     if (custom.length) read.push("        at = std.json.skip_ws(s, at)", "        let start: u64 = at");
@@ -825,11 +849,11 @@ export class Emitter {
       const [key, body] = a.split("\u0000");
       read.push(`            if std.json.key_eq(k, ${key}) {\n                ${body}\n                continue\n            }`);
     });
-    read.push("            contracts.skip(s, mut at)", "        }", ...finals.filter(Boolean));
+    read.push(`            ${other}`, "        }", ...finals.filter(Boolean));
     read.push(...this.checkLines(custom, "", "struct").map((l) => "    " + l));
     read.push(`        ${name} { ${inits.join(", ")} }`);
     const write = ["        let start: u64 = out.len()", ...writes, "        contracts.close_obj(mut out, start)"];
-    const copies = d.fields.every((f) => this.isCopy(f.ir));
+    const copies = !d.rest && d.fields.every((f) => this.isCopy(f.ir));
     const derive = copies ? "@derive(Copy)\n" : "";
     const header = derive + (decls.length ? `pub struct ${name} {\n${decls.join("\n")}\n}\n\n` : `pub struct ${name} {}\n\n`);
     return header + impl(read.join("\n"), write.join("\n"));
@@ -877,7 +901,7 @@ export class Emitter {
     // Legacy shapes are rewritten first; their rewrite answers `.None` when it does not apply.
     for (const a of aliases) {
       this.rewrites.add(a.dec!);
-      const target = variants.find((v) => v.token === undefined && signature(v.ir) === signature(a.inner));
+      const target = variants.find((v) => v.token === undefined && sameMember(v.ir, a.inner));
       const into = target
         ? `.${target.name}(${this.sub("text", target.ir, `${t.name} ${target.name}`)})`
         : `{ contracts.validate(text)?\n                let sub_at: u64 = 0\n                contracts.rd<${name}>(text, mut sub_at)? }`;
@@ -887,16 +911,17 @@ export class Emitter {
     for (const v of variants.filter((v) => v.token !== undefined)) read.push(`        if contracts.at_tok(s, start, ${lit(v.token!)}) { ${done(v)} }`);
     const rest = variants.filter((v) => v.token === undefined);
     const tagged = rest.filter((v) => v.tags.length > 0);
-    const others = rest.filter((v) => v.tags.length === 0);
+    // Untagged members, and those whose tag may be missing, are tried when no tag matches.
+    const others = rest.filter((v) => v.tags.length === 0 || (key !== undefined && optionalTag(v.ir, key)));
     if (key && tagged.length) {
       read.push(`        let tag: [u8] = contracts.peek_tag(s, start, ${lit(key)})`);
       const groups = new Map<string, V[]>();
       for (const v of tagged) for (const tag of v.tags) groups.set(tag, [...(groups.get(tag) ?? []), v]);
       for (const [tag, vs] of groups) {
-        const all = [...vs, ...others];
-        if (all.length === 1) read.push(`        if contracts.tok(tag, ${lit(JSON.stringify(tag))}) { ${done(vs[0]!)} }`);
+        const all = [...new Set([...vs, ...others])];
+        if (all.length === 1) read.push(`        if contracts.tok(tag, ${lit(tag)}) { ${done(vs[0]!)} }`);
         else {
-          read.push(`        if contracts.tok(tag, ${lit(JSON.stringify(tag))}) {`);
+          read.push(`        if contracts.tok(tag, ${lit(tag)}) {`);
           for (const v of all) read.push(...attempt(v));
           read.push("        }");
         }
@@ -915,7 +940,12 @@ export class Emitter {
       const d0 = deref(v.ir);
       const branded = isNominal(d0) ? d0.k : v.kind;
       const test = kindTest[branded];
-      const single = rest.length === 1 || (test && others.filter((o) => kindTest[o.kind] === test).length === 1 && !(test === kindTest.struct && tagged.length) && test !== kindTest.str && test !== kindTest.int);
+      const testOf = (o: V) => {
+        const inner = deref(o.ir);
+        return kindTest[isNominal(inner) ? inner.k : o.kind] ?? (inner.k === "rewrite" ? kindTest.struct : undefined);
+      };
+      const exclusive = test !== undefined && others.every((o) => o === v || (testOf(o) !== undefined && testOf(o) !== test));
+      const single = rest.length === 1 || (exclusive && !(test === kindTest.struct && tagged.length) && test !== kindTest.str && test !== kindTest.int);
       if (single && test) read.push(`        if ${test} { ${done(v)} }`);
       else read.push(`        try { ${done(v)} } catch { contracts.DecodeError { .. } => { at = start } }`);
     });
@@ -990,13 +1020,25 @@ export class Emitter {
 
 const dedent = (code: string) => code.split("\n").map((l) => l.slice(4)).join("\n");
 
+/** The same variant: identical shape, or the same constant tag. */
+function sameMember(a: IR, b: IR): boolean {
+  if (signature(a) === signature(b)) return true;
+  const x = deref(a);
+  const y = deref(b);
+  if (x.k !== "struct" || y.k !== "struct") return false;
+  return x.fields.some((f) => {
+    const t = deref(f.ir);
+    return t.k === "lit" && t.wire.length === 1 && !f.absent && tagValues(y, f.wire)[0] === String(t.wire[0]);
+  });
+}
+
 /** A legacy wire shape that decodes into another member, or into the union itself. */
 function isAlias(member: IR, union: Extract<IR, { k: "union" }>): boolean {
   const m = deref(member);
   if (m.k !== "rewrite" || m.enc || NOMINAL_REWRITES.has(m.dec!)) return false;
   const inner = deref(m.inner);
   if (inner.k === "union") return true;
-  return union.members.some((o) => o !== member && signature(o) === signature(inner));
+  return union.members.some((o) => o !== member && sameMember(o, inner));
 }
 
 /** Unions of unions dispatch as one. */
@@ -1007,6 +1049,15 @@ function flatten(u: Extract<IR, { k: "union" }>): IR[] {
   });
 }
 
+const isTag = (ir: IR) => ir.k === "lit" && ir.wire.length === 1;
+
+/** Whether the member may leave its discriminator out. */
+function optionalTag(member: IR, key: string): boolean {
+  const d = deref(member);
+  const s = d.k === "rewrite" ? deref(d.inner) : d;
+  return s.k === "struct" && s.fields.some((f) => f.wire === key && f.absent);
+}
+
 export function discriminator(u: Extract<IR, { k: "union" }>): string | undefined {
   const structs = u.members.map(deref).filter((m) => m.k === "struct" || m.k === "union" || m.k === "rewrite");
   if (structs.length < 2) return undefined;
@@ -1014,7 +1065,7 @@ export function discriminator(u: Extract<IR, { k: "union" }>): string | undefine
   for (const m of structs) {
     const s = m.k === "rewrite" ? deref(m.inner) : m;
     if (s.k !== "struct") continue;
-    for (const f of s.fields) if (deref(f.ir).k === "lit" && !f.absent) count.set(f.wire, (count.get(f.wire) ?? 0) + 1);
+    for (const f of s.fields) if (isTag(deref(f.ir)) && !f.absent) count.set(f.wire, (count.get(f.wire) ?? 0) + 1);
   }
   const score = (k: string) => count.get(k)! + (k === "_tag" ? 0.3 : k === "type" ? 0.2 : k === "kind" ? 0.1 : 0);
   return [...count.keys()].sort((a, b) => score(b) - score(a))[0];
