@@ -76,7 +76,7 @@ const program = (file: string) =>
         const value = yield* answer.pipe(Effect.catchCause((cause) => Effect.sync(() => { if (process.env.WHY) console.error(kind, JSON.stringify(input), String(cause).slice(0, 400)); return "error"; })));
         out.push(JSON.stringify([name, value]));
       });
-    const threads = (yield* column("SELECT thread_id AS id FROM orchestration_v2_projection_threads ORDER BY thread_id")).slice(0, 25);
+    const threads = (yield* column("SELECT thread_id AS id FROM orchestration_v2_projection_threads ORDER BY thread_id")).slice(0, Number(process.env.THREADS ?? 25));
     for (const threadId of threads) {
       const ids: Record<string, ReadonlyArray<string>> = {};
       for (const [key, [table, col]] of Object.entries(TABLES)) ids[key] = (yield* column(`SELECT ${col} AS id FROM orchestration_v2_projection_${table} WHERE thread_id = ? ORDER BY ${col}`, threadId)).slice(0, 40);
