@@ -405,15 +405,17 @@ Gaps in what is ported:
 
 ## preview
 
-- **No server-side browser** (`ServerBrowser`, `ServerBrowserPage`, `ServerBrowserContexts`, `ServerBrowserStream`,
-  `SessionControl`, about 9,000 lines). A `runtime: "server"` tab opens and reports `LoadFailed`, and
-  `/api/preview-stream/*` is not registered. To write it: a long-lived CDP session on `html_render/chrome.blood`'s
-  transport, then screencast frames over a `web.Sockets` route.
-- **Automation, recordings, browser artifacts** (`PreviewAutomationBroker`, `DesktopBrowserChannel`) sit on that
-  browser: the broker's only client is the server browser, and the desktop app reaches it over `--bootstrap-fd`
-  descriptors, which `serve` does not accept. No RPC carries automation.
+The server's own browser is `pkg/server_browser`. Differences:
+
+- A client's browser profiles stay listed after it disconnects; TypeScript drops that client's report.
+- The desktop app is told of turns by looking at the runs twice a second (`desktop.blood`), where
+  TypeScript is told by the run itself. It was driven with a stand-in desktop around the app's real
+  `CdpRelay.ts` (`tools/server-browser/desktop.mjs`), not with the Electron app.
+- The browser download and its setup diagnosis were run on Linux only; of the diagnosis only a missing
+  sandbox is recognized, not missing libraries or running as root.
+- Chrome is not started through `processes.AgentScope`.
+- Terminal attribution of local servers needs the terminal package to call `preview.Ports.register_terminal`.
 - **Local servers** are found on Linux only (`/proc`); Stop signals each process of the job rather than its group.
-- **Preview tabs** are not closed when their thread is deleted.
 
 ## vcs and git_actions
 
@@ -484,8 +486,8 @@ Expo account or Simlock gateway.
 - The viewport-height and local-image scans walk the tags instead of running TypeScript's regular expressions:
   a length spelled with CSS escapes is missed, and image paths in HTML character references are not decoded.
 - Published renders are not recorded for recovery (`McpProviderSessions.recordHtmlRender`).
-- The browser is an installed Chrome or Chromium, or `T3CODE_PREVIEW_BROWSER`; none is downloaded.
-- One browser per call, not limited to two at once.
+- Publishing measures heights with a browser that is already there; previewing downloads the pinned one,
+  as TypeScript does.
 
 ## mcp
 
