@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 const shared = (name) => import(pathToFileURL(path.resolve(`../../packages/shared/src/${name}.ts`)).href);
+const { threadSearchPullRequests } = await shared("threadPullRequests");
 const own = (name) => import(pathToFileURL(path.resolve(`src/${name}.ts`)).href);
 const P = await shared("paletteSearch");
 const { buildSearchSnippet } = await own("orchestration-v2/ThreadSearch");
@@ -96,5 +97,23 @@ for (let i = 0; i < Number(process.argv[2] ?? 1000); i++) {
     pullRequests: prs.map(([number, name, url]) => ({ number: Number(number), title: name || null, references: [`acme/app#${number}`, url] })),
   }, 0, { typos, picks: false });
   emit("title", [asked, title, branch, project, environment, String(typos), ...prs.flat()], match && [round(match.quality), match.wholeWords, match.strong]);
+}
+const DAY = 864e5, NOW = 1.79e12;
+const link = (number) => {
+  const at = new Date(NOW - random(9) * DAY).toISOString(), host = pick(["github.com", "github.com", "git.acme.dev", "git.acme.dev:8443"]);
+  return { host, repository: pick(["acme/app", "Acme/App", "acme/other"]), number, url: pick([`https://${host}/acme/app/pull/${number}`, `https://${host}/acme/app/pull/${number}/files`, "not a url"]), source: pick(["manual", "agent", "stack-dismissed"]), linkedAt: at, stack: null,
+    snapshot: random(3) ? { state: "open", title: names() || "t", headBranch: "x", baseBranch: "main", isDraft: false, updatedAt: random(3) ? new Date(NOW - random(9) * DAY).toISOString() : null, syncedAt: at } : null };
+};
+for (let i = 0; i < Number(process.argv[2] ?? 1000); i++) {
+  const q = random(3) ? pick(["fix", "sidebar", "side", "fix sidebar", "sidebra", "bar", "perf", '"fix sidebar"', "vscode"]) : query();
+  const threads = Array.from({ length: 1 + random(12) }, () => ({
+    title: pick(["Fix sidebar", "Sidebar", "sidebars", "Fix the sidebar crash", "VS Code", "toolbar", "perf", names()]), branch: pick([null, "t3/fix-sidebar", "perf"]), projectTitle: pick(["", "sidebar", "app"]),
+    activityAt: NOW - random(60) * DAY, settled: random(3) === 0, pinned: random(5) === 0, untouchedAutomated: random(6) === 0,
+    opens: random(2) ? { openedAt: NOW - random(40) * DAY, ...(random(2) ? { scoredAt: NOW - random(40) * DAY } : {}), score: random(90) / 7, picks: Array.from({ length: random(4) }, () => ({ query: pick(["fix", "sidebar", "side", "fix sidebar", P.pickedQuery(q)]), at: NOW - random(30) * DAY })) } : null,
+  }));
+  const picks = random(4) > 0;
+  emit("rank", [q, String(NOW), String(picks), ...threads.map((t) => JSON.stringify(t))], P.rankSearchItems(threads.map((t, index) => ({ t, index })), ({ t }, options) => P.scoreThreadSearch(P.foldSearchQuery(q), t, NOW, { ...options, picks })).map(({ item }) => item.index));
+  const many = Array.from({ length: random(6) }, () => link(1 + random(5))), [linked, branch] = [0, 0].map(() => random(2) ? { projectId: "p", ...(({ repository, number, url }) => ({ repository, number, url }))(link(1 + random(5))) } : null);
+  emit("links", [JSON.stringify(linked), JSON.stringify(branch), ...many.map((l) => JSON.stringify(l))], threadSearchPullRequests({ pullRequests: many, linkedPullRequest: linked, branchPullRequest: branch }).map((p) => [p.number, p.title, p.references]));
 }
 process.stdout.write(out.join("\n") + "\n");

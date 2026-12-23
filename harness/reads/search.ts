@@ -105,12 +105,15 @@ for (const file of files) {
 
   const ask = async (rpc: (typeof clients)[number], method: string, payload: object) => {
     const frames: any[] = [];
-    let bytes = 0;
+    let bytes = 0, counted = "";
     const from = performance.now();
     let firstMs = 0;
     const exit = await rpc.request(method, payload, (value, frame) => {
       if (frames.length === 0) firstMs = performance.now() - from;
-      frames.push(value), (bytes += frame.length);
+      frames.push(value);
+      // One frame can carry several values.
+      if (frame !== counted) bytes += frame.length;
+      counted = frame;
     }).done;
     const ms = performance.now() - from;
     // A failure's cause is worded by a different program, and so are defects.
