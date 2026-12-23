@@ -126,6 +126,8 @@ pub struct Incoming {
     pub token: str,
     pub request: WebhookRequest,
     pub body: Vec<u8>,
+    /// Set only for a delivery the relay vouched for.
+    pub relay: Option<RelayDelivery> = .None,
 }
 
 pub shareable service Webhooks {
@@ -396,10 +398,35 @@ priv fn receive_one(limits: std.sync.Shared<std.sync.Mutex<Limits>>, incoming: I
     let .Webhook(schedule) = row.task.schedule else { return not_found }
     let task = wire(row)
     let now = core.now_ms()
+    let Some(relay) = incoming.relay else { return admit_one(limits, incoming, row.secret, schedule, task, "delivery:${core.uuid()}", now, now) }
+    // Never later than now: a future time would pin the delivery in the log and outlive any max age.
+    let received: i64 = std.num.clamp(parse_instant(relay.received_at) ?? now, 0, now)
+    let delivery = "delivery:relay:${relay.id}"
+    // Claimed in its own table, kept longer than the relay holds a request: the log is trimmed.
+    let claimed = try store.write { mut d => claim_relay(mut d, relay.id, task.id.value, now)? }
+    let .Ok(fresh) = claimed else { return answered(500, "error", "internal_error") }
+    if !fresh { return accepted(delivery, "duplicate") }
+    let answer = admit_one(limits, incoming, row.secret, schedule, task, delivery, now, received)
+    // A delivery that was not taken stays held on the relay, so its claim goes for the next attempt.
+    if answer.status == 429 || answer.status == 500 || answer.outcome == "filtered" || answer.outcome == "duplicate" || answer.outcome == "prompt_too_long" {
+        let relay_id = relay.id.clone()
+        let _ = try store.write { mut d => db.run(mut d, "DELETE FROM scheduled_task_webhook_relay_deliveries WHERE relay_delivery_id = ?", [db.text(relay_id)])?.changes }
+    }
+    answer
+}
+
+priv fn claim_relay(mut d: db.Db, relay: str, task: str, now: i64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let claimed = db.query(mut d, "INSERT INTO scheduled_task_webhook_relay_deliveries (relay_delivery_id, task_id, seen_at) VALUES (?, ?, ?) ON CONFLICT (relay_delivery_id) DO NOTHING RETURNING relay_delivery_id", [db.text(relay), db.text(task), db.text(core.iso(now))])?
+    if claimed.len() == 0 { return false }
+    let _ = db.run(mut d, "DELETE FROM scheduled_task_webhook_relay_deliveries WHERE seen_at < ?", [db.text(core.iso(now - 172_800_000))])?
+    true
+}
+
+/// One request against a task whose token matched.
+priv fn admit_one(limits: std.sync.Shared<std.sync.Mutex<Limits>>, incoming: Incoming, secret: Option<str>, schedule: contracts.ScheduledTaskScheduleWebhook, task: contracts.ScheduledTask, delivery: str, now: i64, received: i64) -> Received needs { core.Spawner, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     let id = task.id.value.clone()
-    let delivery = "delivery:${core.uuid()}"
     let size = incoming.body.len()
-    let log = Log { id: delivery.clone(), task_id: id.clone(), received_at: core.iso(now), outcome: "accepted" }
+    let log = Log { id: delivery.clone(), task_id: id.clone(), received_at: core.iso(received), outcome: "accepted" }
     // Floods are refused before signature work; a valid request gets this reservation back.
     let rejection = take(limits, "rejected:$id", now, RATE_PER_MINUTE)
     if !(rejection is .Allowed) {
@@ -416,7 +443,7 @@ priv fn receive_one(limits: std.sync.Shared<std.sync.Mutex<Limits>>, incoming: I
     }
     let signed = schedule.signature is .Some(_)
     if schedule.signature is .Some(signature) {
-        let verified = match row.secret { .Some(secret) => verify_signature(signature, secret, incoming.request, incoming.body.view_of()), .None => false }
+        let verified = match secret { .Some(secret) => verify_signature(signature, secret, incoming.request, incoming.body.view_of()), .None => false }
         if !verified {
             log.outcome = "rejected_signature"
             write_log(log, incoming.request, size)
@@ -424,6 +451,11 @@ priv fn receive_one(limits: std.sync.Shared<std.sync.Mutex<Limits>>, incoming: I
         }
     }
     log.verified = signed
+    if schedule.max_delivery_age_minutes is .Some(.Some(minutes)) && now - received > minutes * 60_000 {
+        log.outcome = "expired"
+        write_log(log, incoming.request, size)
+        return answered(410, "expired", "delivery_too_old")
+    }
     refund(limits, "rejected:$id", now)
     let filters: Vec<contracts.ScheduledTaskWebhookFilter> = match schedule.filters { .Some(f) => f.clone(), .None => [] }
     if failed_filter(filters, incoming.request) is .Some(reason) {
@@ -624,14 +656,15 @@ priv fn hook_response(got: Received) -> http.Outcome {
     .Reply(web.json(got.status, got.body).with_header("x-t3-hook-outcome", got.outcome))
 }
 
-priv fn handle_hook(mut req: http.Request) -> http.Outcome needs { Webhooks } {
+priv fn handle_hook(mut req: http.Request) -> http.Outcome needs { Webhooks, core.Secrets, core.Identity, std.sys.Clock } {
     let id: str = percent_decode(req.param(0) ?? "")
     let token: str = req.param(1) ?? ""
     let body: Vec<u8> = []
     let raw = req.body_bytes()
     for i in 0..raw.len { body.push(raw[i]) }
     let request = request_of(req, "$WEBHOOK_ROUTE_PREFIX/${percent(id)}")
-    hook_response(Webhooks.receive(Incoming { task_id: id, token, request, body }))
+    let relay = relay_delivery(request, id)
+    hook_response(Webhooks.receive(Incoming { task_id: id, token, request, body, relay }))
 }
 
 priv fn percent_decode(s: str) -> str {
@@ -640,7 +673,7 @@ priv fn percent_decode(s: str) -> str {
     out
 }
 
-pub layer Scheduled.Http: web.Routes needs { web.Routes, Webhooks } {
+pub layer Scheduled.Http: web.Routes needs { web.Routes, Webhooks, core.Secrets, core.Identity, std.sys.Clock } {
     fn list(mut out: web.Table) {
         for method in [http.Method.Get, http.Method.Post, http.Method.Put, http.Method.Patch] {
             out.add(method, "/api/hooks/{hookId}/{token}", "scheduled.hook", WEBHOOK_MAX_BODY_BYTES)
