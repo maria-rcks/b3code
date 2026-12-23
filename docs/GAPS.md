@@ -945,3 +945,51 @@ TypeScript testkit to run. What is missing:
 - Snippets are cut with `std.text`'s grapheme clusters, which know Unicode 18; Node's know 17. They differ only at
   characters Unicode 17 does not have. `jstext`'s tables are Node's own.
 - Half a surrogate pair in a message reads as U+FFFD.
+
+## cloud and relay
+
+pkg/remote is `apps/server/src/cloud`, pkg/relay is `apps/server/src/relay`. Both talk only to the relay the environment
+names in `T3CODE_RELAY_URL`; `harness/connect.ts` runs a server against a relay and a cloudflared on loopback.
+
+Security decisions that rest on code nobody has audited:
+
+- **Who may ask for this environment's health or for a pairing code.** `/api/t3-connect/health` and
+  `/api/t3-connect/mint-credential` take no session. They trust an Ed25519 signature by the relay's key, checked by
+  pkg/jwt over `std.crypto`. A verifier that accepts a forged signature hands a pairing code to a stranger. The checks
+  around it (type, issuer, audience, linked user, environment, one exact scope, at most five minutes of life, key
+  binding, one use) are plain comparisons, compared with the TypeScript server case by case in the `connect` parity steps.
+- **That a relay proof counts once.** The marker's file name is a SHA-256 of the id (`std.crypto.sha256`). A collision
+  could only refuse a good proof. The file is created with an exclusive link, as in TypeScript.
+- **That others can trust what this environment signs.** Link, health, mint, tunnel recovery and activity proofs are
+  Ed25519 signatures by pkg/jwt over `std.crypto`. For the same key and claims they equal the TypeScript server's byte
+  for byte, and node verifies them. Whether signing leaks the key through timing was not looked at.
+- **That the environment's key cannot be guessed.** A new key's 32 bytes come from `std.sys.Random`. A key the
+  TypeScript server made is used as it is, and the other way around.
+- **Whom the server talks to.** The relay credential, the CLI's sign-in tokens and the tunnel's token travel over
+  pkg/tls, which checks certificates against the system's roots and `NODE_EXTRA_CA_CERTS`. A certificate accepted
+  wrongly gives all three away.
+- **Which cloudflared runs.** The download is compared with the pinned SHA-256 (`std.crypto.sha256`) before it is
+  unpacked or made executable. The transfer's TLS is not relied on.
+- PEM reading and writing is a fixed prefix in front of 32 bytes; anything else is refused, also keys a general DER
+  reader would take.
+
+Missing or different:
+
+- **Pairing codes for linked devices.** `remote.Credentials.Unavailable` answers a valid mint request with 500 "Failed to
+  create pairing link." until `auth` can bind a code to a device's key. Every refusal is in place.
+- **Built-in relay and sign-in values.** TypeScript releases have them compiled in. Here they come from the environment
+  only, as in TypeScript source builds, so an installed binary needs them set.
+- **Signing in** (`t3 connect`: browser and device login, its page) belongs to the CLI. The server reads, refreshes and
+  clears the stored sign-in.
+- **Not in pkg/remote:** `bootService*`, `selfUpdate`, `pinnedRuntime`, `npmRelease`, `servicePreflight`,
+  `serviceProtection`, `serviceSelectionLock`, `serviceLauncher*`, `serviceProtocol`, `updateHandoff` and
+  `userManagerOom` are the service's, in pkg/lifecycle and pkg/service.
+- **Relay traces** (`traceRelayRequest`, `withRelayClientTracing`) are not sent, and debug lines are not written.
+- **Network:** IPv4 only and no `HTTPS_PROXY`. Relay requests do not follow redirects. A client install that is under way
+  cannot be stopped in the middle of its download, only between steps.
+- **A signing key that cannot be read** makes T3 Connect fail when it is used. The TypeScript server does not start.
+- **Windows** gets no cloudflared download.
+- `relay-client.ndjson` has no `fiberId`.
+- **Agent activity** is one loop: while linked with publishing on, a change that comes from the log is picked up as it is
+  committed, and a changed link or preference within a second. Publishing that another process turned off and on again
+  starts over within five seconds, where TypeScript waits for the next event.
