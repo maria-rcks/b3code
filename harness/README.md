@@ -61,6 +61,13 @@ about 2300 generated policies and 12000 writes.
 command that arrive during the import, every stored row, a second start, a start stopped half way and a V1 database that cannot be imported:
 `harness/run.sh <vm> 'T3_BLOOD=~/t3-blood node legacy.ts'`, about 75 seconds.
 
+`reads/threads.ts` puts the same random threads (finished, running, folded, forked, imported, deleted, hundreds of turns) into
+both running servers' databases and compares `getThreadProjection`, `subscribeThread` with every opt-in and cursor, and the HTTP
+snapshots, history pages and jumps, by value and by bytes before compression; the last line says which paths it took.
+`--seed n`, `--old` (rows of older builds), `--pruned`, `--replay` (threads the reference makes with Replay turns instead),
+`--only transcript`, `--time`. `reads/live.ts` watches Replay turns and checks every live frame against the TypeScript server
+reading the same log.
+
 ## Benchmark
 
 ```sh

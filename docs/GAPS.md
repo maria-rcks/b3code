@@ -630,6 +630,15 @@ Everything `packages/source-control-bitbucket` does is ported. What differs:
 - **Remote identity refinement.** `RepositoryIdentityResolver`'s `refine`, which asks a host's CLI about a remote nobody
   recognizes, is not wired to `forge.Drivers.refine_unknown_remote`.
 
+## orch_thread_view
+
+- **Stored rows are decoded and encoded again**, not passed through: nothing says whether a row was written with today's fields,
+  and an older one needs its defaults. For 500 rows (about 700 kB) it is 2.6 ms of a 10 ms snapshot.
+- **A slow client's buffer** is the event log itself. The stream ends with "The live event buffer is full" when more than 1,000
+  coalesced events or 8 MB wait, as in TypeScript, but it coalesces across the whole backlog first, so it ends later.
+- **An absent `progress`, `explanation` or tool `output`** is left out where TypeScript writes `null`; both decode to absent.
+- Ids that only ICU collation orders (letters outside ASCII) are ordered by byte value after the ASCII ones.
+
 ## orch_shell
 
 - A client that stops reading is not failed with "The live event buffer is full": its next pull coalesces what it missed.
@@ -711,12 +720,8 @@ Nothing is known to be missing or different.
 
 ## orch_output
 
-- **Thread transcript route.** Everything around the read is there (permission, V1 gate, both size checks, missing and deleted
-  threads), but reading a whole thread is `orch_model.Reads.projection`, which nothing implements yet, so an existing thread
-  answers 500 `orchestration_thread_snapshot_failed`. Swap `Histories.Unavailable` for `Histories.FromReads` in `orch_output.Live`
-  when it lands, then compare with `harness/reads/output.ts` (add an existing thread to its transcript cases).
-- **Nobody appends live output yet**, and nothing watches `orch_read.viewing_topic`: `subscribeCommandOutput` shows stored output
-  until the provider hosts call `CommandOutput.append`.
+- **Live output** of a command shows once its provider host calls `CommandOutput.append`; until then `subscribeCommandOutput`
+  shows stored output.
 - **Causes.** The three error answers leave out `cause`; TypeScript sends its internal error text there.
 - **Text cut inside a surrogate pair** never holds half a character here. JavaScript can keep a lone half in the middle of a
   final output of more than 256 K units that has no line break near the cut.
@@ -910,8 +915,6 @@ absence of flaws. Everything else (expiry, one use, revocation, the host check) 
 
 **Not ported or different:**
 
-- **Older turns.** `history` answers "not available" until `orch_thread_view` has history pages (`Threads.history`). The page's opening
-  snapshot, live events, single items, what a fork inherits, and command output work.
 - **T3 Connect.** `Connect.None` reports no tunnel, so `guestShare.create` answers `connect_unavailable`, as the TypeScript server does
   without one. The package that runs the tunnel provides `guest.Connect` with the hostname the tunnel itself reports.
 - **Document text.** Guests' office files are stored, but no `.txt` is made beside them (`DocumentText.ensure`), so agents do not read them

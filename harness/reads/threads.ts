@@ -10,7 +10,8 @@ import { now, sleep } from "../lib/clock.ts";
 import { exchange, Rpc } from "../lib/rpc.ts";
 import { removeRoot, type Server, start, target } from "../lib/server.ts";
 import { median, percentile, round } from "../lib/stats.ts";
-import { insertThreads, random, randomThread } from "./threadRows.mjs";
+import { replayRoots } from "./replaySeed.ts";
+import { ageThreads, insertThreads, random, randomThread } from "./threadRows.mjs";
 
 const { values: args } = parseArgs({
   options: {
@@ -21,10 +22,18 @@ const { values: args } = parseArgs({
     show: { type: "string", default: "8" },
     only: { type: "string", default: "" },
     time: { type: "boolean", default: false },
+    /** Threads the reference made with Replay (dev) turns, forks, a rewind and a stop, instead of random rows. */
+    replay: { type: "boolean", default: false },
+    /** Rows as an older build stored them: no fields that have a default, and some that nobody knows. */
+    old: { type: "boolean", default: false },
+    /** Pruning has passed the middle of the log. */
+    pruned: { type: "boolean", default: false },
   },
 });
 const env = { T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0" };
-const servers = await Promise.all([args.reference, args.candidate].map((name) => start(target(name), 9, { env })));
+const roots: Array<string | undefined> = [undefined, undefined];
+if (args.replay) roots.splice(0, 2, ...(await replayRoots(args.reference, env)));
+const servers = await Promise.all([args.reference, args.candidate].map((name, i) => start(target(name), 9, { env, ...(roots[i] ? { root: roots[i] } : {}) })));
 const clients = await Promise.all(
   servers.map(async (server) => {
     const token = await exchange(server.origin, server.credential);
@@ -56,7 +65,24 @@ const shapes: Array<() => object> = [
   // Long enough that a jump leaves a gap.
   () => ({ runs: 45, items: 90, wakes: r.chance(0.3) }),
 ];
-if (args.time) {
+if (args.replay) {
+  const db = databases[0]!;
+  // Each server settles interrupted work at its own time when it starts; give both the reference's rows.
+  await sleep(3_000);
+  const other = databases[1]!;
+  other.exec(`ATTACH '${path.join(servers[0]!.baseDir, "userdata/statev2.sqlite")}' AS ref; BEGIN IMMEDIATE`);
+  const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB 'orchestration_v2_projection_*' AND name NOT GLOB '*_counts'").all() as any[]).map((t) => t.name);
+  for (const table of ["orchestration_events", ...tables]) other.exec(`DELETE FROM main.${table}; INSERT INTO main.${table} SELECT * FROM ref.${table}`);
+  other.exec("COMMIT; DETACH ref");
+  for (const row of db.prepare("SELECT thread_id AS id FROM orchestration_v2_projection_threads").all() as any[])
+    threads.push({
+      id: row.id,
+      events: [],
+      runIds: [],
+      rows: (db.prepare("SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ?").all(row.id) as any[]).map((item) => ["turn_items", item]),
+    });
+  console.log(`${threads.length} threads: ${threads.map((t) => t.rows.length).join(" ")} rows`);
+} else if (args.time) {
   add({ runs: 12, items: 30 });
   add({ runs: 60, items: 60 });
   add({ runs: 20, items: 40, work: 300 });
@@ -72,13 +98,19 @@ if (args.time) {
     });
   }
 }
-for (const db of databases) insertThreads(db, threads, 400);
+if (args.old) ageThreads(r, threads);
+if (!args.replay) for (const db of databases) insertThreads(db, threads, 400);
+if (args.pruned)
+  for (const db of databases) {
+    const middle = db.prepare("SELECT MAX(sequence) / 2 AS n FROM orchestration_events").get()!.n;
+    db.prepare("INSERT OR REPLACE INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at) VALUES ('event-log-pruned-through', 1, ?, '2026-12-01T00:00:00.000Z')").run(middle);
+  }
 const facts = databases[0]!;
 const sequences = (id: string): number[] =>
   facts.prepare("SELECT sequence FROM orchestration_events WHERE stream_id = ? ORDER BY sequence").all(id).map((row: any) => Number(row.sequence));
 
 // The TypeScript codec writes these as null where the value is absent; both decode to absent.
-const absent = new Set(["progress", "explanation", "output"]);
+const absent = new Set(["progress", "explanation", "output", "opens"]);
 const canon = (v: any): any =>
   Array.isArray(v) ? v.map(canon) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().filter((k) => v[k] !== null || !absent.has(k)).map((k) => [k, canon(v[k])])) : v;
 const difference = (a: any, b: any, at = ""): string | null => {
