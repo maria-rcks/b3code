@@ -42,15 +42,21 @@ export const serverGroups: Group[] = [
       await t.call("tools.list", { projectId: await t.projectId() }, { shape: true });
       await t.call("tools.agentMcpServers", {});
       await t.call("server.updateProvider", { provider: "claudeAgent", instanceId: "nope" });
-      await t.call("server.getNpmRelease", { spec: "not a spec!!" });
       // These change the install or reach the network, so only their permission check is compared.
-      await t.denied("server.updateServer", { targetVersion: "0.0.0" });
-      await t.denied("server.updateServerWithProgress", { targetVersion: "0.0.0" });
-      await t.denied("server.commitDesktopUpdate", { requestId: "nope" });
-      await t.denied("server.reclaimDatabaseSpace", {});
       await t.denied("server.refreshUsageRates", {});
       await t.denied("server.searchAcpRegistry", { query: "x" });
       await t.denied("server.prepareAcpRegistryAgent", { agentId: "nope" });
+    },
+  },
+  {
+    // A server started by hand: nobody restarts or updates it, so each of these is refused in words.
+    name: "updates",
+    async run(t) {
+      await t.call("server.getNpmRelease", { spec: "not a spec!!" });
+      await t.call("server.updateServer", { targetVersion: "0.0.0" });
+      await t.stream("server.updateServerWithProgress", { targetVersion: "0.0.0" }, {});
+      await t.call("server.commitDesktopUpdate", { requestId: "nope" });
+      await t.call("server.reclaimDatabaseSpace", {}, { shape: true });
     },
   },
   {

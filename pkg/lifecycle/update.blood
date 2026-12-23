@@ -1,0 +1,308 @@
+/// Updating this server from a client (`cloud/selfUpdate.ts`). The desktop app updates itself and its
+/// server with it; under the service launcher the server installs the new runtime beside its own, checks
+/// that it can open this database, and asks the launcher to switch; started by hand it cannot.
+///
+/// Covers [[Updates]], [[Updates.Live]], [[Updates.Rpc]], [[Updates.Contrib]], [[Updates.Loops]],
+/// [[UpdatePolicy]], [[track_block]], [[publish_marker]], [[marker_wait]].
+namespace lifecycle
+
+/// What an organization's managed policy says about updates. `policy` may answer; [[UpdatePolicy.Open]]
+/// allows everything.
+pub shareable service UpdatePolicy {
+    /// Why an update to a release of `track` is refused.
+    fn refusal(track: Option<Track>) -> Option<str>
+    /// The organization and the address of the mirror updates come from.
+    fn mirror() -> Option<(str, str)>
+}
+
+pub layer UpdatePolicy.Open: UpdatePolicy {
+    fn refusal(_track: Option<Track>) -> Option<str> { .None }
+    fn mirror() -> Option<(str, str)> { .None }
+}
+
+pub shareable service Updates {
+    /// Runs the update. `feed` hears its stages and, for a desktop update, calls it off when cancelled.
+    fn update(input: contracts.ServerSelfUpdateInput, feed: core.Feed) -> contracts.ServerSelfUpdateResult fails { Refused }
+    /// Lets the desktop app install what it prepared; an answer means it did not.
+    fn commit_desktop(id: str) -> Refused
+}
+
+/// Who installs updates of this server.
+@derive(Copy, Eq, Show)
+priv enum Manager { Desktop, Launcher, Nobody }
+
+priv fn manager() -> Manager needs { core.Config, Supervisor } {
+    if core.Config.info().mode == .Desktop { .Desktop } else if Supervisor.managed() { .Launcher } else { .Nobody }
+}
+
+pub layer Updates.Live: Updates needs { core.Config, core.Bus, Supervisor, Desktop, Installer, UpdatePolicy, Stages, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+    let busy: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+
+    fn update(input: contracts.ServerSelfUpdateInput, feed: core.Feed) -> contracts.ServerSelfUpdateResult fails { Refused } {
+        let by = manager()
+        let target = input.target_version.trim()
+        if UpdatePolicy.refusal(if by == .Launcher { .Some(track_of(target)) } else { .None }) is .Some(why) { fail refuse(why) }
+        if by == .Desktop {
+            if input.channel.is_some() { if unsafe_crossing(target, input.target_database_migration) is .Some(why) { fail refuse(why) } }
+            if !Desktop.available() { fail refuse("This server is managed by the T3 Code desktop app on its machine; update the desktop app to update it.") }
+            return desktop_update(feed, match input.channel { .Some(c) => .Some((c, input.target_version.clone())), .None => .None })?
+        }
+        // The target must accept the launcher that will run it, which can be older than this server.
+        let protocol: i64 = Supervisor.protocol() ?? fail refuse("Remote updates require the T3 Code background service. Run `t3 service install` on the server machine.")
+        if unsafe_crossing(target, input.target_database_migration) is .Some(why) { fail refuse(why) }
+        if !is_exact_version(target) { fail refuse("'$target' is not an exact t3 version.") }
+        if std.sync.Shared.with_mutex(busy, { mut b => std.mem.replace(mut b, true) }) { fail refuse("A server update is already in progress.") }
+        let staged = input.stage_only == .Some(true)
+        let done = try switch_runtime(target, protocol, staged, feed)
+        // After a handoff the launcher stops this server; until then no other update may start.
+        if staged || done.is_err() { std.sync.Shared.with_mutex(busy, { mut b => b = false }) }
+        match done { .Ok(r) => r.clone(), .Err(e) => fail e.clone() }
+    }
+    fn commit_desktop(id: str) -> Refused { desktop_commit(id) }
+}
+
+/// Stable and Nightly each build their own commits, so moving between them needs the target to know every
+/// migration this database holds. The client checks when it plans; the database may have moved on since.
+pub fn track_block(server: str, target: str, target_migration: Option<i64>, migration: Option<i64>) -> Option<str> {
+    if !crosses_track(server, target) { return .None }
+    match target_migration {
+        .Some(t) => match migration {
+            .Some(have) => if t < have { .Some("This database has changes t3@$target does not support yet; it stays on this release.") } else { .None }
+            .None => .Some(unconfirmed(target))
+        }
+        .None => .Some(unconfirmed(target))
+    }
+}
+
+priv fn unconfirmed(target: str) -> str { "Cannot confirm this database works with t3@$target. Switch tracks from Settings → About → Update track, which checks it first." }
+
+priv fn unsafe_crossing(target: str, target_migration: Option<i64>) -> Option<str> needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    if !crosses_track(core.SERVER_VERSION, target) { return .None }
+    track_block(core.SERVER_VERSION, target, target_migration, store.migration_head())
+}
+
+priv fn switch_runtime(target: str, protocol: i64, staged: bool, feed: core.Feed) -> contracts.ServerSelfUpdateResult needs { core.Config, Supervisor, Installer, UpdatePolicy, Stages, std.sys.Fs, std.sys.Clock, std.Log } fails { Refused } {
+    let paths = core.Config.paths()
+    let mirror = UpdatePolicy.mirror()
+    let base: str = match mirror { .Some(m) => m.1.clone(), .None => core.Config.env("T3CODE_RELEASE_BASE_URL") ?? "" }
+    Stages.stage(feed, .Downloading)
+    let runtime: Runtime = match (try Installer.ensure(paths.base_dir, target, base, mirror.is_some(), .Preflight { database: paths.db.clone(), protocol })) {
+        .Ok(r) => r
+        .Err(e) => fail refuse(install_reason(e, target, mirror))
+    }
+    if staged { return contracts.ServerSelfUpdateResult { target_version: target.clone(), method: .BootService } }
+    Stages.stage(feed, .Installing)
+    let id: str = match (try Supervisor.request_update(target, paths.db)) {
+        .Ok(id) => id
+        .Err(.Rejected { reason }) => fail refuse(reason)
+        .Err(_) => fail refuse("Could not ask the service launcher to activate the prepared update.")
+    }
+    // A launcher from before its serving lock holds nothing until the new server starts, so an SSH
+    // launch waits on this mark.
+    publish_marker(marker_path(paths.base_dir))
+    std.Log.info("server update prepared; handing off to the service launcher", [std.log.Field.Str("updateId", id), std.log.Field.Str("targetVersion", target), std.log.Field.Str("runtimePath", runtime.entry)])
+    contracts.ServerSelfUpdateResult { target_version: target.clone(), method: .BootService, update_id: .Some(id) }
+}
+
+pub fn install_reason(e: InstallError, target: str, mirror: Option<(str, str)>) -> str {
+    if e.is_unpublished() && mirror is .Some(m) { return "${m.0}'s update mirror has no t3@$target for this machine." }
+    match e {
+        .Blocked { reason } => reason.clone()
+        .Step { step: doing, status, host } => {
+            let parts: Vec<str> = []
+            if status is .Some(s) { parts.push("HTTP $s") }
+            if !host.is_empty() { parts.push("from $host") }
+            "Could not prepare t3@$target while $doing${if parts.is_empty() { "" } else { " (${std.text.join(parts, " ")})" }}."
+        }
+    }
+}
+
+const MARKER_MS: i64 = 60_000
+
+pub fn marker_path(base_dir: str) -> str { std.path.join(std.path.join(base_dir, "runtime"), "desktop-update-in-progress") }
+
+/// Makes SSH launches wait for the server that replaces this one.
+pub fn publish_marker(file: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = core.now_ms()
+    // Renamed into place: a launch must never read half of it.
+    let _: Option<()> = try {
+        std.sys.write_text("$file.tmp", "{\"startedAt\":$now,\"expiresAt\":${now + MARKER_MS}}")?
+        std.sys.Fs.rename("$file.tmp", file)?
+    }
+}
+
+/// How long an SSH launch still waits, in milliseconds.
+pub fn marker_wait(file: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } {
+    let v: std.json.Value = parsed((try std.sys.Fs.read_text(file)).ok() ?? "") ?? return .None
+    let now = core.now_ms()
+    let from: i64 = int_of(v, "startedAt") ?? return .None
+    let to: i64 = int_of(v, "expiresAt") ?? return .None
+    if from <= now && to > now && to > from { .Some(std.num.min(to - now, MARKER_MS)) } else { .None }
+}
+
+/// Stages as events of the progress stream.
+pub layer Stages.Events: Stages needs { core.Bus } {
+    fn stage(feed: core.Feed, stage: contracts.ServerSelfUpdateProgressStage) {
+        let _ = core.Bus.push(feed, contracts.encode(contracts.ServerSelfUpdateProgressEvent.Progress(contracts.ServerSelfUpdateProgressEventProgress { stage })))
+    }
+}
+
+priv fn update_error(e: Refused) -> contracts.ServerSelfUpdateError {
+    contracts.ServerSelfUpdateError {
+        reason: e.reason.clone(),
+        track_mismatch: match e.mismatch { .Some(m) => .Some(contracts.ServerSelfUpdateErrorTrackMismatch { build_channel: m.0, saved_channel: m.1 }), .None => .None },
+    }
+}
+
+const NOT_A_SPEC: str = "Expected a string matching the RegExp ^(?:latest|nightly|\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?)$$\n  at [\"spec\"]"
+
+priv fn text_or(json: str, key: str) -> Option<str> { match parsed(json) { .Some(v) => text_of(v, key), .None => .None } }
+
+pub layer Updates.Rpc: rpc.Methods needs { rpc.Methods, Updates, NpmReleases, core.Bus } {
+    fn list(mut out: rpc.Table) {
+        out.add(.ServerUpdateServer, .Slow)
+        out.add(.ServerUpdateServerWithProgress, .Slow)
+        out.add(.ServerCommitDesktopUpdate, .Slow)
+        out.add(.ServerGetNpmRelease, .Slow)
+        rpc.Methods.list(mut out)
+    }
+    fn call(c: rpc.Call) -> rpc.Exit {
+        match c.method {
+            .ServerUpdateServer => match (try c.input<contracts.ServerSelfUpdateInput>()) {
+                .Err(bad) => bad.exit()
+                // A feed of its own: this call has no stream to show stages on.
+                .Ok(input) => match (try Updates.update(input, core.Feed { id: 0 })) {
+                    .Ok(r) => rpc.Exit.ok(r)
+                    .Err(e) => rpc.Exit.fail(contracts.ServerUpdateServerError.ServerSelfUpdateError(update_error(e)))
+                }
+            }
+            .ServerCommitDesktopUpdate => match (try c.input<contracts.DesktopUpdateCommitInput>()) {
+                .Err(bad) => bad.exit()
+                .Ok(input) => rpc.Exit.fail(contracts.ServerCommitDesktopUpdateError.ServerSelfUpdateError(update_error(Updates.commit_desktop(input.request_id))))
+            }
+            .ServerGetNpmRelease => match (try c.input<contracts.ServerNpmReleaseInput>()) {
+                // A spec that is text but no version is refused in Effect's words.
+                .Err(bad) => if text_or(c.payload, "spec") is .Some(t) && t.len() <= 64 { .Die { message: NOT_A_SPEC } } else { bad.exit() }
+                .Ok(input) => match (try NpmReleases.get(input.spec)) {
+                    .Ok(found) => rpc.Exit.ok(contracts.ServerGetNpmReleaseSuccess { value: found })
+                    .Err(e) => rpc.Exit.fail(contracts.ServerGetNpmReleaseError.ServerNpmReleaseError(contracts.ServerNpmReleaseError { reason: e.reason.clone() }))
+                }
+            }
+            _ => rpc.Methods.call(c)
+        }
+    }
+    fn open(c: rpc.Call) -> rpc.Exit {
+        match c.method {
+            // The update goes on when the client leaves: pushes to a closed feed are dropped.
+            .ServerUpdateServerWithProgress => match (try c.input<contracts.ServerSelfUpdateInput>()) {
+                .Err(bad) => bad.exit()
+                .Ok(input) => match (try Updates.update(input, c.feed)) {
+                    .Ok(result) => {
+                        let _ = c.push(contracts.ServerSelfUpdateProgressEvent.Complete(contracts.ServerSelfUpdateProgressEventComplete { result }))
+                        rpc.Exit.void()
+                    }
+                    .Err(e) => rpc.Exit.fail(contracts.ServerUpdateServerWithProgressError.ServerSelfUpdateError(update_error(e)))
+                }
+            }
+            _ => rpc.Methods.open(c)
+        }
+    }
+    fn pull(c: rpc.Call) -> rpc.Exit { rpc.Methods.pull(c) }
+}
+
+/// The `t3` command that runs this program from a home's runtimes, for a server nobody manages.
+priv fn installation() -> Option<(str, str)> needs { core.Config, std.sys.Fs, std.sys.Process } {
+    let own = real_path((try std.sys.Process.self_path()).ok() ?? return .None)
+    let version_dir = parent_of(own)
+    let versions = parent_of(version_dir)
+    if last_part(own) != "t3" || last_part(versions) != "versions" || last_part(parent_of(versions)) != "runtime" { return .None }
+    let base = parent_of(parent_of(versions))
+    let recorded: str = (try std.sys.Fs.read_text(std.path.join(parent_of(versions), "launchers"))).ok() ?? ""
+    let candidates: Vec<str> = []
+    if find_on_path("t3", core.Config.env("PATH") ?? "") is .Some(p) { candidates.push(p) }
+    candidates.push(std.path.join(core.Config.env("T3CODE_INSTALL_BIN_DIR") ?? std.path.join(core.Config.env("HOME") ?? "", ".local/bin"), "t3"))
+    for l in recorded.lines() { if l.starts_with("/") { candidates.push(l.clone()) } }
+    for launcher in candidates {
+        let target: str = launcher_target(launcher) ?? continue
+        if real_path(target) != own { continue }
+        // The home as the launcher spells it: `t3 update` only moves launchers of that spelling.
+        let spelled = parent_of(parent_of(parent_of(parent_of(target))))
+        return .Some((launcher.clone(), if real_path(spelled) == base { spelled } else { base.clone() }))
+    }
+    .None
+}
+
+pub layer Updates.Contrib: environment.Contrib needs { environment.Contrib, core.Config, Supervisor, Desktop, std.sys.Fs, std.sys.Process } {
+    fn config(ask: environment.ConfigAsk, mut out: contracts.ServerConfig) { environment.Contrib.config(ask, mut out) }
+    fn topics(ask: environment.ConfigAsk, mut out: Vec<str>) { environment.Contrib.topics(ask, mut out) }
+    fn capabilities(mut out: contracts.ExecutionEnvironmentCapabilities) {
+        out.npm_release_lookup = .Some(true)
+        match manager() {
+            .Desktop => {
+                out.server_self_update = .Some(.DesktopManaged)
+                if Desktop.installs() {
+                    out.server_self_update_progress = .Some(true)
+                    out.desktop_app_update = .Some(true)
+                    out.desktop_app_channel_switch = .Some(true)
+                }
+            }
+            .Launcher => {
+                out.server_self_update = .Some(.BootService)
+                out.server_self_update_progress = .Some(true)
+                out.server_update_staging = .Some(true)
+            }
+            .Nobody => if installation() is .Some(i) {
+                out.server_installation = .Some(.T3Launcher(contracts.ServerInstallationT3Launcher { launcher: i.0, base_dir: i.1 }))
+            }
+        }
+        environment.Contrib.capabilities(mut out)
+    }
+}
+
+/// A server that runs from the runtime its launcher settled on says older runtimes can go.
+pub layer Updates.Loops: core.Loops needs { core.Loops, core.Config, core.Bus, core.Leases, Supervisor, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: "lifecycle.prune" })
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) {
+        if name != "lifecycle.prune" { return core.Loops.run(name, arg) }
+        let base = core.Config.paths().base_dir
+        let own = (try std.sys.Process.self_path()).ok() ?? ""
+        let pinned = runtime_of(base, core.SERVER_VERSION).entry
+        if !Supervisor.managed() && own != pinned && own != real_path(pinned) { return }
+        let home = core.Config.env("HOME") ?? ""
+        let references: Vec<str> = []
+        // A stopped service's unit still names the runtime it will start.
+        if service_program(home, core.Config.env("XDG_CONFIG_HOME") ?? "", core.Config.env(UNIT_ENV) ?? "") is .Some(p) { references.push(real_path(p)); references.push(p) }
+        let removed = prune_runtimes(base, Uses { keep: [core.SERVER_VERSION.clone()], references, home, bin: core.Config.env("T3CODE_INSTALL_BIN_DIR") ?? "", search: core.Config.env("PATH") ?? "" })
+        if removed.len() > 0 { let names = std.text.join(removed, ", "); std.Log.info("removed unused t3 runtimes", [std.log.Field.Str("versions", names)]) }
+    }
+}
+
+/// What a server lists to include this package.
+pub bundle Live = { Supervisor.Live, Supervisor.Loops, Desktop.Fds, Desktop.Loops, NpmReleases.Live, Installer.Live, UpdatePolicy.Managed, Stages.Events, Updates.Live, Updates.Rpc, Updates.Contrib, Updates.Loops }
+
+/// The managed policy's answer. The server never updates by itself, so `auto` allows every request.
+pub layer UpdatePolicy.Managed: UpdatePolicy needs { policy.Policy } {
+    fn refusal(track: Option<Track>) -> Option<str> { policy_refusal(policy.Policy.document(), track) }
+    fn mirror() -> Option<(str, str)> { policy_mirror(policy.Policy.document()) }
+}
+
+pub fn policy_refusal(document: Option<contracts.ManagedPolicyDocument>, track: Option<Track>) -> Option<str> {
+    let d: contracts.ManagedPolicyDocument = document.clone() ?? return .None
+    let limits: contracts.ManagedPolicyLimits = d.limits ?? return .None
+    let u: contracts.ManagedUpdatesPolicy = limits.updates ?? return .None
+    if u.mode is .Off { return .Some("${d.organization} manages T3 Code updates.") }
+    let other = track is .Some(t) && t != .Stable
+    if u.allow_nightly == .Some(false) && other { return .Some("${d.organization} manages T3 Code updates. Only stable releases can be installed.") }
+    .None
+}
+
+/// Updates come from the policy's mirror before any environment variable, which a user can set.
+pub fn policy_mirror(document: Option<contracts.ManagedPolicyDocument>) -> Option<(str, str)> {
+    let d: contracts.ManagedPolicyDocument = document.clone() ?? return .None
+    let limits: contracts.ManagedPolicyLimits = d.limits ?? return .None
+    let u: contracts.ManagedUpdatesPolicy = limits.updates ?? return .None
+    match u.feed_url { .Some(url) => .Some((d.organization.clone(), url)), .None => .None }
+}

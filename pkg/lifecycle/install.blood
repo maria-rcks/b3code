@@ -1,0 +1,330 @@
+/// Downloads a release's archive and unpacks it as a runtime (`cloud/pinnedRuntime.ts`):
+/// `<base>/v<version>/t3-<version>-<platform>.tar.gz`, checked against the release's `SHA256SUMS`.
+/// The layout is the TypeScript server's, whose releases already are single executables.
+///
+/// Covers [[Installer]], [[Installer.Live]], [[InstallError]], [[Trial]], [[platform_key]],
+/// [[parse_checksums]], [[asset_url]], [[prune_runtimes]].
+namespace lifecycle
+
+pub const RELEASES_URL: str = "https://github.com/pingdotgg/t3code/releases/download"
+const CHECKSUMS: str = "SHA256SUMS"
+const MAX_ARCHIVE: u64 = 1_073_741_824
+const STAGING: str = ".staging-"
+const PRUNED: str = ".pruned-"
+/// Another process may have just published a runtime nothing points at yet.
+const PRUNE_GRACE_MS: i64 = 3_600_000
+const INSTALL_LEASE: str = "pinned runtime install"
+
+@derive(Eq, Show)
+pub enum InstallError {
+    /// What was being done, and what the host answered when it was a download.
+    Step { step: str, status: Option<u64>, host: str }
+    /// The release itself says it cannot run here.
+    Blocked { reason: str }
+}
+
+priv fn step(what: str) -> InstallError { .Step { step: what.clone(), status: .None, host: "" } }
+
+/// `The release has no build for this machine`, or it does not exist.
+pub fn InstallError.is_unpublished(e: InstallError) -> bool {
+    match e { .Step { step, status, .. } => step.starts_with("finding ") || (step.starts_with("downloading the t3 release") && status == .Some(404)), .Blocked { .. } => false }
+}
+
+/// How a runtime proves itself before it is kept.
+@derive(Eq, Show)
+pub enum Trial {
+    /// It prints its version.
+    Version
+    /// It can open this database under this launcher.
+    Preflight { database: str, protocol: i64 }
+}
+
+pub shareable service Installer {
+    /// The runtime of `version`, downloading it when it is not there. `base_url` is empty for the public
+    /// releases. `published` keeps a cached runtime only while the release source still lists it.
+    fn ensure(base_dir: str, version: str, base_url: str, published: bool, trial: Trial) -> Runtime fails { InstallError }
+}
+
+pub layer Installer.Live: Installer needs { core.Bus, core.Leases, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    fn ensure(base_dir: str, version: str, base_url: str, published: bool, trial: Trial) -> Runtime fails { InstallError } {
+        core.enter_lease(INSTALL_LEASE)
+        defer core.Leases.leave(INSTALL_LEASE)
+        // A mirror inside a company is often plain http on a private address; the public one never is.
+        let own = !base_url.trim().is_empty()
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: own, allow_private_ips: own }) } { install(base_dir, version, if own { base_url.trim() } else { RELEASES_URL }, published, trial)? }
+    }
+}
+
+/// `linux-x64`, `linux-arm64` or `darwin-arm64`; `.None` where no release is built.
+pub fn platform_key() -> Option<str> {
+    let arm = std.os.host_cpu() is .Aarch64
+    match std.os.target() { .Linux => .Some(if arm { "linux-arm64" } else { "linux-x64" }), .MacOs => if arm { .Some("darwin-arm64") } else { .None }, _ => .None }
+}
+
+pub fn archive_name(version: str, platform: str) -> str { "t3-$version-$platform.tar.gz" }
+
+/// A file of a release. A query of the base, such as a signed mirror's token, stays at the end.
+pub fn asset_url(base: str, version: str, file: str) -> str {
+    let cut: u64 = base.find("?") ?? base.len()
+    let path: str = base[0..cut].clone()
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    let tag = "v$version".replace("+", "%2B")
+    "$path/$tag/${file.replace("+", "%2B")}${base[cut..base.len()]}"
+}
+
+pub fn host_of(url: str) -> str {
+    let from: u64 = match (try url.find("://")) { .Ok(at) => at + 3, .Err(_) => 0 }
+    let rest: str = url[from..url.len()].clone()
+    let end = rest.len()
+    for i in 0..rest.len() { if (rest.byte(i) == '/' || rest.byte(i) == '?') && i < end { end = i } }
+    let authority: str = rest[0..end].clone()
+    match (try authority.find("@")) { .Ok(at) => authority[at + 1..authority.len()].clone(), .Err(_) => authority }
+}
+
+/// `<64 hex>  [*]<name>` per line.
+pub fn parse_checksums(text: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.len() < 66 || line.byte(64) != ' ' { continue }
+        let digest = std.text.ascii_lower_str(line[0..64].clone())
+        if !std.enc.is_lower_hex(digest) { continue }
+        let name: str = line[65..line.len()].clone().trim()
+        if name.starts_with("*") { name = name[1..name.len()].clone() }
+        if !name.is_empty() { out.insert(name, digest) }
+    }
+    out
+}
+
+/// Answers of an overloaded host and stalls pass; three more tries, waiting 2, 4 and 8 seconds.
+priv fn download(url: str, what: str, max: u64) -> Vec<u8> needs { http.Client, std.tasks.Tasks } fails { InstallError } {
+    let tries: u64 = 0
+    loop {
+        let ask = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { connect_ms: 60_000, headers_ms: 60_000, idle_ms: 60_000, total_ms: 0 }).with_max_response_bytes(max)
+        let got = try http.Client.execute(ask)
+        let failed: InstallError = match move got {
+            .Ok(r) => {
+                if r.is_ok() { return r.body.clone() }
+                let status = r.status.to_u64()
+                let error = InstallError.Step { step: what.clone(), status: .Some(status), host: host_of(url) }
+                if status < 500 && status != 429 && status != 408 { fail error }
+                error
+            }
+            .Err(e) => {
+                let late = e is .Request { kind: .Timeout { .. }, .. }
+                let error = InstallError.Step { step: if late { "$what (timed out)" } else { what.clone() }, status: .None, host: host_of(url) }
+                if !late { fail error }
+                error
+            }
+        }
+        if tries == 3 || (try std.tasks.sleep(std.time.seconds(2 << tries.to_i64()))).is_err() { fail failed }
+        tries += 1
+    }
+}
+
+/// The checksum the release lists for this machine's archive.
+priv fn listed_checksum(base: str, version: str, file: str) -> str needs { http.Client, std.tasks.Tasks } fails { InstallError } {
+    let text = std.text.from_utf8_lossy(download(asset_url(base, version, CHECKSUMS), "downloading the t3 release checksums", 1_048_576)?)
+    parse_checksums(text).get_cloned(file) ?? fail step("finding $file in the t3 release checksums")
+}
+
+priv fn io_step(e: Result<(), std.sys.IoError>, what: str) fails { InstallError } { if e is .Err(_) { fail step(what) } }
+
+priv fn install(base_dir: str, version: str, base: str, published: bool, trial: Trial) -> Runtime needs { http.Client, core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { InstallError } {
+    let r = runtime_of(base_dir, version)
+    let have = r.is_complete(version)
+    if !have || published {
+        let platform: str = platform_key() ?? fail step("selecting a t3 release archive for this machine")
+        let file = archive_name(version, platform)
+        let expected = listed_checksum(base, version, file)?
+        if !have {
+            io_step(try std.sys.Fs.remove_tree(r.dir), "removing an incomplete pinned runtime")?
+            io_step(try std.sys.Fs.make_dir_all(versions_dir(base_dir)), "preparing the pinned runtime directory")?
+            let archive = download(asset_url(base, version, file), "downloading the t3 release archive", MAX_ARCHIVE)?
+            if std.enc.hex_32(std.crypto.sha256(archive)) != expected { fail step("verifying the t3 release archive checksum") }
+            return unpack(base_dir, version, move archive, trial)?
+        }
+    }
+    prove(r, version, trial)?
+    r
+}
+
+/// Everything happens in a staging folder that becomes the version's in one rename, so a runtime with
+/// its mark is whole.
+priv fn unpack(base_dir: str, version: str, move archive: Vec<u8>, trial: Trial) -> Runtime needs { core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { InstallError } {
+    let dir = std.path.join(versions_dir(base_dir), "$STAGING${core.random_hex(6)}")
+    io_step(try std.sys.Fs.create_dir_mode(dir, 0o700), "preparing the pinned runtime directory")?
+    defer remove_quietly(dir)
+    let tar = std.path.join(dir, "t3-runtime-archive")
+    io_step(try std.sys.Fs.write(tar, archive), "writing the t3 release archive")?
+    // The archive's own folder is dropped, so the executable lands at `<version>/t3`.
+    let ran = try core.run(core.Cmd { program: "tar", args: ["-xf", tar.clone(), "-C", dir.clone(), "--strip-components=1"], timeout_ms: 600_000 })
+    let unpacked = ran is .Ok(done) && done.code == 0
+    if !unpacked { fail step("extracting the t3 release archive") }
+    let _ = try std.sys.Fs.remove(tar)
+    let staged = runtime_in(dir)
+    prove(staged, version, trial)?
+    io_step(try std.sys.write_text(staged.sentinel, "$version\n"), "recording the completed install")?
+    let r = runtime_of(base_dir, version)
+    if (try std.sys.Fs.rename(dir, r.dir)).is_err() && !r.is_complete(version) { fail step("publishing the pinned runtime") }
+    r
+}
+
+priv fn remove_quietly(dir: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(dir) }
+
+/// Asks the runtime whether it can run here. The first start of a new executable can take long on a
+/// busy machine.
+priv fn prove(r: Runtime, version: str, trial: Trial) needs { core.Bus, std.sys.Process, std.sys.Clock } fails { InstallError } {
+    match trial {
+        .Version => {
+            let ran = try core.run(core.Cmd { program: r.entry.clone(), args: ["--version"], timeout_ms: 180_000 })
+            let same = ran is .Ok(out) && out.code == 0 && says_version(out.stdout.to_str() ?? "", version)
+            if !same { fail step("checking the t3 release executable") }
+        }
+        .Preflight { database, protocol } => {
+            let ran = try core.run(core.Cmd { program: r.entry.clone(), args: ["__service-preflight", "--database-path", database.clone(), "--launcher-protocol", "$protocol"], timeout_ms: 180_000 })
+            match ran {
+                .Ok(out) => {
+                    if out.code != 0 { fail step("running the staged service preflight") }
+                    let said: std.json.Value = parsed((out.stdout.to_str() ?? "").trim()) ?? fail step("decoding the staged service preflight")
+                    let status = text_of(said, "status") ?? ""
+                    let known = status == "blocked" || (status == "ready" && int_of(said, "launcherProtocol") == .Some(protocol))
+                    if !known || text_of(said, "version") != .Some(version.clone()) { fail step("verifying the staged service preflight") }
+                    if status == "blocked" { fail .Blocked { reason: text_of(said, "reason") ?? "" } }
+                }
+                .Err(_) => fail step("running the staged service preflight")
+            }
+        }
+    }
+}
+
+/// `0.1.13`, or Effect CLI's `t3 v0.1.13`.
+pub fn says_version(out: str, version: str) -> bool {
+    for w in out.trim().split(" ") { if w == version || w == "v$version" { return true } }
+    false
+}
+
+// ---- pruning -------------------------------------------------------------------------------------
+
+/// Executables of running processes. `.None` when they cannot be listed: a runtime in use would look
+/// unused.
+priv fn running_programs() -> Option<Vec<str>> needs { std.sys.Fs, core.Bus, std.sys.Process, std.sys.Clock } {
+    let out: Vec<str> = []
+    if std.os.target() is .Linux {
+        let found: Vec<std.sys.DirEntry> = (try std.sys.Fs.list("/proc")).ok() ?? return .None
+        for e in found { if digits(e.name) { if (try std.sys.Fs.read_link("/proc/${e.name}/exe")) is .Ok(p) { out.push(p) } } }
+    } else {
+        let ran = try core.run(core.Cmd { program: "lsof", args: ["-nP", "-w", "-d", "txt", "-F", "n"], timeout_ms: 10_000 })
+        if ran is .Ok(r) { for line in (r.stdout.to_str() ?? "").lines() { if line.starts_with("n") { out.push(line[1..line.len()].clone()) } } }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// Where this home's `t3` commands point. New ones found on PATH are written down: a service sees neither
+/// the installer's folder nor a person's PATH.
+priv fn launcher_targets(base_dir: str, home: str, bin: str, search: str) -> Vec<str> needs { std.sys.Fs } {
+    let file = std.path.join(std.path.join(base_dir, "runtime"), "launchers")
+    let recorded: Vec<str> = [l.clone() for l in ((try std.sys.Fs.read_text(file)).ok() ?? "").lines() if !l.trim().is_empty()]
+    let all = recorded.clone()
+    let dirs: Vec<str> = [if bin.is_empty() { std.path.join(home, ".local/bin") } else { bin.clone() }]
+    for d in search.split(":") { dirs.push(d.clone()) }
+    for d in dirs { if d.starts_with("/") { let at = std.path.join(d, "t3"); if !all.contains(at) { all.push(at) } } }
+    let real_versions = real_path(versions_dir(base_dir))
+    let out: Vec<str> = []
+    let fresh = ""
+    for at in all {
+        let resolved: str = (try std.sys.Fs.resolve(at)).ok() ?? continue
+        let script = launcher_target(resolved)
+        let target = match script { .Some(t) => real_path(t), .None => resolved.clone() }
+        // A runtime's own executable, on a service's PATH, is no launcher.
+        if script.is_none() && target == std.path.join(std.path.join(real_versions, last_part(parent_of(at))), "t3") && real_path(parent_of(at)) == parent_of(target) { continue }
+        if target.starts_with("$real_versions/") && !recorded.contains(at) { fresh.push("$at\n") }
+        out.push(target)
+    }
+    if !fresh.is_empty() { append_text(file, "\n$fresh") }
+    out
+}
+
+pub fn real_path(p: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.resolve(p)).ok() ?? p.clone() }
+pub fn parent_of(p: str) -> str { let up: str = std.path.parent(p) ?? "/"; if up.is_empty() { "/" } else { up } }
+pub fn last_part(p: str) -> str {
+    let from: u64 = 0
+    for i in 0..p.len() { if p.byte(i) == '/' { from = i + 1 } }
+    p[from..p.len()].clone()
+}
+
+pub fn append_text(file: str, text: str) needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open(file, .Append)
+    if move opened is .Ok(fd) {
+        let _ = try std.sys.Fs.write_all(fd, text)
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+/// Everything a runtime may still be needed for. `keep` are versions, `references` executables.
+pub struct Uses { pub keep: Vec<str>, pub references: Vec<str>, pub home: str, pub bin: str, pub search: str }
+
+/// Removes finished runtimes nothing uses, and what interrupted installs left. Answers their versions.
+pub fn prune_runtimes(base_dir: str, uses: Uses) -> Vec<str> needs { core.Bus, core.Leases, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let doomed = select_unused(base_dir, uses)
+    let removed: Vec<str> = []
+    // Only the renames race an install; deleting the trees can take a while.
+    for dir in doomed {
+        let name = last_part(dir)
+        if (try std.sys.Fs.remove_tree(dir)).is_ok() && name.starts_with(PRUNED) { removed.push(name[PRUNED.len()..name.len()].clone()) }
+    }
+    removed
+}
+
+priv fn select_unused(base_dir: str, uses: Uses) -> Vec<str> needs { core.Bus, core.Leases, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    core.enter_lease(INSTALL_LEASE)
+    defer core.Leases.leave(INSTALL_LEASE)
+    let dir = versions_dir(base_dir)
+    let settled = core.now_ms() - PRUNE_GRACE_MS
+    let doomed: Vec<str> = []
+    let finished: Vec<str> = []
+    let found: Vec<std.sys.DirEntry> = (try std.sys.Fs.list(dir)).ok() ?? return []
+    for e in found {
+        let at = std.path.join(dir, e.name)
+        if e.name.starts_with(PRUNED) { doomed.push(at); continue }
+        if e.name.starts_with(STAGING) { if modified_ms(at) is .Some(ms) && ms < settled { doomed.push(at) }; continue }
+        if !(e.kind is .Dir) || !is_exact_version(e.name) { continue }
+        let r = runtime_in(at)
+        if ((try std.sys.Fs.read_text(r.sentinel)).ok() ?? "").trim() == e.name && modified_ms(r.sentinel) is .Some(ms) && ms < settled { finished.push(e.name.clone()) }
+    }
+    if finished.is_empty() { return doomed }
+    let keep = uses.keep.clone()
+    // A state file this version cannot read may need runtimes in ways it does not know.
+    let state_path = std.path.join(std.path.join(base_dir, "runtime"), STATE_FILE)
+    let state: Option<str> = try std.sys.Fs.read_text(state_path)
+    match state {
+        .Some(text) => {
+            let s: ServiceState = parse_state(text) ?? return doomed
+            keep.push(s.active.clone())
+            if s.update is .Some(u) {
+                // A committed update never goes back to the runtime it replaced.
+                if u.status != "committed" { keep.push(u.from.clone()) }
+                keep.push(u.target.clone())
+            }
+        }
+        .None => if (try std.sys.Fs.exists(state_path)) != .Ok(false) { return doomed }
+    }
+    let used: Vec<str> = running_programs() ?? return doomed
+    for t in launcher_targets(base_dir, uses.home, uses.bin, uses.search) { used.push(t.clone()) }
+    for t in uses.references { used.push(t.clone()) }
+    let real_dir = real_path(dir)
+    for v in finished {
+        let needed = keep.contains(v)
+        for u in used { if u.starts_with("$dir/$v/") || u.starts_with("$real_dir/$v/") { needed = true } }
+        if needed { continue }
+        // Renamed first, so an interrupted removal never leaves half a runtime that looks whole.
+        let away = std.path.join(dir, "$PRUNED$v")
+        let _ = try std.sys.Fs.remove_tree(away)
+        if (try std.sys.Fs.rename(std.path.join(dir, v), away)).is_ok() { doomed.push(away) }
+    }
+    doomed
+}
+
+priv fn modified_ms(path: str) -> Option<i64> needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) { .Ok(st) => .Some(st.modified.ns / 1_000_000), .Err(_) => .None }
+}
