@@ -21,7 +21,7 @@ side() { # name command...
   git -C "$dir/work" init -q
   printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==' | base64 -d >"$dir/dot.png"
   node "$here/cases.mjs" "$dir/cases.json"
-  cp "$here/claude.sh" "$dir/claude"
+  cp "$here/claude.sh" "$dir/claude"; cp "$here/codex.sh" "$dir/codex"
   node "$here/fake.mjs" "$dir" & api=$!
   while [ ! -s "$dir/port" ]; do sleep 0.1; done
   env -i HOME="$dir/home" PATH="$PATH" TMPDIR=/tmp TEXTGEN_DIR="$dir" TEXTGEN_CLAUDE="$claude" \

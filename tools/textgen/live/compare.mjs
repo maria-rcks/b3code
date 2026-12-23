@@ -9,6 +9,7 @@ const normal = (value) =>
   JSON.stringify(value)
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<uuid>")
     .replace(/t3code-claude-settings-[A-Za-z0-9._-]+/g, "<settings>")
+    .replace(/\/tmp\/t3code-(codex-)?[A-Za-z0-9._\/-]*(schema|output)[A-Za-z0-9._\/-]*/g, "<$2>")
     .replace(/\b[0-9a-f]{32,64}\b/g, "<hash>")
     .replace(/\bcch=[0-9a-f]+/g, "cch=<hash>")
     .replace(/cc_version=[^;]+/g, "cc_version=<v>");

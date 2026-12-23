@@ -7,6 +7,8 @@ import * as Schema from "effect/Schema";
 import { ClaudeSettings } from "@t3tools/contracts";
 import * as ServerConfig from "../../src/config.ts";
 import { makeClaudeTextGeneration } from "../../src/textGeneration/ClaudeTextGeneration.ts";
+import { makeCodexTextGeneration } from "../../src/textGeneration/CodexTextGeneration.ts";
+import { CodexSettings } from "@t3tools/contracts";
 import { mergeClaudeProcessEnvironment } from "../../src/provider/Drivers/ClaudeHome.ts";
 
 const dir = process.env.TEXTGEN_DIR!;
@@ -20,10 +22,17 @@ const program = Effect.gen(function* () {
   const results: unknown[] = [];
   for (const c of cases) {
     NodeFS.writeFileSync(`${dir}/case`, c.name);
-    const settings = Schema.decodeSync(ClaudeSettings)({ binaryPath: `${dir}/claude`, launchArgs: c.launchArgs ?? "", customModels: c.customModels ?? [] });
-    // As ClaudeDriver builds it.
-    const environment = yield* mergeClaudeProcessEnvironment(settings, undefined, process.env);
-    const generation = yield* makeClaudeTextGeneration(settings, environment);
+    const own = { launchArgs: c.launchArgs ?? "", customModels: c.customModels ?? [] };
+    let generation;
+    if (c.selection.instanceId === "codex") {
+      const settings = Schema.decodeSync(CodexSettings)({ binaryPath: `${dir}/codex`, ...own });
+      generation = yield* makeCodexTextGeneration(settings, process.env, Effect.succeed(c.snapshot));
+    } else {
+      const settings = Schema.decodeSync(ClaudeSettings)({ binaryPath: `${dir}/claude`, ...own });
+      // As ClaudeDriver builds it.
+      const environment = yield* mergeClaudeProcessEnvironment(settings, undefined, process.env);
+      generation = yield* makeClaudeTextGeneration(settings, environment);
+    }
     const common = { cwd: `${dir}/work`, modelSelection: c.selection, ...(c.attachments ? { attachments: c.attachments } : {}) };
     const run: Effect.Effect<any, any> = {
       commit: () => generation.generateCommitMessage({ ...common, ...c.input }),

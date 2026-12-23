@@ -8,6 +8,9 @@ const opus = sel("claude-opus-5-5", [{ id: "effort", value: "max" }, { id: "fast
 const sonnet = sel("sonnet", [{ id: "thinking", value: false }, { id: "effort", value: "ultracode" }]);
 const image = { type: "image", id: "thread-00000000-0000-4000-8000-000000000001", name: "shot.png", mimeType: "image/png", sizeBytes: 70 };
 const long = "diff --git a/x b/x\n" + "+ line 😀 é\n".repeat(5000);
+const codex = (model, options) => ({ instanceId: "codex", model, ...(options ? { options } : {}) });
+const model = (slug, isDefault) => ({ slug, name: slug, isCustom: false, isDefault, capabilities: null });
+const snapshot = { version: "0.160.0", models: [model("gpt-6-astra", true), model("gpt-6-luna", false)] };
 const commit = { branch: "main", stagedSummary: "M\tsrc/a.ts", stagedPatch: long };
 
 export const cases = [
@@ -25,6 +28,14 @@ export const cases = [
   { name: "wrong-shape", op: "commit", selection: haiku, input: { ...commit, stagedPatch: "p" }, reply: { subject: 4 } },
   { name: "api-error", op: "title", selection: haiku, input: { message: "hi" }, reply: "error:400:prompt is too long" },
   { name: "bad-settings", op: "title", selection: haiku, launchArgs: "--settings {nope}", input: { message: "hi" }, reply: { title: "x" } },
+  // Codex, through a CLI that records what it is given.
+  { name: "codex-commit", op: "commit", selection: codex("gpt-6-luna"), snapshot, input: { ...commit }, reply: { subject: "Fix", body: "" } },
+  { name: "codex-title", op: "title", selection: codex("openai.gpt-6-astra", [{ id: "reasoningEffort", value: "high" }, { id: "serviceTier", value: "priority" }]), snapshot, input: { message: "hi" }, reply: { title: "Hi", needsRefinement: false } },
+  { name: "codex-fallback", op: "title", selection: codex("nope", [{ id: "reasoningEffort", value: "high" }, { id: "fastMode", value: true }]), snapshot, input: { message: "hi" }, reply: { title: "Hi", needsRefinement: false } },
+  { name: "codex-mcp", op: "branch", selection: codex("gpt-6-luna", [{ id: "fastMode", value: true }]), snapshot, attachments: [image], launchArgs: "-c model_provider=x --strict-config --enable foo -c mcp_servers={a={enabled=true}}", servers: [{ name: "a", enabled: true }, { name: "b.c", enabled: true }, { name: "off", enabled: false }], input: { message: "hi", naming: { mode: "semantic", prefix: "", instructions: "" } }, reply: { branch: "fix/Thing Here" } },
+  { name: "codex-old", op: "transcription", selection: codex("gpt-6-luna"), snapshot: { ...snapshot, version: "0.149.0" }, input: { prompt: "clean" }, reply: { transcription: "Clean." } },
+  { name: "codex-fails", op: "title", selection: codex("gpt-6-luna"), snapshot, input: { message: "hi" }, reply: "stream disconnected: 401 Unauthorized" },
+  { name: "codex-shape", op: "commit", selection: codex("gpt-6-luna"), snapshot, input: { ...commit, stagedPatch: "p" }, reply: { subject: "a" } },
 ];
 
 if (process.argv[2]) fs.writeFileSync(process.argv[2], JSON.stringify(cases));
