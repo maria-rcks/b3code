@@ -1,0 +1,26 @@
+#!/bin/sh
+# Runs live/main.blood against a real `claude`, a fake model API and a throwaway HOME.
+# pkg/provider_claude/live/run.sh [PORT]      (from the repository root)
+set -eu
+port=${1:-4599}
+here=$(cd "$(dirname "$0")" && pwd)
+dir=$(mktemp -d)
+mkdir -p "$dir/home" "$dir/work" "$dir/base/userdata/attachments"
+# A 1x1 PNG for the image turn.
+printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==' | base64 -d >"$dir/dot.png"
+blood build provider_claude.live.main -o "$dir/live"
+node "$here/fake_api.mjs" "$port" "$dir/api.log" >"$dir/api.out" 2>&1 &
+api=$!
+trap 'kill $api; rm -rf "${dir:?}"' EXIT
+sleep 1
+status=0
+env -i HOME="$dir/home" PATH="$PATH" ANTHROPIC_BASE_URL="http://127.0.0.1:$port" ANTHROPIC_API_KEY=sk-fake \
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 timeout 300 "$dir/live" "$dir/work" "$dir/base" "$dir/dot.png" || status=$?
+echo "exit $status"
+echo "--- what the API saw"
+cat "$dir/api.log"
+echo "--- files the tools wrote"
+ls "$dir/work"
+echo "--- processes left in the work folder"
+for p in /proc/[0-9]*; do [ "$(readlink "$p/cwd" 2>/dev/null)" = "$dir/work" ] && tr '\0' ' ' <"$p/cmdline" && echo; done || true
+exit $status
