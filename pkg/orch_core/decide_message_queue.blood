@@ -1,0 +1,192 @@
+/// A sent message that waits behind the run in its way, and the choice between waiting and starting.
+///
+/// Covers [[start_or_queue]], [[queue_send]], [[stop_for_queued]].
+namespace orch_core
+
+/// Where a run that starts or waits is placed.
+priv struct Placing {
+    /// The provider thread the message continues.
+    active: Option<contracts.OrchestrationV2ProviderThread>,
+    /// The run it waits behind.
+    behind: Option<contracts.OrchestrationV2Run> = .None,
+    active_run: Option<contracts.OrchestrationV2Run> = .None,
+    /// The failed or stopped worktree setup whose folder the message still needs.
+    unprepared: bool = false,
+    follow_up: Option<contracts.OrchestrationV2Run> = .None,
+    /// Held queued runs this message lets go.
+    released: Vec<str> = [],
+    setup_unresolved: bool = false,
+}
+
+/// The command as the queue's rules read a message: its own notification, not one the server makes up.
+priv fn incoming(s: Sending, now: contracts.DateTime) -> contracts.OrchestrationV2ConversationMessage {
+    contracts.OrchestrationV2ConversationMessage { notification: s.c.notification.clone(), follows_thread_selection: false, ..stored_form(s, now) }
+}
+
+priv fn start_or_queue(mut d: db.Db, mut p: Plan, all: contracts.OrchestrationV2ThreadProjection, sending: Sending) needs { Decides } fails { Refusal, db.SqlError } {
+    let s = sending.clone()
+    let c = s.c
+    let now = p.now
+    let asked = incoming(s, now)
+    let at = Placing { active: dispatch_thread(all, c.notification.is_some(), s.completion, s.fresh), setup_unresolved: worktree_setup_pending(all.thread, all.runs) }
+    for r in all.runs { if at.active_run.is_none() && is_active_run(r) { at.active_run = .Some(r.clone()) } }
+    if c.steer_follow_up_of_run_id is .Some(id) { at.follow_up = find_run(all.runs, id.value) }
+    at.behind = at.active_run.clone()
+    if at.active_run.is_none() && s.mode is .Queue | .Start {
+        // After a failed or stopped worktree setup, messages wait for a worktree rather than start in the
+        // project checkout.
+        if all.thread.worktree_path.is_none() && latest_executed_run(all.runs) is .Some(last) && last.status is .Failed | .Interrupted && last.started_at.is_none() && last.workspace_preparation is .Some(.Worktree(_)) {
+            at.behind = .Some(last.clone())
+            at.unprepared = true
+        } else if p.probes.workspace_held {
+            fail p.refuse("Thread ${c.thread_id.value} is still preparing its worktree. Send the message once its worktree is set up.")
+        }
+    }
+    // A steer whose run already ended still keeps its place in the queue.
+    if at.behind.is_none() { at.behind = at.follow_up.clone() }
+    let waits = at.behind.is_some()
+    let same_run = at.behind is .Some(b) && at.follow_up is .Some(f) && b.id == f.id
+
+    // A message that names no model runs on the thread's pick when it starts. An explicit pick queued ahead
+    // reaches the thread only when its run starts; a goal or restart that stops the active run goes first,
+    // so nothing queued applies before it.
+    let own_pick = c.model_selection.is_some()
+    let plain = !follows_current(asked) && !is_buffered_notification(asked)
+    s.follows_thread = !own_pick && (c.scheduled_task_id.is_some() || (waits && plain))
+    if waits && !same_run && s.park_for.is_none() && !own_pick && s.stop.is_none() && plain { s.model_selection = queue_tail_selection(all.thread, all.runs, all.messages) }
+    ensure_goal_supported(p, c.text, c.attachments.len(), s.model_selection.instance_id.value)?
+
+    // Client messages resume held queues; server continuations and scheduled tasks do not.
+    let by_hand = c.steer_follow_up_of_run_id.is_none() && c.created_by is .User && c.creation_source is .Web | .Mobile && c.scheduled_task_id.is_none()
+    if by_hand && !at.setup_unresolved {
+        for r in all.runs {
+            if !is_held(r) { continue }
+            at.released.push(r.id.value.clone())
+            p.run_updated(queue_scope(r, now), contracts.OrchestrationV2Run { queue_held: .Some(false), ..r.clone() })
+        }
+    }
+    if at.behind is .Some(b) { queue_send(mut d, mut p, all, s, at, b)? } else { start_send(mut d, mut p, all, s, at.active)? }
+}
+
+/// The run row both ways share: who it runs on, what it continues and what it owes.
+priv fn new_run(s: Sending, ordinal: i64, provider_thread_id: contracts.ProviderThreadId, now: contracts.DateTime) -> contracts.OrchestrationV2Run {
+    let c = s.c
+    let id = orch_model.run_id(c.thread_id.value, ordinal)
+    contracts.OrchestrationV2Run {
+        id: contracts.RunId { value: id.clone() }, thread_id: c.thread_id.clone(), ordinal, provider_instance_id: s.model_selection.instance_id.clone(), model_selection: s.model_selection.clone(), provider_thread_id: .Some(provider_thread_id.clone()),
+        user_message_id: c.message_id.clone(), root_node_id: .Some(contracts.NodeId { value: orch_model.root_node_id(id) }), active_attempt_id: .Some(contracts.RunAttemptId { value: orch_model.run_attempt_id(id, 1) }),
+        status: .Starting, queue_position: .Some(.None), requested_at: now, started_at: .None, completed_at: .None, checkpoint_id: .None, context_handoff_id: .None,
+        source_plan_ref: c.source_plan_ref.clone(), restart_continuation_of_run_id: c.restart_continuation_of_run_id.clone(), manual_continuation_of_run_id: c.manual_continuation_of_run_id.clone(),
+        usage_limit_continuation_of_run_id: c.usage_limit_continuation_of_run_id.clone(), delegated_task_id: s.task.clone(), fresh_context: if s.fresh { .Some(true) } else { .None }, output_schema: s.output_schema.clone(),
+    }
+}
+
+priv fn queue_send(mut d: db.Db, mut p: Plan, all: contracts.OrchestrationV2ThreadProjection, s: Sending, at: Placing, behind: contracts.OrchestrationV2Run) needs { Decides } fails { Refusal, db.SqlError } {
+    let c = s.c
+    let now = p.now
+    let id = c.thread_id.value.clone()
+    if !pending_merge_backs(all).is_empty() { fail p.refuse("Thread $id has a pending merge-back transfer; queued merge-back consumption is not implemented yet.") }
+    let current: contracts.OrchestrationV2ProviderThread = match at.active { .Some(t) => t.clone(), .None => find_provider_thread(all.provider_threads, behind.provider_thread_id) ?? fail p.refuse("Active run ${behind.id.value} has no provider thread for queued dispatch.") }
+    let to = s.model_selection.instance_id.clone()
+    let reuse: Option<contracts.OrchestrationV2ProviderThread> = .None
+    if !s.fresh { reuse = if to == current.provider_instance_id { .Some(current) } else { (try root_threads_for(all, to.value).get(0)).ok() } }
+    let instance = adapter_instance(p, to.value, .AsDispatch)?
+    let session: Option<contracts.OrchestrationV2ProviderSession> = match reuse { .Some(t) => find_session(all.provider_sessions, t.provider_session_id), .None => .None }
+    ensure_queued_messages(p, to.value, match session { .Some(x) => x.capabilities, .None => adapter_capabilities(p, instance, .AsDispatch)? })?
+
+    let ordinal = next_run_ordinal(all.runs)
+    let thread: contracts.OrchestrationV2ProviderThread = match reuse {
+        .Some(t) => t.clone()
+        .None => new_provider_thread(orch_model.provider_thread_id(instance.driver, .None, "pending:${orch_model.run_id(id, ordinal)}"), instance.driver, to, .None, c.thread_id, .None, now)
+    }
+    let run = new_run(s, ordinal, thread.id, now)
+    let scope: Option<contracts.OrchestrationV2CheckpointScope> = if behind.status is .Preparing || at.unprepared { .None } else { .Some(root_scope(run, thread_cwd(mut d, p, all.thread)?, now)) }
+    let place = follow_up_place(all, c)
+    run.status = .Queued
+    run.explicit_queue = c.explicit_queue
+    run.steer_when_ready_run_id = s.park_for.clone()
+    run.queue_held = if waits_for_person(mut d, all, s, at)? { .Some(true) } else { .None }
+    run.queue_position = .Some(.Some(if s.stop.is_some() { 1 } else { place ?? last_queue_place(all.runs) + 1 }))
+
+    let r = run_scope(run, now)
+    if reuse.is_none() { p.provider_thread_updated(Scope { thread_id: c.thread_id.clone(), provider_instance_id: .Some(to.clone()), occurred_at: now }, thread) }
+    p.run_created(r, run)
+    if place is .Some(first) {
+        for q in all.runs {
+            if !(q.status is .Queued) || queue_key(q) < first { continue }
+            p.run_updated(queue_scope(q, now), contracts.OrchestrationV2Run { queue_held: if at.released.contains(q.id.value) { .Some(false) } else { q.queue_held }, queue_position: .Some(.Some(queue_key(q) + 1)), ..q.clone() })
+        }
+    }
+    complete_plan(mut p, s)
+    p.run_attempt_created(r, pending_attempt(run, thread.id, 1, .Initial))
+    p.node_updated(r, pending_root(run, scope))
+    if scope is .Some(x) { p.checkpoint_scope_created(r, x) }
+    p.message_updated(r, contracts.OrchestrationV2ConversationMessage { run_id: .Some(run.id.clone()), node_id: run.root_node_id.clone(), ..stored_form(s, now) })
+    // A declined steer keeps its place in the timeline until its own turn starts.
+    for x in all.turn_items {
+        let .UserMessage(m) = x else { continue }
+        if m.message_id != c.message_id { continue }
+        p.turn_item_updated(r, .UserMessage(contracts.OrchestrationV2TurnItemUserMessage {
+            run_id: .Some(run.id.clone()), node_id: run.root_node_id.clone(), provider_thread_id: .Some(thread.id.clone()), provider_turn_id: .None, input_intent: .QueuedTurn, status: .Pending, started_at: .None, completed_at: .None, updated_at: now, ..m.clone()
+        }))
+        break
+    }
+    if s.stop is .Some(x) { stop_for_queued(mut d, mut p, c.thread_id, run.id.value, .Some(x.run_id.clone()), x.reason)? }
+}
+
+/// A new run is held behind a held queue, a missing worktree, or when nobody knows whether the provider
+/// read the steer it carries: a restart cancelled that run, so a person decides.
+priv fn waits_for_person(mut d: db.Db, all: contracts.OrchestrationV2ThreadProjection, s: Sending, at: Placing) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    if at.unprepared || (at.follow_up is .Some(f) && f.status is .Cancelled) { return true }
+    if !at.released.is_empty() || !all.runs.any({ r => is_held(r) }) || (s.stop is .Some(x) && x.skips_held_queue) { return false }
+    // A buffered wake needs a run for output its CLI already started producing, unless Stop came first.
+    if !at.setup_unresolved && at.active_run is .Some(active) && s.c.created_by is .Agent && s.c.creation_source is .Provider { return stop_reached_run(mut d, all.thread.id.value, active.id.value)? }
+    true
+}
+
+priv fn last_queue_place(runs: Vec<contracts.OrchestrationV2Run>) -> i64 {
+    let last: i64 = 0
+    for r in runs { if r.status is .Queued { last = std.num.max(last, queue_key(r)) } }
+    last
+}
+
+/// A steer its turn declined goes before what was queued after it was sent, and behind earlier declined
+/// steers: their runs are newer, but their items keep the place they had.
+priv fn follow_up_place(all: contracts.OrchestrationV2ThreadProjection, c: contracts.OrchestrationV2CommandMessageDispatch) -> Option<i64> {
+    let .Some(after) = c.steer_follow_up_after_run_ordinal else { return .None }
+    let own: i64 = -1
+    for x in all.turn_items { if own < 0 && x is .UserMessage(m) && m.message_id == c.message_id { own = m.ordinal } }
+    let earlier: Set<str> = Set.new()
+    for x in all.turn_items { if x is .UserMessage(m) && m.ordinal < own { let _ = earlier.insert(m.message_id.value.clone()) } }
+    let last: i64 = 0
+    for r in all.runs { if r.status is .Queued && (r.ordinal <= after || earlier.contains(r.user_message_id.value)) { last = std.num.max(last, queue_key(r)) } }
+    .Some(last + 1)
+}
+
+pub fn pending_merge_backs(all: contracts.OrchestrationV2ThreadProjection) -> Vec<contracts.OrchestrationV2ContextTransfer> {
+    [t.clone() for t in all.context_transfers if t.type_ is .MergeBack && t.target_thread_id == all.thread.id && t.status is .Pending]
+}
+
+/// `stopRunForQueuedCommand`: puts a queued command first and, given a target, stops the run in its way. A
+/// stop that is refused leaves nothing behind; the command then waits for the turn to end.
+pub fn stop_for_queued(mut d: db.Db, mut p: Plan, thread_id: contracts.ThreadId, queued_run_id: str, target: Option<str>, reason: str) needs { Decides } fails { Refusal, db.SqlError } {
+    let now = p.now
+    let all = command_projection(mut d, p, thread_id.value, .None)?
+    let place: i64 = 2
+    for r in delivery_order(all.runs, all.messages) {
+        if r.id.value == queued_run_id || is_completion_run(all.messages, r) { continue }
+        if r.queue_position != .Some(.Some(place)) { p.run_updated(run_scope(r, now), contracts.OrchestrationV2Run { queue_position: .Some(.Some(place)), ..r.clone() }) }
+        place += 1
+    }
+    let .Some(run_id) = target else { return }
+    let ahead = p.clone()
+    let c = contracts.OrchestrationV2CommandRunInterrupt { command_id: contracts.CommandId { value: p.command_id.clone() }, thread_id: thread_id.clone(), run_id: contracts.RunId { value: run_id.clone() }, reason: .Some(reason.clone()) }
+    let stopped: bool = try {
+        interrupt_run(mut d, mut ahead, c)?
+        true
+    } catch {
+        Refusal { .. } => false
+        db.SqlError { code, message } => fail db.SqlError { code, message }
+    }
+    if stopped { p = ahead }
+}

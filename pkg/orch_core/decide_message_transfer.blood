@@ -1,0 +1,338 @@
+/// A sent message whose run brings context from elsewhere: a fork's first run, a fork merging back, or
+/// another provider taking the conversation over.
+///
+/// Each source of context is worked out on its own ([[fork_context]], [[switch_context]],
+/// [[merge_context]]); [[start_transferred]] then writes the run with all of them.
+///
+/// Covers [[start_transferred]], [[Forked]], [[Switched]], [[Merged]].
+namespace orch_core
+
+/// The conversation the run continues in, before its handoffs are known.
+priv struct Seat {
+    thread: contracts.OrchestrationV2ProviderThread,
+    driver: str,
+    /// Whether the seat existed before this run.
+    known: Option<contracts.OrchestrationV2ProviderThread> = .None,
+    caps: contracts.OrchestrationV2ProviderCapabilities,
+}
+
+priv struct Forked {
+    transfer: contracts.OrchestrationV2ContextTransfer,
+    source: contracts.OrchestrationV2ThreadProjection,
+    run: Option<contracts.OrchestrationV2Run> = .None,
+    native: bool = false,
+    /// A side chat sits beside its parent and is told what the parent did since.
+    side: bool = false,
+    handoff: Option<contracts.OrchestrationV2ContextHandoff> = .None,
+    side_handoff: Option<contracts.OrchestrationV2ContextHandoff> = .None,
+}
+
+priv struct Switched {
+    handoff: Option<contracts.OrchestrationV2ContextHandoff> = .None,
+    transfer: Option<contracts.OrchestrationV2ContextTransfer> = .None,
+    covered: Vec<contracts.OrchestrationV2Run> = [],
+    /// Imported history, for a conversation that never ran here.
+    recovery: Option<contracts.OrchestrationV2ContextHandoff> = .None,
+}
+
+priv struct Merged {
+    transfer: contracts.OrchestrationV2ContextTransfer,
+    run: contracts.OrchestrationV2Run,
+    handoff: contracts.OrchestrationV2ContextHandoff,
+}
+
+priv fn seat_receiver(x: Starting, seat: Seat) -> HandoffTo {
+    HandoffTo { thread_id: x.s.c.thread_id.clone(), run_id: x.run_id.clone(), provider_thread_id: seat.thread.id.clone(), instance_id: x.s.model_selection.instance_id.clone() }
+}
+
+// ---- where it runs -----------------------------------------------------------------------------
+
+priv fn take_seat(p: Plan, all: contracts.OrchestrationV2ThreadProjection, x: Starting) -> Seat needs { Decides } fails { Refusal } {
+    let to = x.s.model_selection.instance_id.clone()
+    let instance = adapter_instance(p, to.value, .AsAdapter)?
+    let caps = adapter_capabilities(p, instance, .AsAdapter)?
+    let known: Option<contracts.OrchestrationV2ProviderThread> = if x.switches && !x.resumes { (try root_threads_for(all, to.value).get(0)).ok() } else { x.active.clone() }
+    let kept: Option<contracts.ProviderSessionId> = if !x.resumes && known is .Some(t) { t.provider_session_id.clone() } else { .None }
+    let session: str = match kept { .Some(k) => k.value.clone(), .None => session_id_for(to.value, caps, x.s.c.thread_id.value) }
+    let thread: contracts.OrchestrationV2ProviderThread = match known {
+        .Some(t) => contracts.OrchestrationV2ProviderThread { provider_instance_id: to, provider_session_id: .Some(contracts.ProviderSessionId { value: session }), updated_at: p.now, ..t.clone() }
+        .None => new_provider_thread(orch_model.provider_thread_id(instance.driver, .None, "pending:${x.run_id.value}"), instance.driver, to, .Some(session), x.s.c.thread_id, .Some(x.ordinal), p.now)
+    }
+    Seat { thread, driver: instance.driver.clone(), known, caps }
+}
+
+// ---- forks -------------------------------------------------------------------------------------
+
+const FORK_ROWS: Vec<orch_model.Field> = [.Runs, .Attempts, .ProviderThreads, .ProviderTurns, .ProviderSessions]
+
+/// The parent's conversation: forked by the provider where it can, else told as text.
+priv fn fork_context(mut d: db.Db, p: Plan, all: contracts.OrchestrationV2ThreadProjection, x: Starting, mut seat: Seat, transfer: contracts.OrchestrationV2ContextTransfer) -> Forked needs { Decides } fails { Refusal, db.SqlError } {
+    let from = transfer.source_thread_id.value.clone()
+    let source = records(mut d, from, FORK_ROWS, orch_model.Filter {})? ?? fail p.missing_projection(from)
+    let f = Forked { transfer: transfer.clone(), source: source.clone(), side: all.thread.lineage.side_chat == .Some(true) }
+    if transfer.source_point.run_id is .Some(id) { f.run = find_run(source.runs, id.value) }
+    let native_source: Option<contracts.OrchestrationV2ProviderThread> = match f.run { .Some(r) => provider_thread_for_run(source, r), .None => .None }
+    // Opened during the parent's first turn, a side chat has no source run: the digest is all of it.
+    let digest_only = f.side && transfer.source_point.run_id.is_none()
+    if !digest_only && (f.run.is_none() || native_source.is_none()) { fail p.refuse("Pending fork transfer ${transfer.id.value} has no resolvable source provider thread.") }
+    let source_instance = transfer.source_provider_instance_id.clone() ?? fail p.refuse("Pending fork transfer ${transfer.id.value} has no source provider.")
+
+    if f.run is .Some(run) {
+        let turn_id = fork_turn_id(source, run)
+        f.native = forks_natively(p, x, seat, source, run, native_source, turn_id, source_instance)?
+        if f.native && seat.known.is_none() && native_source is .Some(t) { seat.thread.forked_from = .Some(contracts.OrchestrationV2ProviderThreadForkedFrom { provider_thread_id: t.id.clone(), provider_turn_id: turn_id }) }
+        if !f.native {
+            let items = fork_history(mut d, p, source, run.ordinal, all.thread)?
+            let ids: Vec<contracts.ProviderThreadId> = match native_source { .Some(t) => [t.id.clone()], .None => [] }
+            f.handoff = .Some(prepare_provider_handoff(p, seat_receiver(x, seat), HandoffFrom {
+                transfer_id: .Some(transfer.id.clone()), provider_thread_ids: ids, instance_id: run.provider_instance_id.value.clone(), covered: covered_ordinals(source.runs, items), items, source_thread_id: .Some(source.thread.id.clone()), runs: source.runs.clone(),
+            }, false))
+        }
+    }
+    if f.side {
+        let items = parent_activity(mut d, p, source, f.run, digest_only)?
+        // The framing goes in even when the parent did nothing since.
+        f.side_handoff = .Some(prepare_side_chat(p, seat_receiver(x, seat), HandoffFrom {
+            transfer_id: .Some(transfer.id.clone()), instance_id: source_instance.value.clone(), covered: covered_ordinals(source.runs, items), items, source_thread_id: .Some(source.thread.id.clone()),
+        }))
+    }
+    f
+}
+
+/// The turn a fork starts from. A steered run's attempt can name a turn another attempt started.
+priv fn fork_turn_id(source: contracts.OrchestrationV2ThreadProjection, run: contracts.OrchestrationV2Run) -> Option<contracts.ProviderTurnId> {
+    if run.active_attempt_id.is_none() { return .None }
+    if latest_turn_for_attempt(source.provider_turns, run.active_attempt_id) is .Some(t) { return .Some(t.id.clone()) }
+    match find_attempt(source.attempts, run.active_attempt_id) { .Some(a) => a.provider_turn_id.clone(), .None => .None }
+}
+
+priv fn forks_natively(p: Plan, x: Starting, seat: Seat, source: contracts.OrchestrationV2ThreadProjection, run: contracts.OrchestrationV2Run, native: Option<contracts.OrchestrationV2ProviderThread>, turn_id: Option<contracts.ProviderTurnId>, source_instance: contracts.ProviderInstanceId) -> bool fails { Refusal } {
+    let to = x.s.model_selection.instance_id.clone()
+    let later: Vec<contracts.OrchestrationV2Run> = [r.clone() for r in source.runs if r.ordinal > run.ordinal]
+    let undone: Set<str> = Set.new()
+    for r in later { if r.status is .RolledBack { let _ = undone.insert(r.id.value.clone()) } }
+    let from: Option<contracts.OrchestrationV2ProviderTurn> = .None
+    for t in source.provider_turns { if turn_id == .Some(t.id.clone()) { from = .Some(t.clone()) } }
+    // From the newest turn a fork takes the session's head, which every native fork supports.
+    let specific: bool = !later.is_empty()
+    if from is .Some(f) {
+        specific = false
+        for t in source.provider_turns {
+            if t.provider_thread_id != f.provider_thread_id || t.ordinal <= f.ordinal { continue }
+            let taken_back = find_attempt(source.attempts, t.run_attempt_id) is .Some(a) && undone.contains(a.run_id.value)
+            if !taken_back { specific = true }
+        }
+    }
+    // Agents can advertise native forks only once a session negotiated them.
+    let caps = seat.caps
+    if native is .Some(t) && find_session(source.provider_sessions, t.provider_session_id) is .Some(k) && k.provider_instance_id == to { caps = k.capabilities }
+    // Without truncation, rolling back a later run swaps in an empty native session.
+    let lost = !caps.checkpointing.provider_can_rollback_conversation && undone.len() > 0
+    let strong = native is .Some(t) && t.native_thread_ref is .Some(ref) && ref.strength is .Strong
+    let how = fork_execution(p, to.value, caps, ForkQuestion {
+        same_provider: source_instance == to, strong_native_source: strong && !lost, native_turn_boundary: from is .Some(f) && f.native_turn_ref.is_some(), source_status: run.status, from_specific_turn: specific, source_busy: later.any({ r => is_active_run(r) }),
+    })?
+    if how is .Portable { return false }
+    ensure_native_fork(p, to.value, caps, specific)?
+    true
+}
+
+/// What the main thread did since the side chat's starting point. Queued messages have not reached it yet.
+/// Without a source run it is the parent's whole history, inherited rows first, so a cap drops those first.
+priv fn parent_activity(mut d: db.Db, p: Plan, source: contracts.OrchestrationV2ThreadProjection, run: Option<contracts.OrchestrationV2Run>, digest_only: bool) -> Vec<contracts.OrchestrationV2TurnItem> needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    let out: Vec<contracts.OrchestrationV2TurnItem> = if digest_only { inherited_items(mut d, p, source.thread)? } else { [] }
+    let ids: Vec<Option<str>> = []
+    for r in source.runs { if !(r.status is .Queued) && (run is .Some(k) && r.ordinal > k.ordinal || run.is_none()) { ids.push(.Some(r.id.value.clone())) } }
+    if run.is_none() && source.thread.history_origin is .Some(.V1Import) { ids.push(.None) }
+    if !ids.is_empty() { for i in visible_items(source.runs, source.attempts, handoff_items(mut d, p, source.thread.id.value, .Some(ids))?) { out.push(i.clone()) } }
+    out
+}
+
+// ---- another provider --------------------------------------------------------------------------
+
+/// What the new provider has not seen: all of it for a conversation that starts now or that also takes a
+/// merge, else what ran since it was last here.
+priv fn switch_context(mut d: db.Db, p: Plan, all: contracts.OrchestrationV2ThreadProjection, x: Starting, seat: Seat) -> Switched needs { Decides } fails { Refusal, db.SqlError } {
+    let out = Switched {}
+    if !x.switches || x.resumes { return out }
+    let c = x.s.c
+    let to = x.s.model_selection.instance_id.clone()
+    let merging = !x.merges.is_empty()
+    let completed = all.runs.any({ r => r.status is .Completed })
+    if seat.thread.native_thread_ref.is_none() && !completed && !x.imported.is_empty() { out.recovery = .Some(prepare_legacy_import(p, seat_receiver(x, seat), x.imported)) }
+
+    let seen: Option<contracts.OrchestrationV2Run> = match seat.known { .Some(t) => last_delivered_run(all, t.id.value), .None => .None }
+    let after: i64 = if merging { 0 } else { match seen { .Some(r) => r.ordinal, .None => 0 } }
+    let last: Option<contracts.OrchestrationV2Run> = .None
+    for r in all.runs { if is_handoff_source(r) { last = .Some(r.clone()) } }
+    let .Some(latest) = last else { return out }
+    out.covered = [r.clone() for r in all.runs if is_handoff_source(r) && r.ordinal >= x.boundary && r.ordinal > after && r.ordinal <= latest.ordinal]
+    if out.covered.is_empty() { return out }
+
+    let whole = merging || !(seat.known is .Some(t) && t.native_thread_ref.is_some())
+    ensure_context_handoff(p, to.value, seat.caps, !whole)?
+    let items: Vec<contracts.OrchestrationV2TurnItem> = if whole && x.boundary == 0 { inherited_items(mut d, p, all.thread)? } else { [] }
+    if whole && completed { for i in x.imported { items.push(i.clone()) } }
+    let ids: Vec<Option<str>> = [.Some(r.id.value.clone()) for r in out.covered]
+    for i in handoff_items(mut d, p, c.thread_id.value, .Some(ids))? { items.push(i.clone()) }
+    let threads: Vec<contracts.ProviderThreadId> = []
+    for r in out.covered { if r.provider_thread_id is .Some(t) && !threads.contains(t) { threads.push(t.clone()) } }
+
+    let transfer_id = contracts.ContextTransferId { value: orch_model.new_context_transfer_id(c.thread_id.value, c.thread_id.value, "provider_handoff") }
+    let h = prepare_provider_handoff(p, seat_receiver(x, seat), HandoffFrom {
+        transfer_id: .Some(transfer_id.clone()), provider_thread_ids: threads, instance_id: latest.provider_instance_id.value.clone(),
+        covered: contracts.OrchestrationV2ContextHandoffCoveredRunOrdinals { from_: out.covered[0].ordinal, to: out.covered[out.covered.len() - 1].ordinal }, items, runs: all.runs.clone(),
+    }, !whole)
+    out.transfer = .Some(provider_handoff_transfer(all, transfer_id, h, latest, if merging { .None } else { seen }, to, c.created_by, p.now))
+    out.handoff = .Some(h)
+    out
+}
+
+// ---- merging back ------------------------------------------------------------------------------
+
+/// The newest merge stands for the older ones from the same fork.
+priv fn newest_merge(all: Vec<contracts.OrchestrationV2ContextTransfer>) -> Option<contracts.OrchestrationV2ContextTransfer> {
+    let out: Option<contracts.OrchestrationV2ContextTransfer> = .None
+    for t in all { if !(out is .Some(o) && t.updated_at.epoch_ms < o.updated_at.epoch_ms) { out = .Some(t.clone()) } }
+    out
+}
+
+priv fn merge_context(mut d: db.Db, p: Plan, x: Starting, seat: Seat, transfer: contracts.OrchestrationV2ContextTransfer) -> Merged needs { Decides } fails { Refusal, db.SqlError } {
+    let from = transfer.source_thread_id.value.clone()
+    let source = records(mut d, from, [.Runs, .Attempts, .ProviderThreads, .ProviderTurns], orch_model.Filter {})? ?? fail p.missing_projection(from)
+    let found: Option<contracts.OrchestrationV2Run> = match transfer.source_point.run_id { .Some(id) => find_run(source.runs, id.value), .None => .None }
+    let run = found ?? fail p.refuse("Pending merge-back transfer ${transfer.id.value} has no resolvable source run.")
+    let thread = provider_thread_for_run(source, run) ?? fail p.refuse("Pending merge-back transfer ${transfer.id.value} has no resolvable source provider thread.")
+    ensure_context_handoff(p, x.s.model_selection.instance_id.value, seat.caps, true)?
+    let runs: Vec<contracts.OrchestrationV2Run> = [r.clone() for r in source.runs if r.ordinal <= run.ordinal]
+    let ids: Vec<Option<str>> = [.Some(r.id.value.clone()) for r in runs]
+    let since = items_since_boundary(runs, handoff_items(mut d, p, from, .Some(ids))?)
+    let items = visible_items(source.runs, source.attempts, since.1)
+    let handoff = prepare_fork_delta(p, seat_receiver(x, seat), HandoffFrom {
+        transfer_id: .Some(transfer.id.clone()), provider_thread_ids: [thread.id.clone()], instance_id: run.provider_instance_id.value.clone(), covered: covered_ordinals(source.runs, items), items, source_thread_id: .Some(transfer.source_thread_id.clone()),
+    })
+    Merged { transfer: transfer.clone(), run, handoff }
+}
+
+// ---- the run -----------------------------------------------------------------------------------
+
+priv fn handoff_id(h: Option<contracts.OrchestrationV2ContextHandoff>) -> Option<contracts.ContextHandoffId> { match h { .Some(x) => .Some(x.id.clone()), .None => .None } }
+
+priv fn first_id(all: Vec<Option<contracts.ContextHandoffId>>) -> Option<contracts.ContextHandoffId> {
+    for id in all { if id.is_some() { return id.clone() } }
+    .None
+}
+
+priv fn start_transferred(mut d: db.Db, mut p: Plan, all: contracts.OrchestrationV2ThreadProjection, x: Starting) needs { Decides } fails { Refusal, db.SqlError } {
+    let s = x.s
+    let c = s.c
+    let now = p.now
+    let seat = take_seat(p, all, x)?
+    let fork: Option<Forked> = match x.fork { .Some(t) => .Some(fork_context(mut d, p, all, x, mut seat, t)?), .None => .None }
+    let switched = switch_context(mut d, p, all, x, seat)?
+    let merge: Option<Merged> = match newest_merge(x.merges) { .Some(t) => .Some(merge_context(mut d, p, x, seat, t)?), .None => .None }
+    let told: Option<contracts.OrchestrationV2ContextHandoff> = if fork is .Some(f) { f.handoff.clone() } else { .None }
+    let beside: Option<contracts.OrchestrationV2ContextHandoff> = if fork is .Some(f) { f.side_handoff.clone() } else { .None }
+    let merged: Option<contracts.OrchestrationV2ContextHandoff> = if merge is .Some(m) { .Some(m.handoff.clone()) } else { .None }
+
+    let thread = seat.thread.clone()
+    if !(thread.status is .Error) { thread.status = .Active }
+    if thread.first_run_ordinal.is_none() { thread.first_run_ordinal = .Some(x.ordinal) }
+    thread.last_run_ordinal = .Some(x.ordinal)
+    thread.updated_at = now
+    for h in [handoff_id(told), handoff_id(beside), handoff_id(switched.handoff), handoff_id(switched.recovery)] { if h is .Some(id) { thread.handoff_ids.push(id.clone()) } }
+
+    let run = new_run(s, x.ordinal, thread.id, now)
+    run.context_handoff_id = first_id([handoff_id(told), handoff_id(switched.handoff), handoff_id(merged), handoff_id(switched.recovery)])
+    run.work_started_at = wake_work_started_at(all, incoming(s, now), c.restart_continuation_of_run_id.is_some(), .Immediate)
+    let scope = root_scope(run, thread_cwd(mut d, p, all.thread)?, now)
+    let r = run_scope(run, now)
+    let plain = Scope { node_id: .None, ..r.clone() }
+
+    if fork is .Some(f) { announce_fork(mut p, f, run, plain) }
+    p.provider_thread_updated(Scope { thread_id: c.thread_id.clone(), provider_instance_id: .Some(run.provider_instance_id.clone()), occurred_at: now }, thread)
+    for h in [told.clone(), beside, switched.recovery.clone()] { if h is .Some(k) { p.context_handoff_updated(plain, k) } }
+    if switched.transfer is .Some(t) { p.context_transfer_created(plain, t) }
+    for h in [switched.handoff.clone(), merged] { if h is .Some(k) { p.context_handoff_updated(plain, k) } }
+    if merge is .Some(m) { settle_merges(mut p, x.merges, m, run, plain) }
+    p.run_created(r, run)
+    complete_plan(mut p, s)
+    p.run_attempt_created(r, pending_attempt(run, thread.id, 1, .Initial))
+    p.node_updated(r, pending_root(run, .Some(scope.clone())))
+    p.checkpoint_scope_created(r, scope)
+    if divider(fork, switched, merge, run, now) is .Some(item) { p.turn_item_updated(r, item) }
+    let m = contracts.OrchestrationV2ConversationMessage { run_id: .Some(run.id.clone()), node_id: run.root_node_id.clone(), ..stored_form(s, now) }
+    p.message_updated(r, m)
+    // Side chats do not show the parent's runs.
+    let baseline: Option<contracts.ModelSelection> = if fork is .Some(f) && !f.side && f.run is .Some(k) { .Some(k.model_selection.clone()) } else { .None }
+    p.turn_item_updated(r, start_item(mut d, p, all, m, run, thread.id, x.ordinal * 100, baseline)?)
+    if fork is .Some(f) { consume_fork(mut p, f, run, thread, plain) }
+    close_for_switch(mut p, x, run.id)
+    p.own_effect("provider-turn.start:${run.id.value}", c.thread_id.value, .ProviderTurnStart(contracts.OrchestrationEffectRequestV2ProviderTurnStart { run_id: run.id.clone() }))
+}
+
+priv fn received(t: contracts.OrchestrationV2ContextTransfer, run: contracts.OrchestrationV2Run, now: contracts.DateTime) -> contracts.OrchestrationV2ContextTransfer {
+    contracts.OrchestrationV2ContextTransfer { target_provider_instance_id: .Some(run.provider_instance_id.clone()), target_run_id: .Some(run.id.clone()), error: .None, updated_at: now, ..t.clone() }
+}
+
+priv fn portable_with(id: contracts.ContextHandoffId) -> contracts.OrchestrationV2ContextTransferResolution { .PortableContext(contracts.OrchestrationV2ContextTransferResolutionPortableContext { context_handoff_id: id.clone() }) }
+
+/// How a fork that is told as text resolves; a side chat without a source run has only its digest.
+priv fn portable_resolution(f: Forked) -> Option<contracts.OrchestrationV2ContextTransferResolution> {
+    if f.handoff is .Some(h) { return .Some(portable_with(h.id)) }
+    if f.side && f.transfer.source_point.run_id.is_none() && f.side_handoff is .Some(h) { return .Some(portable_with(h.id)) }
+    .None
+}
+
+priv fn announce_fork(mut p: Plan, f: Forked, run: contracts.OrchestrationV2Run, s: Scope) needs { std.sys.Random } {
+    let t = received(f.transfer, run, p.now)
+    if f.native { p.context_transfer_updated(s, contracts.OrchestrationV2ContextTransfer { status: .Pending, resolution: .None, ..t.clone() }) }
+    if portable_resolution(f) is .Some(how) { p.context_transfer_updated(s, contracts.OrchestrationV2ContextTransfer { status: .ResolvedPortable, resolution: .Some(how), ..t.clone() }) }
+}
+
+/// A native fork resolves when its provider has made it, unless the conversation is already there.
+priv fn consume_fork(mut p: Plan, f: Forked, run: contracts.OrchestrationV2Run, thread: contracts.OrchestrationV2ProviderThread, s: Scope) needs { std.sys.Random } {
+    let now = p.now
+    let how = portable_resolution(f)
+    if f.native && thread.native_thread_ref is .Some(ref) { how = .Some(.NativeFork(contracts.OrchestrationV2ContextTransferResolutionNativeFork { provider_thread_ref: ref.clone() })) }
+    if how.is_none() { return }
+    p.context_transfer_updated(s, contracts.OrchestrationV2ContextTransfer { status: .Consumed, resolution: how, consumed_at: .Some(now), ..received(f.transfer, run, now) })
+}
+
+priv fn settle_merges(mut p: Plan, all: Vec<contracts.OrchestrationV2ContextTransfer>, m: Merged, run: contracts.OrchestrationV2Run, s: Scope) needs { std.sys.Random } {
+    let now = p.now
+    for t in all { if t.id != m.transfer.id { p.context_transfer_updated(s, contracts.OrchestrationV2ContextTransfer { status: .Superseded, error: .Some("Superseded by merge-back transfer ${m.transfer.id.value}."), updated_at: now, ..t.clone() }) } }
+    let how: contracts.OrchestrationV2ContextTransferResolution = .ForkDeltaContext(contracts.OrchestrationV2ContextTransferResolutionForkDeltaContext { context_handoff_id: m.handoff.id.clone() })
+    p.context_transfer_updated(s, contracts.OrchestrationV2ContextTransfer { status: .Consumed, resolution: .Some(how), consumed_at: .Some(now), ..received(m.transfer, run, now) })
+}
+
+/// The timeline's row for the context the run starts with. A side chat's "Context from" divider already
+/// marks what was copied into it.
+priv fn divider(fork: Option<Forked>, switched: Switched, merge: Option<Merged>, run: contracts.OrchestrationV2Run, now: contracts.DateTime) -> Option<contracts.OrchestrationV2TurnItem> {
+    let at = run.ordinal * 100 - 1
+    let told = fork is .Some(f) && f.handoff.is_some()
+    let from: Vec<contracts.OrchestrationV2Run> = []
+    if fork is .Some(f) && told { if f.run is .Some(r) { from.push(r.clone()) } } else if switched.handoff.is_some() { from = switched.covered.clone() } else if merge is .Some(m) { from.push(m.run.clone()) }
+    let title: str = if told { "Fork context" } else if switched.handoff.is_some() { "Provider handoff" } else if merge.is_some() { "Merge-back context" } else { "Imported context" }
+    if fork is .Some(f) && !f.side && f.handoff is .Some(h) { return .Some(handoff_item(run, h, from, title, at, now)) }
+    if switched.handoff is .Some(h) { return .Some(handoff_item(run, h, from, title, at, now)) }
+    if merge is .Some(m) { return .Some(handoff_item(run, m.handoff, from, title, at, now)) }
+    if switched.recovery is .Some(h) { return .Some(handoff_item(run, h, from, title, at, now)) }
+    .None
+}
+
+/// The sessions the thread leaves. The one whose conversation goes on in another instance hands it over
+/// before it ends.
+priv fn close_for_switch(mut p: Plan, x: Starting, run_id: contracts.RunId) needs { std.sys.Random } {
+    let thread_id = x.s.c.thread_id.clone()
+    let why: str = if x.resumes { "Provider account changed; continuing the native thread." } else { "Provider or model selection changed." }
+    for k in x.closing {
+        session_detached(mut p, thread_id, k, .Some(why.clone()))
+        let ask = contracts.OrchestrationEffectRequestV2ProviderSessionDetach { provider_session_id: k.id.clone(), detail: .Some(why.clone()) }
+        if x.resumes && x.active is .Some(t) && t.provider_session_id == .Some(k.id.clone()) {
+            ask.handoff_provider_thread = .Some(t.clone())
+            ask.handoff_run_id = .Some(run_id.clone())
+        }
+        p.own_effect("provider-session.detach:${k.id.value}", thread_id.value, .ProviderSessionDetach(ask))
+    }
+}
