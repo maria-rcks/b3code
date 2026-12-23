@@ -92,6 +92,7 @@ function mutate(json: string): string {
 
 type Case = { schema: number; kind: "valid" | "mutated" | "fixture"; input: string; expected?: string | null };
 const cases: Case[] = [];
+const payloads: Array<{ method: string; kind: string; input: string; refusal?: string }> = [];
 const names: string[] = [];
 const types: string[] = [];
 const unsampled: string[] = [];
@@ -132,9 +133,20 @@ for (let i = shard; i < manifest.length; i += shards) {
       return null;
     }
   };
+  const refusal = (input: string): string | undefined => {
+    try {
+      decode(JSON.parse(input));
+      return undefined;
+    } catch (error) {
+      return (error as Error).message;
+    }
+  };
   const id = names.push(entry.key) - 1;
   types.push(entry.type);
-  const add = (kind: Case["kind"], input: string) => cases.push({ schema: id, kind, input, expected: oracle(input) });
+  const add = (kind: Case["kind"], input: string) => {
+    cases.push({ schema: id, kind, input, expected: oracle(input) });
+    if (entry.rpc?.[1] === "payload" && input.length < 200_000) payloads.push({ method: entry.rpc[0], kind, input, refusal: refusal(input) });
+  };
 
   const inputs: string[] = [];
   let sampleFailure = "";
@@ -176,6 +188,12 @@ for (let i = shard; i < manifest.length; i += shards) {
     inputs.push(input);
   }
   for (let k = 0; k < MUTATED && inputs.length; k++) add("mutated", wellFormed(mutate(inputs[random(inputs.length)]!)));
+}
+
+// DUMP=<file>: the RPC payloads among the cases with TypeScript's refusals, for harness/wire/payloads.ts, and nothing else.
+if (process.env.DUMP) {
+  fs.appendFileSync(process.env.DUMP, payloads.map((p) => `${JSON.stringify(p)}\n`).join(""));
+  process.exit(0);
 }
 
 const dir = fs.mkdtempSync("/tmp/corpus-");

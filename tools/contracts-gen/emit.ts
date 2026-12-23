@@ -364,7 +364,7 @@ export class Emitter {
   private checkLines(checks: Check[], value: string, kind: string): string[] {
     const out: string[] = [];
     for (const c of checks) {
-      const need = (cond: string, what: string) => out.push(`    contracts.need(${cond}, at, ${lit(what)})?`);
+      const need = (cond: string, what: string) => out.push(`    contracts.need(${cond}, at, ${lit(c.say ?? what)})?`);
       switch (c.c) {
         case "minLen":
           need(kind === "str" ? `contracts.len16(${value}) >= ${c.n}` : `${value}.len() >= ${c.n}`, `length >= ${c.n}`);
@@ -690,7 +690,7 @@ export class Emitter {
       read.push("        at = std.json.skip_ws(s, at)", "        let start: u64 = at", "        contracts.skip(s, mut at)", "        let raw: [u8] = s[start..at]");
     } else read.push("        at = std.json.skip_ws(s, at)", "        let start: u64 = at", "        contracts.skip(s, mut at)", "        let raw: [u8] = s[start..at]");
     d.wire.forEach((w, i) => read.push(`        if contracts.tok(raw, ${lit(JSON.stringify(w))}) { return .${variants[i]} }`));
-    read.push(`        fail contracts.DecodeError { at: start, expected: ${lit(t.name)} }`);
+    read.push(`        fail contracts.DecodeError { at: start, expected: ${lit(d.wire.map((w) => JSON.stringify(w)).join(" | "))} }`);
     const write = [`        out.push_str(x.wire())`].join("\n");
     const arms = d.wire.map((w, i) => `        .${variants[i]} => ${lit(JSON.stringify(w))},`).join("\n");
     return (
@@ -759,7 +759,7 @@ export class Emitter {
       const hint = `${t.name} ${f.wire}`;
       const ir = deref(f.ir);
       const key = lit(`,${JSON.stringify(f.wire)}:`);
-      const missing = `fail contracts.DecodeError { at, expected: ${lit(`${t.name}.${f.wire}`)} }`;
+      const missing = `fail contracts.DecodeError { at, expected: ${lit(`.${f.wire}`)} }`;
       const constant = (ir.k === "lit" && ir.wire.length === 1) || ir.k === "null" || ir.k === "undef" || ir.k === "never";
       if (constant) {
         const token = ir.k === "lit" ? JSON.stringify(ir.wire[0]) : "null";
@@ -914,7 +914,7 @@ export class Emitter {
       v.token !== undefined
         ? []
         : [`            try { ${done(v)} } catch { contracts.DecodeError { .. } => { at = start } }`];
-    const fail = `        fail contracts.DecodeError { at: start, expected: ${lit(t.name)} }`;
+    const fail = `        fail contracts.DecodeError { at: start, expected: ${lit(d.say ?? t.name)} }`;
     // Legacy shapes are rewritten first; their rewrite answers `.None` when it does not apply.
     for (const a of aliases) {
       this.rewrites.add(a.dec!);
