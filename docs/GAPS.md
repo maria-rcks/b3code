@@ -35,23 +35,23 @@
 
 ## provider_claude
 
-The adapter reproduces the TypeScript event stream for the 37 recorded Claude transcripts. Not ported:
+The adapter reproduces the TypeScript event stream for the 37 recorded Claude transcripts, and 187 of the 196 cases of
+`ClaudeAdapterV2.test.ts` and `ClaudeAgentSdkQueryRunner.test.ts`: `pkg/provider_claude/testdata/adapter_cases.tsv` names the test for each case,
+or why there is none. Not ported:
 
-- Typed entities: events are `std.json.Value` records with the wire field names, not the `contracts` types (that package had not landed). Needs a pass once it does.
-- Orchestrator-facing adapter operations (`ensureThread`, `resumeThread`, `forkThread`, `rollbackThread`, model selection changes) and reading Claude's history files to find fork/rollback cursors. The launch flags for resume, resume-at and fork exist; fork and resume-at were not run live.
-- Live command output (`command_output.delta`): the host must tail Claude's task output file.
-- Continuation turns do not republish the provider thread when the turn starts (the TS adapter does, at a point unordered against the CLI's frames).
+- Typed entities: events are `std.json.Value` records with the wire field names, checked against the `contracts` types as they are published.
+- Continuation turns: `SessionWorld.offer_wake` declines, so what Claude does by itself when background work ends stays buffered and is
+  not shown. Needs a way for a session to start a run in the orchestrator, which must also say when such a run was cancelled before it started.
+- A wake that a Monitor event starts is offered like any other: it is not tagged as a monitor update, and a later wake buffered behind it
+  is shown by the same run. Needs the start of each such wake to be remembered with the buffer.
+- MCP: T3's own elicitations (`findApprovalRequest`, `answerApprovalRequests`) are shown as any server's, with "Always allow this session", because `pkg/mcp` asks
+  none yet. An app tool that finishes between turns, before its continuation turn starts, keeps a plain row. `${NAME}` references read the server's environment, not the login shell's.
 - While a transcript is waited for (at most 500 ms, only when an agent ended before its last lines were flushed) the session thread
   takes no operations. TypeScript holds the CLI's messages for as long, but answers other calls.
-- Goals, monitor and scheduled-wakeup notices, wake report notifications, `background_work.updated`/`lost`.
-- Backgrounding foreground sub-agents on steer; holding a result until a queued steer is read.
-- The unanswered-request and provider-retry watchdogs, and the "conversation not found" recovery.
-- MCP: T3's own elicitations (`findApprovalRequest`, `answerApprovalRequests`) are shown as any server's, with "Always allow this session", because `pkg/mcp` asks
-  none yet. An app tool that finishes between turns, before its continuation turn starts, keeps a plain row. A CLI that does not register its MCP servers in time
-  fails the turn at once, where TypeScript opens it a second time. `${NAME}` references read the server's environment, not the login shell's.
-- Attachments other than images (PDF budget, file paths), skills, app context, session titles, prompt suggestions, usage-limit publishing.
-- Task-list tools (`TaskCreate`/`TaskUpdate`) do not feed the todo list; `TodoWrite` does.
-- Most of `ClaudeAdapterV2.test.ts` (116 cases): ported are the runtime query policy, approval presentation and permission-decision cases; behavior is otherwise pinned by the replay fixtures.
+- A turn can start Claude while `server.updateProvider` replaces it: `providers.Maintenance` keeps only two updates apart. Needs a lock that starting turns share.
+- Usage limits Claude streams during a turn (`rate_limit_event`) make notices, but do not update the published usage: `rate_limit_update` has no caller.
+- Native protocol logs (`providerEventLoggers`), and with them the logged `--settings` key names.
+- A stalled start is tried a second time, as in TypeScript, but the turn is already running then: it ends as failed instead of not starting.
 
 Around the adapter (catalog, homes, skills, status, limits, resets, transcripts):
 
@@ -61,9 +61,8 @@ Around the adapter (catalog, homes, skills, status, limits, resets, transcripts)
   feed. Working out who owns an install (npm, Homebrew, mise, pnpm, bun, MacPorts, Nix) is `maintenanceResolver.ts`, shared by all
   drivers and not ported, so nobody fills `versionAdvisory` and `scope_upgrade_message` has no caller yet. Nor does anybody
   fill `compatibilityAdvisory`. Both are the only differences from the TypeScript server's status for the same CLI.
-- The registry has no call for a usage-only refresh or for runtime mode limits. `Accounts.check_usage` answers the first
-  and waits for a caller, as `Accounts.turn_catalog` and
-  `Accounts.overage_name` wait for the session adapter, and `transcript_usage` for the usage page.
+- The registry has no call for a usage-only refresh or for runtime mode limits. `Accounts.check_usage` and
+  `mode_availability` answer them and wait for a caller, as `transcript_usage` waits for the usage page.
 - With gateway model discovery on, a status check takes the discovery grace (3 s by default) longer: the CLI is kept alive before
   the answer is returned, where TypeScript returns first and stops the CLI later. Needs a background task that owns the process.
 - Model routes compare the user, project, local and managed settings files. The agent SDK also reads managed settings from macOS
@@ -71,7 +70,6 @@ Around the adapter (catalog, homes, skills, status, limits, resets, transcripts)
   folder, so they matter only when they override a project's model settings.
 - Plugin names compare lowercased but without Unicode NFC, which Blood has no function for. Skill names with letters outside ASCII
   sort by byte, not by `localeCompare`.
-- Which runtime modes Claude's settings turn off for a folder (`resolveClaudeModeAvailability`) belongs to the adapter.
 - The model manifest's fetch, disk cache and schema belong to the providers package; `resolve_catalog` takes its
   `providers.claudeAgent` value and falls back to the bundled models.
 
