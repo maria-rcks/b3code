@@ -1,0 +1,196 @@
+/// Server-sent events and other bodies that keep coming, fed from any thread.
+///
+/// A route opens a stream, hands its id to whatever produces the values (a loop, usually) and
+/// returns [[event_stream]]. The producer pushes frames and stops when [[Streams.push]] or
+/// [[Streams.alive]] answers `false`: the client left, or fell [[STREAM_MAX_BYTES]] behind.
+///
+/// ```blood
+/// let id = web.Streams.open()
+/// watchers.add(id)
+/// web.event_stream(id)
+/// ```
+///
+/// Answer a `HEAD` without opening one: its body never runs, so nothing would close it.
+///
+/// Covers [[Streams]], [[Streams.Live]], [[event_stream]], [[sse]], [[SSE_PING]],
+/// [[STREAM_MAX_BYTES]], [[Gate]], [[Gate.None]].
+namespace web
+
+/// Unsent bytes one stream may hold before its client counts as gone. An opening snapshot of a long
+/// thread is several megabytes.
+pub const STREAM_MAX_BYTES: u64 = 67_108_864
+/// What one pull hands to the reactor, well under the queue `pkg/http` allows a stream.
+priv const PULL_BYTES: u64 = 32_768
+/// A stream the reactor never asked for by then belongs to a client that left first.
+priv const UNCLAIMED_MS: i64 = 30_000
+
+/// Proxies close idle streams after about 100 seconds; send this every 20.
+pub const SSE_PING: str = ": ping\n\n"
+
+/// One event whose data is `json`, which holds no line break.
+pub fn sse(json: str) -> str { "data: $json\n\n" }
+
+priv struct Stream {
+    out: std.bytes.Bytes,
+    at: u64 = 0,
+    ended: bool = false,
+    opened_ms: i64,
+    /// The request whose body this is, once the reactor pulled it.
+    request: u64 = 0,
+}
+
+priv struct StreamsState { next: u64 = 1, live: Map<u64, Stream> }
+
+pub shareable service Streams {
+    fn open() -> u64
+    /// Queues bytes. `false` once nobody reads them.
+    fn push(id: u64, text: str) -> bool
+    /// Ends the body after what is queued.
+    fn finish(id: u64)
+    fn alive(id: u64) -> bool
+    /// The next bytes, for the HTTP reactor.
+    fn take(id: u64, request: u64, mut out: std.bytes.Bytes) -> http.PullStep
+    /// The request is over, however it ended.
+    fn closed(request: u64)
+    /// The server whose reactor sends the bytes.
+    fn attach(move server: http.ServerHandle)
+    fn detach()
+}
+
+pub layer Streams.Live: Streams needs { std.sys.Clock } {
+    let st: std.sync.Shared<std.sync.Mutex<StreamsState>> = std.sync.Shared.new_mutex<StreamsState>(StreamsState { live: Map.new() })
+    let bell: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>> = std.sync.Shared.new_mutex<Option<http.ServerHandle>>(.None)
+    defer bell_release(move bell)
+
+    fn open() -> u64 {
+        let now = core.now_ms()
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let id = s.next
+            s.next += 1
+            s.live.insert(id, Stream { out: std.bytes.Bytes.new(), opened_ms: now })
+            id
+        })
+    }
+
+    fn push(id: u64, text: str) -> bool {
+        let now = core.now_ms()
+        let queued = std.sync.Shared.with_mutex(st, { mut s => stream_push(mut s, id, text, now) })
+        if queued { ring(bell) }
+        queued
+    }
+
+    fn finish(id: u64) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let _ = with_stream(mut s.live, id, { mut one => one.ended = true })
+        })
+        ring(bell)
+    }
+
+    fn alive(id: u64) -> bool {
+        let now = core.now_ms()
+        std.sync.Shared.with_mutex(st, { mut s => stream_alive(mut s, id, now) })
+    }
+
+    fn take(id: u64, request: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            with_stream(mut s.live, id, { mut one => stream_take(mut one, request, mut out) }) ?? http.PullStep.Abort
+        })
+    }
+
+    fn closed(request: u64) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            if !s.live.is_empty() { s.live.retain { _, one => one.request != request } }
+        })
+    }
+
+    fn attach(move server: http.ServerHandle) {
+        let old = std.sync.Shared.with_mutex(bell, { mut b => std.mem.replace(mut b, .Some(move server)) })
+        if move old is .Some(prev) { prev.release() }
+    }
+
+    fn detach() {
+        let old = std.sync.Shared.with_mutex(bell, { mut b => std.mem.replace(mut b, .None) })
+        if move old is .Some(prev) { prev.release() }
+    }
+}
+
+priv fn bell_release(move bell: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>>) {
+    std.sync.Shared.release_mutex_with(move bell, { move left => if move left is .Some(h) { h.release() } })
+}
+
+/// Wakes the reactor outside the mutex: a wake is a syscall.
+priv fn ring(bell: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>>) {
+    let mine: Option<http.ServerHandle> = std.sync.Shared.with_mutex(bell, { mut b =>
+        match b { .Some(h) => .Some(h.share()), .None => .None }
+    })
+    if move mine is .Some(h) {
+        h.wake()
+        h.release()
+    }
+}
+
+priv fn with_stream<R>(mut live: Map<u64, Stream>, id: u64, f: (mut Stream) -> R) -> Option<R> {
+    let .Some(at) = live.index_of_opt(id) else { return .None }
+    let all: [Stream] = live.values_view_mut()
+    .Some(f(mut all[at]))
+}
+
+priv fn stream_alive(mut s: StreamsState, id: u64, now: i64) -> bool {
+    let .Some(one) = s.live.get_view(id) else { return false }
+    if one.request != 0 || now - one.opened_ms < UNCLAIMED_MS { return true }
+    let _ = s.live.remove(id)
+    false
+}
+
+priv fn stream_push(mut s: StreamsState, id: u64, text: str, now: i64) -> bool {
+    if !stream_alive(mut s, id, now) { return false }
+    // Its last bytes may still be on their way.
+    if s.live.get_view(id) is .Some(one) && one.ended { return false }
+    let fits = with_stream(mut s.live, id, { mut one => stream_add(mut one, text) }) ?? false
+    // A reader this far behind is dropped; its next pull ends the response.
+    if !fits { let _ = s.live.remove(id) }
+    fits
+}
+
+priv fn stream_add(mut one: Stream, text: str) -> bool {
+    if one.out.len() - one.at + text.len() > STREAM_MAX_BYTES { return false }
+    if one.at == one.out.len() {
+        one.out.clear()
+        one.at = 0
+    }
+    one.out.push_str(text)
+    true
+}
+
+priv fn stream_take(mut one: Stream, request: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    one.request = request
+    let left = one.out.len() - one.at
+    let n = std.num.min(left, PULL_BYTES)
+    if n > 0 {
+        out.push_bytes(one.out.view_of()[one.at..one.at + n])
+        one.at += n
+        return .More
+    }
+    // A long snapshot must not stay allocated for the life of the stream.
+    one.out = std.bytes.Bytes.new()
+    one.at = 0
+    if one.ended { .Done } else { .Wait }
+}
+
+/// The response whose body is the stream `id`: never cached, compressed or buffered on the way.
+pub fn event_stream(id: u64) -> http.Outcome {
+    let head = http.ResponseHead.new(200)
+    head.headers.set("content-type", "text/event-stream") ?? ()
+    head.headers.set("cache-control", "no-store, no-transform") ?? ()
+    head.headers.set("x-accel-buffering", "no") ?? ()
+    .Pull { head, flight: http.FlightId.new(id) }
+}
+
+/// Refuses a request by its head, before its body is read, for routes added with `gated: true`.
+///
+/// It runs on the reactor thread: check what the head alone proves (a signature, a declared length)
+/// and leave the database to the handler.
+pub shareable service Gate { fn refuse(name: str, req: http.Request) -> Option<http.Response> }
+
+/// The end of the chain.
+pub layer Gate.None: Gate { fn refuse(_name: str, _req: http.Request) -> Option<http.Response> { .None } }

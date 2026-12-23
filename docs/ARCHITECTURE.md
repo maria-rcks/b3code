@@ -125,7 +125,9 @@ through `get_view`, `checked_add` and typed failures.
 
 Above. HTTP handlers return an `http.Outcome`, so server-sent events, streamed bodies and proxying
 are `pkg/http`'s own. `auth.require(req, scope)` gives the session or the response to send. A route
-asks for a bigger body with `max_body` (up to 64 MB). The `/ws` upgrade is the only check that
+asks for a bigger body with `max_body` (up to 64 MB); with `gated: true` a `web.Gate` layer sees its head
+first and can refuse it before the body is read. A body that keeps coming is a `web.Streams` stream: open
+one, return `web.event_stream(id)`, and push `web.sse(json)` from any thread until it answers `false`. The `/ws` upgrade is the only check that
 touches the database on a reactor thread: one indexed read, because `pkg/http` cannot upgrade from
 a worker.
 
