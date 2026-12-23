@@ -596,25 +596,19 @@ Expo account or Simlock gateway.
 
 ## provider_acp, provider_kiro, provider_fx
 
-Proved by the recorded replay scenarios (17 Kiro, 11 fx, 12 registry), by `provider_acp/after_tests.blood` (the end of
-a prompt, frame by frame) and by `harness/runs/acp.ts` through `server.main` with scripted agents, which the
-TypeScript server passes too except where the script says. No real Kiro, fx or registry agent was run.
-`pkg/provider_acp/testdata/adapter_cases.tsv` lists every case of the TypeScript adapter tests with its proof or why
-there is none; most ported behavior has no case of its own yet. Missing:
+Proved by the recorded replay scenarios (17 Kiro, 11 fx, 12 registry), by `provider_acp/after_tests.blood` and the
+`rules_tests.blood` of the flavor packages, and through `server.main` by `harness/runs/acp.ts` (scripted agents) and
+`harness/runs/acp_mock.ts`, which drives the TypeScript tests' own mock agent and a scripted ACP 2 Claude agent
+through both servers and compares stored rows and what the agent was sent. No real Kiro, fx, Claude or registry agent
+was run. `pkg/provider_acp/testdata/adapter_cases.tsv` lists every case of the TypeScript adapter tests with its
+proof or why there is none. Missing:
 
-- **Claude over ACP** (`followAgentWorkState`): native child sessions, their state reports and the runs that follow them.
-- **Work carried between runs**: subagents of a finished turn are not handed to the next one, a steering interrupt does
-  not keep them, and parked Antigravity swarm workers are not adopted (`detached_children_at_work` is not called).
-- **Grok's background task ids and monitors**: no flavor here has them.
-- **Hard teardown failures** (`durably poisons start and resume` and its siblings).
-- **Stop** does not end an MCP-over-ACP call in flight, and one that arrives while Antigravity waits for its MCP
-  servers still sends the prompt.
+- **A refused `/compact`** is stored with failure class `unknown`; TypeScript stores `provider_error`. The class is set
+  in `orch_run/start.blood`.
+- **Background task ids, monitors and process-group teardown** (`extractBackgroundTaskId` and friends,
+  `terminateRuntimeProcessGroupOnInterrupt`): no TypeScript flavor sets these hooks, so they are not ported.
 - **Recovered tool results** cover `send_to_user` and `html_render`, the two the MCP server keeps.
-- **MCP over ACP** goes through one `acp-mcp-bridge` process per connection. The TypeScript server answers the scripted
-  agent's `mcp/message` with -32603; why was not found, so that step runs on this server only.
-- **Updates that cannot be read** are not tracked for the edit policy, a `session/load` that answers after the open is
-  not adopted, and a native steer carries no `appContext`.
-- **A turn the agent starts** carries no background-work notification saying what woke it.
+- **A turn the agent starts** says what woke it only for subagents, the only work ACP flavors report.
 - **Attachments** have no extracted text path.
 - **Native protocol logs** and usage history are not written. Windows launchers are not ported.
 - **fx status** probes its backends one after another, and its update ownership does not know macOS older than 24,
@@ -1083,7 +1077,7 @@ account were never used: `testdata/bin/agy` stands in for them. There are no Ant
 TypeScript testkit to run. What is missing:
 
 - **Turns** run on `provider_acp` (`acp.blood`). Its cases are in `pkg/provider_acp/testdata/adapter_cases.tsv`. Still
-  missing: parked swarm workers in a later turn, and the instance's default model.
+  missing: the instance's default model.
 - **Usage history** (`Drivers/antigravityUsageReader.ts`) is not read for the usage page.
 - **Refreshing models by hand** (`server.refreshProviders` with `refreshModels`) checks the status only. Models are read
   after sign-in and after an installation.
