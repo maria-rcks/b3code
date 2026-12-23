@@ -1,0 +1,484 @@
+/// Running a project's setup or settle script in a terminal of its thread, and knowing how it ended
+/// (`project/ProjectSetupScriptRunner.ts`). The command is typed into an interactive shell, so the user
+/// can answer it; a random marker printed after it says it is over and with which exit code.
+///
+/// Covers [[ScriptRun]], [[begin_script]], [[finish_script]], [[ScriptWatch]], [[wrap_command]],
+/// [[LineReader]], [[clean_line]].
+namespace projects
+
+@derive(Copy, Eq, Show)
+pub enum Trigger { Setup, Settle }
+
+pub struct ScriptRun {
+    pub thread_id: str,
+    /// Found by id, else by folder.
+    pub project_id: str = "",
+    pub project_cwd: str = "",
+    pub worktree_path: str,
+    pub trigger: Trigger = .Setup,
+}
+
+pub struct StartedScript {
+    pub thread_id: str,
+    pub script: contracts.ProjectScript,
+    pub terminal_id: str,
+    pub trigger: Trigger,
+    /// The terminal's output, which [[finish_script]] reads and lets go.
+    pub feed: core.Feed,
+    pub shell: Shell,
+    pub pid: Option<i64>,
+}
+
+pub enum Begun {
+    NoScript
+    /// A link below full access started the thread: the script is the user's own code, and such a link
+    /// only grants T3's tools.
+    SkippedForLink
+    Started(StartedScript)
+}
+
+@derive(Eq, Show)
+pub struct ScriptError { pub tag: str, pub message: str, pub cause: str = "" }
+
+/// `exit_code` is `.None` when the terminal ended first.
+@derive(Eq, Show)
+pub struct Completion { pub exit_code: Option<i64> = .None, pub duration_ms: i64 = 0, pub written: bool = false, pub skipped: bool = false }
+
+/// What a caller learns while the script runs, and whether it still may be typed.
+pub shareable service ScriptWatch {
+    fn line(terminal_id: str, line: str)
+    fn may_write(thread_id: str) -> bool
+}
+
+// ---- shells ------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Shell { Posix, Fish, Nushell, PowerShell }
+
+pub fn shell_kind(path: str) -> Shell {
+    let name = std.text.ascii_lower_str(workspace.base_name(path))
+    match name { "fish" => .Fish, "nu" => .Nushell, "pwsh" | "powershell" => .PowerShell, _ => .Posix }
+}
+
+const PREFIX: str = "__T3_SETUP_DONE__"
+/// A terminal line in canonical mode, before a line editor reads, holds less than 1 KiB on Linux.
+const LINE_BYTES: u64 = 1_023
+const APPEND: str = "__t3_command=\"$$__t3_command\""
+
+/// A piece for `printf %b` inside single quotes.
+priv fn escape_posix(c: u32) -> str {
+    if c == 0x27 { return "'\\''" }
+    if c == 0x5c || c < 0x20 || c == 0x7f { return "\\0${(c >> 6) & 7}${(c >> 3) & 7}${c & 7}" }
+    char_text(c)
+}
+
+/// The `_` keeps trailing newlines; the subshell contains exits and syntax errors.
+priv fn evaluate_posix(payload: str, marker: str) -> str {
+    "( __t3_command=$$(printf '%b_' $payload); eval \"$${__t3_command%_}\" ); printf '\\n$marker%s\\n' \"$$?\""
+}
+
+/// Line editors run each submitted line on its own, so every line is a whole command.
+priv fn wrap_posix(command: str, marker: str) -> str {
+    let text = command.replace("\r\n", "\n")
+    let whole: str = ""
+    for c in text.chars() { whole.push(escape_posix(c)) }
+    let inline = evaluate_posix("'$whole'", marker)
+    if inline.len() + 2 <= LINE_BYTES { return inline }
+    let room = LINE_BYTES - APPEND.len() - 4
+    let lines: Vec<str> = []
+    let lead: str = "__t3_command="
+    let chunk: str = ""
+    for c in text.chars() {
+        let piece = escape_posix(c)
+        if chunk.len() + piece.len() > room {
+            lines.push("$lead'$chunk'")
+            lead = APPEND
+            chunk = ""
+        }
+        chunk.push(piece)
+    }
+    lines.push("$lead'$chunk'")
+    lines.push("${evaluate_posix("\"$$__t3_command\"", marker)}; unset __t3_command")
+    // The space keeps every line out of the shell's history, as a short command's own does.
+    std.text.join(lines, "\r ")
+}
+
+priv fn wrap_nushell(command: str, marker: str) -> str {
+    let escaped: str = ""
+    for c in command.chars() {
+        if c == 0x22 || c == 0x5c { escaped.push("\\${char_text(c)}") }
+        else if c < 0x20 { escaped.push(if c < 16 { "\\u{${hex_lower(c)}}" } else { "\\u{1${hex_lower(c - 16)}}" }) }
+        else { escaped.push(char_text(c)) }
+    }
+    // Nu resolves imports before running cd, so the file lives in the worktree.
+    let parts: Vec<str> = [
+        "$$env.LAST_EXIT_CODE = 0",
+        "let __t3f = try { mktemp --tmpdir-path $$env.T3CODE_WORKTREE_PATH --suffix .nu .t3-setup-XXXXXXXX } catch {|e| print -e $$e.msg; null }",
+        "if $$__t3f == null { $$env.LAST_EXIT_CODE = 1 } else { try { [$$\"rm --permanent ($$__t3f | to nuon)\" \"$escaped\"] | str join (char newline) | save --force --raw $$__t3f; ^$$nu.current-exe --login --commands $$\"cd $$env.T3CODE_WORKTREE_PATH; source ($$__t3f | to nuon)\" } catch {|e| if $$e != null and $$e.exit_code? == null { print -e $$e.msg }; if $$env.LAST_EXIT_CODE == 0 { $$env.LAST_EXIT_CODE = 1 } } }",
+        "let __t3c = $$env.LAST_EXIT_CODE",
+        "try { if $$__t3f != null and ($$__t3f | path exists) { rm --permanent $$__t3f } } catch {|e| print -e $$e.msg }",
+        "print $$\"\\n$marker($$__t3c)\"",
+    ]
+    std.text.join(parts, "; ")
+}
+
+priv fn hex_lower(n: u32) -> str { std.text.ascii_lower_str(hex_digit(n.to_u8())) }
+
+/// `wrapCommandForCompletion`: what to type so that `marker` and the exit code follow the command.
+pub fn wrap_command(command: str, shell: Shell, marker: str) -> str {
+    let body = command.replace("\r\n", "\r").replace("\n", "\r")
+    match shell {
+        .Posix => wrap_posix(command, marker)
+        .Fish => "begin\r$body\rend; printf '\\n$marker%s\\n' $$status"
+        .PowerShell => "$$global:LASTEXITCODE = $$null; & {\r$body\r}; if ($$null -ne $$LASTEXITCODE) { $$__t3c = $$LASTEXITCODE } elseif ($$?) { $$__t3c = 0 } else { $$__t3c = 1 }; Write-Host \"$marker$$__t3c\""
+        .Nushell => wrap_nushell(command, marker)
+    }
+}
+
+// ---- reading the terminal ----------------------------------------------------------------------
+
+const PASTE_ON: str = "\u{1b}[?2004h"
+const PASTE_OFF: str = "\u{1b}[?2004l"
+
+priv fn last_at(text: str, what: str) -> i64 {
+    let found: i64 = -1
+    let next: u64 = 0
+    while (try text.find_from(what, next)) is .Ok(at) {
+        found = at.to_i64()
+        next = at + 1
+    }
+    found
+}
+
+/// Whether a line editor is reading. zsh, fish, nu and bash 5.1 turn bracketed paste on when they start.
+@derive(Eq, Show)
+pub struct Editor2004 { reading: bool = false, carry: str = "" }
+
+pub fn Editor2004.feed(mut e: Editor2004, data: str) {
+    let text: str = "${e.carry}$data"
+    let on = last_at(text, PASTE_ON)
+    let off = last_at(text, PASTE_OFF)
+    if on != off { e.reading = on > off }
+    let cut: u64 = if text.len() > PASTE_ON.len() - 1 { text.len() - (PASTE_ON.len() - 1) } else { 0 }
+    while cut > 0 && !text.is_char_boundary(cut) { cut -= 1 }
+    e.carry = from(text, cut)
+}
+
+/// The end of the ECMA-48 escape at `at`, or the text's end when it is still open.
+priv fn escape_end(s: str, at: u64) -> u64 {
+    if at + 1 >= s.len() { return s.len() }
+    let kind = s.byte(at + 1)
+    let i: u64 = at + 2
+    if kind == '[' {
+        while i < s.len() && s.byte(i) >= 0x30 && s.byte(i) <= 0x3f { i += 1 }
+        while i < s.len() && s.byte(i) >= 0x20 && s.byte(i) <= 0x2f { i += 1 }
+        return if i < s.len() && s.byte(i) >= 0x40 && s.byte(i) <= 0x7e { i + 1 } else { i }
+    }
+    if kind == ']' {
+        while i < s.len() && s.byte(i) != 7 && s.byte(i) != 0x1b { i += 1 }
+        if i < s.len() && s.byte(i) == 7 { return i + 1 }
+        return if i + 1 < s.len() && s.byte(i + 1) == '\\' { i + 2 } else { s.len() }
+    }
+    i = at + 1
+    while i < s.len() && s.byte(i) >= 0x20 && s.byte(i) <= 0x2f { i += 1 }
+    if i < s.len() && s.byte(i) >= 0x30 && s.byte(i) <= 0x7e { i + 1 } else { i }
+}
+
+/// `stripTerminalControl`: the text a person sees.
+pub fn clean_line(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 0x1b { i = escape_end(s, i); continue }
+        if !((c < 0x20 && c != '\t' && c != '\n' && c != '\r') || c == 0x7f) { out.push_byte(c) }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+const SHOWN_LINE: u64 = 400
+const PARTIAL_LINE: u64 = 4_096
+
+/// Turns the terminal's output into the script's lines and finds the marker.
+pub struct LineReader {
+    pub marker: str,
+    /// What was typed, line by line: the shell echoes it, and it is not output.
+    pub echoed: Vec<str> = [],
+    pub buffer: str = "",
+    pub code: Option<Option<i64>> = .None,
+}
+
+priv fn marker_code(line: str, marker: str) -> Option<Option<i64>> {
+    let next: u64 = 0
+    while (try line.find_from(marker, next)) is .Ok(at) {
+        next = at + marker.len()
+        let end: u64 = next
+        if end < line.len() && line.byte(end) == '-' { end += 1 }
+        let digits = end
+        while end < line.len() && std.text.is_ascii_digit(line.byte(end)) { end += 1 }
+        // The echoed command holds the marker too, before `%s`.
+        if end > digits { return .Some((try std.num.parse_i64(line[next..end])).ok()) }
+    }
+    .None
+}
+
+priv fn LineReader.take(mut r: LineReader, line: str, mut out: Vec<str>) {
+    if marker_code(line, r.marker) is .Some(code) {
+        if r.code.is_none() { r.code = .Some(code) }
+        return
+    }
+    let text: str = clean_line(line).trim_end()
+    if text == "" || text.contains(r.marker) { return }
+    for e in r.echoed { if e != "" && text.ends_with(e) { return } }
+    let end: u64 = 0
+    let used: u64 = 0
+    for c in text.chars() {
+        let width: u64 = if c >= 0x10000 { 2 } else { 1 }
+        if used + width > SHOWN_LINE { break }
+        used += width
+        end += char_text(c).len()
+    }
+    out.push(text[0..end].clone())
+}
+
+/// A bare carriage return redraws progress in place, so it ends a line too.
+pub fn LineReader.feed(mut r: LineReader, data: str, mut out: Vec<str>) {
+    r.buffer.push(data)
+    let start: u64 = 0
+    let whole: str = std.mem.take(mut r.buffer)
+    for i in 0..whole.len() {
+        if whole.byte(i) != '\n' && whole.byte(i) != '\r' { continue }
+        r.take(whole[start..i].clone(), mut out)
+        start = i + 1
+    }
+    let rest: str = from(whole, start)
+    // The marker has a line of its own, so keeping only a long line's tail is safe.
+    if rest.len() > PARTIAL_LINE {
+        let cut = rest.len() - PARTIAL_LINE
+        while !rest.is_char_boundary(cut) { cut += 1 }
+        rest = from(rest, cut)
+    }
+    r.buffer = rest
+}
+
+// ---- the terminal ------------------------------------------------------------------------------
+
+/// One thread's terminal, asked and answered in order.
+pub shareable service ScriptTerminal {
+    /// Opens the shell and starts reading it. The first event is a snapshot of what was there before.
+    fn open(input: contracts.TerminalOpenInput) -> (contracts.TerminalSessionSnapshot, core.Feed) fails { ScriptError }
+    fn events(feed: core.Feed) -> Vec<contracts.TerminalAttachStreamEvent>
+    fn write(input: contracts.TerminalWriteInput) -> bool
+    fn close(thread_id: str, terminal_id: str) -> bool
+    fn close_idle(thread_id: str, terminal_id: str)
+    /// Stops reading.
+    fn release(feed: core.Feed)
+}
+
+const ANSWER_MS: u64 = 30_000
+
+/// Posts a command as a client would and waits for its answer; `.None` for a refusal.
+priv fn ask_terminal(ask: terminal.Ask, payload: str) -> Option<str> needs { terminal.Mailbox, core.Bus, std.tasks.Tasks } {
+    let feed = core.Bus.feed()
+    terminal.Mailbox.post(terminal.Command { ask, feed, payload: payload.clone() })
+    let said: Option<str> = .None
+    for _i in 0..ANSWER_MS / 5 {
+        if core.Bus.take(feed).ending is .Some(e) { said = .Some(e.clone()); break }
+        if (try std.tasks.sleep(std.time.millis(5))) is .Err(_) { break }
+    }
+    core.Bus.close(feed)
+    let exit = settings.parse(said ?? return .None) ?? return .None
+    if settings.str_at(exit, "_tag") == "Success" { .Some(settings.enc(settings.get(exit, "value"))) } else { .None }
+}
+
+pub layer ScriptTerminal.Live: ScriptTerminal needs { terminal.Mailbox, terminal.Outputs, terminal.Terminals, core.Bus, std.tasks.Tasks } {
+    fn open(input: contracts.TerminalOpenInput) -> (contracts.TerminalSessionSnapshot, core.Feed) fails { ScriptError } {
+        let opened = ask_terminal(.Open, contracts.encode(input)) ?? fail terminal_failed(input.thread_id, "the terminal did not open")
+        let shot: contracts.TerminalSessionSnapshot = match (try contracts.decode<contracts.TerminalSessionSnapshot>(opened)) { .Ok(s) => s.clone(), .Err(_) => fail terminal_failed(input.thread_id, "the terminal answered something else") }
+        let feed = core.Bus.feed()
+        terminal.Mailbox.post(terminal.Command { ask: .Observe, feed, payload: contracts.encode(contracts.TerminalObserveInput { thread_id: input.thread_id.clone(), terminal_id: input.terminal_id.clone() }) })
+        (shot, feed)
+    }
+    fn events(feed: core.Feed) -> Vec<contracts.TerminalAttachStreamEvent> {
+        let taken = terminal.Outputs.take(feed.id)
+        if taken.overflowed { terminal.Mailbox.post(terminal.Command { ask: .Resync, feed }) }
+        let out: Vec<contracts.TerminalAttachStreamEvent> = []
+        for json in taken.values { if (try contracts.decode<contracts.TerminalAttachStreamEvent>(json)) is .Ok(e) { out.push(e.clone()) } }
+        out
+    }
+    fn write(input: contracts.TerminalWriteInput) -> bool { ask_terminal(.Write, contracts.encode(input)).is_some() }
+    fn close(thread_id: str, terminal_id: str) -> bool { ask_terminal(.Close, contracts.encode(contracts.TerminalCloseInput { thread_id: thread_id.clone(), terminal_id: .Some(terminal_id.clone()) })).is_some() }
+    fn close_idle(thread_id: str, terminal_id: str) { terminal.Terminals.close_idle(thread_id, terminal_id) }
+    fn release(feed: core.Feed) {
+        core.Bus.cancel(feed)
+        terminal.Outputs.remove(feed.id)
+        core.Bus.close(feed)
+    }
+}
+
+// ---- running -----------------------------------------------------------------------------------
+
+priv fn operation_failed(operation: str, run: ScriptRun, why: str) -> ScriptError {
+    ScriptError { tag: "ProjectSetupScriptOperationError", message: "Project setup script operation '$operation' failed for thread '${run.thread_id}' in '${run.worktree_path}'.", cause: why.clone() }
+}
+priv fn terminal_failed(thread_id: str, why: str) -> ScriptError { ScriptError { tag: "ProjectSetupScriptOperationError", message: "Project setup script operation 'openTerminal' failed for thread '$thread_id'.", cause: why.clone() } }
+
+/// `linkOriginIsFenced`.
+priv fn is_fenced(t: contracts.OrchestrationV2ThreadShell) -> bool {
+    let .Some(o) = t.link_origin else { return false }
+    !(o.access is .Some(.FullAccess)) && !o.adopted
+}
+
+/// `resolveProjectScripts`: the project's own list, else the machine's.
+pub fn project_scripts(all: std.json.Value, project_id: str, own: Vec<contracts.ProjectScript>) -> Vec<contracts.ProjectScript> {
+    let entry = settings.get(settings.get(all, "projectSettingsOverrides"), project_id)
+    let defaults = settings.get(all, "defaultProjectScripts")
+    let chosen: std.json.Value = .Null
+    if settings.find(entry, "defaultProjectScripts") is .Some(mine) { chosen = mine.clone() }
+    else if settings.get(all, "projectSettingsFolded") == settings.flag(true) { chosen = defaults }
+    else {
+        match settings.find(settings.get(all, "projectScriptOverrides"), project_id) {
+            .Some(legacy) => { chosen = if legacy.is_null() { defaults } else { legacy.clone() } }
+            .None => if own.is_empty() { chosen = defaults } else { return own.clone() }
+        }
+    }
+    (try contracts.decode<Vec<contracts.ProjectScript>>(settings.enc(chosen))).ok() ?? []
+}
+
+priv fn project_for(run: ScriptRun) -> contracts.Project needs { Projects } fails { ScriptError } {
+    if run.project_id != "" {
+        match (try Projects.get(run.project_id, false)) { .Ok(.Some(p)) => return p.clone(), .Ok(.None) => {}, .Err(e) => fail operation_failed("resolveProject", run, e.message()) }
+    }
+    if run.project_cwd != "" {
+        match (try Projects.at_root(run.project_cwd, false)) { .Ok(.Some(p)) => return p.clone(), .Ok(.None) => {}, .Err(e) => fail operation_failed("resolveProject", run, e.message()) }
+    }
+    fail ScriptError { tag: "ProjectSetupScriptProjectNotFoundError", message: "Project was not found for setup script execution for thread '${run.thread_id}' in '${run.worktree_path}'." }
+}
+
+/// The shell a terminal runs. The terminal names its program; on Linux the process says it exactly.
+priv fn shell_for(shot: contracts.TerminalSessionSnapshot) -> Shell needs { std.sys.Fs } {
+    if shot.pid is .Some(pid) && (try std.sys.Fs.read_link("/proc/$pid/exe")) is .Ok(program) { return shell_kind(program) }
+    shell_kind(shot.label)
+}
+
+/// Opens the script's terminal, so callers can show it while a prompt of the shell's start waits for
+/// the user. [[finish_script]] types the command.
+pub fn begin_script(run: ScriptRun) -> Begun needs { Projects, Threads, ScriptTerminal, settings.Settings, std.sys.Fs, std.sys.Random } fails { ScriptError } {
+    // A thread whose origin cannot be read might be a link's: run nothing.
+    match (try Threads.shell(run.thread_id)) {
+        .Err(e) => fail operation_failed("readThread", run, e.why)
+        .Ok(.Some(t)) => if is_fenced(t) { return .SkippedForLink }
+        .Ok(.None) => {}
+    }
+    let project = project_for(run)?
+    let all: std.json.Value = match (try settings.Settings.current()) { .Ok(v) => v.clone(), .Err(e) => fail operation_failed("readSettings", run, e.operation) }
+    let picked: Option<contracts.ProjectScript> = .None
+    for s in project_scripts(all, project.id.value, project.scripts) {
+        if picked.is_none() && (if run.trigger == .Settle { s.run_on_settle ?? false } else { s.run_on_worktree_create }) { picked = .Some(s.clone()) }
+    }
+    let .Some(script) = picked else { return .NoScript }
+    // An earlier settle shell may still run a program; a new settle must not type into it.
+    let terminal_id: str = if run.trigger == .Settle { "settle-${script.id}-${core.uuid()[0..8]}" } else { "setup-${script.id}" }
+    // A surviving setup shell may still hold a deleted worktree's directory.
+    if run.trigger == .Setup { let _ = ScriptTerminal.close(run.thread_id, terminal_id) }
+    let env: Map<str, str> = Map.new()
+    env.insert("T3CODE_PROJECT_ROOT", project.workspace_root.clone())
+    if run.worktree_path != "" { env.insert("T3CODE_WORKTREE_PATH", run.worktree_path.clone()) }
+    // Nobody can answer a truecolor probe yet, and scripts keep the default shell.
+    for pair in [("COLORTERM", ""), ("T3CODE_TERMINAL_SHELL", ""), ("NO_COLOR", "1"), ("FORCE_COLOR", "0")] { env.insert(pair.0.clone(), pair.1.clone()) }
+    let (shot, feed) = ScriptTerminal.open(contracts.TerminalOpenInput {
+        thread_id: run.thread_id.clone(), terminal_id: terminal_id.clone(), cwd: run.worktree_path.clone(), worktree_path: .Some(.Some(run.worktree_path.clone())),
+        env: .Some(env), stop_on_settle: .Some(script.stop_on_settle ?? false),
+    })?
+    .Started(StartedScript { thread_id: run.thread_id.clone(), script, terminal_id, trigger: run.trigger, feed, shell: shell_for(shot), pid: shot.pid })
+}
+
+/// Longer than one look at the shell's children, so a prompt of its start is seen as busy first.
+const QUIET_MS: i64 = 3_000
+const POLL_MS: i64 = 20
+
+/// Where a run stands: waiting for the shell to read, for the marker, then for the next prompt.
+@derive(Copy, Eq, Show)
+priv enum Stage { Starting, Running, Ending { until_ms: i64 } }
+
+priv struct Watched { reader: LineReader, editor: Editor2004 = Editor2004 {}, busy: bool = false, ended: bool = false, heard: bool = false }
+
+priv fn hear_event(mut w: Watched, e: contracts.TerminalAttachStreamEvent, mut lines: Vec<str>) {
+    match e {
+        // What was there before is another shell's.
+        .Snapshot(_) => return
+        .Output(o) => {
+            w.editor.feed(o.data)
+            w.reader.feed(o.data, mut lines)
+        }
+        .Activity(a) => w.busy = a.has_running_subprocess
+        .Restarted(_) => { w.busy = false; w.editor = Editor2004 {} }
+        .Exited(_) | .Closed(_) => w.ended = true
+        _ => {}
+    }
+    w.heard = true
+}
+
+/// Types the command once the shell reads and waits for its end, however long it takes. Blocks: run it
+/// from a loop. `cancel` closes the terminal.
+pub fn finish_script(s: StartedScript, cancel: Option<core.Feed>) -> Completion needs { ScriptTerminal, ScriptWatch, core.Bus, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    defer ScriptTerminal.release(s.feed)
+    let marker: str = "${PREFIX}_${core.uuid().replace("-", "")}:"
+    let typed = wrap_command(s.script.command, s.shell, marker)
+    let w = Watched { reader: LineReader { marker, echoed: typed.split("\r") } }
+    let began = core.now_ms()
+    let quiet_since = began
+    let stage: Stage = .Starting
+    let out = Completion {}
+    // Programs of the script turn bracketed paste on and off too, so the first prompt decides.
+    let has_editor = false
+    loop {
+        let stopped = std.tasks.scope_cancelled() || (if cancel is .Some(f) { core.Bus.is_cancelled(f) } else { false })
+        if stopped {
+            let _ = ScriptTerminal.close(s.thread_id, s.terminal_id)
+            break
+        }
+        let lines: Vec<str> = []
+        w.heard = false
+        for e in ScriptTerminal.events(s.feed) { hear_event(mut w, e, mut lines) }
+        let now = core.now_ms()
+        if w.heard { quiet_since = now }
+        if w.ended {
+            for l in lines { ScriptWatch.line(s.terminal_id, l) }
+            break
+        }
+        if stage == .Starting {
+            let quiet = now - quiet_since >= QUIET_MS
+            if quiet && w.busy {
+                // A prompt of the shell's start waits for the user on a line without an end.
+                let rest: str = std.mem.take(mut w.reader.buffer)
+                w.reader.take(rest, mut lines)
+                quiet_since = now
+            } else if w.editor.reading || quiet || s.shell == .PowerShell {
+                if !ScriptWatch.may_write(s.thread_id) { out.skipped = true; break }
+                has_editor = w.editor.reading
+                // macOS zsh garbles long typed-ahead input; a live line editor takes it as one paste.
+                let data: str = if has_editor && s.shell == .Posix && typed.contains("\r") { "\u{1b}[200~${typed.replace("\r", "\n")}\u{1b}[201~" } else { typed.clone() }
+                if !ScriptTerminal.write(contracts.TerminalWriteInput { thread_id: s.thread_id.clone(), terminal_id: s.terminal_id.clone(), data: " $data\r", expected_pid: s.pid }) { break }
+                out.written = true
+                stage = .Running
+            }
+        }
+        for l in lines { ScriptWatch.line(s.terminal_id, l) }
+        if stage == .Running && w.reader.code is .Some(code) {
+            out.exit_code = code
+            out.duration_ms = now - began
+            // Closed before its prompt is back, an idle shell looks busy and stays.
+            stage = .Ending { until_ms: now + 1_000 }
+        }
+        if stage is .Ending { until_ms } && (now >= until_ms || ((w.editor.reading || !has_editor) && clean_line(w.reader.buffer) != "")) { break }
+        if (try std.tasks.sleep(std.time.millis(POLL_MS))) is .Err(_) { continue }
+    }
+    if out.duration_ms == 0 { out.duration_ms = core.now_ms() - began }
+    if out.exit_code == .Some(0) {
+        // Nothing closes a settle shell later, and a prompt hook still running must not keep it.
+        if s.trigger == .Settle { let _ = ScriptTerminal.close(s.thread_id, s.terminal_id) } else { ScriptTerminal.close_idle(s.thread_id, s.terminal_id) }
+    }
+    out
+}

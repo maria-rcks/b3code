@@ -402,8 +402,11 @@ Everything `packages/source-control-bitbucket` does is ported. What differs:
   `threadWorkspaceMoves` and `threadProjectFromScratch` are not advertised until it can. Deleting a project that has
   threads fails for the same reason; one without threads is deleted.
 - **V1 transcripts.** Deleting a project does not first copy its threads' V1 transcripts (`ensureTranscript`).
-- **Setup and settle scripts.** `ProjectSetupScriptRunner` is not ported: it needs to subscribe to a terminal's output and
-  write to it.
+- **Setup and settle scripts** have no caller yet. `projects.begin_script` opens the terminal and `projects.finish_script`
+  types the command and waits for its exit code; a launch or settle runs them from a loop and provides
+  `projects.ScriptWatch` for the output lines and the permission check. `ScriptTerminal.Live` is in `projects.Live`. When the
+  shell is narrower than the typed command, readline breaks its echo and the pieces show up as output lines: the filter is
+  TypeScript's own rule. The shell is named from `/proc/<pid>/exe`; on macOS from the terminal's label.
 - **Late editor discovery.** The first config waits up to 5 s for the scan and later ones answer from it, refreshed once a
   minute. TypeScript also pushes a new snapshot when the refresh found something else; here the next config has it.
 - **Windows.** The launcher, folder rules and WSL share check are for Linux, WSL and macOS. macOS paths were only tested on
