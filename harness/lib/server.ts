@@ -191,7 +191,13 @@ export const start = async (t: Target, apiPort: number, options: StartOptions = 
       child.kill("SIGTERM");
       for (let i = 0; i < 1000 && exit === undefined; i++) await sleep(10);
       if (exit === undefined) {
-        console.error(`${t.name} did not stop within 10 s of SIGTERM and was killed`);
+        // Working or waiting: a loop that cannot end uses the processor, a call that is not over does not.
+        const used = () => fs.readdirSync(`/proc/${child.pid}/task`).reduce((n, id) => n + Number(fs.readFileSync(`/proc/${child.pid}/task/${id}/stat`, "utf8").split(") ")[1]!.split(" ")[11]) * 10, 0);
+        const before = used();
+        await sleep(1000);
+        const threads = fs.readdirSync(`/proc/${child.pid}/task`).map((id) => fs.readFileSync(`/proc/${child.pid}/task/${id}/wchan`, "utf8"));
+        const kids = descendants(child.pid!).map((k) => fs.readFileSync(`/proc/${k}/cmdline`, "utf8").replaceAll("\0", " ").slice(0, 60));
+        console.error(`${t.name} did not stop within 10 s of SIGTERM and was killed: ${used() - before} ms of processor in its last second, threads not in a futex: ${threads.filter((w) => !/futex/.test(w)).join(",")}, children: ${kids.join(" | ") || "none"}`);
         child.kill("SIGKILL");
       }
     }

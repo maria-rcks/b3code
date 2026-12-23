@@ -46,7 +46,8 @@ export class Rig {
   async open() {
     const { root, options } = this.make();
     // Away from the caller's home: relative paths in a payload make files where the server runs.
-    const t = { ...target("blood"), cwd: scratch() };
+    const t = { ...target("blood"), cwd: path.join(scratch(), "a/b/c") };
+    fs.mkdirSync(t.cwd, { recursive: true });
     this.server = await start(t, 9, { ...options, ...(root ? { root } : {}) });
     this.root = this.server.root;
     ({ token: this.token, rpc: this.rpc } = await session(this.server));
@@ -79,7 +80,7 @@ export class Rig {
     await this.server.stop().catch(() => {});
     if (Date.now() - from > 5000) console.log(`took ${Date.now() - from} ms to stop: ${this.server.output().split("\n").filter((l) => /not ended|loops/.test(l)).slice(-2).join(" ").slice(0, 400)}`);
     removeRoot(this.server);
-    fs.rmSync(this.server.target.cwd, { recursive: true, force: true });
+    fs.rmSync(path.resolve(this.server.target.cwd, "../../.."), { recursive: true, force: true });
   }
 }
 

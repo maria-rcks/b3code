@@ -117,3 +117,16 @@ a stop. `blood@/path/to/binary` names a build, so two compare in one run. A run 
 - Throughput comes from separate load processes. `clientCpuPctAtMax` is the busiest one (100 is one
   core) and `gainFromMoreClientsPct` is what doubling them added. Both low means the server was the
   limit.
+
+## Fuzzing
+
+```sh
+node fuzz/run.ts --seconds 300                 # RPC, git repositories, HTTP, WebSocket frames, terminals, database rows, files, forge programs, deep nesting
+node fuzz/run.ts --again                       # only fuzz/regressions.json: inputs that once ended the server
+node replays/run.ts --fuzz 4                   # the recorded provider transcripts with changed and broken frames
+node fuzz/crash.ts --rounds 20                 # ends the server under load; nothing acknowledged may be missing, no agent may stay
+```
+
+Every case follows from its seed. A server that dies, stops answering or works on with nothing to do is reported once for each
+place, with the input. Add the smallest form of a new one to `regressions.json`. RPC cases need `~/payloads.ndjson`
+(`tools/contracts-gen/payloads.sh`); methods that update, install or stop the server are not called.

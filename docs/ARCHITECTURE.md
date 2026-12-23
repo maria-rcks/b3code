@@ -202,8 +202,21 @@ its `watches()`, and publishes what it reads to a topic.
 **Cancellation.** A client's interrupt or disconnect closes the request's feed at once. The worker
 notices through `c.cancelled()`, or because `c.push` answered `false`; check it in long work.
 
-**Traps** (`v[i]` out of range, overflow, a failed `assert`) end the process. Data from outside goes
-through `get_view`, `checked_add` and typed failures.
+**Traps** end the process: `v[i]` and `s[a..b]` past the end, a cut inside a character, `a - b` below zero, a number past
+its range, a failed `assert`, a stack overflow. Data from outside goes through `pkg/within` (`cut`, `rest`, `part`,
+`word`, `octet`, `less`, `ns`, `stamp`), which has an answer for every input, or `get_view` and typed failures.
+`node tools/traps/check.mjs` walks every function and fails on an operation it cannot prove; put `within` there, or, once
+you have read it, add it with a reason: `--allow 'reason' pkg/x/y.blood:12`. `within.less` stops at zero, so do not let
+it be what ends a loop.
+
+A trap cannot be contained in Blood 0.0.19. Recovery (`_setjmp` at an `@export` or `@c_fn`) exists only in libraries
+(`--emit cdylib`), an executable always calls `_exit(101)`. In a library it still does not reach our code: a closure
+passed to C runs with recovery switched off, and layers, workers and gates are closures. Where it does work, it
+skips every `defer` and poisons each lock held, which for the bus or the database pool ends all requests anyway. The
+newer standard library in blood-src has `std.rt.pool_live_drain`, which reports a task's trap to the scope that owns
+it; it depends on the same recovery. So a crash has to be cheap instead: commits are durable before they are
+acknowledged, `processes.ProviderProcesses` stops the agents a dead server left, and the service manager starts the next
+server. `harness/fuzz/crash.ts` proves the first two, `tools/service/e2e.mjs` the third.
 
 ## 2. RPC and HTTP registration
 

@@ -49,10 +49,8 @@ local servers are found.
   that numbered their requests differently get their own. The protocol's shared window allows no more.
 - **Bodies in pieces** of more than 16 MB are sent as they are; TypeScript compresses them while it streams.
 - **JSON nested deeper than 128 levels** is refused with a defect (`std.json`'s limit); `JSON.parse` takes thousands.
-- **Defect texts.** 85% of 7,495 sampled bad payloads are refused in Effect's exact words (`harness/wire/payloads.ts`). The rest
-  leave out `| null` for optional fields, name another of several problems, or come from handlers that read the payload
-  leniently: `provider.auth.*`, `provider.consumeResetCredit`, `provider.chatgpt.*`, `workflows.saveDefinition`,
-  `server.getProviderRuntimeModeLimits` accept 372 payloads TypeScript refuses.
+- **Defect texts.** All 7,495 sampled bad payloads are refused, 92% in Effect's exact words (`harness/wire/payloads.ts`). The
+  rest leave out `| null` for optional fields or name another of several problems.
 - **Paths.** `/../x`, `%00` and `%5C` answer 404 where TypeScript serves the web app.
 - **The database folder** is not marked no-copy-on-write at startup, and the lock file is not watched for being replaced.
 - **Half a character** (a lone surrogate) in a message becomes U+FFFD; an answer that quotes it differs in that character.
