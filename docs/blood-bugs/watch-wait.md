@@ -26,3 +26,18 @@ shows the monitor's reads. With `std.tasks.sleep` in the task there are none.
 An armed wait looks for a cancelled scope every second (`CANCEL_POLL_BACKSTOP_NS`, `std/sys/poll/backend.blood`),
 though the cancel also rings the queue. A `defer` runs with cancels masked, so a wait inside one is not cut up:
 `core.wait_woken`. A longer backstop in Blood would make that unnecessary.
+
+# Idle pool threads under a long task never leave, and wake for it
+
+After a burst (20 turns at once take the server from 75 to about 165 threads) the pool lets its spare threads go
+one at a time: `pool_carrier_retire_with` (`std/rt/sync.blood`) retires only the highest slot, five idle seconds
+each, so 90 threads take about four minutes. A thread below one that runs a long task stays, and since
+`pool_slot_may_retire_on` still answers yes it wakes every five seconds to ask again, twice each time. Measured
+after such a burst: 19 of 22 idle threads woke 0.4 times a second each, 7.6 of the server's wakeups a second.
+Before a burst there are none.
+
+Smallest fix in Blood: in `pool_park_idle_on`, park without a deadline when `slot + 1 != spawned`, and let a slot
+that retires ring the one below it. Letting any idle slot retire would also free the threads.
+
+Repro: fork 60 tasks that sleep a second, then one that sleeps an hour while they run; count
+`voluntary_ctxt_switches` per thread afterwards.
