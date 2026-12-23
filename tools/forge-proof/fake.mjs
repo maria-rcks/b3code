@@ -34,6 +34,7 @@ export async function startFake(dir) {
       if ((r.stdout !== undefined || r.code !== undefined) !== (kind === "cli")) return false;
       const when = r.when ?? {};
       if (when.method && when.method !== subject.method) return false;
+      if (when.body && !subject.body?.includes(when.body)) return false;
       return !when.match || subject.text.includes(when.match);
     });
     if (reply) reply.used = true;
@@ -54,7 +55,7 @@ export async function startFake(dir) {
     for (const [name, value] of Object.entries(req.headers)) if (!NOISE.test(name)) headers[name] = value;
     if (headers.accept === "*/*") delete headers.accept;
     log.push({ kind: "http", method: req.method, url, headers, body: text });
-    const reply = take("http", { method: req.method, text: url });
+    const reply = take("http", { method: req.method, text: url, body: text });
     if (!reply) return void res.writeHead(599).end("no reply for this request");
     if (reply.drop) return void req.socket.destroy();
     const out = typeof reply.body === "string" ? reply.body : reply.body === undefined ? "" : JSON.stringify(reply.body);
