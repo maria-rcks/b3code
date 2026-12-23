@@ -17,7 +17,7 @@ from it.
 | `auth` | pairing, sessions, tickets, and the checks routes use |
 | `environment` | descriptor, lifecycle events, server config |
 | `server` | command line, startup, shutdown, the registry |
-| `db_interim` | stand-in for `db` ([DB.md](DB.md)); goes away when `db` lands |
+| `db` | one connection to `statev2.sqlite`, its migrations ([DB.md](DB.md)); the engine is `vendor/bsqlite/engine` |
 | `example` | the template; not in the registry |
 
 Dependencies point one way: `core` <- `rpc` <- `web` <- `auth` <- `environment` <- `server`, and
