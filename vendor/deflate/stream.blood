@@ -1,0 +1,360 @@
+/// One direction of a `permessage-deflate` connection (RFC 7692) each: [[Deflater]] compresses
+/// messages and [[Inflater]] restores them, both with the window the earlier messages left.
+///
+/// A deflater's match tables are 256 KB. [[Deflater.park]] drops them and keeps the window; the next
+/// message builds them again, in about the time it takes to compress 10 KB.
+///
+/// Covers [[Deflater]], [[Workspace]], [[Inflater]].
+namespace deflate
+
+priv const WINDOW: u64 = 32_768
+priv const HEADS: u64 = 32_768
+/// Table layout: heads and earlier positions by a 5-byte hash, then the same by a 3-byte hash.
+priv const LONG_EARLIER: u64 = HEADS
+priv const SHORT_HEADS: u64 = LONG_EARLIER + WINDOW
+priv const SHORT_EARLIER: u64 = SHORT_HEADS + HEADS
+priv const TABLES: u64 = SHORT_EARLIER + WINDOW
+/// Zeros behind the data, so that hashing and comparing may load past its end.
+priv const PAD: u64 = 32
+/// Chain entries walked per position.
+priv const CHAIN: u64 = 24
+/// Up to this length a message is first looked for as a whole.
+priv const TINY: u64 = 64
+
+/// Token buffers, one per thread that compresses.
+pub struct Workspace { priv slab: Vec<u32> = [] }
+
+pub fn Workspace.new() -> Workspace { Workspace {} }
+
+pub struct Deflater {
+    /// The window, then the message being compressed. A position moves only by multiples of
+    /// `WINDOW`, which the tables cannot tell apart.
+    priv data: Vec<u8> = [],
+    priv tables: Vec<u16> = [],
+    /// Positions before this are in the tables.
+    priv linked: u64 = 0,
+    priv window: u64,
+}
+
+/// `window_bits` is 8 to 15, as negotiated.
+pub fn Deflater.new(window_bits: u64 = 15) -> Deflater { Deflater { window: 1u64 << std.num.clamp<u64>(window_bits, 8, 15) } }
+
+/// Whether the match tables are in memory.
+pub fn Deflater.is_warm(d: Deflater) -> bool { !d.tables.is_empty() }
+
+/// Drops the tables and everything before the window.
+pub fn Deflater.park(mut d: Deflater) {
+    d.tables = []
+    d.linked = 0
+    let from = d.data.len() - std.num.min<u64>(d.data.len(), d.window)
+    if from == 0 && d.data.cap() <= WINDOW + 8_192 { return }
+    let kept: Vec<u8> = Vec.with_capacity_u8(d.data.len() - from)
+    kept.push_bytes(d.data.view_of()[from..d.data.len()])
+    d.data = move kept
+}
+
+/// Forgets every earlier message (`server_no_context_takeover`).
+pub fn Deflater.reset(mut d: Deflater) {
+    d.data.clear()
+    d.linked = 0
+}
+
+pub fn Deflater.window(d: Deflater) -> u64 { d.window }
+
+/// Bytes [[Deflater.tail]] can give.
+pub fn Deflater.sent(d: Deflater) -> u64 { d.data.len() }
+
+/// Bytes this stream holds.
+pub fn Deflater.held(d: Deflater) -> u64 { d.data.cap() + d.tables.cap() * 2 }
+
+/// The last `n` bytes sent, or fewer.
+pub fn Deflater.tail(d: Deflater, n: u64) -> [u8] from { d } {
+    let end = d.data.len()
+    d.data.view_of()[end - std.num.min<u64>(end, n)..end]
+}
+
+/// Takes `text` as sent, in a form compressed elsewhere.
+pub fn Deflater.skip(mut d: Deflater, text: [u8]) {
+    if text.len >= WINDOW { d.reset() }
+    d.data.push_bytes(text[text.len - std.num.min<u64>(text.len, WINDOW)..text.len])
+    settle(mut d)
+}
+
+/// Appends `text` as one message, without the closing `00 00 ff ff`. Returns how far behind the
+/// message its matches reach: the bytes fit any stream whose last bytes that far back are the same.
+pub fn Deflater.message(mut d: Deflater, text: [u8], mut ws: Workspace, mut out: Vec<u8>) -> u64 {
+    let w = BitWriter.new()
+    let start = d.data.len()
+    if d.tables.is_empty() && text.len >= 4 && text.len <= TINY {
+        let back = repeat_of(d.data.view_of(), text, d.window)
+        if back > 0 {
+            put_repeat(mut w, mut out, text.len, back)
+            put_bits(mut w, mut out, 0, 3)
+            flush_bits(mut w, mut out)
+            d.data.push_bytes(text)
+            settle(mut d)
+            return back
+        }
+    }
+    if d.tables.is_empty() {
+        d.tables = Vec.filled<u16>(TABLES, 0u16)
+        d.linked = 0
+    }
+    d.data.push_bytes(text)
+    let end = d.data.len()
+    let zeros = [0u8; 32]
+    d.data.push_bytes(zeros)
+    if end - d.linked > WINDOW + text.len { d.linked = start - std.num.min<u64>(start, WINDOW) }
+    let reach = compress(mut d, start, end, mut ws, mut w, mut out)
+    d.data.truncate(end)
+    // The last positions were hashed with the zeros behind them.
+    d.linked = end - std.num.min<u64>(end, 4)
+    put_bits(mut w, mut out, 0, 3)
+    flush_bits(mut w, mut out)
+    settle(mut d)
+    reach
+}
+
+/// Keeps between one and two windows, moving what remains by whole windows.
+priv fn settle(mut d: Deflater) {
+    let n = d.data.len()
+    if n < 2 * WINDOW { return }
+    let drop = (n / WINDOW - 1) * WINDOW
+    if d.data.cap() > 6 * WINDOW {
+        let kept: Vec<u8> = Vec.with_capacity_u8(2 * WINDOW + 4_096)
+        kept.push_bytes(d.data.view_of()[drop..n])
+        d.data = move kept
+    } else {
+        d.data.items.copy_within(0, drop, n - drop)
+        d.data.truncate(n - drop)
+    }
+    d.linked = if d.linked > drop { d.linked - drop } else { 0 }
+}
+
+/// How far back `text` last occurred as a whole, or zero.
+priv fn repeat_of(data: [u8], text: [u8], window: u64) -> u64 {
+    let n = data.len
+    if n < 8 || text.len > n || text.len < 4 { return 0 }
+    let first = std.bytes.load_u32_le(text, 0)
+    let least = n - std.num.min<u64>(n, window)
+    let at = n - text.len
+    while true {
+        if std.bytes.load_u32_le(data, at) == first && data[at..at + text.len] == text { return n - at }
+        if at <= least { return 0 }
+        at -= 1
+    }
+    0
+}
+
+/// A fixed block holding one match.
+priv fn put_repeat(mut w: BitWriter, mut out: Vec<u8>, length: u64, back: u64) {
+    let li = length_index(length)
+    let di = distance_index(back)
+    put_bits(mut w, mut out, 2, 3)
+    let (code, width) = fixed_code(257 + li)
+    put_bits(mut w, mut out, reverse_bits(code, width).to_u64(), width)
+    put_bits(mut w, mut out, length - LENGTH_BASE[li].to_u64(), LENGTH_EXTRA[li].to_u64())
+    put_bits(mut w, mut out, reverse_bits(di.to_u32(), 5).to_u64(), 5)
+    put_bits(mut w, mut out, back - DIST_BASE[di].to_u64(), DIST_EXTRA[di].to_u64())
+    put_bits(mut w, mut out, 0, 7)
+}
+
+priv fn compress(mut d: Deflater, start: u64, end: u64, mut ws: Workspace, mut w: BitWriter, mut out: Vec<u8>) -> u64 {
+    let n = end - start
+    if n == 0 { return 0 }
+    let waiting: u64 = 61 * ENC_STRETCH
+    let tok_cap: u64 = std.num.min<u64>(n, waiting) + 2 * ENC_STRETCH
+    let max_marks: u64 = 68
+    let need: u64 = waiting + 2 * ENC_STRETCH + max_marks * SYM_STRIDE
+    if ws.slab.len() < need { ws.slab = Vec.filled<u32>(need, 0u32) }
+    let slab = ws.slab.slice_mut(0, tok_cap + max_marks * SYM_STRIDE)
+    zero_u32_range(mut slab, tok_cap, tok_cap + SYM_STRIDE)
+    let ts = TokStream.new(tok_cap, start, max_marks)
+    let data: [u8] = d.data.view_of()
+    let tables = d.tables.slice_mut(0, TABLES)
+    let reach: u64 = 0
+    let at = start
+    let linked = d.linked
+    if at == 0 {
+        ts_literal(mut slab, mut ts, data[0])
+        at = 1
+    }
+    while at < end {
+        let stop = std.num.min<u64>(end, at + ENC_STRETCH)
+        ts_reserve(mut slab, mut ts, mut w, mut out, data, at, stop - at)
+        let ahead = std.num.min<u64>(end, stop + MAX_MATCH)
+        link(mut tables, 0, LONG_EARLIER, data, linked, ahead, hash_factor(5u32))
+        link(mut tables, SHORT_HEADS, SHORT_EARLIER, data, linked, ahead, hash_factor(3u32))
+        linked = std.num.max<u64>(linked, ahead)
+        at = search(data, at, stop, start, end, d.window, tables, mut slab, mut ts, mut reach)
+    }
+    ts_end(mut slab, mut ts, mut w, mut out, data, end)
+    reach
+}
+
+/// Adds positions `from..to` to one table. `data` holds 8 bytes from each.
+@overflow(wrap)
+priv fn link(mut tables: [u16], heads: u64, earlier: u64, data: [u8], from: u64, to: u64, factor: u64) {
+    if tables.len < TABLES || data.len < 8 || to > data.len - 8 || heads > TABLES - HEADS || earlier > TABLES - WINDOW { return }
+    let at = from
+    while at < to {
+        let slot = heads + ((std.bytes.load_u64_le(data, at) * factor) >> 49)
+        tables[earlier + (at & 32_767)] = tables[slot]
+        tables[slot] = (at & 0xffff).to_u16()
+        at += 1
+    }
+}
+
+/// How far back from `at` the table entry `place` is: 1 to `WINDOW`. Entries may be stale; the bytes decide.
+@inline(always)
+@overflow(wrap)
+priv fn back_to(at: u64, place: u64) -> u64 { ((at - place - 1) & 32_767) + 1 }
+
+/// Whether a match of `nlen` found `skipped` bytes later is worth more than the one in hand.
+@inline
+@overflow(wrap)
+priv fn is_better(len: u64, back: u64, nlen: u64, nback: u64, skipped: u64) -> bool {
+    let near: u64 = back.to_u32().leading_zeros().to_u64()
+    let nnear: u64 = nback.to_u32().leading_zeros().to_u64()
+    nlen >= len && (4 * nlen + nnear > 4 * len + near + 2 * skipped)
+}
+
+/// The best match at `at`: the nearest place by three bytes, then the chain by five.
+@overflow(wrap)
+priv fn best_at(data: [u8], at: u64, end: u64, window: u64, tables: [u16], depth: u64, floor: u64) -> (u64, u64) {
+    let cap = std.num.min<u64>(MAX_MATCH, end - at)
+    let reachable = std.num.min<u64>(at, window)
+    let len: u64 = floor
+    let best: u64 = 0
+    let near = back_to(at, tables[SHORT_EARLIER + (at & 32_767)].to_u64())
+    if near <= reachable {
+        let l = std.num.min<u64>(match8(data, at, at - near), cap)
+        // Three bytes from far away cost more than three literals.
+        if l > len && (l > 3 || near <= 4_096) {
+            len = l
+            best = near
+            if l == 8 { len = extend_match(data, at, at - near, 8, cap) }
+        }
+    }
+    let left = depth
+    let back: u64 = 0
+    let place = at
+    while left > 0 && len < cap {
+        let step = back_to(place, tables[LONG_EARLIER + (place & 32_767)].to_u64())
+        back += step
+        if back > reachable { break }
+        place -= step
+        if len < 4 || std.bytes.load_u32_le(data, at + len - 3) == std.bytes.load_u32_le(data, place + len - 3) {
+            let l = std.num.min<u64>(match8(data, at, place), cap)
+            if l == 8 { l = extend_match(data, at, place, 8, cap) }
+            if l > len && l > 3 {
+                len = l
+                best = back
+            }
+        }
+        left -= 1
+    }
+    if best == 0 { (0, 0) } else { (len, best) }
+}
+
+/// Turns `at..stop` into tokens and returns where the last one ends, which may be past `stop`.
+@overflow(wrap)
+priv fn search(data: [u8], at_in: u64, stop: u64, start: u64, end: u64, window: u64, tables: [u16], mut slab: [u32], mut ts: TokStream, mut reach: u64) -> u64 {
+    if tables.len < TABLES || end > data.len - PAD { return end }
+    let at = at_in
+    while at < stop {
+        let (len, back) = best_at(data, at, end, window, tables, CHAIN, 2)
+        if len == 0 {
+            ts_literal(mut slab, mut ts, data[at])
+            at += 1
+            continue
+        }
+        while len < 64 && at + 1 < stop {
+            let (nlen, nback) = best_at(data, at + 1, end, window, tables, if len >= 16 { CHAIN / 4 } else { CHAIN }, len - 1)
+            if nlen == 0 || !is_better(len, back, nlen, nback, 1) { break }
+            ts_literal(mut slab, mut ts, data[at])
+            at += 1
+            len = nlen
+            back = nback
+        }
+        if start + back > at + reach { reach = start + back - at }
+        ts_match(mut slab, mut ts, back, len)
+        at += len
+    }
+    at
+}
+
+/// The receiving side.
+pub struct Inflater {
+    priv data: Vec<u8> = [],
+    priv window: u64,
+}
+
+pub fn Inflater.new(window_bits: u64 = 15) -> Inflater { Inflater { window: 1u64 << std.num.clamp<u64>(window_bits, 8, 15) } }
+
+/// Forgets every earlier message (`client_no_context_takeover`).
+pub fn Inflater.reset(mut s: Inflater) { s.data = [] }
+
+/// Bytes this stream holds.
+pub fn Inflater.held(s: Inflater) -> u64 { s.data.cap() }
+
+/// Restores one whole message onto the end of `out`. `payload` is what the frames carried; it comes
+/// back with the closing `00 00 ff ff` added. More than `limit` bytes fail `OutputTooLarge` before
+/// they are written, and after any failure the stream is of no use unless `retry` is true: then the
+/// window is as it was, for another try with a higher limit.
+pub fn Inflater.message(mut s: Inflater, mut payload: Vec<u8>, limit: u64, mut out: Vec<u8>, retry: bool = false) fails { Error } {
+    payload.push_bytes([0u8, 0u8, 0xffu8, 0xffu8])
+    let start = s.data.len()
+    let ended = try { restore(payload.view_of(), s.window, limit, mut s.data)? } catch {
+        e => {
+            if retry {
+                payload.truncate(payload.len() - 4)
+                s.data.truncate(start)
+            }
+            fail e
+        }
+    }
+    let n = s.data.len()
+    out.push_bytes(s.data.view_of()[start..n])
+    if ended {
+        s.data = []
+    } else if n > WINDOW + WINDOW / 2 {
+        let kept: Vec<u8> = Vec.with_capacity_u8(WINDOW + WINDOW / 2 + 4_096)
+        kept.push_bytes(s.data.view_of()[n - WINDOW..n])
+        s.data = move kept
+    }
+}
+
+/// Decodes blocks behind the window in `data`. `true` when the sender ended its stream.
+priv fn restore(input: [u8], window: u64, limit: u64, mut data: Vec<u8>) -> bool fails { Error } {
+    let history = data.len()
+    let out = Output { base: 0, used: history, limit: history + limit }
+    let bits = Bits { at: 0, buffer: 0, count: 0 }
+    let lit_sorted = [0u16; 288]
+    let dist_sorted = [0u16; 32]
+    let lengths = [0u8; 328]
+    let ended = false
+    while byte_position(bits) < input.len {
+        let header = read_bits(input, mut bits, 3)?
+        let step: BlockStep = match header >> 1 {
+            0 => stored_block_prefix(input, mut bits, mut data.items, mut out)?
+            1 => decode_prefix_fixed(input, mut bits, window, mut data.items, mut out)?
+            2 => {
+                let from = bits
+                decode_prefix_dynamic(input, mut bits, from, window, mut lit_sorted, mut dist_sorted, mut lengths, mut data.items, mut out)?
+            }
+            _ => fail Error.Malformed
+        }
+        match step {
+            .Done => {}
+            .PrefixReached => fail Error.OutputTooLarge
+            .NeedInput => fail Error.Truncated
+        }
+        if header & 1 != 0 {
+            ended = true
+            break
+        }
+    }
+    data.truncate(out.used)
+    ended
+}

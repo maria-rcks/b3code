@@ -1,0 +1,581 @@
+/// Codex in the chain of drivers: one app-server per call of `run`, shared by every thread of its
+/// instance, on a thread that owns it.
+///
+/// Covers [[Codex.Adapters]], [[Sessions]].
+namespace codex_session
+
+const DRIVER: str = "codex"
+const IDLE_WAIT_MS: u64 = 1_000
+
+const CAPABILITIES: str = r#"{"sessions":{"supportsMultipleProviderThreadsPerSession":true,"supportsModelSwitchInSession":true,"supportsProviderSwitchingViaHandoff":true,"supportsRuntimeModeSwitchInSession":true,"pendingRequestsSurviveRestart":false},"threads":{"canCreateEmptyThread":true,"canReadThreadSnapshot":true,"canRollbackThread":true,"canForkThread":true,"canForkFromTurn":true,"canForkWhileSourceRunning":true,"canForkFromSubagentThread":true,"exposesNativeThreadId":true},"turns":{"exposesNativeTurnId":true,"emitsTurnStarted":true,"emitsTurnCompleted":true,"supportsInterrupt":true,"supportsNativeResume":true,"supportsActiveSteering":true,"activeSteeringDuringCompaction":true,"supportsSteeringByInterruptRestart":true,"supportsQueuedMessages":true,"terminalStatusQuality":"strong"},"streaming":{"streamsAssistantText":true,"streamsReasoning":true,"streamsToolOutput":true,"streamsPlanText":true,"emitsMessageCompleted":true},"tools":{"exposesToolItemIds":true,"emitsToolStarted":true,"emitsToolCompleted":true,"emitsToolOutput":true,"supportsMcpTools":true,"supportsDynamicToolCallbacks":true},"approvals":{"supportsCommandApproval":true,"supportsFileReadApproval":true,"supportsFileChangeApproval":true,"supportsApplyPatchApproval":true,"approvalsHaveNativeRequestIds":true,"approvalCallbacksAreLiveOnly":true,"approvalsCanOriginateFromSubagents":true},"planning":{"emitsPlanUpdated":true,"emitsTodoList":true,"emitsProposedPlan":true,"supportsStructuredQuestions":true,"planDeltasHaveItemIds":true},"subagents":{"supportsSubagents":true,"exposesSubagentThreadIds":true,"emitsSubagentLifecycle":true,"canWaitForSubagents":true,"canCloseSubagents":true,"canForkSubagentThread":true},"context":{"acceptsSystemContext":true,"acceptsDeveloperContext":true,"acceptsSyntheticUserContext":true,"canGenerateSummaries":true,"canConsumeHandoffSummaries":true,"supportsDeltaHandoff":true,"supportsFullThreadHandoff":true,"maxRecommendedHandoffChars":null},"checkpointing":{"appCanCheckpointFilesystem":true,"supportsNestedCheckpointScopes":true,"providerCanRollbackConversation":true,"providerRollbackReturnsSnapshot":true,"providerCanReadConversationSnapshot":true},"identity":{"nativeThreadIds":"strong","nativeTurnIds":"strong","nativeItemIds":"strong","nativeRequestIds":"strong"},"runtimePolicy":{"enforcement":"native"}}"#
+
+const TRAITS: orch_model.SessionTraits = orch_model.SessionTraits {
+    // Exec sessions, background terminals and sub-agents all live in the app-server.
+    background_tasks_end_with_process: true,
+    inject_history: true,
+    resume_turn: true,
+    compact_thread: true,
+    apply_model_selection: true,
+    apply_thread_title: true,
+    unload_thread: true,
+    upload_feedback: true,
+    mcp_apps: true,
+    mcp_sign_in: true,
+    mcp_reconnect: true,
+}
+
+/// MCP startup failures already shown, by native thread and server. Codex restarts a thread's servers
+/// on every resume, so one that keeps failing would otherwise say so again each time.
+struct Shown { by_thread: Map<str, Map<str, str>> = Map.new() }
+
+fn nothing_shown() -> std.sync.Shared<std.sync.Mutex<Shown>> { std.sync.Shared.new_mutex(Shown {}) }
+
+pub layer Codex.Adapters: orch_model.Adapters needs {
+    orch_model.Adapters, orch_model.SessionHost, Server, processes.AgentScope, codex_account.Runtime, core.Config, core.Bus, agentproc.Os,
+    std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.Log,
+} {
+    let shown: std.sync.Shared<std.sync.Mutex<Shown>> = nothing_shown()
+
+    fn list(mut out: Vec<orch_model.DriverInfo>) {
+        out.push(orch_model.DriverInfo { driver: DRIVER.clone() })
+        orch_model.Adapters.list(mut out)
+    }
+    fn capabilities(at: orch_model.Instance) -> contracts.OrchestrationV2ProviderCapabilities fails { orch_model.AdapterError } {
+        if at.driver != DRIVER { return orch_model.Adapters.capabilities(at)? }
+        let decoded = try contracts.decode<contracts.OrchestrationV2ProviderCapabilities>(CAPABILITIES)
+        match move decoded { .Ok(c) => c.clone(), .Err(_) => fail orch_model.AdapterError.of(.Capabilities, DRIVER, "", "the capability record does not fit the contract") }
+    }
+    /// Every setting goes with the next turn (`turnScopedSelectionTransition`).
+    fn plan_selection(at: orch_model.Instance, current: contracts.ModelSelection, target: contracts.ModelSelection, caps: contracts.OrchestrationV2ProviderCapabilities) -> orch_model.SelectionPlan fails { orch_model.AdapterError } {
+        if at.driver != DRIVER { return orch_model.Adapters.plan_selection(at, current, target, caps)? }
+        .ApplyOnNextTurn
+    }
+    fn needs_own_turn(at: orch_model.Instance, words: str, provider_thread_id: str) -> bool {
+        if at.driver != DRIVER { return orch_model.Adapters.needs_own_turn(at, words, provider_thread_id) }
+        false
+    }
+    /// Codex reports the window with each turn's usage.
+    fn context_window(at: orch_model.Instance, selection: contracts.ModelSelection, cwd: Option<str>) -> Option<i64> {
+        if at.driver != DRIVER { return orch_model.Adapters.context_window(at, selection, cwd) }
+        .None
+    }
+    fn run(input: orch_model.OpenSession) fails { orch_model.AdapterError } {
+        if input.instance.driver != DRIVER { return orch_model.Adapters.run(input)? }
+        run_session(input, shown)?
+    }
+}
+
+/// Codex's sessions for the server's `Sessions` chain, after `orch_model.Adapters.None`.
+pub bundle Sessions = { Server.Live, Codex.Adapters }
+
+fn wire<T: contracts.Codec>(x: T) -> std.json.Value { provider_codex.parse(contracts.encode(x)) }
+
+fn open_error(input: orch_model.OpenSession, cause: str) -> orch_model.AdapterError { orch_model.AdapterError.of(.OpenSession, DRIVER, input.provider_session_id, cause) }
+
+/// What a session runs on.
+struct Ready { launch: codex_host.Launch, zone: time.TimeZone, account: Option<codex_account.Opened> = .None }
+
+/// Codex prints reset times in its own `TZ`, else the machine's zone.
+fn codex_zone(env: agentproc.Env) -> time.TimeZone needs { std.sys.Fs } {
+    if env.get("TZ") is .Some(name) {
+        let plain: str = if name.starts_with(":") { name[1..].clone() } else { name.clone() }
+        if time.is_valid_zone_name(plain) {
+            let named: Option<time.TimeZone> = try time.load_system(plain)
+            if move named is .Some(z) { return z.clone() }
+        }
+    }
+    let read = try std.sys.Fs.read("/etc/localtime")
+    if move read is .Ok(bytes) {
+        let local = try time.TimeZone.parse(bytes)
+        if move local is .Ok(z) { return z.clone() }
+    }
+    time.TimeZone.utc()
+}
+
+fn prepare(input: orch_model.OpenSession) -> Ready needs { codex_account.Runtime, core.Bus, agentproc.Os, std.sys.Fs, std.sys.Process, std.sys.Clock, std.Log } fails { orch_model.AdapterError } {
+    let host = codex_host.Host.here()
+    if codex_host.instance_of(input.instance, .None, .None) is .Some(found) {
+        let opened = try codex_host.open_instance(host, found)
+        match move opened {
+            .Ok(i) => return Ready { launch: i.launch(), zone: codex_zone(i.env) }
+            .Err(e) => fail open_error(input, e.message())
+        }
+    }
+    let account = try codex_account.Runtime.open(input.instance)
+    match move account {
+        .Ok(o) => {
+            let i = codex_host.Instance { id: input.instance.instance_id.clone(), display_name: "", accent_color: "", settings: o.settings.clone(), layout: o.layout.clone(), env: o.env.clone(), cwd: host.cwd.clone() }
+            Ready { launch: i.launch(), zone: codex_zone(o.env), account: .Some(o.clone()) }
+        }
+        .Err(e) => {
+            let failed = open_error(input, e.detail)
+            // The setup's own words say what to do.
+            failed.message = e.detail.clone()
+            fail failed
+        }
+    }
+}
+
+fn session_record(input: orch_model.OpenSession, now: str, cwd: str) -> std.json.Value {
+    let folder = provider_codex.string_at(wire(input.runtime_policy), "cwd")
+    let o = provider_codex.obj()
+    o.s("id", input.provider_session_id)
+    o.s("driver", DRIVER)
+    o.s("providerInstanceId", input.instance.instance_id)
+    o.s("status", "ready")
+    o.s("cwd", folder ?? cwd.clone())
+    o.v("model", provider_codex.get(wire(input.model_selection), "model"))
+    o.v("capabilities", provider_codex.parse(CAPABILITIES))
+    o.s("createdAt", now)
+    o.s("updatedAt", now)
+    o.null("lastError")
+    o.done()
+}
+
+struct Runtime {
+    session_id: str
+    instance_id: str
+    link: Link
+    machine: provider_codex.Core
+    /// What each open operation is, to shape its answer.
+    asked: Map<u64, Asked> = Map.new()
+    events: Vec<contracts.ProviderAdapterV2Event> = []
+    closing: Option<u64> = .None
+    unwanted: bool = false
+    /// Why the stream ended, once it did.
+    over: Option<str> = .None
+    /// Wall-clock milliseconds when the monotonic clock read zero, as of the start.
+    base_ms: u64
+}
+
+struct Asked { op: Op, subject: str }
+
+@derive(Copy, Eq, Show)
+enum Op { Thread, Resume, Turn, Steer, Stop, Unload, Answer, Snapshot, Rollback, Fork, Feedback, Inject, Quiet, Tools, Call, Resource, SignIn, SignInDone, Reconnect }
+
+fn run_session(input: orch_model.OpenSession, shown: view std.sync.Shared<std.sync.Mutex<Shown>>) needs {
+    orch_model.SessionHost, Server, processes.AgentScope, codex_account.Runtime, core.Config, core.Bus, agentproc.Os, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.Log,
+} fails { orch_model.AdapterError } {
+    let ready = prepare(input)?
+    // One process serves every sub-agent, so a tool that uses too much memory dies without it.
+    let scope = processes.AgentScope.wrap(processes.Wrap { command: ready.launch.program.clone(), args: ready.launch.args.clone(), name: "codex", thread_id: input.thread_id.clone(), path: ready.launch.env.get("PATH") ?? "", shared: true })
+    let scoped = codex_host.Launch { program: scope.command.clone(), args: scope.args.clone(), ..ready.launch.clone() }
+    let started = try Link.start(scoped, core.Config.paths().state_dir)
+    let link = match move started {
+        .Ok(l) => l
+        .Err(e) => {
+            if ready.account is .Some(o) { codex_account.Runtime.close(o) }
+            fail open_error(input, e.message())
+        }
+    }
+    let wall = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+    let config = provider_codex.Config {
+        instance_id: input.instance.instance_id.clone(), sharing: ready.account.is_some(), continuation: Server.takes_continuations(), zone: ready.zone.clone(), client_version: core.SERVER_VERSION.clone(),
+    }
+    let machine = provider_codex.Core.open(move config, session_record(input, core.iso(wall.to_i64()), core.Config.info().cwd), wall)
+    machine.shown_failures = std.sync.Shared.with_mutex(shown, { mut s => s.by_thread.clone() })
+    let r = Runtime { session_id: input.provider_session_id.clone(), instance_id: input.instance.instance_id.clone(), link, machine, base_ms: wall - codex_host.mono_ms() }
+    let setups = new_setups()
+    provide { Around(input.instance.instance_id.clone(), input.prompt_suggestions, setups.share()) } { r.serve(ready.account) }
+    r.link.close()
+    if !scope.unit.is_empty() { processes.AgentScope.stop(scope.unit) }
+    let failures = r.machine.shown_failures.clone()
+    std.sync.Shared.with_mutex(shown, { mut s => s.by_thread = failures.clone() })
+    for s in std.sync.Shared.with_mutex(setups, { mut s => s.by_thread.values() }) { Server.end_mcp(s) }
+    std.sync.Shared.release_mutex(move setups)
+    if ready.account is .Some(o) { codex_account.Runtime.close(o) }
+    if r.closing is .Some(ticket) { orch_model.SessionHost.reply(ticket, .Done); return }
+    if r.over is .Some(why) { fail stream_error(r, why) }
+}
+
+/// The end of a session nobody asked for, in words a user may see.
+fn stream_error(r: Runtime, why: str) -> orch_model.AdapterError {
+    let e = orch_model.AdapterError.of(.EventStream, DRIVER, r.session_id, why)
+    if r.link.exit_code is .Some(code) { e.message = "The provider event stream closed unexpectedly: ${exit_words(code, r.link.stderr)}" }
+    if why.starts_with("Codex app-server did not answer") { e.message = why.clone() }
+    e
+}
+
+/// Only the status is told; what Codex printed can hold anything.
+fn exit_words(code: u64, stderr: str) -> str {
+    let denied = stderr.contains("EPERM") || stderr.contains("Operation not permitted")
+    let advice: str = if denied { "It was denied access to a file or folder (EPERM). On macOS, allow T3 Code under System Settings > Privacy & Security > Files and Folders, or move the project out of Desktop, Documents, or Downloads, then retry the turn." } else { "Check the server logs for the provider's output, then retry the turn." }
+    "the provider process exited with code $code. $advice"
+}
+
+fn Runtime.serve(mut r: Runtime, account: Option<codex_account.Opened>) needs {
+    orch_model.SessionHost, Server, provider_codex.Outside, codex_account.Runtime, agentproc.Os, std.sys.Net, std.sys.Clock,
+} {
+    let decoded = try contracts.decode<contracts.OrchestrationV2ProviderSession>(std.json.encode(r.machine.session_record()))
+    match move decoded {
+        .Ok(s) => orch_model.SessionHost.opened(r.session_id, orch_model.OpenedSession { session: s.clone(), traits: TRAITS })
+        .Err(bad) => { r.over = .Some("the session record does not fit the contract: expected ${bad.expected} at byte ${bad.at}"); return }
+    }
+    let wake = orch_model.SessionHost.wake_fd(r.session_id)
+    while r.closing.is_none() && !r.unwanted && r.over.is_none() {
+        r.tick()
+        r.settle()
+        r.wait(wake)
+        r.tick()
+        while orch_model.SessionHost.next(r.session_id) is .Some(ticket) {
+            r.handle(ticket)
+            r.settle()
+            if r.closing.is_some() { break }
+        }
+        r.link.pump(mut r.machine, codex_host.mono_ms())
+        r.settle()
+        r.link.follow(r.machine.is_working())
+        if account is .Some(o) && codex_account.Runtime.revoked(o) { r.over = .Some("The ChatGPT account behind this session changed.") }
+    }
+    // Nobody is left waiting for an answer.
+    if !r.link.ended {
+        r.machine.exited("The Codex session was closed.")
+        r.settle()
+    }
+    r.flush()
+}
+
+fn Runtime.tick(mut r: Runtime) needs { provider_codex.Outside, std.sys.Clock } {
+    let now = r.base_ms + codex_host.mono_ms()
+    r.machine.skew = std.sys.Clock.wall().ns / 1_000_000 - now.to_i64()
+    r.machine.tick(now)
+}
+
+fn Runtime.wait(r: Runtime, wake: i32) needs { agentproc.Os, std.sys.Clock } {
+    let watches = r.link.watches()
+    if wake >= 0 { watches.push(agentproc.Watch { fd: wake, write: false }) }
+    let limit: u64 = if wake < 0 { 20 } else { IDLE_WAIT_MS }
+    if r.machine.next_due() is .Some(due) {
+        let now = r.base_ms + codex_host.mono_ms()
+        limit = std.num.min(limit, if due > now { due - now } else { 0 })
+    }
+    codex_host.wait_for(watches, limit)
+}
+
+/// Carries out what the machine decided, in order: events before the answer they led to.
+fn Runtime.settle(mut r: Runtime) needs { orch_model.SessionHost, Server, agentproc.Os, std.sys.Net } {
+    for o in r.link.deliver(mut r.machine) {
+        match o {
+            .Event(v) => {
+                let decoded = try contracts.decode<contracts.ProviderAdapterV2Event>(std.json.encode(v.clone()))
+                match move decoded {
+                    .Ok(e) => r.events.push(e.clone())
+                    .Err(bad) => Server.warn("Codex event ${provider_codex.text(v, "type")} does not fit the contract: expected ${bad.expected} at byte ${bad.at}")
+                }
+            }
+            .Reply { ticket, value } => {
+                r.flush()
+                let asked = r.asked.shift_remove(ticket) ?? Asked { op: .Quiet, subject: "" }
+                orch_model.SessionHost.reply(ticket, shaped(asked, value))
+            }
+            .Failed { ticket, fault } => {
+                r.flush()
+                let asked = r.asked.shift_remove(ticket) ?? Asked { op: .Quiet, subject: "" }
+                orch_model.SessionHost.reply(ticket, .Failed(adapter_error(asked, fault)))
+            }
+            .Offer(v) => Server.offer(r.session_id, v)
+            .Usage(v) => Server.usage(r.instance_id, v)
+            .Ended(why) => { r.over = .Some(why.clone()) }
+            _ => {}
+        }
+    }
+    r.flush()
+}
+
+fn Runtime.flush(mut r: Runtime) needs { orch_model.SessionHost } {
+    if r.events.is_empty() { return }
+    if !orch_model.SessionHost.emit(r.session_id, std.mem.take(mut r.events)) { r.unwanted = true }
+}
+
+// ---- operations --------------------------------------------------------------------------------
+
+fn turn_record(t: orch_model.TurnInput) -> std.json.Value {
+    let o = provider_codex.obj()
+    if t.agent_feedback is .Some(mode) { o.v("agentFeedback", wire(mode)) }
+    o.v("appThread", wire(t.app_thread))
+    o.s("threadId", t.thread_id)
+    o.s("runId", t.run_id)
+    o.v("runOrdinal", std.json.Value.from_i64(t.run_ordinal))
+    o.v("providerTurnOrdinal", std.json.Value.from_i64(t.provider_turn_ordinal))
+    o.maybe("restartContinuationOfRunId", t.restart_continuation_of_run_id)
+    if t.resume { o.b("resume", true) }
+    o.s("attemptId", t.attempt_id)
+    o.s("rootNodeId", t.root_node_id)
+    o.v("providerThread", wire(t.provider_thread))
+    o.v("message", wire(t.message))
+    if t.inline_context_length is .Some(n) { o.n("inlineContextLength", n) }
+    o.v("modelSelection", wire(t.model_selection))
+    o.v("runtimePolicy", wire(t.runtime_policy))
+    if t.app_context is .Some(notes) { o.v("appContext", note_records(notes)) }
+    o.done()
+}
+
+fn note_records(notes: Vec<orch_model.AppContext>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for n in notes {
+        let o = provider_codex.obj()
+        o.s("key", n.key)
+        o.s("text", n.text)
+        out.push(o.done())
+    }
+    provider_codex.list(out)
+}
+
+fn about(thread: contracts.OrchestrationV2ProviderThread) -> provider_codex.Obj {
+    let o = provider_codex.obj()
+    o.v("providerThread", wire(thread))
+    o
+}
+
+fn thread_id_of(thread: contracts.OrchestrationV2ProviderThread) -> str { thread.id.value.clone() }
+
+fn Runtime.handle(mut r: Runtime, ticket: orch_model.Ticket) needs { orch_model.SessionHost, provider_codex.Outside } {
+    let o = provider_codex.obj()
+    let (name, op, subject): (str, Op, str) = match ticket.op {
+        .Close => {
+            r.closing = .Some(ticket.id)
+            return
+        }
+        .HasBackgroundWork { provider_thread_id, .. } => {
+            let busy = if provider_thread_id is .Some(id) { r.machine.has_background_work_for(id) } else { r.machine.has_background_work() }
+            orch_model.SessionHost.reply(ticket.id, .Flag(busy))
+            return
+        }
+        .EnsureThread { thread_id, model_selection, runtime_policy, .. } => {
+            o.s("threadId", thread_id)
+            o.v("modelSelection", wire(model_selection))
+            o.v("runtimePolicy", wire(runtime_policy))
+            ("ensureThread", .Thread, thread_id.clone())
+        }
+        .ResumeThread { provider_thread, thread_id, model_selection, runtime_policy, .. } => {
+            o = about(provider_thread)
+            o.maybe("threadId", thread_id)
+            if model_selection is .Some(m) { o.v("modelSelection", wire(m)) }
+            if runtime_policy is .Some(p) { o.v("runtimePolicy", wire(p)) }
+            ("resumeThread", .Resume, thread_id_of(provider_thread))
+        }
+        .InjectHistory { provider_thread, messages, context } => {
+            o = about(provider_thread)
+            o.v("messages", provider_codex.list([wire(m) for m in messages]))
+            o.s("context", context)
+            ("injectHistory", .Inject, thread_id_of(provider_thread))
+        }
+        .StartTurn(t) => {
+            o.all(turn_record(t))
+            ("startTurn", .Turn, t.run_id.clone())
+        }
+        .ResumeTurn(t) => {
+            o.all(provider_codex.with(turn_record(t), "resume", provider_codex.jbool(true)))
+            ("startTurn", .Turn, t.run_id.clone())
+        }
+        .CompactThread(t) => {
+            o.all(turn_record(t))
+            ("compactThread", .Turn, t.run_id.clone())
+        }
+        .SteerTurn(s) => {
+            o = about(s.provider_thread)
+            o.s("threadId", s.thread_id)
+            o.s("runId", s.run_id)
+            o.s("providerTurnId", s.provider_turn_id)
+            o.v("message", wire(s.message))
+            if s.model_selection is .Some(m) { o.v("modelSelection", wire(m)) }
+            if s.app_context is .Some(notes) { o.v("appContext", note_records(notes)) }
+            ("steerTurn", .Steer, s.run_id.clone())
+        }
+        .InterruptTurn { provider_thread, provider_turn_id, request_runtime_restart } => {
+            o = about(provider_thread)
+            o.s("providerTurnId", provider_turn_id)
+            if request_runtime_restart { o.b("requestRuntimeRestart", true) }
+            ("interruptTurn", .Stop, provider_turn_id.clone())
+        }
+        .ApplyModelSelection { provider_thread, model_selection } => {
+            o = about(provider_thread)
+            o.v("modelSelection", wire(model_selection))
+            ("applyModelSelection", .Quiet, thread_id_of(provider_thread))
+        }
+        .ApplyThreadTitle { provider_thread, title } => {
+            o = about(provider_thread)
+            o.s("title", title)
+            ("applyThreadTitle", .Quiet, thread_id_of(provider_thread))
+        }
+        .UnloadThread { provider_thread, await_closed, archive } => {
+            o = about(provider_thread)
+            if await_closed { o.b("awaitClosed", true) }
+            if archive { o.b("archive", true) }
+            ("unloadThread", .Unload, thread_id_of(provider_thread))
+        }
+        .RespondToRuntimeRequest { request_id, decision, answers_json, .. } => {
+            o.s("requestId", request_id)
+            if decision is .Some(d) { o.v("decision", wire(d)) }
+            if answers_json is .Some(a) { o.v("answers", provider_codex.parse(a)) }
+            ("respondToRuntimeRequest", .Answer, request_id.clone())
+        }
+        .ReadThreadSnapshot { provider_thread } => { o = about(provider_thread); ("readThreadSnapshot", .Snapshot, thread_id_of(provider_thread)) }
+        .RollbackThread { provider_thread, target, provider_thread_turns } => {
+            o = about(provider_thread)
+            let t = provider_codex.obj()
+            match target {
+                .ThreadStart { .. } => t.s("type", "thread_start")
+                .ProviderTurn { provider_turn, .. } => {
+                    t.s("type", "provider_turn")
+                    t.v("providerTurn", wire(provider_turn))
+                }
+            }
+            o.v("target", t.done())
+            o.v("providerThreadTurns", provider_codex.list([wire(turn) for turn in provider_thread_turns]))
+            ("rollbackThread", .Rollback, thread_id_of(provider_thread))
+        }
+        .ForkThread(f) => {
+            o.v("sourceProviderThread", wire(f.source_provider_thread))
+            if f.source_provider_turns is .Some(turns) { o.v("sourceProviderTurns", provider_codex.list([wire(turn) for turn in turns])) }
+            o.maybe("providerTurnId", f.provider_turn_id)
+            o.s("targetThreadId", f.target_thread_id)
+            o.maybe("ownerNodeId", f.owner_node_id)
+            if f.model_selection is .Some(m) { o.v("modelSelection", wire(m)) }
+            if f.runtime_policy is .Some(p) { o.v("runtimePolicy", wire(p)) }
+            ("forkThread", .Fork, thread_id_of(f.source_provider_thread))
+        }
+        .UploadFeedback { provider_thread, reason } => {
+            o = about(provider_thread)
+            o.maybe("reason", reason)
+            ("uploadFeedback", .Feedback, thread_id_of(provider_thread))
+        }
+        .McpListTools { provider_thread, server } => {
+            o = about(provider_thread)
+            o.s("server", server)
+            ("mcpApps.listTools", .Tools, server.clone())
+        }
+        .McpCallTool { provider_thread, server, tool, arguments_json } => {
+            o = about(provider_thread)
+            o.s("server", server)
+            o.s("tool", tool)
+            o.v("arguments", provider_codex.parse(arguments_json))
+            ("mcpApps.callTool", .Call, server.clone())
+        }
+        .McpReadResource { provider_thread, server, uri } => {
+            o = about(provider_thread)
+            o.s("server", server)
+            o.s("uri", uri)
+            ("mcpApps.readResource", .Resource, server.clone())
+        }
+        .McpSignInStart { provider_thread, server } => {
+            o = about(provider_thread)
+            o.s("server", server)
+            ("mcpSignIn.start", .SignIn, server.clone())
+        }
+        .McpSignInComplete { provider_thread, server, callback_url } => {
+            o = about(provider_thread)
+            o.s("server", server)
+            o.s("callbackUrl", callback_url)
+            ("mcpSignIn.complete", .SignInDone, server.clone())
+        }
+        .McpReconnect { server, .. } => {
+            o.s("server", server)
+            ("mcpSignIn.reconnect", .Reconnect, server.clone())
+        }
+        .StopTask { .. } | .AwaitBackgroundTasks { .. } | .StopSubagent { .. } | .NativeTurnKept { .. } => {
+            orch_model.SessionHost.reply(ticket.id, .Failed(orch_model.AdapterError.of(.Unsupported, DRIVER, "this operation", "")))
+            return
+        }
+    }
+    r.asked.insert(ticket.id, Asked { op, subject })
+    r.machine.operate(ticket.id, name, o.done())
+}
+
+/// An operation's result as the reply its caller expects.
+fn shaped(asked: Asked, value: std.json.Value) -> orch_model.SessionReply {
+    match asked.op {
+        .Thread | .Resume | .Fork => {
+            let decoded = try contracts.decode<contracts.OrchestrationV2ProviderThread>(std.json.encode(value.clone()))
+            match move decoded { .Ok(t) => .Thread(t.clone()), .Err(bad) => misfit(bad) }
+        }
+        .Snapshot | .Rollback => {
+            let decoded = try contracts.decode<contracts.OrchestrationV2ProviderThread>(std.json.encode(provider_codex.get(value, "providerThread")))
+            match move decoded { .Ok(t) => .Snapshot(orch_model.ThreadSnapshot { provider_thread: t.clone() }), .Err(bad) => misfit(bad) }
+        }
+        .Inject => .Flag(value.as_bool() ?? false)
+        .Feedback => .Text(provider_codex.text(value, "feedbackId"))
+        .Tools | .Call | .Resource => .Json(std.json.encode(value.clone()))
+        .SignIn => .OptText(provider_codex.string_at(value, "authorizationUrl"))
+        _ => .Done
+    }
+}
+
+fn misfit(bad: contracts.DecodeError) -> orch_model.SessionReply {
+    .Failed(orch_model.AdapterError.of(.Protocol, DRIVER, "a provider thread record does not fit the contract", "expected ${bad.expected} at byte ${bad.at}"))
+}
+
+const IN_USE: str = "This conversation is open in another Codex client, such as the Codex app, the Codex CLI, or an IDE extension. Codex lets one client write to a conversation at a time. Quit that client, then send your message again."
+
+fn all_digits(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    !s.is_empty()
+}
+
+/// Codex's fixed-shape refusals that tell the user what to change; its other words stay in the log.
+fn shown_refusal(f: provider_codex.Fault) -> str {
+    let head = "goal objective must be at most "
+    let tail = " characters"
+    let limit = f.detail.starts_with(head) && f.detail.ends_with(tail) && f.detail.len() > head.len() + tail.len() && all_digits(f.detail[head.len()..f.detail.len() - tail.len()].clone())
+    if f.method == "thread/goal/set" && (limit || f.detail == "goal objective must not be empty") { return "Codex rejected the goal: ${f.detail}." }
+    for name in ["approval_policy", "sandbox_mode"] {
+        let lead = "invalid value for `$name`: `"
+        let at = f.detail.find(lead) ?? continue
+        let from = at + lead.len()
+        let end = f.detail.find_from("` is not in the allowed set ", from) ?? continue
+        let value: str = f.detail[from..end].clone()
+        if value.is_empty() || value.len() > 32 { continue }
+        return "Codex's managed requirements do not allow `$name` `$value`, which this thread's access mode uses. Switch the thread to an access mode the policy allows."
+    }
+    ""
+}
+
+/// The error a caller sees, with the words the TypeScript server would show for it.
+fn adapter_error(asked: Asked, f: provider_codex.Fault) -> orch_model.AdapterError {
+    let cause: str = if f.tag == "request" { "Codex refused ${f.method} (${f.code}): ${f.detail}" } else { f.detail.clone() }
+    if f.tag == "sign_in" { return orch_model.AdapterError.of(.McpSignIn, DRIVER, f.detail, cause) }
+    let tag: orch_model.AdapterErrorTag = match asked.op {
+        .Thread => .EnsureThread
+        .Resume => if f.tag == "request" && f.code == -32600 && f.detail.contains("already has an active writer") { .ThreadInUse } else { .ResumeThread }
+        .Turn => .TurnStart
+        .Steer => .SteerRun
+        .Stop => if f.tag == "stop_timeout" { .InterruptTimeout } else { .Interrupt }
+        .Answer => .RuntimeRequestResponse
+        .Snapshot => .ReadThreadSnapshot
+        .Rollback => .RollbackThread
+        .Fork => .ForkThread
+        _ => .Protocol
+    }
+    let subject: str = match tag {
+        .ThreadInUse => IN_USE
+        .Protocol => match asked.op {
+            .Unload => "Failed to unload Codex thread for provider thread ${asked.subject}"
+            .Inject => "Failed to inject historical context"
+            .Feedback => "Failed to upload Codex thread feedback"
+            .Tools => "Failed to list Codex MCP tools"
+            .Call => "Codex MCP tool call failed"
+            .Resource => "Codex MCP resource read failed"
+            .SignIn => "Failed to start a Codex MCP sign-in"
+            _ => f.detail.clone()
+        }
+        _ => asked.subject.clone()
+    }
+    let e = orch_model.AdapterError.of(tag, DRIVER, subject, cause)
+    if !f.reason.is_empty() { e.reason = .Some(f.reason.clone()) }
+    let known = if f.tag == "request" { shown_refusal(f) } else { "" }
+    if f.tag == "unresponsive" || f.tag == "retired" || f.tag == "goal_too_long" || f.tag == "event_stream" { known = f.detail.clone() }
+    if !known.is_empty() && tag != .ThreadInUse { e.message = known }
+    e
+}
+
+test "only fixed-shape refusals reach the user" {
+    let f = provider_codex.Fault { tag: "request", code: -32600, method: "thread/goal/set", detail: "goal objective must be at most 4000 characters" }
+    assert adapter_error(Asked { op: .Turn, subject: "run" }, f).message == "Codex rejected the goal: goal objective must be at most 4000 characters."
+    f.detail = "secret at /home/x"
+    let hidden = adapter_error(Asked { op: .Turn, subject: "run" }, f)
+    assert hidden.message == "Failed to start run run on codex provider thread." && hidden.cause.contains("secret")
+    f.detail = "invalid value for `sandbox_mode`: `DangerFullAccess` is not in the allowed set [ReadOnly]"
+    assert adapter_error(Asked { op: .Turn, subject: "run" }, f).message.contains("`sandbox_mode` `DangerFullAccess`")
+    let busy = provider_codex.Fault { tag: "request", code: -32600, method: "thread/resume", detail: "thread x already has an active writer" }
+    assert adapter_error(Asked { op: .Resume, subject: "t" }, busy).tag == .ThreadInUse
+}

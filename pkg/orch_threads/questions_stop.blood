@@ -1,0 +1,128 @@
+/// The `delegated-tasks.stop` effect (`ThreadManagementService.stopDelegatedTasks`): stops the tasks a
+/// thread delegated, and theirs, wherever they still do something.
+///
+/// Covers [[DelegatedStop.Effects]].
+namespace orch_threads
+
+/// A stop that takes longer is retried.
+priv const STOP_TIMEOUT_MS: i64 = 30_000
+
+priv fn needs_stop(child: contracts.OrchestrationV2ThreadProjection) -> bool {
+    if child.thread.deleted_at.is_some() { return false }
+    let latest: Option<contracts.OrchestrationV2Run> = .None
+    for r in child.runs { if !(r.status is .Queued) { latest = .Some(r.clone()) } }
+    let stoppable = child.runs.any({ r => r.status is .Preparing | .Starting | .Running | .Queued || (match r.delegated_completion { .Some(c) => c.delivery.is_some(), .None => false }) })
+    let recovery = false
+    if latest is .Some(run) {
+        let resume_off = match child.thread.limit_recovery {
+            .Some(.Some(l)) => l.run_id != run.id || l.auto_resume
+            _ => true
+        }
+        recovery = run.status is .Cancelled || (run.status is .Failed && (run.restart_continuation_of_run_id.is_some() || resume_off))
+    }
+    let auto_resume = match child.thread.limit_recovery { .Some(.Some(l)) => l.auto_resume, _ => false }
+    let pending_task = child.subagents.any({ task =>
+        (task.origin is .ProviderNative && task.run_id.is_some() && orch_core.is_work_active(task.status))
+            || (task.origin is .AppOwned && (orch_core.is_work_active(task.status)
+                || (task.run_id.is_some() && !(match task.completion_delivery { .Some(d) => d.state is .Acknowledged | .Delivered | .Disposed, .None => false }))))
+    })
+    stoppable || recovery || auto_resume
+        || (child.thread.pull_requests.clone() ?? []).any({ l => l.watch.is_some() })
+        || orch_core.has_background_work(latest, child)
+        || child.turn_items.any({ i => match i { .LinkRequest(x) => x.link_status is .Pending, _ => false } })
+        || pending_task
+}
+
+priv struct Stop { priv command_id: str, priv reason: Option<str>, priv started_ms: i64, priv failure: str = "" }
+
+priv fn note_refusal(mut s: Stop, parent: str, target: str, sent: str) needs { std.Log } {
+    std.Log.warn("Unable to stop a delegated task", [std.log.Field.Str("parentThreadId", parent), std.log.Field.Str("target", target), std.log.Field.Str("cause", sent)])
+    if s.failure.is_empty() { s.failure = sent.clone() }
+}
+
+priv fn send_stop(mut s: Stop, parent: str, target: str, c: contracts.OrchestrationV2ServerCommand) -> bool needs { orch_model.Orchestrator, std.Log } {
+    match (try orch_model.Orchestrator.dispatch(c)) {
+        .Ok(_) => true
+        .Err(e) => {
+            note_refusal(mut s, parent, target, e.message)
+            false
+        }
+    }
+}
+
+priv fn stop_tasks(mut s: Stop, thread_id: str) needs { orch_model.Orchestrator, orch_model.Records, std.Log, std.sys.Clock } {
+    if core.now_ms() - s.started_ms > STOP_TIMEOUT_MS {
+        if s.failure.is_empty() { s.failure = "Timed out after 30s." }
+        return
+    }
+    let all = match (try orch_model.Records.thread(thread_id, [.Subagents], orch_model.Filter {})) {
+        .Ok(p) => p.clone()
+        .Err(_) => {
+            note_refusal(mut s, thread_id, thread_id, "Could not read the thread's delegated tasks.")
+            return
+        }
+    }
+    let active: Set<str> = Set.new()
+    for task in all.subagents {
+        if task.origin is .AppOwned && task.child_thread_id is .Some(c) && orch_core.is_work_active(task.status) { let _ = active.insert(c.value.clone()) }
+    }
+    let done: Set<str> = Set.new()
+    for task in all.subagents {
+        if !(task.origin is .AppOwned) { continue }
+        let .Some(child_id) = task.child_thread_id else {
+            // A task in a linked environment ends here; its follower then stops it there. One with its
+            // result keeps it, but its thread there may run follow-up work.
+            if task.remote_child.is_none() { continue }
+            let command = contracts.CommandId { value: "${s.command_id}:stop:${task.id.value}" }
+            let c: contracts.OrchestrationV2ServerCommand = .DelegatedTaskRemoteStop(contracts.OrchestrationV2InternalCommandDelegatedTaskRemoteStop {
+                command_id: command.clone(), parent_thread_id: thread_id_of(thread_id), task_id: task.id.clone(),
+            })
+            if task.result.is_none() {
+                let why: str = match s.reason { .Some(r) => "Stopped with its parent: $r", .None => "Stopped with its parent." }
+                c = .DelegatedTaskRemoteComplete(contracts.OrchestrationV2InternalCommandDelegatedTaskRemoteComplete {
+                    command_id: command, parent_thread_id: thread_id_of(thread_id), task_id: task.id.clone(), status: .Interrupted, result: why,
+                })
+            }
+            let _ = send_stop(mut s, thread_id, task.id.value, c)
+            continue
+        }
+        let child: str = child_id.value.clone()
+        // Follow-up tasks reuse a child thread; walk its subtree only once.
+        if !done.insert(child.clone()) { continue }
+        let should = active.contains(child)
+        let delegates = true
+        if !should {
+            let read = match (try orch_model.Records.thread(child, [.Runs, .ProviderThreads, .TurnItems, .Subagents], orch_model.Filter {
+                turn_item_types: .Some(["command_execution", "dynamic_tool", "subagent", "link_request"]), turn_item_statuses: .Some(["pending", "running", "waiting"]),
+            })) {
+                .Ok(p) => p.clone()
+                .Err(_) => {
+                    note_refusal(mut s, thread_id, child, "Could not read the task's thread.")
+                    continue
+                }
+            }
+            should = needs_stop(read)
+            delegates = read.subagents.any({ x => x.origin is .AppOwned })
+        }
+        if should {
+            let sent = send_stop(mut s, thread_id, child, .ThreadStop(contracts.OrchestrationV2CommandThreadStop {
+                command_id: contracts.CommandId { value: "${s.command_id}:stop:$child" }, thread_id: thread_id_of(child), reason: s.reason.clone(), stop_delegated_tasks: .Some(false),
+            }))
+            if !sent { continue }
+        }
+        if delegates { stop_tasks(mut s, child) }
+    }
+}
+
+pub layer DelegatedStop.Effects: orch_model.Effects needs { orch_model.Effects, orch_model.Orchestrator, orch_model.Records, std.Log, std.sys.Clock } {
+    fn run(e: orch_model.Effect, will_retry: bool) -> orch_model.EffectEnd {
+        match e.request {
+            .DelegatedTasksStop(r) => {
+                let s = Stop { command_id: e.command_id.clone(), reason: r.reason.clone(), started_ms: core.now_ms() }
+                stop_tasks(mut s, e.thread_id)
+                if s.failure.is_empty() { .Done } else { .Failed { error: s.failure.clone() } }
+            }
+            _ => orch_model.Effects.run(e, will_retry)
+        }
+    }
+}

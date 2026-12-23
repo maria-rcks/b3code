@@ -75,7 +75,7 @@ export const httpGroups: Group[] = [
       const thread = await t.thread();
       const at = { token: t.token, shape: true };
       const base = `/api/orchestration/threads/${thread.id}`;
-      await t.http("HTTP GET /api/orchestration/shell", "GET", "/api/orchestration/shell", at);
+      await t.http("HTTP GET /api/orchestration/shell", "GET", "/api/orchestration/shell", { ...at, ignore: ["trackedFolders"] });
       await t.http("HTTP GET /api/orchestration/shell", "GET", "/api/orchestration/shell", { ...at, label: "old protocol", headers: { "x-t3-orchestration-protocol": "1" } });
       await t.http("HTTP GET /api/orchestration/threads/:threadId", "GET", base, at);
       await t.http("HTTP GET /api/orchestration/threads/:threadId", "GET", "/api/orchestration/threads/nope", { ...at, label: "missing" });

@@ -1,6 +1,7 @@
 // Device support against stand-in tools: the RPCs, the state subscription, an SSH device host and
 // the hub proxy. Each group boots a server of its own on a fake machine (device/fixtures.ts).
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as path from "node:path";
@@ -200,7 +201,7 @@ const streamed = (t: Side, url: string) =>
 const cloud = () => {
   const running: ChildProcess[] = [];
   const serve = async (args: string[]) => {
-    const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "inherit"] });
+    const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, FAKE_EXPO_TLS: "1" } });
     running.push(child);
     await new Promise((resolve) => child.stdout!.once("data", resolve));
   };
@@ -234,6 +235,20 @@ const cloud = () => {
   };
 };
 
+/** Asks the server to stop, as a service manager does, and waits for it. */
+const stopped = async (side: Side) => {
+  side.client.close();
+  process.kill(side.server.pid, "SIGTERM");
+  for (let i = 0; i < 1_000; i++) {
+    try {
+      process.kill(side.server.pid, 0);
+    } catch {
+      return;
+    }
+    await sleep(20);
+  }
+};
+
 export const deviceGroups: Group[] = [
   {
     name: "device.cloud",
@@ -262,6 +277,12 @@ export const deviceGroups: Group[] = [
                 const ticket = await mediaTicket(side);
                 const shot = await request(side.server.origin, "GET", `/api/device-hub/vendor/serve-sim/api/screenshot?hostId=${host}&device=${encodeURIComponent(id)}&wsTicket=${ticket}`);
                 side.check(HUB, `${host} screenshot`, shot.status === 200, { status: shot.status, type: shot.headers["content-type"] });
+                if (host === "cloud") {
+                  // An Expo preview host is TLS: a stream that does not end, and the input socket.
+                  const stream = await streamed(side, `/vendor/serve-sim/helper/${id}/stream.mjpeg?hostId=cloud`);
+                  side.check(HUB, "cloud mjpeg over TLS", stream.status === 200, stream);
+                  await socket(side, `/vendor/serve-sim/helper/ws?hostId=cloud&device=${id}`, "cloud socket over TLS");
+                }
                 await call(side, "device.close", { threadId: thread, hostId: host, shutdown: true }, `close on ${host}`);
               }
               await call(side, "device.configure", { enabled: false }, "cloud: disable");
@@ -269,6 +290,14 @@ export const deviceGroups: Group[] = [
             side.check("subscribeDeviceState", "cloud statuses", true, {
               statuses: Object.fromEntries(["cloud", "pool"].map((host) => [host, [...new Set(states.map((s) => s.hostStatuses?.[host]?.status ?? "none"))]])),
             });
+            // Sessions and leases are billed or held until released: stopping the server releases them.
+            await call(side, "device.configure", { enabled: true }, "cloud: enable again");
+            const again = await call(side, "device.list", {}, "cloud: list again", { sort: true });
+            for (const host of ["cloud", "pool"]) {
+              const device = again?.devices?.find((entry: any) => entry.hostId === host && entry.platform === "ios");
+              await call(side, "device.open", { threadId: thread, hostId: host, deviceId: device?.id ?? "none", platform: "ios" }, `open on ${host} before stopping`);
+            }
+            await stopped(side);
             const operations = (await fakes.expoCalls()).filter((c: any) => c.operation).map((c: any) => `${c.operation} ${c.authorization}`);
             side.check("device.close", "what Expo was asked to stop", true, { stops: operations.filter((o: string) => o.startsWith("T3Stop")).length, creates: operations.filter((o: string) => o.startsWith("T3Create")).length });
             side.check("device.close", "leases the gateway saw released", true, { released: fakes.gatewayCalls().filter((line) => line.startsWith("DELETE")).length });
@@ -369,6 +398,49 @@ export const deviceGroups: Group[] = [
         });
         side.check("subscribeDeviceState", "ssh statuses", true, { statuses: [...new Set(states.map((s) => s.hostStatuses?.box?.status ?? "none"))] });
         side.check("device.list", "the ssh host installed its tools", true, { installs: machine.calls("remote").filter((line) => line.startsWith("npm install")) });
+      }),
+  },
+  {
+    name: "device.cleanup",
+    run: (t) =>
+      onMachine(t, async (side, machine) => {
+        const projectId = await side.projectId();
+        await call(side, "device.configure", { enabled: true, agentAccessEnabled: true }, "for cleanup");
+        const command = (type: string, body: object) =>
+          side.call("orchestration.dispatchCommand", { type, commandId: randomUUID(), ...body }, { as: "device.close", label: `${type} for cleanup`, shape: true });
+        for (const [type, id] of [["thread.settle", "thread-settled"], ["thread.archive", "thread-archived"], ["thread.delete", "thread-deleted"]]) {
+          await command("thread.create", { createdBy: "user", creationSource: "web", threadId: id, projectId, title: id, modelSelection: { instanceId: "claudeAgent", model: "claude-haiku-4-5" }, runtimeMode: "full-access", interactionMode: "default", branch: null, worktreePath: null });
+          const states = await followed(side, async () => {
+            await call(side, "device.open", { threadId: id, deviceId: "Pixel_9", platform: "android" }, `open for ${type}`);
+            await command(type!, { threadId: id });
+            await sleep(1_500);
+          });
+          side.check("device.close", `${type} releases the claim`, states.at(-1)?.sessions.length === 0, { sessions: states.at(-1)?.sessions.map((s: any) => s.threadId), booted: states.at(-1)?.devices.map((d: any) => d.booted) });
+        }
+        // Stopping the server stops the hubs it started and the agent daemons, which are detached,
+        // here and on the SSH host.
+        await side.call("server.updateSettings", { patch: { deviceHosts: [machine.sshHost] } }, { as: "device.shutdown", label: "add the ssh host", shape: true });
+        await sleep(1_500);
+        await call(side, "device.open", { threadId: thread, hostId: "box", deviceId: "Pixel_9", platform: "android" }, "open over ssh before stopping", { as: "device.shutdown" });
+        const recorded = () =>
+          spawnSync("find", [machine.root, "-name", "hub.json", "-o", "-name", "daemon.json"], { encoding: "utf8" })
+            .stdout.split("\n")
+            .filter(Boolean)
+            .sort()
+            .map((file) => ({ name: path.basename(file), where: file.includes("/remote/") ? "ssh" : "local", pid: JSON.parse(fs.readFileSync(file, "utf8")).pid as number }));
+        const alive = (pid: number) => {
+          try {
+            return pid > 0 && process.kill(pid, 0);
+          } catch {
+            return false;
+          }
+        };
+        const helpers = recorded();
+        const before = helpers.filter((h) => alive(h.pid)).map((h) => `${h.where} ${h.name}`);
+        await stopped(side);
+        for (let i = 0; i < 500 && helpers.some((h) => alive(h.pid)); i++) await sleep(20);
+        const left = helpers.filter((h) => alive(h.pid)).map((h) => `${h.where} ${h.name}`);
+        side.check("device.shutdown", "stopping the server leaves no helper", left.length === 0, { before, left });
       }),
   },
   {

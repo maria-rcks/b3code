@@ -53,11 +53,14 @@ const shapes: Array<() => object> = [
   () => ({ runs: 6, items: 30, big: true }),
   () => ({ runs: 4, imported: true }),
   () => ({ runs: 170, items: 2, wakes: r.chance(0.5) }),
+  // Long enough that a jump leaves a gap.
+  () => ({ runs: 45, items: 90, wakes: r.chance(0.3) }),
 ];
 if (args.time) {
   add({ runs: 12, items: 30 });
   add({ runs: 60, items: 60 });
   add({ runs: 20, items: 40, work: 300 });
+  add({ runs: 300, items: 80 });
 } else {
   for (let i = 0; i < Number(args.threads); i++) {
     const source = threads.length > 0 && r.chance(0.3) ? r.pick(threads) : undefined;
@@ -118,11 +121,30 @@ const get = (route: string) => async (client: Client): Promise<Answer> => {
   return { value: { status: response.status, type: text === "" ? null : response.headers.get("content-type"), value }, bytes: text.length };
 };
 
+// How often the reference took each path, so a run shows what it proved.
+const paths = new Map<string, number>();
+const took = (what: string, yes: unknown) => yes && paths.set(what, (paths.get(what) ?? 0) + 1);
+const note = (v: any) => {
+  const page = v?.value ?? {};
+  took("detached page", page.detached);
+  took("older page", Array.isArray(page.items) && !page.detached);
+  took("earlier message", page.hasEarlierUserMessage);
+  took("page with tasks", page.subagents);
+  for (const item of v?.items ?? []) {
+    took("replayed event", item.kind === "event");
+    took("snapshot", item.kind === "snapshot");
+    const rows: any[] = item.projection?.visibleTurnItems ?? [];
+    took("folded snapshot", rows.some((row) => row.item.deferredWork));
+    took("fork snapshot", rows.some((row) => row.visibility === "synthetic"));
+    took("blanked body", rows.some((row) => row.item.textOmitted || row.item.filesOmitted || row.item.promptOmitted));
+  }
+};
 let same = 0;
 let differ = 0;
 const bytes = [0, 0];
 const compare = async (name: string, run: (client: Client) => Promise<Answer>) => {
   const [a, b] = await Promise.all(clients.map(run));
+  note(a!.value);
   const found = difference(canon(a!.value), canon(b!.value));
   if (found) {
     if (differ++ < Number(args.show)) console.log(`DIFFER ${name} ${found}`);
@@ -148,19 +170,21 @@ const walk = async (name: string, id: string, cursor: string | null, query: stri
 if (args.time) {
   const measure = async (client: Client, run: (client: Client) => Promise<unknown>) => {
     const times: number[] = [];
-    for (let i = 0; i < 220; i++) {
+    for (let i = 0, began = now(); i < 220 && (i < 25 || now() - began < 2_500); i++) {
       const from = now();
       await run(client);
-      if (i >= 20) times.push(now() - from);
+      if (i >= 5) times.push(now() - from);
     }
     return times;
   };
-  for (const { id } of threads)
+  for (const { id } of threads) {
+    const opened: any = (await get(`${id}/bounded?deferWork=1`)(clients[0]!)).value.value;
     for (const [name, run] of [
       ["getThreadProjection", call("orchestration.getThreadProjection", { threadId: id })],
       ["subscribeThread bounded", stream({ threadId: id, ...everything })],
       ["GET bounded", get(`${id}/bounded?deferWork=1&compactTurnItems=1&dedupeBodies=1&compactIds=1`)],
       ["GET whole", get(id)],
+      ["GET history", get(`${id}/history?cursor=${opened.historyCursor}&deferWork=1&compactIds=1`)],
     ] as const) {
       const row = [];
       for (const client of clients) {
@@ -169,6 +193,7 @@ if (args.time) {
       }
       console.log(`${id} ${name}: ${row.join(", ")} ms, ${round((await run(clients[1]!)).bytes / 1024, 1)} kB`);
     }
+  }
 } else {
   for (const thread of threads) {
     const id: string = thread.id;
@@ -202,7 +227,7 @@ if (args.time) {
         await walk(`${id} work`, id, row.item.deferredWork.cursor, `&view=work&throughEntryId=${encodeURIComponent(row.item.id)}`);
       // Jumps to an entry far back, with and without room for a gap.
       const items = thread.rows.filter(([table]: any) => table === "turn_items").map(([, row]: any) => JSON.parse(row.payload_json));
-      for (let i = 0; i < 6 && items.length > 0 && folded.historyCursor; i++) {
+      for (let i = 0; i < (items.length > 1000 ? 16 : 6) && items.length > 0 && folded.historyCursor; i++) {
         const goal = r.pick(items) as any;
         for (const query of ["", "&deferWork=1", "&deferWork=1&detach=1", "&detach=1&view=conversation"])
           await compare(`${id} jump ${goal.id}${query}`, get(`${id}/history?cursor=${folded.historyCursor}&throughEntryId=${encodeURIComponent(goal.messageId ?? goal.id)}${query}`));
@@ -225,7 +250,7 @@ if (args.time) {
     ["GET history with a bad view", get("t0/history?cursor=abc&view=all")],
   ] as const)
     await compare(name, run);
-  console.log(`seed ${args.seed}: ${same} same, ${differ} differ, bytes ts ${bytes[0]} blood ${bytes[1]}`);
+  console.log(`seed ${args.seed}: ${same} same, ${differ} differ, bytes ts ${bytes[0]} blood ${bytes[1]}; ${[...paths].map(([k, n]) => `${n} ${k}`).join(", ")}`);
 }
 for (const db of databases) db.close();
 for (const client of clients) client.rpc.close();

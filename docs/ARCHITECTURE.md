@@ -132,6 +132,7 @@ T3_BLOOD=/tmp/t3-blood node harness/cli/compare.mjs usage --only 'auth pairing'
 |---|---|---|
 | 1 HTTP reactor (main) | `pkg/http`: accept, parse, write, `/ws` upgrades | no |
 | 1 socket reactor | every WebSocket: frames, acks, scopes, heartbeats | no |
+| 4 press threads | compression of WebSocket messages over 8 KB, and of any for a connection whose tables were dropped | no |
 | 6 fast workers | RPC methods in lane `.Fast`: memory and database | milliseconds |
 | 24 slow workers | lane `.Slow`: child processes, network, big files | yes |
 | 8 HTTP workers | `web.Routes` handlers | yes |

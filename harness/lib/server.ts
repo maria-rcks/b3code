@@ -135,6 +135,7 @@ export const start = async (t: Target, apiPort: number, options: StartOptions = 
     PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
     HOME: home,
     USER: os.userInfo().username,
+    ...(process.env.SCOPES ? { XDG_RUNTIME_DIR: `/run/user/${process.getuid!()}` } : {}),
     SHELL: "/bin/bash",
     LANG: "C.UTF-8",
     TMPDIR: os.tmpdir(),
@@ -145,6 +146,8 @@ export const start = async (t: Target, apiPort: number, options: StartOptions = 
     OTEL_SDK_DISABLED: "true",
     T3CODE_TELEMETRY_ENABLED: "false",
     T3CODE_DEV_SEED: "0",
+    // A source checkout has no prebuilt resource monitor; TypeScript needs one for telemetry.
+    ...(process.env.T3CODE_RESOURCE_MONITOR_PATH ? { T3CODE_RESOURCE_MONITOR_PATH: process.env.T3CODE_RESOURCE_MONITOR_PATH } : {}),
     ...options.env,
   };
   const startedAt = now();
@@ -175,7 +178,10 @@ export const start = async (t: Target, apiPort: number, options: StartOptions = 
     if (exit === undefined) {
       child.kill("SIGTERM");
       for (let i = 0; i < 1000 && exit === undefined; i++) await sleep(10);
-      if (exit === undefined) child.kill("SIGKILL");
+      if (exit === undefined) {
+        console.error(`${t.name} did not stop within 10 s of SIGTERM and was killed`);
+        child.kill("SIGKILL");
+      }
     }
     for (const kid of kids) {
       try {

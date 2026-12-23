@@ -1,0 +1,278 @@
+/// `RepositoryIdentityResolver`: which repository a folder is, from its git remotes. Projects are
+/// grouped and matched by `canonical_key`.
+namespace forge
+
+const IDENTITY_TTL_MS: i64 = 900_000
+const NO_IDENTITY_TTL_MS: i64 = 60_000
+const IDENTITY_CAPACITY: u64 = 512
+const IDENTITY_GIT_MS: u64 = 60_000
+
+pub shareable service Identity {
+    /// `.None` for a folder that is no repository or has no remote naming a host. `refresh` reads git
+    /// again: use it after a clone, a publish or a change of remotes.
+    fn resolve(cwd: str, refresh: bool) -> Option<contracts.RepositoryIdentity>
+}
+
+/// The answer for tests and servers without git.
+pub layer Identity.None: Identity { fn resolve(_cwd: str, _refresh: bool) -> Option<contracts.RepositoryIdentity> { .None } }
+
+@derive(Eq)
+priv struct Root { priv path: str, priv bare: bool = false }
+
+priv struct IdentityState { priv roots: Map<str, Kept<Root>>, priv identities: Map<str, Kept<contracts.RepositoryIdentity>> }
+
+priv fn new_identity_state() -> std.sync.Shared<std.sync.Mutex<IdentityState>> {
+    std.sync.Shared.new_mutex<IdentityState>(IdentityState { roots: Map.new(), identities: Map.new() })
+}
+
+priv fn ttl(found: bool) -> i64 { if found { IDENTITY_TTL_MS } else { NO_IDENTITY_TTL_MS } }
+
+pub layer Identity.Live: Identity needs { Registry, core.Config, core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<IdentityState>> = new_identity_state()
+
+    fn resolve(cwd: str, refresh: bool) -> Option<contracts.RepositoryIdentity> {
+        let known_root: Option<Option<Root>> = if refresh { .None } else { std.sync.Shared.with_mutex(state, { mut s => kept_of(s.roots, cwd, core.now_ms()) }) }
+        let root: Option<Root> = match known_root {
+            .Some(r) => r.clone(),
+            .None => {
+                let found = find_root(cwd)
+                std.sync.Shared.with_mutex(state, { mut s => keep(mut s.roots, IDENTITY_CAPACITY, cwd, found, core.now_ms() + ttl(found.is_some())) })
+                found
+            }
+        }
+        let at = root ?? return .None
+        let key = "${at.bare} ${at.path}"
+        if !refresh && std.sync.Shared.with_mutex(state, { mut s => kept_of(s.identities, key, core.now_ms()) }) is .Some(known) { return known.clone() }
+        let identity = read_identity(at)
+        std.sync.Shared.with_mutex(state, { mut s => keep(mut s.identities, IDENTITY_CAPACITY, key, identity, core.now_ms() + ttl(identity.is_some())) })
+        identity
+    }
+}
+
+/// `.None` when git could not run or did not finish.
+priv fn identity_git(args: Vec<str>) -> Option<CliRan> needs { core.Config, core.Bus, std.sys.Process, std.sys.Clock } {
+    (try run_cli(Cli { program: "git", args: args.clone(), cwd: "", allow_nonzero: true, timeout_ms: IDENTITY_GIT_MS })).ok()
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let real: str = match (try std.sys.Fs.resolve(path)) { .Ok(r) => r.clone(), .Err(e) => return !(e.kind is .NotFound | .NotDir) }
+    match (try std.sys.Fs.stat(real)) { .Ok(s) => s.kind is .Dir, .Err(_) => true }
+}
+
+priv fn find_root(cwd: str) -> Option<Root> needs { core.Config, core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !is_folder(cwd) { return .None }
+    let top = identity_git(["-C", cwd.clone(), "rev-parse", "--show-toplevel"]) ?? return .None
+    if top.code == 0 {
+        // Git appends one line feed; a carriage return before it belongs to the path.
+        let path: str = if top.stdout.ends_with("\n") { top.stdout[0..top.stdout.len() - 1].clone() } else { top.stdout.clone() }
+        return if path.is_empty() { .None } else { .Some(Root { path }) }
+    }
+    // Naming the Git directory keeps `safe.bareRepository=explicit` for both layouts.
+    for (git_dir, entry) in [(".", "HEAD"), (".git", ".git")] {
+        if !(std.sys.Fs.exists(std.path.join(cwd, entry)) ?? true) { continue }
+        let ran = identity_git(["-C", cwd.clone(), "--git-dir=$git_dir", "rev-parse", "--is-bare-repository", "--absolute-git-dir"]) ?? return .None
+        if ran.code != 0 { continue }
+        let line = index_of(ran.stdout, "\n") ?? return .None
+        let path: str = ran.stdout[line + 1..ran.stdout.len()].clone()
+        if path.ends_with("\n") { path = path[0..path.len() - 1].clone() }
+        // A checkout's .git directory contains remotes but is not a project root.
+        return if ran.stdout[0..line] == "true" && !path.is_empty() { .Some(Root { path, bare: true }) } else { .None }
+    }
+    .None
+}
+
+/// Local paths, such as GitButler's `gb-local=.`, would give unrelated repositories one identity.
+priv fn is_local_remote(url: str) -> bool {
+    if starts_with_fold(url, "file:") { return true }
+    if after_scheme(url).is_some() { return false }
+    if windows_drive(url) && url.len() > 2 { return true }
+    // Git treats `host:path` as SCP style only when the colon precedes any slash.
+    let colon = index_of(url, ":") ?? return true
+    for i in 0..colon { if url.byte(i) == '/' || url.byte(i) == '\\' { return true } }
+    false
+}
+
+priv fn is_recognized(url: str) -> bool { match recognize_remote(url) { .Some(i) => i.kind.value != "unknown", .None => false } }
+
+/// `github:owner/repo` reads as SCP syntax with a dotless host.
+priv fn is_shorthand(url: str) -> bool {
+    if after_scheme(url).is_some() { return false }
+    match parse_git_remote_host(url) { .Some(h) => !h.hostname.contains("."), .None => false }
+}
+
+/// `git remote -v` applies `url.*.insteadOf`, which can point a GitHub remote at a proxy or mirror. A
+/// recognized configured URL wins unless it is a shorthand rewritten to a host.
+priv fn identity_remotes(verbose: str, config: str) -> Vec<Remote> {
+    let configured: Map<str, str> = Map.new()
+    for line in config.split("\n") {
+        let gap = index_of(line, " ") ?? continue
+        let key: str = line[0..gap].clone()
+        if !key.starts_with("remote.") || !key.ends_with(".url") || key.len() < 12 || gap + 1 == line.len() { continue }
+        let name: str = key[7..key.len() - 4].clone()
+        if !configured.contains(name) { configured.insert(name, line[gap + 1..line.len()].clone()) }
+    }
+    let out: Vec<Remote> = []
+    for r in parse_remotes(verbose) {
+        let url = r.url.clone()
+        if configured.lookup(r.name) is .Some(own) && is_recognized(own) && !(is_shorthand(own) && is_recognized(url)) { url = own.clone() }
+        // The identity names the remote, not the login used to reach it.
+        if !is_local_remote(url) { out.push(Remote { name: r.name.clone(), url: without_remote_url_credentials(url) }) }
+    }
+    out
+}
+
+priv fn named(remotes: Vec<Remote>, name: str) -> Option<Remote> {
+    for r in remotes { if r.name == name { return .Some(r.clone()) } }
+    .None
+}
+
+/// `gh repo set-default` marks one remote with `base`, or with OWNER/REPO when it picked a parent. gh reads
+/// pull requests from that repository, so the identity follows the mark when a remote fetches it.
+priv fn marked_remote(remotes: Vec<Remote>, config: str) -> Option<Remote> {
+    let marks: Vec<(Remote, str)> = []
+    for raw in config.split("\n") {
+        let fields = shell_fields(raw)
+        if fields.len() < 2 { continue }
+        let value = fields[fields.len() - 1].clone()
+        let key = raw.trim()[0..raw.trim().len() - value.len()].trim()
+        if !key.starts_with("remote.") || !key.ends_with(".gh-resolved") || key.len() < 20 { continue }
+        if named(remotes, key[7..key.len() - 12].clone()) is .Some(r) { marks.push((r.clone(), value)) }
+    }
+    // gh's choice is ambiguous with several marks.
+    if marks.len() != 1 { return .None }
+    let (remote, value) = (marks[0].0.clone(), std.text.lower(marks[0].1))
+    if value == "base" { return .Some(remote) }
+    // Hosts keep HTTP ports: one hostname can serve separate hosts on two ports.
+    let host: str = match parse_git_remote_host(remote.url) { .Some(h) => h.host.clone(), .None => "" }
+    for r in remotes {
+        let its: str = match parse_git_remote_host(r.url) { .Some(h) => h.host.clone(), .None => "" }
+        if its == host && after_slash(normalize_git_remote_url(r.url)) == value { return .Some(r.clone()) }
+    }
+    .None
+}
+
+/// The remote a repository is identified by.
+pub fn primary_remote_of(remotes: Vec<Remote>, config: str) -> Option<Remote> {
+    if marked_remote(remotes, config) is .Some(r) { return .Some(r.clone()) }
+    for name in ["upstream", "origin"] { if named(remotes, name) is .Some(r) { return .Some(r.clone()) } }
+    let sorted = remotes.clone()
+    sorted.sort_by { a, b => std.text.lower(a.name).cmp(std.text.lower(b.name)) }
+    sorted.get_cloned(0)
+}
+
+/// The path to show: as the remote spells it when that is the key's repository.
+priv fn shown_path(key: str, url: str) -> str {
+    let own = after_slash(key)
+    let shown = repository_path_from_remote_url(url) ?? return own
+    // A host that names repositories literally keeps the `.git` the shown path drops.
+    for path in [shown.clone(), "$shown.git"] { if canonical_repository_path(path) == canonical_repository_path(own) { return path.clone() } }
+    own
+}
+
+/// Keys an SSH remote by the host its ssh config alias (`Host github.com-personal`) points at. A dotted host
+/// may be one whose SSH endpoint has another name, so only a public host replaces it. `ssh -G` prints
+/// the configuration it would use and opens no connection.
+priv fn ssh_resolved(url: str) -> str needs { core.Config, core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let text = url.trim()
+    if !is_ssh_remote(text) { return url.clone() }
+    let from: u64 = if text.starts_with("ssh://") { 6 } else { 0 }
+    let at = from
+    let host_from = from
+    while at < text.len() && text.byte(at) != ':' && text.byte(at) != '/' {
+        if text.byte(at) == '@' {
+            if host_from > from { return url.clone() }
+            host_from = at + 1
+        }
+        at += 1
+    }
+    let host: str = text[host_from..at].clone()
+    // A leading `-` on the user or host would be read by ssh as an option.
+    if at == text.len() || host.is_empty() || text.byte(from) == '-' || !std.text.is_ascii_alnum(host.byte(0)) { return url.clone() }
+    for i in 0..host.len() { if !(std.text.is_ascii_alnum(host.byte(i)) || host.byte(i) == '.' || host.byte(i) == '_' || host.byte(i) == '-') { return url.clone() } }
+    if public_host_kind(host).is_some() { return url.clone() }
+    let program = executable_on_path("ssh") ?? return url.clone()
+    let ran = match (try run_cli(Cli { program, args: ["-G", text[from..at].clone()], cwd: "", timeout_ms: 5_000, max_bytes: 64_000 })) { .Ok(r) => r.stdout.clone(), .Err(_) => return url.clone() }
+    let name: str = ""
+    for line in ran.split("\n") { if line.starts_with("hostname ") { name = ascii_lower(line[9..line.len()].trim()); break } }
+    if name.is_empty() || !std.text.is_ascii_alnum(name.byte(0)) || name == ascii_lower(host) { return url.clone() }
+    let address = true
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '.' || c == '-') { return url.clone() }
+        if !(std.text.is_ascii_digit(c) || c == '.') { address = false }
+    }
+    if address || (host.contains(".") && public_host_kind(name).is_none()) { return url.clone() }
+    "${text[0..host_from].clone()}$name${text[at..text.len()].clone()}"
+}
+
+priv fn read_identity(root: Root) -> Option<contracts.RepositoryIdentity> needs { Registry, core.Config, core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let base: Vec<str> = ["-C", root.path.clone()]
+    if root.bare { base.push("--git-dir=.") }
+    let listing = base.clone()
+    for a in ["remote", "-v"] { listing.push(a.clone()) }
+    for a in ["config", "--get-regexp", "^remote\\..*\\.(url|gh-resolved)$"] { base.push(a.clone()) }
+    let verbose = identity_git(listing) ?? return .None
+    if verbose.code != 0 { return .None }
+    // Exits 1 when no key matches.
+    let config: str = match identity_git(base) { .Some(r) if r.code == 0 => r.stdout.clone(), _ => "" }
+    let remotes = identity_remotes(verbose.stdout, config)
+    let remote = primary_remote_of(remotes, config) ?? return .None
+    let key_url = ssh_resolved(remote.url)
+    let origin: Option<(str, str)> = match named(remotes, "origin") {
+        .Some(o) => .Some((o.url.clone(), if o.url == remote.url { key_url.clone() } else { ssh_resolved(o.url) })),
+        .None => .None,
+    }
+    .Some(refined_identity(identity_of(root.path, remote, key_url, origin)))
+}
+
+/// `buildRepositoryIdentity`. `origin` is the origin remote's URL and the URL it is keyed by.
+priv fn identity_of(root: str, remote: Remote, key_url: str, origin: Option<(str, str)>) -> contracts.RepositoryIdentity {
+    let key = repository_key_from_remote(key_url)
+    let path = shown_path(key, remote.url)
+    let parts = [p.clone() for p in path.split("/") if !p.is_empty()]
+    let fork: Option<contracts.RepositoryOrigin> = .None
+    if origin is .Some(o) {
+        let own = repository_key_from_remote(o.1)
+        if own != key { fork = .Some(contracts.RepositoryOrigin { canonical_key: own.clone(), remote_url: .Some(o.0.clone()), display_name: filled_path(shown_path(own, o.0)) }) }
+    }
+    contracts.RepositoryIdentity {
+        canonical_key: key,
+        locator: contracts.RepositoryIdentityLocator { remote_name: remote.name.clone(), remote_url: remote.url.clone() },
+        root_path: .Some(root.clone()),
+        display_name: filled_path(path),
+        provider: match recognize_remote(remote.url) { .Some(i) => .Some(i.kind.clone()), .None => .None },
+        owner: parts.get_cloned(0),
+        name: if parts.is_empty() { .None } else { parts.get_cloned(parts.len() - 1) },
+        origin: fork,
+    }
+}
+
+priv fn filled_path(path: str) -> Option<str> { if path.is_empty() { .None } else { .Some(path.clone()) } }
+
+/// Every host's `refineRepositoryIdentity`: a login confirms a self-hosted server whose name does not
+/// say what it runs, and Forgejo and Origin have browser pages the remote does not name.
+priv fn refined_identity(identity: contracts.RepositoryIdentity) -> contracts.RepositoryIdentity needs { Registry } {
+    let out = identity.clone()
+    let kind = identity_kind(identity)
+    let path: str = repository_path_from_remote_url(identity.locator.remote_url) ?? ""
+    if kind == "cursor-origin" && !path.is_empty() { out.web_url = .Some("$CURSOR_ORIGIN_WEB/$path") }
+    if !kind.is_empty() && kind != "unknown" && kind != "forgejo" { return out }
+    let context = unknown_context(identity.locator.remote_name, identity.locator.remote_url) ?? return out
+    let resolved = Registry.resolve_remote(identity.root_path ?? return out, context).provider
+    let found = resolved.kind.value.clone()
+    if found == "forgejo" {
+        let base = trim_slashes_end(resolved.base_url)
+        let mount: str = match web_url(base) { .Some(u) => trim_slashes(u.path), .None => "" }
+        let below = forgejo_path(identity.locator.remote_url) ?? return out
+        if !mount.is_empty() && !is_ssh_remote(identity.locator.remote_url) && below.starts_with("$mount/") { below = below[mount.len() + 1..below.len()].clone() }
+        out.web_url = .Some("$base/$below")
+    } else if kind == "forgejo" || (found != "github" && found != "gitlab") { return out }
+    out.provider = .Some(resolved.kind.clone())
+    out
+}
+
+/// The path of `parseForgejoRemote`.
+priv fn forgejo_path(url: str) -> Option<str> {
+    let path: str = if after_scheme(url).is_some() { trim_slashes((web_url(url) ?? return .None).path) } else { url[(index_of(url, ":") ?? return .None) + 1..url.len()].clone() }
+    .Some(if path.ends_with(".git") { path[0..path.len() - 4].clone() } else { path })
+}

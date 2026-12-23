@@ -1,0 +1,230 @@
+/// Work that is due by the clock: threads at a usage limit are armed and go on when it resets
+/// (UsageLimitRecoveryWorker.ts), and an idle Claude thread compacts shortly before its prompt cache expires
+/// (IdleCompactionService.ts). One loop follows the log for both and is parked otherwise.
+///
+/// Covers [[run_upkeep]], [[limit_command]], [[compaction_window]].
+namespace orch_run
+
+const LIMITED: str = "SELECT t.payload_json, r.run_id, r.completed_at, item.payload_json AS failure_payload_json, ( SELECT json_extract(session.payload_json, '$$.lastError') FROM orchestration_v2_projection_provider_session_bindings binding CROSS JOIN orchestration_v2_projection_provider_sessions session ON session.provider_session_id = binding.provider_session_id WHERE binding.thread_id = t.thread_id AND session.provider_instance_id = t.provider_instance_id ORDER BY session.updated_at DESC, session.provider_session_id DESC LIMIT 1 ) AS last_error FROM orchestration_v2_projection_threads t INNER JOIN orchestration_v2_projection_runs r ON r.run_id = ( SELECT latest.run_id FROM orchestration_v2_projection_runs latest WHERE latest.thread_id = t.thread_id AND latest.status <> 'queued' AND NOT ( latest.status = 'cancelled' AND json_extract(latest.payload_json, '$$.startedAt') IS NULL ) ORDER BY latest.completed_at IS NULL DESC, latest.completed_at DESC, latest.ordinal DESC, latest.run_id DESC LIMIT 1 ) AND r.status = 'failed' INNER JOIN orchestration_v2_projection_turn_items item ON item.turn_item_id = ( SELECT error.turn_item_id FROM orchestration_v2_projection_turn_items error WHERE error.thread_id = t.thread_id AND error.run_id = r.run_id AND error.type = 'error' AND error.status = 'failed' AND error.node_id IS json_extract(r.payload_json, '$$.rootNodeId') ORDER BY error.updated_at DESC, error.ordinal DESC, error.turn_item_id DESC LIMIT 1 ) WHERE t.deleted_at IS NULL AND t.thread_id IN ( SELECT failure.thread_id FROM orchestration_v2_projection_turn_items failure WHERE failure.type = 'error' AND failure.status = 'failed' AND CASE WHEN json_valid(failure.payload_json) THEN json_extract(failure.payload_json, '$$.failure.class') = 'usage_limit' ELSE 0 END ) AND t.archived_at IS NULL AND json_extract(t.payload_json, '$$.settledOverride') IS NOT 'settled' AND json_valid(item.payload_json) AND json_extract(item.payload_json, '$$.failure.class') = 'usage_limit' AND json_extract(item.payload_json, '$$.failure.resetAt') IS NOT NULL AND julianday(json_extract(item.payload_json, '$$.failure.resetAt')) > julianday(COALESCE(r.completed_at, json_extract(t.payload_json, '$$.updatedAt'))) AND ( ( json_extract(t.payload_json, '$$.limitRecovery.runId') IS r.run_id AND json_extract(t.payload_json, '$$.limitRecovery.resetAt') IS json_extract(item.payload_json, '$$.failure.resetAt') AND json_extract(t.payload_json, '$$.limitRecovery.autoResume') = 1 AND julianday(json_extract(item.payload_json, '$$.failure.resetAt')) <= julianday(?1) AND ( json_extract(t.payload_json, '$$.snoozedUntil') IS NULL OR julianday(json_extract(t.payload_json, '$$.snoozedUntil')) <= julianday(?1) ) ) OR ( ( json_extract(t.payload_json, '$$.limitRecovery.runId') IS NOT r.run_id OR json_extract(t.payload_json, '$$.limitRecovery.resetAt') IS NOT json_extract(item.payload_json, '$$.failure.resetAt') ) AND ( ?2 OR (?3 AND julianday(json_extract(item.payload_json, '$$.failure.resetAt')) > julianday(?1)) ) AND NOT EXISTS ( SELECT 1 FROM orchestration_v2_projection_threads parent WHERE json_extract(t.payload_json, '$$.lineage.relationshipToParent') = 'subagent' AND parent.thread_id = json_extract(t.payload_json, '$$.lineage.parentThreadId') AND ( json_extract(parent.payload_json, '$$.settledOverride') = 'settled' OR json_extract(parent.payload_json, '$$.archivedAt') IS NOT NULL OR parent.deleted_at IS NOT NULL ) ) ) ) AND NOT EXISTS ( SELECT 1 FROM orchestration_v2_projection_runtime_requests request WHERE request.thread_id = t.thread_id AND request.status = 'pending' ) ORDER BY t.thread_id"
+const LIMIT_WAKE: str = "SELECT MIN(CASE WHEN julianday(reset_at) > julianday(?1) THEN CAST(ROUND((julianday(reset_at) - 2440587.5) * 86400000) AS INTEGER) END) AS reset_ms, MIN(CASE WHEN julianday(snoozed_until) > julianday(?1) THEN CAST(ROUND((julianday(snoozed_until) - 2440587.5) * 86400000) AS INTEGER) END) AS snooze_ms FROM ( SELECT json_extract(payload_json, '$$.limitRecovery.resetAt') AS reset_at, json_extract(payload_json, '$$.snoozedUntil') AS snoozed_until FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND json_extract(payload_json, '$$.limitRecovery.autoResume') = 1 )"
+/// Only what can change the answer. Error items commit together with their run's end.
+const UPKEEP_EVENTS: Vec<str> = [
+    "run.created", "run.updated", "runtime-request.updated", "provider-session.attached", "provider-session.updated", "thread.metadata-updated", "thread.settled", "thread.unsettled",
+    "thread.archived", "thread.unarchived", "thread.snoozed", "thread.unsnoozed", "thread.deleted", "thread.provider-switched", "thread.model-selection-updated",
+]
+const MAX_OVERDUE_ARM_MS: i64 = 86_400_000
+/// How soon changed settings are noticed.
+const LOOK_MS: i64 = 5_000
+const COMPACT_MIN_TOKENS: i64 = 200_000
+/// Enough for the session to resume and send the compaction while the cache is warm.
+const COMPACT_LEAD_MS: i64 = 120_000
+
+pub bundle Upkeep = { orch_core.Lane, orch_model.Orchestrator, orch_model.Commits, orch_model.DecisionSettings, orch_model.Instances, store.Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log }
+
+struct UpkeepState {
+    after: i64,
+    /// When the limit sweep has something to do; 0 is now.
+    sweep_at: i64 = 0,
+    arms: (bool, bool),
+    /// Completed runs whose thread may compact, by thread: the run and when to look.
+    compact: Map<str, (str, i64)> = Map.new(),
+}
+
+fn run_upkeep() needs { Upkeep } {
+    let u = UpkeepState { after: orch_model.Commits.latest(), arms: (false, false) }
+    while !std.tasks.scope_cancelled() {
+        follow(mut u)
+        let now = core.now_ms()
+        let arms = (is_on("autoResumeLimitedThreads"), is_on("snoozeLimitedThreads"))
+        if arms.0 != u.arms.0 || arms.1 != u.arms.1 {
+            u.arms = arms
+            u.sweep_at = 0
+        }
+        if u.sweep_at <= now { u.sweep_at = sweep_limits(arms, now) }
+        let next = std.num.min(u.sweep_at, now + LOOK_MS)
+        for (thread_id, due) in u.compact.entries() {
+            if due.1 <= now {
+                match compact_when_due(thread_id, due.0, now) {
+                    .Some(again) => { let _ = u.compact.insert(thread_id.clone(), again) }
+                    .None => { let _ = u.compact.remove(thread_id) }
+                }
+            } else { next = std.num.min(next, due.1) }
+        }
+        // Commits come in bursts; one look covers them.
+        if (try std.tasks.sleep(std.time.millis(250))) is .Err(_) { break }
+        let _ = orch_model.Commits.wait(u.after, std.num.max(next - core.now_ms(), 0).to_u64())
+    }
+}
+
+priv fn warn_thread(what: str, thread_id: str, e: orch_model.DispatchError) needs { std.Log } {
+    let cause = "${e.message} ${e.detail}"
+    std.Log.warn(what, [std.log.Field.Str("thread", thread_id), std.log.Field.Str("cause", cause)])
+}
+
+priv fn is_on(setting: str) -> bool needs { orch_model.DecisionSettings } { orch_model.DecisionSettings.setting(setting) == .Some("true") }
+
+priv fn follow(mut u: UpkeepState) needs { Upkeep } {
+    let latest = orch_model.Commits.latest()
+    while u.after < latest {
+        let after = u.after
+        let page = try store.read { mut d => orch_core.raw_events(mut d, orch_core.EventQuery { after, through: latest, event_types: UPKEEP_EVENTS, limit: 200 })? }
+        let .Ok(events) = page else { return }
+        for e in events {
+            u.after = e.sequence
+            u.sweep_at = 0
+            if e.type_ != "run.updated" { continue }
+            let read: Option<contracts.OrchestrationV2StoredEvent> = try contracts.decode<contracts.OrchestrationV2StoredEvent>(e.json)
+            if read is .Some(s) && s.event is .RunUpdated(x) && x.payload.status is .Completed { let _ = u.compact.insert(x.thread_id.value.clone(), (x.payload.id.value.clone(), 0)) }
+        }
+        if events.len() < 200 { u.after = latest }
+    }
+}
+
+// ---- usage limits ------------------------------------------------------------------------------
+
+/// A thread whose last run failed at a usage limit that names its end.
+struct Limited { thread: contracts.OrchestrationV2AppThread, run_id: str, ended: Option<contracts.DateTime>, reset_at: str, stopped: bool = false }
+
+/// Arms or resumes what is due. Answers when to look again.
+fn sweep_limits(arms: (bool, bool), now: i64) -> i64 needs { Upkeep } {
+    let read = try store.read { mut d => limited_threads(mut d, arms, now)? }
+    let .Ok(found) = read else { return now + 60_000 }
+    let acted = false
+    for l in found.0 {
+        let .Some(c) = limit_command(l, arms, now) else { continue }
+        acted = true
+        let sent = try orch_model.Orchestrator.dispatch(c)
+        if sent is .Err(e) { warn_thread("a thread at its usage limit could not be handled", l.thread.id.value, e) }
+    }
+    // One that acted, or failed to, looks again soon.
+    if acted { now + 1_000 } else { found.1 ?? std.i64.MAX }
+}
+
+priv fn limited_threads(mut d: db.Db, arms: (bool, bool), now: i64) -> (Vec<Limited>, Option<i64>) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let out: Vec<Limited> = []
+    let r = db.query(mut d, LIMITED, [db.text(core.iso(now)), db.bool(arms.0), db.bool(arms.1)])?
+    for i in 0..r.len() {
+        let thread: Option<contracts.OrchestrationV2AppThread> = try contracts.decode<contracts.OrchestrationV2AppThread>(r.text(i, 0))
+        let item: Option<contracts.OrchestrationV2TurnItem> = try contracts.decode<contracts.OrchestrationV2TurnItem>(r.text(i, 3))
+        let .Some(t) = thread else { continue }
+        let .Some(.Error(e)) = item else { continue }
+        // The session has failed in another way since.
+        if r.opt_text(i, 4) is .Some(last) && last != e.failure.message { continue }
+        let .Some(reset_at) = e.failure.reset_at ?? .None else { continue }
+        let ended: Option<contracts.DateTime> = try contracts.DateTime.parse(r.opt_text(i, 2) ?? "")
+        let run_id = r.text(i, 1)
+        out.push(Limited { stopped: orch_core.stop_reached_run(mut d, t.id.value, run_id)?, thread: t.clone(), run_id, ended, reset_at: reset_at.clone() })
+    }
+    let w = db.query(mut d, LIMIT_WAKE, [db.text(core.iso(now))])?
+    let next: Option<i64> = .None
+    for c in 0..2 { if w.opt_int(0, c) is .Some(at) && !(next is .Some(n) && n <= at) { next = .Some(at) } }
+    (out, next)
+}
+
+/// `limitRecoveryCommand`. `arms` is whether threads resume by themselves, and whether they are snoozed.
+fn limit_command(l: Limited, arms: (bool, bool), now: i64) -> Option<contracts.OrchestrationV2ServerCommand> {
+    let t = l.thread
+    let reset_at: Option<contracts.DateTime> = try contracts.DateTime.parse(l.reset_at)
+    let .Some(reset) = reset_at else { return .None }
+    let reset_ms = reset.epoch_ms
+    // A window that had already ended when the run failed cannot start a loop of retries.
+    if reset_ms <= (l.ended ?? t.updated_at).epoch_ms { return .None }
+    let identity = "${t.id.value}:${l.run_id}:$reset_ms"
+    let armed: Option<contracts.OrchestrationV2LimitRecovery> = t.limit_recovery ?? .None
+    if !(armed is .Some(a) && a.run_id.value == l.run_id && a.reset_at == l.reset_at) {
+        if now - reset_ms > MAX_OVERDUE_ARM_MS || (!arms.0 && (!arms.1 || reset_ms <= now)) { return .None }
+        // A Stop that reached the run before its failure landed had nothing to disarm.
+        let update = contracts.OrchestrationV2LimitRecoveryUpdate { run_id: contracts.RunId { value: l.run_id.clone() }, reset_at: l.reset_at.clone(), auto_resume: .Some(arms.0 && !l.stopped), snooze: .Some(arms.1 && reset_ms > now && !l.stopped) }
+        return .Some(.ThreadMetadataUpdate(contracts.OrchestrationV2CommandThreadMetadataUpdate { command_id: contracts.CommandId { value: "limit-arm:$identity" }, thread_id: t.id.clone(), limit_recovery: .Some(.Some(update)) }))
+    }
+    let .Some(a) = armed else { return .None }
+    if !a.auto_resume || reset_ms > now || ((t.snoozed_until ?? .None) is .Some(until) && until.epoch_ms > now) { return .None }
+    let request: str = match a.request_id { .Some(id) => id.value.clone(), .None => "legacy" }
+    .Some(.MessageDispatch(contracts.OrchestrationV2CommandMessageDispatch {
+        command_id: contracts.CommandId { value: "limit-resume:$identity:$request" }, message_id: contracts.MessageId { value: "limit-resume:$identity:$request" }, thread_id: t.id.clone(),
+        usage_limit_continuation_of_run_id: .Some(contracts.RunId { value: l.run_id.clone() }), usage_limit_recovery_request_id: a.request_id.clone(), text: "Continue where you left off.", attachments: [],
+        dispatch_mode: .StartImmediately(contracts.OrchestrationV2CommandMessageDispatchDispatchModeStartImmediately {}), created_by: .Agent, creation_source: .Server,
+    }))
+}
+
+// ---- idle compaction ---------------------------------------------------------------------------
+
+/// `resolveIdleCompaction`: this Claude account compacts before its cache expires.
+priv fn compacts_idle(project_id: str, instance_id: str) -> bool needs { orch_model.Instances, orch_model.DecisionSettings } {
+    let .Some(i) = orch_model.Instances.get(instance_id) else { return false }
+    if i.driver != "claudeAgent" || orch_core.instance_disabled(project_id, instance_id) { return false }
+    let own: Option<contracts.ClaudeSettings> = try contracts.decode<contracts.ClaudeSettings>(i.config_json)
+    let mode: contracts.ClaudeSettingsIdleCompaction = match own { .Some(c) => c.idle_compaction, .None => .Default }
+    match mode { .Default => orch_model.DecisionSettings.setting("idleCompaction") == .Some("\"beforeCacheExpires\""), .BeforeCacheExpires => true, _ => false }
+}
+
+/// Compacts, or answers which run to look at again and when.
+fn compact_when_due(thread_id: str, run_id: str, now: i64) -> Option<(str, i64)> needs { Upkeep } {
+    let read = try store.read { mut d => compaction_rows(mut d, thread_id, run_id)? }
+    let .Ok(.Some(p)) = read else { return .None }
+    if !compacts_idle(p.thread.project_id.value, p.thread.provider_instance_id.value) { return .None }
+    // A late update of an earlier run took the newest one's place.
+    if latest_counting(p.runs) is .Some(l) && l.status is .Completed && l.id.value != run_id { return .Some((l.id.value.clone(), now)) }
+    let .Some(w) = compaction_window(p, now) else { return .None }
+    if now < w.0 { return .Some((run_id.clone(), w.0)) }
+    let sent = try orch_model.Orchestrator.dispatch(.MessageDispatch(contracts.OrchestrationV2CommandMessageDispatch {
+        // One for each completed run, however often its event comes.
+        command_id: contracts.CommandId { value: "server:idle-compact:$thread_id:$run_id" }, message_id: contracts.MessageId { value: "idle-compact:$thread_id:$run_id" }, thread_id: p.thread.id.clone(), text: "/compact", attachments: [],
+        created_by: .Agent, creation_source: .Server, idle_compaction: .Some(.BeforeCacheExpires), dispatch_mode: .StartImmediately(contracts.OrchestrationV2CommandMessageDispatchDispatchModeStartImmediately {}),
+    }))
+    if sent is .Err(e) { warn_thread("idle compaction skipped", thread_id, e) }
+    .None
+}
+
+priv fn compaction_rows(mut d: db.Db, thread_id: str, run_id: str) -> Option<contracts.OrchestrationV2ThreadProjection> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let .Some(t) = orch_core.find_thread(mut d, thread_id)? else { return .None }
+    let active: Vec<str> = match t.active_provider_thread_id { .Some(a) => [a.value.clone()], .None => [] }
+    orch_core.records(mut d, thread_id, [.Runs, .Messages, .ProviderThreads, .ProviderTurns, .RuntimeRequests, .TurnItems, .ContextTransfers], orch_model.Filter {
+        message_run_ids: .Some([run_id.clone()]), turn_item_statuses: .Some(["pending", "running", "waiting"]), run_statuses: .Some(["preparing", "starting", "running", "rolled_back"]), include_latest_run: true,
+        provider_thread_ids: .Some(active.clone()), provider_turn_thread_ids: .Some(active), latest_provider_turn_usage_only: true, runtime_request_statuses: .Some(["pending"]), context_transfer_statuses: .Some(["pending"]),
+    })?
+}
+
+/// A removed or steered queued message leaves a cancelled run that never started.
+priv fn latest_counting(runs: Vec<contracts.OrchestrationV2Run>) -> Option<contracts.OrchestrationV2Run> {
+    let at: Option<u64> = .None
+    for i in 0..runs.len() { if !(runs[i].status is .Cancelled && runs[i].started_at.is_none()) && !(at is .Some(j) && runs[j].ordinal >= runs[i].ordinal) { at = .Some(i) } }
+    match at { .Some(i) => .Some(runs[i].clone()), .None => .None }
+}
+
+/// `idleCompactionWindow`: when to compact, and when the cache of Claude's last request expires. After that
+/// a compaction would pay for reading everything again.
+fn compaction_window(p: contracts.OrchestrationV2ThreadProjection, now: i64) -> Option<(i64, i64)> {
+    let t = p.thread
+    if t.deleted_at.is_some() || t.archived_at.is_some() || t.settled_at.is_some() || t.settled_override is .Some(.Settled) { return .None }
+    if (t.snoozed_until ?? .None) is .Some(until) && until.epoch_ms > now { return .None }
+    if t.lineage.relationship_to_parent is .Some(.Subagent) || (t.lineage.side_chat ?? false) || (t.lineage.workflow_step ?? false) { return .None }
+    let .Some(run) = latest_counting(p.runs) else { return .None }
+    if !(run.status is .Completed) || run.completed_at.is_none() { return .None }
+    let at = p.messages.find_index { m => m.id == run.user_message_id }
+    let .Some(mi) = at else { return .None }
+    // Never compact a compaction, so one idle spell compacts at most once.
+    if std.text.lower(contracts.trim_js(p.messages[mi].text)) == "/compact" { return .None }
+    if p.runtime_requests.any({ r => r.status is .Pending }) { return .None }
+    // A merge back that waits belongs to the user's next message.
+    if p.context_transfers.any({ x => x.type_ is .MergeBack && x.target_thread_id == t.id && x.status is .Pending }) { return .None }
+    // Background work reports into the next turn, which a compaction would swallow. A delegated child's
+    // result comes as a message of its own.
+    let rest = p.clone()
+    rest.turn_items = [i.clone() for i in p.turn_items if !(i is .Subagent(s) && s.origin is .AppOwned)]
+    if orch_core.has_background_work(.Some(run.clone()), rest) { return .None }
+    let on = p.provider_threads.find_index { x => t.active_provider_thread_id == .Some(x.id.clone()) }
+    let .Some(pi) = on else { return .None }
+    let thread = p.provider_threads[pi].clone()
+    if thread.driver.value != "claudeAgent" || run.provider_thread_id != .Some(thread.id.clone()) || thread.provider_instance_id != t.provider_instance_id || run.provider_instance_id != t.provider_instance_id { return .None }
+    let newest: Option<contracts.OrchestrationV2ProviderTurnTokenUsage> = .None
+    for x in p.provider_turns { if x.provider_thread_id == thread.id && x.token_usage is .Some(u) && !(newest is .Some(n) && n.updated_at >= u.updated_at) { newest = .Some(u.clone()) } }
+    let .Some(usage) = newest else { return .None }
+    if usage.used_tokens < COMPACT_MIN_TOKENS { return .None }
+    // A request served whole from the cache names no expiry, though it renews it: unknown, so skipped.
+    let .Some(expires) = usage.prompt_cache_expires_at else { return .None }
+    let end_at: Option<contracts.DateTime> = try contracts.DateTime.parse(expires)
+    let .Some(end) = end_at else { return .None }
+    if now >= end.epoch_ms { return .None }
+    .Some((end.epoch_ms - COMPACT_LEAD_MS, end.epoch_ms))
+}

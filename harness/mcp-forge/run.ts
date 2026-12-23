@@ -2,14 +2,14 @@
 // home while its threads run, with the threads' own credentials and as outside OAuth clients.
 //   harness/run.sh <vm> 'MCP_HOME=/tmp/t3-blood-forge/mcp-home node mcp-forge/run.ts [--only text] [--verbose]'
 import { spawn, execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
-import { createProject, launchThread, modelSelection } from "../lib/client.ts";
+import { createProject, dispatch, launchThread, modelSelection } from "../lib/client.ts";
 import { sleep } from "../lib/clock.ts";
 import { startFakeApi } from "../lib/fakeApi.ts";
 import { exchange, http, Rpc } from "../lib/rpc.ts";
@@ -17,6 +17,8 @@ import { freePort, git, makeRepo, removeRoot, start, target } from "../lib/serve
 
 const only = process.argv.includes("--only") ? process.argv[process.argv.indexOf("--only") + 1]! : "";
 const verbose = process.argv.includes("--verbose");
+/** `T3_BLOOD=<t3-blood>` compares the server itself instead of tools/mcp-home. */
+const server = process.env.T3_BLOOD ?? "";
 const binary = process.env.MCP_HOME ?? "/tmp/t3-blood-forge/mcp-home";
 
 const startForge = async () => {
@@ -67,12 +69,12 @@ const normal = (text: string) => NORMAL.reduce((s, [from, to]) => s.replace(from
 
 interface Side { name: string; origin: string; tokens: Record<string, string>; sessions: Map<string, string>; id: number }
 
-const post = async (side: Side, who: string, method: string, params: object) => {
+const post = async (side: Side, who: string, method: string, params: object, extra: Record<string, string> = {}) => {
   const session = side.sessions.get(who);
   const response = await http(side.origin, "POST", "/mcp", {
     token: side.tokens[who]!,
     json: { jsonrpc: "2.0", id: ++side.id, method, params },
-    headers: { accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18", ...(session ? { "mcp-session-id": session } : {}) },
+    headers: { accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18", ...(session ? { "mcp-session-id": session } : {}), ...extra },
   });
   if (method === "initialize") side.sessions.set(who, response.headers["mcp-session-id"]!);
   return response;
@@ -169,16 +171,43 @@ try {
   db.close();
 
   const port = await freePort();
-  home = spawn(binary, [copy, `${port}`, `${threads.agent}:claudeAgent`, `${threads.plain}:claudeAgent`], {
-    env: { HOME: ts.home, USER: "user", LANG: "C.UTF-8", ANTHROPIC_BASE_URL: "http://127.0.0.1:9", ...env },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const given: string[] = [];
   let said = "";
-  home.stdout!.on("data", (d) => (said += d));
-  home.stderr!.on("data", (d) => (said += d));
-  for (let i = 0; i < 400 && !said.includes("Listening"); i++) await sleep(50);
-  const given = [...said.matchAll(/^(\S+) Bearer (\S+)$/gm)].map((m) => m[2]!);
-  if (given.length !== 2) throw new Error(`mcp-home did not start:\n${said}`);
+  const run = (argv: string[], ready: string) => {
+    home = spawn(argv[0]!, argv.slice(1), {
+      env: { HOME: ts.home, USER: "user", LANG: "C.UTF-8", SHELL: "/bin/bash", T3CODE_TELEMETRY_ENABLED: "false", ANTHROPIC_BASE_URL: `http://127.0.0.1:${api.port}`, ANTHROPIC_API_KEY: "sk-bench", ...env },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    home.stdout!.on("data", (d) => (said += d));
+    home.stderr!.on("data", (d) => (said += d));
+    return (async () => {
+      for (let i = 0; i < 400 && !said.includes(ready); i++) await sleep(50);
+      if (!said.includes(ready)) throw new Error(`the Blood side did not start:\n${said}`);
+    })();
+  };
+  if (server) {
+    // The server itself: its own threads in the same projects, with the credentials it gives Claude.
+    await run([server, "serve", "--base-dir", copy, "--port", `${port}`, "--host", "127.0.0.1", ts.project], "Token: ");
+    const other = await Rpc.connect(`http://127.0.0.1:${port}`, token);
+    // The same threads as on the TypeScript side, each started again so its session gets a credential.
+    for (const who of ["agent", "plain"] as const) await dispatch(other, threads[who]!, randomUUID(), `Wait. [[slow:900:1000]] bench-run-${who.length + 100}`);
+    await sleep(3000);
+    // A server may resume a cut run by itself, so each credential is asked whose it is.
+    const probe: Side = { name: "probe", origin: `http://127.0.0.1:${port}`, tokens: {}, sessions: new Map(), id: 0 };
+    const mine: Record<string, string> = {};
+    for (let i = 0; i < 6 && Object.keys(mine).length < 2; i++) {
+      probe.tokens.p = await credential();
+      probe.sessions.delete("p");
+      await open(probe, "p");
+      const asked = await post(probe, "p", "tools/call", { name: "t3_worktree_status", arguments: {} });
+      const root: string = asked.body?.result?.structuredContent?.projectWorkspaceRoot ?? "";
+      if (root) mine[root === forgeDir ? "agent" : "plain"] = probe.tokens.p!;
+    }
+    given.push(mine.agent!, mine.plain!);
+  } else {
+    await run([binary, copy, `${port}`, `${threads.agent}:claudeAgent`, `${threads.plain}:claudeAgent`], "Listening");
+    given.push(...[...said.matchAll(/^(\S+) Bearer (\S+)$/gm)].map((m) => m[2]!));
+  }
 
   const sides: Side[] = [
     { name: "ts", origin: ts.origin, tokens: { ...tokens }, sessions: new Map(), id: 0 },
@@ -197,12 +226,12 @@ try {
   const SYNCED = /\\?"state\\?":(null|\\?"\w+\\?"),\\?"title.*?\\?"stack\\?":(null|\{.*?\})|\\?"chains\\?":\[.*?\],/g;
   const counts = { same: 0, differ: 0 };
   const succeeded = new Map<string, number>();
-  const compare = async (label: string, who: string, method: string, params: any) => {
+  const compare = async (label: string, who: string, method: string, params: any, headers: Record<string, string> = {}) => {
     if (only && !label.includes(only)) return;
     await forge.log();
     const answers: Array<{ text: string; log: string; body: any }> = [];
     for (const side of sides) {
-      const response = await post(side, who, method, params);
+      const response = await post(side, who, method, params, headers);
       const { id: _, ...body } = typeof response.body === "object" ? response.body : { text: response.body };
       const shown = method === "tools/list" ? body.result?.tools?.map((t: any) => t.name) : body;
       const asked = await forge.log();
@@ -383,6 +412,12 @@ try {
   await call("unlink_issue", { key: "7" });
   await call("unlink_issue", { url: ISSUE }, "agent", "again");
   await call("list_thread_issues", {}, "agent", "after unlinking");
+
+  // A client that cannot defer tools itself asks T3 to.
+  const deferred = { "t3-tool-exposure": "deferred-proxy" };
+  await compare("tool_search", "agent", "tools/call", { name: "tool_search", arguments: { query: "theme" } }, deferred);
+  await compare("tool_call", "agent", "tools/call", { name: "tool_call", arguments: { name: "list_thread_pull_requests", arguments: {} } }, deferred);
+  await call("pull_request_create", { title: "Bench change 1", body: "A body." }, "agent", "on a branch that has one");
 
   console.log(`\n${counts.same} same, ${counts.differ} different`);
   console.log(`succeeded alike: ${[...succeeded].map(([name, n]) => `${name} ×${n}`).join(", ")}`);

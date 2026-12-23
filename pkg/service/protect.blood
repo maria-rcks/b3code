@@ -1,0 +1,234 @@
+/// `t3 service protect`: systemd drop-ins that keep the server alive when agents fill the memory
+/// (`cloud/serviceProtection.ts`). Memory protection reaches the server only when every cgroup above it
+/// grants some, and only root can grant it on the user manager's.
+///
+/// Covers [[protection_plan]], [[privileged_script]], [[read_protection]], [[Protection]].
+namespace service
+
+const DROP_IN: str = "90-t3code-protect.conf"
+const SYSTEM_UNITS: str = "/etc/systemd/system"
+const REMOTE_UNITS: [str; 3] = ["tailscaled.service", "ssh.service", "sshd.service"]
+const CHAIN_LOW: str = "MemoryLow=2G"
+/// Near the floor, but unlike -1000 the kernel can still kill it as a last resort.
+const SAFE_SCORE: str = "OOMScoreAdjust=-900"
+
+@derive(Eq, Show)
+pub struct DropIn {
+    pub unit: str,
+    pub path: str,
+    pub contents: str,
+    /// For the whole machine: undo keeps it while another user is protected.
+    pub shared: bool = false,
+}
+
+pub struct ProtectionPlan {
+    pub system_dir: str,
+    /// Written as root.
+    pub system: Vec<DropIn>,
+    /// A user manager hands its services its own score plus 100 unless this says otherwise, so it is
+    /// there before the manager's own score drops.
+    pub defaults: DropIn,
+    pub user: Vec<DropIn>,
+    /// Running units that take their new score at once.
+    pub scored: Vec<str>,
+}
+
+priv fn drop_in(dir: str, unit: str, section: str, lines: Vec<str>, shared: bool = false) -> DropIn {
+    DropIn { unit: unit.clone(), path: "$dir/$unit.d/$DROP_IN", contents: "[$section]\n${std.text.join(lines, "\n")}\n", shared }
+}
+
+pub fn protection_plan(uid: i64, user_dir: str, remote: Vec<str>, system_dir: str = SYSTEM_UNITS) -> ProtectionPlan {
+    let manager = "user@$uid.service"
+    let system: Vec<DropIn> = [
+        drop_in(system_dir, "user.slice", "Slice", [CHAIN_LOW], true),
+        drop_in(system_dir, "user-$uid.slice", "Slice", [CHAIN_LOW]),
+        drop_in(system_dir, manager, "Service", [CHAIN_LOW, SAFE_SCORE]),
+    ]
+    if !remote.is_empty() { system.push(drop_in(system_dir, "system.slice", "Slice", ["MemoryLow=512M"], true)) }
+    let scored: Vec<str> = [manager]
+    for u in remote { system.push(drop_in(system_dir, u, "Service", ["MemoryLow=256M", SAFE_SCORE], true)); scored.push(u.clone()) }
+    let above = if user_dir.ends_with("/user") { user_dir[0..user_dir.len() - 5].clone() } else { user_dir.clone() }
+    ProtectionPlan {
+        system_dir: system_dir.clone(), system, scored,
+        defaults: DropIn { unit: "user.conf", path: "$above/user.conf.d/$DROP_IN", contents: "[Manager]\nDefaultOOMScoreAdjust=200\n" },
+        user: [
+            drop_in(user_dir, "app.slice", "Slice", ["MemoryLow=1536M"]),
+            drop_in(user_dir, "init.scope", "Scope", ["MemoryLow=256M"]),
+            drop_in(user_dir, lifecycle.SYSTEMD_UNIT, "Service", [SAFE_SCORE]),
+        ],
+    }
+}
+
+priv fn sh_quote(value: str) -> str { "'${value.replace("'", "'\\''")}'" }
+
+priv fn script_removes(mut out: Vec<str>, all: Vec<DropIn>, shared: bool, indent: str) {
+    for d in all {
+        if d.shared != shared { continue }
+        out.push("${indent}rm -f ${sh_quote(d.path)}")
+        out.push("${indent}rmdir ${sh_quote(lifecycle.parent_of(d.path))} 2>/dev/null || true")
+    }
+}
+
+/// What runs under sudo.
+pub fn privileged_script(p: ProtectionPlan, undo: bool) -> str {
+    let out: Vec<str> = ["set -e"]
+    if undo {
+        script_removes(mut out, p.system, false, "")
+        out.push("set -- ${sh_quote(p.system_dir)}/user@*.service.d/$DROP_IN")
+        out.push("if [ ! -e \"$$1\" ]; then")
+        script_removes(mut out, p.system, true, "  ")
+        out.push("fi")
+    } else {
+        for d in p.system {
+            out.push("mkdir -p ${sh_quote(lifecycle.parent_of(d.path))}")
+            out.push("cat >${sh_quote(d.path)} <<'T3CODE_PROTECT'")
+            out.push(d.contents.trim_end())
+            out.push("T3CODE_PROTECT")
+        }
+    }
+    let units: Vec<str> = [sh_quote(u) for u in p.scored]
+    for l in [
+        "systemctl daemon-reload",
+        // The score is set at exec; this gives it to what runs already.
+        "for unit in ${std.text.join(units, " ")}; do",
+        "  pid=$$(systemctl show --property=MainPID --value \"$$unit\")",
+        "  if [ \"$${pid:-0}\" -gt 0 ]; then",
+        "    systemctl show --property=OOMScoreAdjust --value \"$$unit\" >\"/proc/$$pid/oom_score_adj\" || true",
+        "  fi", "done", "",
+    ] { out.push(l.clone()) }
+    std.text.join(out, "\n")
+}
+
+priv fn protect_error(step: str, code: Option<u64>) -> ServiceError {
+    ServiceError { tag: "ServiceProtectionError", message: match code { .Some(c) => "Could not $step (exit code $c).", .None => "Could not $step." } }
+}
+
+priv fn protect_run(step: str, program: str, args: Vec<str>) -> str needs { core.Bus, std.sys.Process, std.sys.Clock } fails { ServiceError } {
+    match (try core.run(core.Cmd { program: program.clone(), args: args.clone(), timeout_ms: 30_000 })) {
+        .Ok(r) => { if r.code != 0 { fail protect_error(step, .Some(r.code)) }; std.text.from_utf8_lossy(r.stdout) }
+        .Err(_) => fail protect_error(step, .None)
+    }
+}
+
+/// `systemctl show`: one map per unit.
+priv fn shown_units(text: str) -> Vec<Map<str, str>> {
+    let out: Vec<Map<str, str>> = []
+    let one: Map<str, str> = Map.new()
+    for l in text.split("\n") {
+        if l.trim().is_empty() { if one.len() > 0 { out.push(std.mem.replace(mut one, Map.new())) }; continue }
+        if (try l.find("=")) is .Ok(at) { one.insert(l[0..at].clone(), l[at + 1..l.len()].clone()) }
+    }
+    if one.len() > 0 { out.push(one) }
+    out
+}
+
+/// Loaded services people reach this machine through; an alias counts once. `.None` without systemd.
+priv fn remote_units() -> Option<Vec<str>> needs { core.Bus, std.sys.Process, std.sys.Clock } {
+    let args: Vec<str> = ["show", "--property=Id,LoadState"]
+    for u in REMOTE_UNITS { args.push(u.clone()) }
+    let text: str = (try protect_run("list remote-access services", "systemctl", args)).ok() ?? return .None
+    let out: Vec<str> = []
+    for u in shown_units(text) {
+        let id: str = u.get_cloned("Id") ?? ""
+        let known = false
+        for r in REMOTE_UNITS { if r == id { known = true } }
+        if known && u.get_cloned("LoadState") == .Some("loaded") && !out.contains(id) { out.push(id) }
+    }
+    .Some(out)
+}
+
+priv fn user_settings_failed(r: Result<(), std.sys.IoError>) fails { ServiceError } { if r.is_err() { fail protect_error("change systemd user settings", .None) } }
+
+priv fn put_drop_ins(all: Vec<DropIn>) needs { std.sys.Fs } fails { ServiceError } {
+    for d in all {
+        user_settings_failed(try std.sys.Fs.make_dir_all(lifecycle.parent_of(d.path)))?
+        user_settings_failed(try std.sys.write_text(d.path, d.contents))?
+    }
+}
+
+priv fn drop_drop_ins(all: Vec<DropIn>) needs { std.sys.Fs } fails { ServiceError } {
+    for d in all {
+        if there(d.path) { user_settings_failed(try std.sys.Fs.remove(d.path))? }
+        remove_empty(lifecycle.parent_of(d.path))
+    }
+}
+
+priv fn reload_user_manager() needs { core.Bus, std.sys.Process, std.sys.Clock } fails { ServiceError } {
+    let _ = protect_run("reload systemd user units", "systemctl", ["--user", "daemon-reload"])?
+    let _ = try protect_run("restore systemd-oomd's watch", "/bin/sh", ["-c", OOMD_SCRIPT])
+}
+
+/// Keeps this terminal, so sudo can ask for a password.
+priv fn as_root(script: str) needs { std.sys.Process } fails { ServiceError } {
+    let step = "change the system's service settings"
+    let ran = try std.sys.Process.run_status(std.sys.Command { program: "sudo", args: ["/bin/sh", "-c", script.clone()], cwd: "", stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 })
+    match ran {
+        .Ok(o) => match o.status { .Code { code } => if code != 0 { fail protect_error(step, .Some(code.to_u64())) }, _ => fail protect_error(step, .None) }
+        .Err(_) => fail protect_error(step, .None)
+    }
+}
+
+pub fn apply_protection(p: ProtectionPlan) needs { core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServiceError } {
+    let had = there(p.defaults.path)
+    put_drop_ins([p.defaults.clone()])?
+    if (try as_root(privileged_script(p, false))) is .Err(e) {
+        // A partial run may have lowered the manager's score already; its default must stay then.
+        let lowered = false
+        for d in p.system { if d.unit.starts_with("user@") && there(d.path) { lowered = true } }
+        if !had && !lowered { let _ = try drop_drop_ins([p.defaults.clone()]) }
+        fail e
+    }
+    put_drop_ins(p.user)?
+    reload_user_manager()?
+}
+
+pub fn remove_protection(p: ProtectionPlan) needs { core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServiceError } {
+    drop_drop_ins(p.user)?
+    reload_user_manager()?
+    if !p.system.is_empty() { as_root(privileged_script(p, true))? }
+    drop_drop_ins([p.defaults.clone()])?
+    reload_user_manager()?
+}
+
+/// The plan with only the drop-ins that are there; `.None` when none is.
+pub fn installed_protection(p: ProtectionPlan) -> Option<ProtectionPlan> needs { std.sys.Fs } {
+    let out = p.clone()
+    out.system = [d.clone() for d in p.system if there(d.path)]
+    out.user = [d.clone() for d in p.user if there(d.path)]
+    if out.system.is_empty() && out.user.is_empty() && !there(p.defaults.path) { .None } else { .Some(out) }
+}
+
+/// Some kernels, a Raspberry Pi's for one, leave the memory controller out. Unknown counts as there.
+pub fn memory_controller() -> bool needs { std.sys.Fs } {
+    match text_at("/sys/fs/cgroup/cgroup.controllers") { .Some(t) => t.replace("\n", " ").split(" ").contains("memory"), .None => true }
+}
+
+pub struct Protection {
+    pub controller: bool,
+    /// The first cgroup from the top that grants the server nothing.
+    pub unprotected: Option<str>,
+    pub score: Option<i64>,
+    pub by_command: bool,
+}
+
+/// What the kernel applies to the running service, whoever set it up.
+pub fn read_protection(user_dir: str) -> Option<Protection> needs { core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let text: str = (try protect_run("read the service's cgroup", "systemctl", ["--user", "show", lifecycle.SYSTEMD_UNIT, "--property=ControlGroup,MainPID"])).ok() ?? return .None
+    let units = shown_units(text)
+    if units.is_empty() { return .None }
+    let parts: Vec<str> = [w.clone() for w in (units[0].get_cloned("ControlGroup") ?? "").split("/") if !w.is_empty()]
+    if parts.is_empty() { return .None }
+    let controller = memory_controller()
+    let unprotected: Option<str> = .None
+    let dir = "/sys/fs/cgroup"
+    for w in parts {
+        if !controller || unprotected.is_some() { break }
+        dir = "$dir/$w"
+        let low = (text_at("$dir/memory.low") ?? "").trim()
+        let min = (text_at("$dir/memory.min") ?? "").trim()
+        if (low.is_empty() || low == "0") && (min.is_empty() || min == "0") { unprotected = .Some(w.clone()) }
+    }
+    let pid = units[0].get_cloned("MainPID") ?? "0"
+    let score: Option<i64> = if pid == "0" { .None } else { (try std.num.parse_i64((text_at("/proc/$pid/oom_score_adj") ?? "").trim())).ok() }
+    .Some(Protection { controller, unprotected, score, by_command: there("$user_dir/${lifecycle.SYSTEMD_UNIT}.d/$DROP_IN") })
+}

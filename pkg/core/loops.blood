@@ -8,7 +8,9 @@
 ///
 /// A long-lived loop holds one parked thread, so use it for work with its own lifetime, never per
 /// connection. It must stop promptly: wait with `std.tasks.sleep(d)?`. A channel wait does not
-/// notice the cancel (Blood 0.0.19): keep it short, or have a sleeping loop send to it at the end.
+/// notice the cancel (Blood 0.0.19), and neither does `std.sys.Clock.sleep`: a loop that parks on a
+/// channel for more than a moment is listed beside one that `wakes` it. The server has five seconds
+/// before the desktop app kills it.
 ///
 /// Nothing polls at rest. A repeating loop that follows a change names the signals that make it due in
 /// `on` and repeats only as often as its own clock needs. [[Spawner.signal]] makes it due now,
@@ -20,6 +22,8 @@ namespace core
 
 /// Signalled when a client reports what it is looking at, for work done only for active clients.
 pub const ACTIVITY: str = "client.activity"
+/// Signalled when something was committed to the event log, at most five times a second.
+pub const EVENT_LOG: str = "event.log"
 
 @derive(Eq, Show)
 pub struct Loop {
@@ -36,6 +40,9 @@ pub struct Loop {
     pub drains: bool = false,
     /// Runs once when the server stops, before the other loops are cancelled. It must bound itself.
     pub on_stop: bool = false,
+    /// Runs right after the other loops are cancelled, to wake those that wait on a channel. It only
+    /// sends, and must not wait: nothing ends before it returns.
+    pub wakes: bool = false,
 }
 
 /// The chain of packages with background work.
@@ -84,6 +91,10 @@ pub shareable service Spawner {
     /// Whether files are watched. While they are not, loops with signals fall back to a slow poll.
     fn files_watched() -> bool { false }
     fn watch_files(move waker: Option<std.sys.Waker>) { if move waker is .Some(w) { w.release() } }
+    fn began(_name: str) {}
+    fn ended(_name: str) {}
+    /// The loops running now, for a server that does not stop.
+    fn running() -> Vec<str> { [] }
 }
 
 /// Whether a signal a pausing loop waits for came since its last pause.
@@ -97,6 +108,7 @@ priv struct Hub {
     fresh: Vec<(str, str)> = [],
     ended: Vec<(str, str)> = [],
     pausing: Map<str, Rung> = Map.new(),
+    running: Vec<str> = [],
 }
 
 pub layer Spawner.Live: Spawner {
@@ -105,15 +117,18 @@ pub layer Spawner.Live: Spawner {
     let hub: std.sync.Shared<std.sync.Mutex<Hub>> = std.sync.Shared.new_mutex<Hub>(Hub {})
     let bell: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>> = std.sync.Shared.new_mutex<Option<std.sys.Waker>>(.None)
     defer bell_release(move bell)
-    let pauses: std.sync.Shared<std.sync.Mutex<Bell>> = Bell.new(0)
-    defer Bell.close(move pauses)
+    let pauses: std.sync.Shared<std.sync.Mutex<Pauses>> = open_pauses()
+    defer close_pauses(move pauses)
 
     fn stopping() -> bool { std.sync.Shared.with_mutex(hub, { mut h => h.stopped }) }
     fn stop() {
         std.sync.Shared.with_mutex(hub, { mut h => h.stopped = true })
         bus_ring(bell)
-        Bell.ring(pauses, .None)
+        for at in 0..PAUSES { ring_pause(pauses, at) }
     }
+    fn began(name: str) { std.sync.Shared.with_mutex(hub, { mut h => h.running.push(name.clone()) }) }
+    fn ended(name: str) { std.sync.Shared.with_mutex(hub, { mut h => forget(mut h.running, name) }) }
+    fn running() -> Vec<str> { std.sync.Shared.with_mutex(hub, { mut h => h.running.clone() }) }
 
     fn start(name: str, arg: str) {
         // The channel is unbounded and closes only with the server, when nothing new should start.
@@ -128,7 +143,7 @@ pub layer Spawner.Live: Spawner {
     }
 
     fn signal(name: str) {
-        if std.sync.Shared.with_mutex(hub, { mut h => note_signal(mut h, name) }) { Bell.ring(pauses, .None) }
+        for at in std.sync.Shared.with_mutex(hub, { mut h => note_signal(mut h, name) }) { ring_pause(pauses, at) }
         let _ = starts.try_send(Start { name: "", arg: "" })
     }
     fn within(name: str, ms: u64) {
@@ -136,16 +151,11 @@ pub layer Spawner.Live: Spawner {
         let _ = starts.try_send(Start { name: "", arg: "" })
     }
     fn pause(key: str, on: Vec<str>, ms: u64) -> bool {
-        let until: u64 = std.perf.now_ns() + ms * 1_000_000
-        loop {
-            // Counted before the look, so a signal in between still ends the wait.
-            let seen = Bell.count(pauses)
-            let (stopped, rung) = std.sync.Shared.with_mutex(hub, { mut h => (h.stopped, take_rung(mut h, key, on)) })
-            if stopped || std.tasks.scope_cancelled() { return false }
-            let now: u64 = std.perf.now_ns()
-            if rung || now >= until { return true }
-            let _ = Bell.wait_cancel(pauses, seen, (until - now) / 1_000_000 + 1)
-        }
+        let at = std.sync.Shared.with_mutex(hub, { mut h => pause_place(mut h, key, on) })
+        let mine: std.sync.Shared<std.sync.Mutex<Bell>> = pause_bell(pauses, at)
+        let on_ = pause_on(hub, mine, at, ms)
+        Bell.close(move mine)
+        on_
     }
     fn take_signals() -> Vec<(str, u64)> { std.sync.Shared.with_mutex(hub, { mut h => std.mem.take(mut h.signals) }) }
     fn watch(path: str, signal: str) {
@@ -164,25 +174,75 @@ pub layer Spawner.Live: Spawner {
     }
 }
 
-/// Whether a pausing loop waits for it.
-priv fn note_signal(mut h: Hub, name: str) -> bool {
-    h.signals.push((name.clone(), 0))
-    let woke = false
-    for key in h.pausing.keys() {
-        let .Some(at) = h.pausing.index_of_opt(key) else { continue }
-        let all: [Rung] = h.pausing.values_view_mut()
-        if key == name || all[at].on.contains(name) {
-            all[at].rung = true
-            woke = true
-        }
-    }
-    woke
+/// One bell per pausing loop, so a signal wakes only those that asked for it. Loops past the last share.
+const PAUSES: u64 = 64
+priv linear struct Pauses { all: Vec<std.sync.Shared<std.sync.Mutex<Bell>>> }
+
+priv fn open_pauses() -> std.sync.Shared<std.sync.Mutex<Pauses>> {
+    let all: Vec<std.sync.Shared<std.sync.Mutex<Bell>>> = Vec.new_linear<std.sync.Shared<std.sync.Mutex<Bell>>>()
+    for _i in 0..PAUSES { all.push_linear(Bell.new(0)) }
+    std.sync.Shared.new_mutex<Pauses>(Pauses { all: move all })
 }
 
-priv fn take_rung(mut h: Hub, key: str, on: Vec<str>) -> bool {
-    let rung = match h.pausing.get_view(key) { .Some(r) => r.rung, .None => true }
-    h.pausing.insert(key.clone(), Rung { on: on.clone(), rung: false })
-    rung
+priv fn close_pauses(move p: std.sync.Shared<std.sync.Mutex<Pauses>>) {
+    std.sync.Shared.release_mutex_with(move p) { move left =>
+        let Pauses { all } = move left
+        Vec.drain_with(move all) { move b => Bell.close(move b) }
+    }
+}
+
+priv fn pause_bell(pauses: std.sync.Shared<std.sync.Mutex<Pauses>>, at: u64) -> std.sync.Shared<std.sync.Mutex<Bell>> {
+    std.sync.Shared.with_mutex(pauses, { mut p => p.all[at % PAUSES].share() })
+}
+
+priv fn ring_pause(pauses: std.sync.Shared<std.sync.Mutex<Pauses>>, at: u64) {
+    let one: std.sync.Shared<std.sync.Mutex<Bell>> = pause_bell(pauses, at)
+    Bell.ring(one, .None)
+    Bell.close(move one)
+}
+
+/// The places of the pausing loops that wait for it.
+priv fn note_signal(mut h: Hub, name: str) -> Vec<u64> {
+    h.signals.push((name.clone(), 0))
+    let hit: Vec<u64> = []
+    let keys = h.pausing.keys()
+    let all: [Rung] = h.pausing.values_view_mut()
+    for at in 0..keys.len() {
+        if keys[at] == name || all[at].on.contains(name) {
+            all[at].rung = true
+            hit.push(at)
+        }
+    }
+    hit
+}
+
+/// Loops are never forgotten, so a place keeps its meaning.
+priv fn pause_place(mut h: Hub, key: str, on: Vec<str>) -> u64 {
+    if h.pausing.index_of_opt(key) is .Some(at) {
+        let all: [Rung] = h.pausing.values_view_mut()
+        if all[at].on != on { all[at].on = on.clone() }
+        return at
+    }
+    h.pausing.insert(key.clone(), Rung { on: on.clone() })
+    h.pausing.len() - 1
+}
+
+priv fn take_rung(mut h: Hub, at: u64) -> bool {
+    let all: [Rung] = h.pausing.values_view_mut()
+    std.mem.replace(mut all[at].rung, false)
+}
+
+priv fn pause_on(hub: std.sync.Shared<std.sync.Mutex<Hub>>, bell: std.sync.Shared<std.sync.Mutex<Bell>>, at: u64, ms: u64) -> bool {
+    let until: u64 = std.perf.now_ns() + ms * 1_000_000
+    loop {
+        // Counted before the look, so a signal in between still ends the wait.
+        let seen = Bell.count(bell)
+        let (stopped, rung) = std.sync.Shared.with_mutex(hub, { mut h => (h.stopped, take_rung(mut h, at)) })
+        if stopped || std.tasks.scope_cancelled() { return false }
+        let now: u64 = std.perf.now_ns()
+        if rung || now >= until { return true }
+        let _ = Bell.wait_cancel(bell, seen, (until - now) / 1_000_000 + 1)
+    }
 }
 
 priv fn end_watch(mut h: Hub, path: str, signal: str) -> bool {
@@ -206,6 +266,8 @@ priv fn add_watch(mut h: Hub, path: str, signal: str) -> bool {
     true
 }
 
+priv fn forget(mut names: Vec<str>, name: str) { if names.find_index({ n => n == name }) is .Some(at) { let _ = try names.swap_remove(at) } }
+
 /// `ticket` is the run in progress, `0` between runs.
 /// `soon_ms` is a deadline asked for while the loop ran, for its next run.
 priv struct Timer { name: str, on: Vec<str>, every_ms: u64, due_ms: u64, ticket: u64 = 0, soon_ms: u64 = NEVER }
@@ -222,7 +284,9 @@ priv struct Tickets { next: u64 = 1, waiting: Map<u64, Start>, done: Vec<u64> = 
 priv fn run_ticket(tickets: std.sync.Shared<std.sync.Mutex<Tickets>>, id: u64) needs { Loops, Spawner } {
     let mine = std.sync.Shared.with_mutex(tickets, { mut t => t.waiting.remove(id) })
     if mine is .Some(s) {
+        Spawner.began(s.name)
         Loops.run(s.name, s.arg)
+        Spawner.ended(s.name)
         std.sync.Shared.with_mutex(tickets, { mut t => t.done.push(id) })
         // Wakes the scheduler, which decides when a repeating loop is due again.
         Spawner.start("", "")
@@ -284,10 +348,12 @@ priv fn apply_signals(mut timers: Vec<Timer>, signals: Vec<(str, u64)>, now: u64
 }
 
 /// A forked task cannot take an owned `str`, so it finds its loop by place.
-priv fn run_listed(at: u64) needs { Loops } {
+priv fn run_listed(at: u64) needs { Loops, Spawner } {
     let listed: Vec<Loop> = []
     Loops.list(mut listed)
+    Spawner.began(listed[at].name)
     Loops.run(listed[at].name, "")
+    Spawner.ended(listed[at].name)
 }
 
 priv fn run_cancellable(stop: std.sync.WaitFlag, listed: Vec<Loop>) needs { Loops, Spawner, std.sys.Clock, std.tasks.Tasks } {
@@ -299,7 +365,7 @@ priv fn run_cancellable(stop: std.sync.WaitFlag, listed: Vec<Loop>) needs { Loop
         // (BIR UseUninit) when it has several fork sites and the loop chain grows.
         let queued: Vec<u64> = []
         for l in listed {
-            if l.on_demand || l.on_stop { continue }
+            if l.on_demand || l.on_stop || l.wakes { continue }
             if l.every_ms > 0 {
                 timers.push(Timer { name: l.name.clone(), on: l.on.clone(), every_ms: l.every_ms, due_ms: mono_ms() + l.first_ms })
             } else {
@@ -336,6 +402,7 @@ priv fn run_cancellable(stop: std.sync.WaitFlag, listed: Vec<Loop>) needs { Loop
         }
         run_last(tickets, listed)
         std.tasks.scope_token().cancel()
+        for l in listed { if l.wakes { Loops.run(l.name, "") } }
         Vec.drain_with(move tasks) { move t => t.join() }
     }
     std.sync.Shared.release_mutex(move tickets)

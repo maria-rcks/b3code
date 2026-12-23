@@ -20,13 +20,21 @@ export const serverGroups: Group[] = [
       await t.call("server.refreshProviders", { instanceId: "nope" }, { label: "unknown instance", shape: true });
       await t.call("server.getProviderRuntimeModeLimits", { instanceId: "claudeAgent", cwd: t.project });
       await t.call("server.getHostResources", {}, { shape: true });
-      await t.call("server.getProcessDiagnostics", {}, { shape: true });
+      // A shell, so both servers have a child process to list.
+      const shell = { threadId: "diagnostics", terminalId: "term-1" };
+      await t.call("terminal.open", { ...shell, cwd: t.project, cols: 80, rows: 24 }, { shape: true, label: "for diagnostics" });
+      await sleep(1500);
+      // The TypeScript samples through a monitor process of its own; there is none to name here.
+      const sidecar = ["sidecarPid", "sidecarVersion"];
+      // Which process is listed first, and so whether it has children, depends on pids.
+      await t.call("server.getProcessDiagnostics", {}, { shape: true, ignore: ["childPids"] });
       // What was logged and what failed before this differs per server; telemetry/compare.ts has both read
       // the same files and compares these values exactly.
       await t.call("server.getTraceDiagnostics", {}, { shape: true, ignore: ["logLevelCounts", "latestWarningAndErrorLogs", "latestFailures", "commonFailures"] });
       await t.call("server.getProcessResourceHistory", { windowMs: 60_000, bucketMs: 5_000 }, { shape: true });
-      await t.call("server.getResourceTelemetryHistory", { windowMs: 60_000, bucketMs: 5_000 }, { shape: true });
-      await t.call("server.retryResourceTelemetry", {}, { shape: true });
+      await t.call("server.getResourceTelemetryHistory", { windowMs: 60_000, bucketMs: 5_000 }, { shape: true, ignore: sidecar });
+      await t.call("server.retryResourceTelemetry", {}, { shape: true, ignore: sidecar });
+      await t.call("terminal.close", { threadId: shell.threadId, deleteHistory: true }, { label: "after diagnostics" });
       await t.call("server.getUsageSummary", usage, { shape: true });
       await t.call("server.reportClientActivity", {
         clientId: "harness",
@@ -113,7 +121,8 @@ export const serverGroups: Group[] = [
       fs.rmSync(themes, { recursive: true });
       await t.stream("subscribeServerLifecycle", {}, { shape: true });
       await t.stream("subscribeAuthAccess", {}, { shape: true });
-      await t.stream("subscribeResourceTelemetry", {}, { shape: true });
+      // The TypeScript server always has its spawn worker and monitor as children, and names the monitor.
+      await t.stream("subscribeResourceTelemetry", {}, { shape: true, ignore: ["childPids", "sidecarPid", "sidecarVersion"] });
       await t.stream("subscribeHtmlPreviewTheme", { threadId: "nope", theme: { appearance: "dark", colors: {} } }, {});
       await t.stream("subscribeDiscoveredLocalServers", {}, { shape: true });
       await t.stream("subscribeDeviceState", {}, { shape: true });
@@ -132,14 +141,15 @@ export const serverGroups: Group[] = [
       await t.call("provider.auth.logout", { instanceId });
       await t.stream("provider.auth.subscribe", { instanceId }, {});
       await t.call("provider.chatgpt.reconnect-profile", { instanceId, methodId: "m" });
-      await t.denied("provider.chatgpt.import-profile", {
-        instanceId,
-        profile: {
-          registration: { clientId: "c" },
-          credentials: { clientId: "c", accessToken: "a", refreshToken: null, idToken: "i", issuer: "x", expiresAt: 1, earliestRefreshAt: null, scopes: [], subject: "s", email: null },
-        },
+      // TypeScript decodes before it checks the scope, so only a well-formed profile tests the scope alike.
+      const profile = (clientId: string) => ({
+        registration: { clientId },
+        credentials: { clientId, accessToken: "a", refreshToken: null, idToken: "i", issuer: "x", expiresAt: 1, earliestRefreshAt: null, scopes: [], subject: "s", email: null },
       });
-      await t.stream("provider.chatgpt.handoff.subscribe", { instanceId, environmentId: "e", attemptId: "a", returnUrl: "http://localhost", profile: null }, {});
+      await t.denied("provider.chatgpt.import-profile", { instanceId, profile: profile("oaiapp_c") });
+      await t.call("provider.chatgpt.import-profile", { instanceId, profile: profile("oaiapp_c") }, { label: "unknown instance" });
+      await t.call("provider.chatgpt.import-profile", { instanceId, profile: profile("c") }, { label: "malformed" });
+      await t.stream("provider.chatgpt.handoff.subscribe", { instanceId, environmentId: "e", attemptId: "a", returnUrl: "http://localhost", profile: null }, { fold: (item) => item.state?.phase ?? item.phase });
       await t.call("provider.consumeResetCredit", { instanceId });
       await t.denied("provider.install.start", { instanceId: "codex" });
       await t.call("provider.install.cancel", { instanceId, operationId: "o" });

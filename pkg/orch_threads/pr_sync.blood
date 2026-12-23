@@ -1,0 +1,468 @@
+/// Keeps the snapshot of every linked pull request current (`PullRequestSyncReactor.ts`): one loop
+/// sweeps each minute, or at once for the keys someone asked for, and links the layers a stack read
+/// names.
+///
+/// Covers [[SyncState]], [[sync_sweep]], [[sync_due]].
+namespace orch_threads
+
+const SLOW_SYNC_INTERVAL_MS: i64 = 900_000
+/// An open pull request nobody updated for this long is read on the quiet cadence.
+const PR_QUIET_AFTER_MS: i64 = 1_800_000
+const PR_QUIET_INTERVAL_MS: i64 = 300_000
+/// A pull request closed this long ago is rarely reopened, so the sweep stops reading it.
+const CLOSED_FINAL_AFTER_MS: i64 = 86_400_000
+/// A link whose read failed waits a sweep, then twice as long after each further failure.
+const FAILED_READ_BACKOFF_MS: i64 = 60_000
+const SYNC_EVERY_MS: i64 = 60_000
+
+@derive(Copy)
+pub struct Backoff { pub retry_at: i64, pub wait_ms: i64 }
+
+pub struct SyncState {
+    pub last_synced: Map<str, i64>,
+    pub requested: Set<str>,
+    pub retry_stacks: Set<str>,
+    pub failed_reads: Map<str, Backoff>,
+    /// Keys the host answered not-found for, or this server cannot read: read on the slow cadence.
+    pub missing: Set<str>,
+    /// Per project and host, until when a rate limit pauses reads.
+    pub paused: Map<str, i64>,
+}
+
+pub fn new_sync_state() -> SyncState {
+    SyncState { last_synced: Map.new(), requested: Set.new(), retry_stacks: Set.new(), failed_reads: Map.new(), missing: Set.new(), paused: Map.new() }
+}
+
+pub struct LinkEntry {
+    pub thread: contracts.OrchestrationV2AppThread,
+    pub link: contracts.ThreadPullRequestLink,
+}
+
+/// One pull request as one project reads it.
+pub struct LinkGroup {
+    pub key: str,
+    pub entries: Vec<LinkEntry>,
+}
+
+priv fn pr_key(l: contracts.ThreadPullRequestLink) -> str { forge.thread_link_key(l) }
+
+pub fn link_groups(threads: Vec<contracts.OrchestrationV2AppThread>) -> Vec<LinkGroup> {
+    let at: Map<str, u64> = Map.new()
+    let groups: Vec<LinkGroup> = []
+    for t in threads {
+        for l in links_in(t) {
+            // Reads depend on the project's checkout and credentials, including their failures.
+            let key = "${t.project_id.value}\u{0}${pr_key(l)}"
+            let i: u64 = at.lookup(key) ?? groups.len()
+            if i == groups.len() {
+                at.insert(key.clone(), i)
+                groups.push(LinkGroup { key, entries: [] })
+            }
+            groups[i].entries.push(LinkEntry { thread: t.clone(), link: l.clone() })
+        }
+    }
+    groups
+}
+
+priv fn pause_key(e: LinkEntry) -> str {
+    let ref = link_ref(e.thread.project_id.value, e.link)
+    "${e.thread.project_id.value}\u{0}${ref.host ?? ""}"
+}
+
+/// Whether a sweep at `now` reads this group.
+pub fn sync_due(s: SyncState, key: str, entries: Vec<LinkEntry>, now: i64) -> bool {
+    if s.failed_reads.lookup(key) is .Some(f) && f.retry_at > now { return false }
+    if s.requested.contains(key) { return true }
+    let active: Vec<contracts.ThreadPullRequestLink> = [e.link.clone() for e in entries if thread_is_unsettled(e.thread)]
+    if active.is_empty() { return false }
+    let since: i64 = match s.last_synced.lookup(key) { .Some(last) => now - last, .None => std.i64.MAX }
+    if s.missing.contains(key) { return since >= SLOW_SYNC_INTERVAL_MS }
+    if s.retry_stacks.contains(key) || active.any({ l => l.snapshot.is_none() }) { return true }
+    // Merged snapshots without a merge time cannot settle threads; reread slowly until supplied.
+    let all_final = true
+    let open: Vec<contracts.ThreadPullRequestSnapshot> = []
+    for l in active {
+        let .Some(snap) = l.snapshot else { all_final = false; continue }
+        match snap.state {
+            .Merged => { if !(snap.merged_at is .Some(.Some(_))) { all_final = false } }
+            .Closed => {
+                let closed: str = match snap.closed_at { .Some(.Some(t)) => t.clone(), _ => "" }
+                if closed.is_empty() || now - iso_ms(closed) < CLOSED_FINAL_AFTER_MS { all_final = false }
+            }
+            .Open => {
+                all_final = false
+                open.push(snap.clone())
+            }
+        }
+    }
+    if all_final { return false }
+    if !open.is_empty() {
+        let quiet = !open.any({ o => o.updated_at.is_none() || (match o.updated_at { .Some(t) => now - iso_ms(t) < PR_QUIET_AFTER_MS, .None => true }) })
+        return !quiet || since >= PR_QUIET_INTERVAL_MS
+    }
+    since >= SLOW_SYNC_INTERVAL_MS
+}
+
+// ---- snapshots ---------------------------------------------------------------------------------
+
+priv fn flat_opt<T: std.Clone>(x: Option<Option<T>>) -> Option<T> { match x { .Some(v) => v.clone(), .None => .None } }
+
+pub fn snapshot_of(s: contracts.PullRequestSummary, synced_at: str) -> contracts.ThreadPullRequestSnapshot {
+    contracts.ThreadPullRequestSnapshot {
+        state: s.state, title: s.title.clone(), head_branch: s.head_branch.clone(), base_branch: s.base_branch.clone(),
+        is_draft: s.is_draft ?? false, updated_at: .Some(s.updated_at.clone()), synced_at: synced_at.clone(),
+        closed_at: .Some(flat_opt(s.closed_at)), merged_at: .Some(flat_opt(s.merged_at)),
+        author: s.author.clone(), additions: s.additions, deletions: s.deletions, changed_files: s.changed_files,
+        review_decision: s.review_decision, checks_state: s.checks_state, mergeability: s.mergeability, rebase_required: s.rebase_required,
+    }
+}
+
+/// GitHub briefly answers unknown after base pushes; other hosts may mean a lasting condition.
+priv fn with_known_mergeability(previous: Option<contracts.ThreadPullRequestSnapshot>, next: contracts.ThreadPullRequestSnapshot, provider: str) -> contracts.ThreadPullRequestSnapshot {
+    let .Some(was) = previous else { return next.clone() }
+    if provider != "github" || !(next.state is .Open) || !(next.mergeability is .Some(.Unknown)) || was.updated_at != next.updated_at { return next.clone() }
+    if was.state is .Open && was.mergeability is .Some(known) && !(known is .Unknown) {
+        return contracts.ThreadPullRequestSnapshot { mergeability: was.mergeability, ..next.clone() }
+    }
+    next.clone()
+}
+
+/// Rotating ghe.com avatar tokens should not make otherwise identical snapshots differ.
+priv fn avatar_identity(url: str) -> str {
+    let .Ok(at) = try url.find("://") else { return url.clone() }
+    let rest = url[at + 3..url.len()].clone()
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' && rest.byte(end) != '#' { end += 1 }
+    let name = rest[0..end].clone()
+    let host = std.text.ascii_lower_str(name)
+    if host != "ghe.com" && !host.ends_with(".ghe.com") { return url.clone() }
+    let .Ok(q) = try url.find("?") else { return url.clone() }
+    let query = url[q + 1..url.len()].clone()
+    let kept: Vec<str> = [p.clone() for p in query.split("&") if p != "token" && !p.starts_with("token=")]
+    if kept.is_empty() { url[0..q].clone() } else { "${url[0..q]}?${std.text.join(kept, "&")}" }
+}
+
+priv fn author_of(x: Option<Option<contracts.IssueActor>>) -> (str, str) {
+    match flat_opt(x) {
+        .Some(a) => (a.login.clone(), match a.avatar_url { .Some(u) => avatar_identity(u), .None => "" })
+        .None => ("", "")
+    }
+}
+
+/// Every field but `synced_at`.
+pub fn same_snapshot(a: contracts.ThreadPullRequestSnapshot, b: contracts.ThreadPullRequestSnapshot) -> bool {
+    a.state == b.state && a.title == b.title && a.head_branch == b.head_branch && a.base_branch == b.base_branch && a.is_draft == b.is_draft
+        && a.updated_at == b.updated_at && flat_opt(a.closed_at) == flat_opt(b.closed_at) && flat_opt(a.merged_at) == flat_opt(b.merged_at)
+        && author_of(a.author) == author_of(b.author) && a.additions == b.additions && a.deletions == b.deletions && a.changed_files == b.changed_files
+        && contracts.encode(flat_opt(a.review_decision)) == contracts.encode(flat_opt(b.review_decision))
+        && contracts.encode(flat_opt(a.checks_state)) == contracts.encode(flat_opt(b.checks_state))
+        && contracts.encode(a.mergeability) == contracts.encode(b.mergeability) && a.rebase_required == b.rebase_required
+}
+
+priv fn same_stack(a: Option<contracts.ThreadPullRequestStack>, b: Option<contracts.ThreadPullRequestStack>) -> bool { contracts.encode(a) == contracts.encode(b) }
+
+priv fn thread_stack(s: contracts.PullRequestStack) -> contracts.ThreadPullRequestStack {
+    let layers: Vec<contracts.ThreadPullRequestStackLayer> = [contracts.ThreadPullRequestStackLayer { number: l.number, head_branch: l.head_branch.clone(), state: l.state } for l in s.layers]
+    contracts.ThreadPullRequestStack { id: s.id.clone(), number: s.number, url: s.url.clone(), base: s.base.clone(), layers }
+}
+
+priv fn stack_key(link: contracts.ThreadPullRequestLink, stack: contracts.ThreadPullRequestStack) -> str {
+    let key = forge.normalize_thread_key(link.host, link.repository, link.number, .Some(link.url.clone()))
+    "${key.host}/${key.repository}#stack:${stack.id}"
+}
+
+priv fn same_layers(a: contracts.ThreadPullRequestStack, b: contracts.ThreadPullRequestStack) -> bool {
+    if a.layers.len() != b.layers.len() { return false }
+    for i in 0..a.layers.len() { if a.layers[i].number != b.layers[i].number { return false } }
+    true
+}
+
+/// The host's address for the pull request, when it differs from the one the link was given.
+priv fn host_url_for(link: contracts.ThreadPullRequestLink, summary: contracts.PullRequestSummary) -> Option<str> {
+    let url = forge.canonicalize_gitcafe_url(summary.url)
+    if url == link.url { return .None }
+    if forge.parse_change_request_url(url) is .Some(p) && p.number == link.number { .Some(url) } else { .None }
+}
+
+/// Another layer of the stack `url` belongs to, in its host's canonical shape.
+priv fn sibling_url(url: str, number: i64) -> Option<str> {
+    if number < 1 { return .None }
+    let .Some(p) = forge.parse_change_request_url(url) else { return .None }
+    forge.change_request_url(p.kind, p.host, p.repository, number, .None, .Some(p.repository_url.clone()))
+}
+
+// ---- reading -----------------------------------------------------------------------------------
+
+priv struct ReadPlan {
+    priv key: str,
+    priv ref: contracts.PullRequestRef,
+    priv refresh: bool,
+    priv invalidated: bool,
+    priv retry_stack: bool,
+    priv known_links: Vec<contracts.ThreadPullRequestLink>,
+}
+
+priv struct HostRead {
+    priv summary: Option<contracts.PullRequestSummary> = .None,
+    priv needs_stack: bool = false,
+    /// `.Some(.None)` is a pull request outside any stack; `.None` with `needs_stack` is a failed read.
+    priv stack: Option<Option<contracts.ThreadPullRequestStack>> = .None,
+    priv failure: Option<HostFailure> = .None,
+}
+
+priv fn read_one(p: ReadPlan) -> HostRead needs { PrHost, std.Log } {
+    if p.invalidated { PrHost.invalidate(p.ref, false) }
+    let summary = match (try PrHost.summary(p.ref)) { .Ok(s) => s.clone(), .Err(e) => return HostRead { failure: .Some(e.clone()) } }
+    let provider: str = summary.provider.value.clone()
+    let membership: Option<Option<i64>> = match summary.stack { .Some(.Some(m)) => .Some(.Some(m.number)), .Some(.None) => .Some(.None), .None => .None }
+    let changed = false
+    for l in p.known_links {
+        let .Some(was) = l.snapshot else { changed = true; continue }
+        if !same_snapshot(was, with_known_mergeability(.Some(was.clone()), snapshot_of(summary, ""), provider)) { changed = true }
+        if membership is .Some(number) {
+            let kept: Option<i64> = match l.stack { .Some(s) => .Some(s.number), .None => .None }
+            if kept != number { changed = true }
+        }
+    }
+    let needs = p.refresh || p.retry_stack || changed
+    let unstacked = (match summary.stack { .Some(.None) => true, _ => false }) && !p.known_links.any({ l => l.stack.is_some() })
+    // A sibling can flag this group while its summary read is in flight.
+    if !p.invalidated && p.retry_stack && !unstacked { PrHost.invalidate(p.ref, false) }
+    let out = HostRead { summary: .Some(summary.clone()), needs_stack: needs }
+    if !needs { return out }
+    if unstacked {
+        out.stack = .Some(.None)
+        return out
+    }
+    match (try PrHost.stack(p.ref)) {
+        .Ok(s) => out.stack = .Some(match s { .Some(v) => .Some(thread_stack(v)), .None => .None })
+        .Err(e) => {
+            if e.rate_limited { return HostRead { summary: .None, needs_stack: true, failure: .Some(e.clone()) } }
+            std.Log.warn("pull request stack lookup failed", [std.log.Field.Str("key", p.key)])
+        }
+    }
+    out
+}
+
+/// What one sweep has learned while it applies the reads.
+priv struct SweepNotes {
+    /// Fresh stack reads by group, so a member flagged by a sibling is compared against what the host
+    /// answered this sweep.
+    priv stacks: Map<str, Option<contracts.ThreadPullRequestStack>>,
+    priv linked: Set<str>,
+    priv skips: Map<str, u64>,
+}
+
+priv fn sync_entry(e: LinkEntry, fields: contracts.ThreadPullRequestSnapshot, stack: Option<Option<contracts.ThreadPullRequestStack>>, summary: contracts.PullRequestSummary, now_iso: str, mut notes: SweepNotes) -> bool needs { orch_model.Orchestrator, std.Log, std.sys.Random } {
+    let snapshot = with_known_mergeability(e.link.snapshot, fields, summary.provider.value)
+    let next_stack: Option<contracts.ThreadPullRequestStack> = match stack { .Some(s) => s.clone(), .None => e.link.stack.clone() }
+    let url = host_url_for(e.link, summary)
+    let changed = url.is_some() || (match e.link.snapshot { .Some(was) => !same_snapshot(was, snapshot), .None => true }) || !same_stack(e.link.stack, next_stack)
+    let ok = true
+    // Persist siblings before terminal snapshots trigger settlement; settled threads get snapshots
+    // without new links.
+    if thread_is_unsettled(e.thread) && stack is .Some(.Some(fetched)) {
+        // Tombstones count as present: a dismissed layer is never re-added.
+        let present: Vec<str> = [forge.thread_link_key(l) for l in e.thread.pull_requests.clone() ?? []]
+        let base: str = url.clone() ?? e.link.url.clone()
+        let link_url: Option<str> = .Some(e.link.url.clone())
+        for layer in fetched.layers {
+            let key = forge.normalize_thread_key(e.link.host, e.link.repository, layer.number, link_url)
+            let text = forge.thread_key_text(key.host, e.link.repository, layer.number)
+            let dedupe = "${e.thread.id.value}:$text"
+            if notes.linked.contains(dedupe) { continue }
+            if present.contains(text) { continue }
+            let .Some(layer_url) = sibling_url(base, layer.number) else { continue }
+            if send_reaction("pull request sync skipped", .ThreadPullRequestLink(contracts.OrchestrationV2CommandThreadPullRequestLink {
+                command_id: server_command_id("pr-stack-link", e.thread.id.value), thread_id: e.thread.id.clone(), host: key.host.clone(), repository: e.link.repository.clone(), number: layer.number, url: layer_url, source: .Stack,
+            })) {
+                let _ = notes.linked.insert(dedupe)
+            } else {
+                ok = false
+            }
+        }
+    }
+    if changed && ok {
+        let host = forge.normalize_thread_key(e.link.host, e.link.repository, e.link.number, .Some(e.link.url.clone())).host
+        ok = send_reaction("pull request sync skipped", .ThreadPullRequestLinkSync(contracts.OrchestrationV2CommandThreadPullRequestLinkSync {
+            command_id: server_command_id("pr-sync", e.thread.id.value), thread_id: e.thread.id.clone(), host, repository: e.link.repository.clone(), number: e.link.number, url,
+            snapshot: contracts.ThreadPullRequestSnapshot { synced_at: now_iso.clone(), ..snapshot.clone() }, stack: next_stack,
+        }))
+    }
+    ok
+}
+
+priv fn note_skip(mut notes: SweepNotes, reason: str) {
+    let n = notes.skips.lookup(reason) ?? 0
+    notes.skips.insert(reason.clone(), n + 1)
+}
+
+priv fn note_read_failure(mut s: SyncState, mut notes: SweepNotes, key: str, entries: Vec<LinkEntry>, failure: HostFailure, now: i64) {
+    if failure.not_found || failure.unavailable {
+        // Asking again next sweep will not change it: it consumes the refresh and starts the backoff.
+        let _ = s.missing.insert(key.clone())
+        s.last_synced.insert(key.clone(), now)
+        let _ = s.requested.remove(key)
+    }
+    if failure.rate_limited && failure.retry_at is .Some(at) {
+        let pause = pause_key(entries[0])
+        let held = s.paused.lookup(pause) ?? 0
+        s.paused.insert(pause, std.num.max(at, held))
+    } else {
+        let wait: i64 = match s.failed_reads.lookup(key) { .Some(f) => std.num.min(f.wait_ms * 2, SLOW_SYNC_INTERVAL_MS), .None => FAILED_READ_BACKOFF_MS }
+        s.failed_reads.insert(key.clone(), Backoff { retry_at: now + wait, wait_ms: wait })
+    }
+    note_skip(mut notes, failure.message)
+}
+
+priv fn apply_read(mut s: SyncState, mut notes: SweepNotes, groups: Vec<LinkGroup>, at: u64, read: HostRead, now: i64, now_iso: str) needs { orch_model.Orchestrator, std.Log, std.sys.Random } {
+    let key: str = groups[at].key.clone()
+    let entries: Vec<LinkEntry> = [LinkEntry { thread: e.thread.clone(), link: e.link.clone() } for e in groups[at].entries]
+    if read.failure is .Some(failure) {
+        if failure.rate_limited && read.needs_stack { let _ = s.retry_stacks.insert(key.clone()) }
+        note_read_failure(mut s, mut notes, key, entries, failure, now)
+        return
+    }
+    let .Some(summary) = read.summary else { return }
+    let _ = s.missing.remove(key)
+    let fields = snapshot_of(summary, "")
+    if read.needs_stack {
+        let .Some(fetched) = read.stack else {
+            let _ = s.retry_stacks.insert(key.clone())
+            return
+        }
+        notes.stacks.insert(key.clone(), fetched.clone())
+        // New upper layers leave older members' fields unchanged; differing layer lists need a stack
+        // read. Only siblings in the same project: other credentials can yield lists that never agree.
+        if fetched is .Some(stack) {
+            let mine = stack_key(entries[0].link, stack)
+            for g in groups {
+                if g.key == key || g.entries[0].thread.project_id != entries[0].thread.project_id { continue }
+                let read_now: Option<Option<contracts.ThreadPullRequestStack>> = notes.stacks.get_cloned(g.key)
+                let stale = false
+                for e in g.entries {
+                    let theirs: Option<contracts.ThreadPullRequestStack> = match read_now { .Some(x) => x.clone(), .None => e.link.stack.clone() }
+                    if theirs is .Some(other) && stack_key(e.link, other) == mine && !same_layers(other, stack) { stale = true }
+                }
+                if stale { let _ = s.retry_stacks.insert(g.key.clone()) }
+            }
+        }
+    }
+    // The host answered, so the cadence clock ticks even if a dispatch below is refused.
+    s.last_synced.insert(key.clone(), now)
+    let _ = s.failed_reads.remove(key)
+    let _ = s.requested.remove(key)
+    let fetched: Option<Option<contracts.ThreadPullRequestStack>> = if read.needs_stack { read.stack.clone() } else { .None }
+    for e in entries {
+        if !sync_entry(e, fields, fetched, summary, now_iso, mut notes) { let _ = s.retry_stacks.insert(key.clone()) }
+    }
+}
+
+priv fn prune_keys(mut m: Set<str>, keep: Set<str>) {
+    let gone: Vec<str> = [k.clone() for k in m.items_view() if !keep.contains(k)]
+    for k in gone { let _ = m.remove(k) }
+}
+
+/// How many reads run at once: the host layer batches concurrent summaries into one query.
+const SYNC_WIDTH: u64 = 8
+
+/// One sweep. `pending` are the pull request keys asked for since the last one; a requested sweep
+/// reads only those.
+pub fn sync_sweep(mut s: SyncState, pending: Set<str>, requested_only: bool) needs { PrHost, orch_model.Orchestrator, store.Store, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let groups = link_groups(pr_threads(.None))
+    let now = core.now_ms()
+    let now_iso = core.iso(now)
+    let keys: Set<str> = Set.new()
+    for g in groups { let _ = keys.insert(g.key.clone()) }
+    // A host-level refresh reaches every project, each keeping its own pending retry.
+    for g in groups {
+        if !pending.contains(pr_key(g.entries[0].link)) { continue }
+        let _ = s.requested.insert(g.key.clone())
+        // A new request reads at once; a failure after it backs off further, not from the start.
+        if s.failed_reads.lookup(g.key) is .Some(f) { s.failed_reads.insert(g.key.clone(), Backoff { retry_at: now, wait_ms: f.wait_ms }) }
+    }
+    for k in s.last_synced.keys() { if !keys.contains(k) { let _ = s.last_synced.remove(k) } }
+    for k in s.failed_reads.keys() { if !keys.contains(k) { let _ = s.failed_reads.remove(k) } }
+    prune_keys(mut s.retry_stacks, keys)
+    prune_keys(mut s.missing, keys)
+    prune_keys(mut s.requested, keys)
+
+    let notes = SweepNotes { stacks: Map.new(), linked: Set.new(), skips: Map.new() }
+    let next: u64 = 0
+    while next < groups.len() && !std.tasks.scope_cancelled() {
+        // Judged batch by batch, so a stack retry a sibling flags and a pause both apply at once.
+        let plans: Vec<ReadPlan> = []
+        let chosen: Vec<u64> = []
+        while next < groups.len() && plans.len() < SYNC_WIDTH {
+            let at = next
+            next += 1
+            let key: str = groups[at].key.clone()
+            if requested_only && !s.requested.contains(key) { continue }
+            if (s.paused.lookup(pause_key(groups[at].entries[0])) ?? 0) > core.now_ms() { continue }
+            if !sync_due(s, key, groups[at].entries, now) { continue }
+            let first = groups[at].entries[0].clone()
+            let refresh = s.requested.contains(key)
+            // A held merged summary is served without asking the host, so a snapshot still missing its
+            // merge time has to drop it.
+            let missing_merged = groups[at].entries.any({ e => match e.link.snapshot { .Some(x) => x.state is .Merged && !(x.merged_at is .Some(.Some(_))), .None => false } })
+            let retry = s.retry_stacks.contains(key)
+            // The retry this read answers is consumed before it, so a flag set meanwhile survives.
+            let _ = s.retry_stacks.remove(key)
+            plans.push(ReadPlan {
+                key, ref: link_ref(first.thread.project_id.value, first.link), refresh, invalidated: refresh || missing_merged || retry, retry_stack: retry,
+                known_links: [e.link.clone() for e in groups[at].entries],
+            })
+            chosen.push(at)
+        }
+        if plans.is_empty() { break }
+        let reads = std.tasks.par_map(plans, { p => read_one(p) })
+        for i in 0..chosen.len() {
+            // A retry flag not answered by a stack read stays for the next sweep.
+            if plans[i].retry_stack && !reads[i].needs_stack { let _ = s.retry_stacks.insert(plans[i].key.clone()) }
+            apply_read(mut s, mut notes, groups, chosen[i], reads[i], now, now_iso)
+        }
+    }
+    for reason in notes.skips.keys() {
+        std.Log.warn("pull request sync skipped", [std.log.Field.Str("reason", reason), std.log.Field.Uint("count", notes.skips.lookup(reason) ?? 0)])
+    }
+}
+
+/// Mail for the sync loop: a pull request key, or `u<thread>\u{1}<key>` for a link without a snapshot.
+priv fn take_requests(s: SyncState, mail: Vec<str>) -> Set<str> needs { store.Store, std.Log, std.sys.Fs, std.sys.Clock } {
+    let pending: Set<str> = Set.new()
+    for item in mail {
+        if !item.starts_with("u") {
+            let _ = pending.insert(item[1..item.len()].clone())
+            continue
+        }
+        let .Ok(at) = try item.find("\u{1}") else { continue }
+        let thread = item[1..at].clone()
+        let key = item[at + 1..item.len()].clone()
+        // A thread's sibling syncs and relinks must not reread what its project's host could not find.
+        if !s.missing.is_empty() {
+            let found = pr_threads(.Some(thread))
+            if !found.is_empty() && s.missing.contains("${found[0].project_id.value}\u{0}$key") { continue }
+        }
+        let _ = pending.insert(key)
+    }
+    pending
+}
+
+/// The loop: a full sweep each minute, and a sweep of the requested keys as they arrive.
+pub fn sync_forever() needs { ReactorMail, PrHost, orch_model.Orchestrator, store.Store, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let s = new_sync_state()
+    let waiting: Set<str> = Set.new()
+    let next_full: i64 = 0
+    while !std.tasks.scope_cancelled() {
+        let now = core.now_ms()
+        if now >= next_full {
+            sync_sweep(mut s, waiting, false)
+            waiting = Set.new()
+            next_full = core.now_ms() + SYNC_EVERY_MS
+            continue
+        }
+        let mail = ReactorMail.wait(.Sync, std.num.min(next_full - now, 1000).to_u64())
+        if mail.is_empty() { continue }
+        sync_sweep(mut s, take_requests(s, mail), true)
+    }
+}

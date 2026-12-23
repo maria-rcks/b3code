@@ -1,0 +1,295 @@
+/// `t3_thread_launch` and `t3_thread_import` (`toolkits/project/handlers.ts`).
+///
+/// Covers [[thread_launch]], [[thread_import]].
+namespace mcp
+
+priv fn launch_given(args: std.json.Value, key: str) -> Option<std.json.Value> {
+    match args.get_view(key) { .Some(x) => if x.is_null() { .None } else { .Some(x.to_owned()) }, .None => .None }
+}
+
+priv fn launch_part<T: contracts.Codec>(args: std.json.Value, key: str) -> Option<T> fails { Refused } {
+    let .Some(v) = launch_given(args, key) else { return .None }
+    let .Ok(out) = try contracts.decode<T>(std.json.encode(v)) else { fail Refused { outcome: .Internal } }
+    .Some(move out)
+}
+
+priv fn launch_text(args: std.json.Value, key: str) -> Option<str> {
+    match launch_given(args, key) { .Some(v) => match v.as_str() { .Some(s) => .Some(s.clone()), .None => .None }, .None => .None }
+}
+
+priv fn launch_flag(args: std.json.Value, key: str) -> Option<bool> {
+    match launch_given(args, key) { .Some(v) => v.as_bool(), .None => .None }
+}
+
+/// A fixed-length id, so a long key fits in the scratch folder name derived from it.
+priv fn launch_command_id(s: Scope, key: str) -> str {
+    let pair = "[${std.json.encode(s.request_namespace.clone())},${std.json.encode(key.clone())}]"
+    "mcp:launch:${core.hex(std.crypto.sha256(std.bytes.of_str(pair).view_of()))}"
+}
+
+/// One setting for a project: its override, else the environment's.
+priv fn launch_setting(now: std.json.Value, project_id: str, key: str) -> std.json.Value {
+    let own = value_at(value_at(value_at(now, "projectSettingsOverrides"), project_id), key)
+    if own.is_null() { value_at(now, key) } else { own }
+}
+
+/// Branches from the checkout's current branch, as the composer does; a checkout with no commit or a
+/// detached HEAD stays shared.
+priv fn launch_default_worktree(root: str) -> Option<contracts.OrchestrationV2ThreadLaunchWorkspaceStrategy> needs { vcs.Lines, core.Bus, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let unreadable = "Could not read the project's current branch for the new worktree. No thread was created. Retry, or pass workspaceStrategy."
+    let .Ok(commit) = try vcs.git(vcs.Git { cwd: root.clone(), args: ["rev-parse", "--verify", "--quiet", "HEAD"], allow_fail: true }) else { fail refuse_with("orchestration_error", unreadable) }
+    // Only Git saying "no commit yet" (exit 1) or "not a repository" keeps the launch shared.
+    if commit.code == 1 || commit.stderr.contains("fatal: not a git repository") || commit.stderr.contains("fatal: gitfile does not point to a valid repository") { return .None }
+    if commit.code != 0 { fail refuse_with("orchestration_error", unreadable) }
+    let .Ok(head) = try vcs.git(vcs.Git { cwd: root.clone(), args: ["symbolic-ref", "--quiet", "--short", "HEAD"], allow_fail: true }) else { fail refuse_with("orchestration_error", unreadable) }
+    if head.code == 1 { return .None }
+    let branch: str = if head.code == 0 { head.stdout.trim() } else { "" }
+    if branch.is_empty() { fail refuse_with("orchestration_error", unreadable) }
+    .Some(.Worktree(contracts.OrchestrationV2ThreadLaunchWorkspaceStrategyWorktree { base_ref: branch }))
+}
+
+/// Project worktrees only, so a launch cannot target any folder of the host. Answers the path Git
+/// registered, so the thread stays bound to that worktree.
+priv fn launch_project_worktree(root: str, wanted: str) -> str needs { core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let requested: str = std.sys.Fs.resolve(wanted) ?? ""
+    if !requested.is_empty() {
+        for candidate in workspace.worktree_paths(root) {
+            let real: str = std.sys.Fs.resolve(candidate) ?? ""
+            if real == requested { return candidate.clone() }
+        }
+    }
+    fail invalid_request("worktreePath must be one of the project's git worktrees. t3_worktree_list shows them.")
+}
+
+priv fn launch_project(project_id: str) -> contracts.OrchestrationProjectShell needs { orch_model.Records } fails { Refused } {
+    match (try orch_model.Records.project(project_id)) {
+        .Ok(.Some(p)) => p.clone()
+        .Ok(.None) => fail invalid_request("The project was not found.")
+        .Err(_) => fail unavailable_now()
+    }
+}
+
+priv fn thread_launch(c: ToolCall) -> Outcome needs { projects.Managed, DelegationNeeds, std.sys.Fs, core.Config } fails { Refused } {
+    let args = raw_arguments(c)
+    write_here(c, launch_text(args, "environmentId"))?
+    let caller = thread_writer(c.scope)?
+    let s = c.scope.clone()
+    let asked_runtime: Option<contracts.RuntimeMode> = launch_part(args, "runtimeMode")?
+    let asked_interaction: Option<contracts.ProviderInteractionMode> = launch_part(args, "interactionMode")?
+    let runtime_mode = match resolve_runtime_mode(caller.runtime_mode, asked_runtime) { .Ok(m) => m, .Err(o) => return o.clone() }
+    let interaction_mode = match resolve_interaction_mode(caller.interaction_mode, asked_interaction) { .Ok(m) => m, .Err(o) => return o.clone() }
+    let link_origin: Option<contracts.OrchestrationV2LinkOrigin> = match caller.thread {
+        .Some(t) => t.link_origin.clone()
+        .None => match s.client {
+            .Some(x) => if x.linked { .Some(contracts.OrchestrationV2LinkOrigin { session_id: x.session_id.clone(), label: x.label.clone(), access: try contracts.decode<contracts.AuthMcpClientAccess>(std.json.encode(x.access.clone())) }) } else { .None }
+            .None => .None
+        }
+    }
+
+    // A retry with the same key replays the first launch: the ids derive from the caller and the key.
+    let key: Option<str> = launch_text(args, "clientRequestId")
+    let command_id: str = match key { .Some(k) => launch_command_id(s, k), .None => new_command_id() }
+    let thread_id = command_id.clone()
+    let message_id = command_id.clone()
+    let given_attachments: Option<Vec<contracts.ChatAttachment>> = launch_part(args, "attachments")?
+    let attachments: Vec<contracts.ChatAttachment> = given_attachments ?? []
+    let message: str = launch_text(args, "message") ?? ""
+    let blank = contracts.trim_js(message).is_empty()
+    let generate: Option<bool> = launch_flag(args, "generateTitle")
+    if generate == .Some(true) && blank && attachments.is_empty() { fail invalid_request("Title generation requires a message or attachments. No thread was created.") }
+    let schema: Option<Map<str, contracts.Json>> = launch_part(args, "outputSchema")?
+    if schema is .Some(map) {
+        if orch_core.output_request_problem(map, message, attachments.len()) is .Some(problem) { fail invalid_request(problem) }
+        if blank { fail invalid_request("outputSchema needs a message that asks for the result.") }
+    }
+    if attachments.any({ a => !assets.is_pending_id(attachment_id_of(a)) }) { fail invalid_request("A new thread accepts only pending attachment uploads.") }
+    let scratch = launch_flag(args, "scratch") == .Some(true)
+    let asked_project: Option<str> = launch_text(args, "projectId")
+    let asked_strategy: Option<contracts.OrchestrationV2ThreadLaunchWorkspaceStrategy> = launch_part(args, "workspaceStrategy")?
+    if scratch && (asked_project.is_some() || asked_strategy.is_some()) { fail invalid_request("scratch:true picks its own project and folder; omit projectId and workspaceStrategy.") }
+    let project_id: str = if scratch {
+        match (try projects.Managed.ensure_scratch()) { .Ok(id) => id.clone(), .Err(e) => fail refuse_with("orchestration_error", e.message.clone()) }
+    } else {
+        match resolve_project_id(caller, asked_project) { .Ok(p) => p, .Err(o) => return o.clone() }
+    }
+
+    // A retry of an accepted launch keeps the model it started with and skips the checks only a new
+    // launch needs, which the project may no longer pass.
+    let launched: Option<contracts.OrchestrationV2AppThread> = if key.is_some() { stored_thread(thread_id)? } else { .None }
+    let launched_model: Option<contracts.ModelSelection> = match launched { .Some(t) => if t.deleted_at.is_none() { .Some(t.model_selection.clone()) } else { .None }, .None => .None }
+    let replaying = launched_model.is_some()
+    if replaying && launched is .Some(t) && t.project_id.value != project_id { fail invalid_request("A launch retry must use the original project.") }
+    let existing = asked_strategy is .Some(.ExistingWorktree(_))
+    let project: Option<contracts.OrchestrationProjectShell> = if replaying && !existing { .None } else { .Some(launch_project(project_id)?) }
+    let strategy: Option<contracts.OrchestrationV2ThreadLaunchWorkspaceStrategy> = asked_strategy.clone()
+    if project is .Some(p) && asked_strategy is .Some(.ExistingWorktree(w)) {
+        let next = w.clone()
+        next.worktree_path = launch_project_worktree(p.workspace_root, w.worktree_path)?
+        strategy = .Some(.ExistingWorktree(next))
+    }
+
+    let now = settings_or_empty()
+    let parent: contracts.OrchestrationV2AppThread = match caller.thread {
+        .Some(t) => t.clone()
+        .None => launch_stand_in(project_id, launch_default_model(now, project_id), runtime_mode, interaction_mode)?
+    }
+    let asked_model: Option<contracts.ModelSelection> = launch_part(args, "modelSelection")?
+    let validated: Option<contracts.ModelSelection> = asked_model.clone()
+    if !replaying && asked_model is .Some(m) {
+        let cwd: Option<str> = match strategy { .Some(.ExistingWorktree(w)) => .Some(w.worktree_path.clone()), _ => match project { .Some(p) => .Some(p.workspace_root.clone()), .None => .None } }
+        let providers = with_workspace_models(provider_snapshots(), cwd)
+        let provider = find_provider(providers, m.instance_id.value)
+        let held: Vec<contracts.ProviderOptionSelection> = match caller.thread { .Some(t) => if t.model_selection.instance_id == m.instance_id { options_in(t.model_selection) } else { [] }, .None => [] }
+        refuse_agent_mode(caller.runtime_mode, options_in(m), provider_descriptors(provider), held)?
+        if provider.is_some() {
+            let target = contracts.OrchestratorMcpTarget { provider_instance_id: .Some(m.instance_id.clone()), model: .Some(m.model.clone()), options: if m.options.is_some() { .Some(.Array(options_in(m))) } else { .None } }
+            let checked = resolve_target(TargetAsk { parent: parent.clone(), target: .Some(target), replay: true })?
+            validated = .Some(contracts.ModelSelection { instance_id: m.instance_id.clone(), model: m.model.clone(), options: if m.options.is_some() { checked.selection.options.clone() } else { .None } })
+        }
+    }
+    // An outside caller that names no workspace follows the new-threads-in-a-worktree default.
+    if strategy.is_none() && caller.thread.is_none() && !replaying && project is .Some(p) {
+        let mode: str = match launch_setting(now, project_id, "defaultThreadEnvMode").as_str() {
+            .Some(m) => m.clone()
+            .None => match projects.project_file(p.workspace_root) { .Some(f) => match f.default_thread_env_mode { .Some(x) => enum_name<contracts.ThreadEnvMode>(x), .None => "" }, .None => "" }
+        }
+        if mode == "worktree" { strategy = launch_default_worktree(p.workspace_root)? }
+    }
+    // An omitted startFromOrigin follows the new-worktree setting, so a stale local branch does not
+    // silently become the base.
+    if !replaying && project.is_some() && strategy is .Some(.Worktree(w)) && w.start_from_origin.is_none() {
+        let next = w.clone()
+        next.start_from_origin = .Some(launch_setting(now, project_id, "newWorktreesStartFromOrigin").as_bool() == .Some(true))
+        strategy = .Some(.Worktree(next))
+    }
+    if !replaying && strategy is .Some(sent) && sent is .Worktree(_) {
+        match (try orch_threads.ThreadLaunch.check_worktree_base(project_id, sent, command_id)) {
+            .Ok(_) => ()
+            .Err(e) => fail invalid_request("${e.message} No thread was created. ${launch_worktree_hint(e, sent)}")
+        }
+    }
+    // A caller outside a thread has nothing to inherit, so it starts with the project's defaults.
+    let model: Option<contracts.ModelSelection> = match launched_model {
+        .Some(m) => .Some(m.clone())
+        .None => match validated {
+            .Some(m) => .Some(m.clone())
+            .None => match caller.thread { .Some(t) => .Some(t.model_selection.clone()), .None => if replaying || project.is_none() { .None } else { launch_default_model(now, project_id) } }
+        }
+    }
+    let .Some(selection) = model else { fail invalid_request("Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models.") }
+    let started: contracts.RuntimeMode = runtime_mode
+    if caller.thread.is_none() && asked_runtime.is_none() && !replaying {
+        let configured: Option<contracts.RuntimeMode> = try contracts.decode<contracts.RuntimeMode>(std.json.encode(launch_setting(now, project_id, "defaultRuntimeMode")))
+        if configured is .Some(mode) && runtime_rank(mode) <= runtime_rank(runtime_mode) { started = mode }
+    }
+    if !replaying {
+        let supported: Vec<contracts.RuntimeMode> = match find_provider(provider_snapshots(), selection.instance_id.value) { .Some(p) => p.supported_runtime_modes ?? [], .None => [] }
+        let inherited: Option<contracts.OrchestratorMcpRuntimeMode> = match asked_runtime { .Some(x) => try contracts.decode<contracts.OrchestratorMcpRuntimeMode>(std.json.encode(runtime_name(x))), .None => .None }
+        started = child_runtime_mode(started, inherited, ChildTarget { selection: selection.clone(), runtime_modes: supported })?
+    }
+    if !replaying && !orch_threads.provider_instance_enabled(now, project_id, selection.instance_id.value) { fail invalid_request("Provider instance \"${selection.instance_id.value}\" is disabled for project $project_id.") }
+
+    let claimed: Vec<contracts.ChatAttachment> = attachments.clone()
+    if !attachments.is_empty() {
+        match (try assets.claim_pending(core.Config.paths().attachments_dir, thread_id, attachments)) {
+            .Ok(x) => claimed = x.attachments.clone()
+            .Err(e) => fail refuse_with("orchestration_error", e.message.clone())
+        }
+    }
+    let title: str = first_line_title(launch_text(args, "title")) ?? (launch_text(args, "title") ?? "")
+    let input = orch_threads.LaunchInput {
+        command_id: command_id.clone(), project_id: project_id.clone(), title, model_selection: selection, runtime_mode: started, interaction_mode,
+        workspace_strategy: strategy ?? .Root(contracts.OrchestrationV2ThreadLaunchWorkspaceStrategyRoot {}),
+        created_by: .Agent, creation_source: .Mcp, thread_id: .Some(thread_id.clone()),
+        generate_title: generate == .Some(true), title_renamed: generate != .Some(true),
+        // A worker gets its caller's tools as they are now; later changes stay with the caller.
+        tool_overrides: match caller.thread { .Some(t) => t.tool_overrides.clone(), .None => .None },
+        initial_message: if blank && claimed.is_empty() { .None } else {
+            .Some(orch_threads.LaunchMessage { message_id: .Some(message_id.clone()), sender_thread_id: match caller.thread { .Some(t) => .Some(t.id.value.clone()), .None => .None }, text: message, attachments: claimed, output_schema: schema })
+        },
+        link_origin: link_origin.clone(),
+        delegated_from: if link_origin.is_some() { launch_part(args, "delegatedFrom")? } else { .None },
+        workflow_run: if link_origin.is_some() { launch_part(args, "workflowRun")? } else { .None },
+    }
+    match (try orch_threads.ThreadLaunch.launch(input)) {
+        .Ok(_) => ()
+        .Err(e) => {
+            if e.refusal.contains("ceiling") { fail invalid_request(e.why()) }
+            fail unavailable_now()
+        }
+    }
+    let p = service_records(thread_id, [.Runs], orch_model.Filter {})?
+    let run_id: str = "null"
+    let status: str = "null"
+    for r in p.runs {
+        if r.user_message_id.value == message_id {
+            run_id = std.json.encode(r.id.value.clone())
+            status = contracts.encode(r.status)
+        }
+    }
+    .Value { json: "{\"threadId\":${std.json.encode(p.thread.id.value.clone())},\"link\":${std.json.encode(thread_link_for(s, p.thread.id.value, p.thread.title))},\"projectId\":${std.json.encode(p.thread.project_id.value.clone())},\"modelSelection\":${contracts.encode(p.thread.model_selection)},\"runId\":$run_id,\"status\":$status}" }
+}
+
+priv fn launch_default_model(now: std.json.Value, project_id: str) -> Option<contracts.ModelSelection> {
+    let chosen = launch_setting(now, project_id, "defaultModelSelection")
+    if chosen.is_null() { return .None }
+    try contracts.decode<contracts.ModelSelection>(std.json.encode(chosen))
+}
+
+/// The thread model options are checked against when the caller has none.
+priv fn launch_stand_in(project_id: str, model: Option<contracts.ModelSelection>, runtime_mode: contracts.RuntimeMode, interaction_mode: contracts.ProviderInteractionMode) -> contracts.OrchestrationV2AppThread fails { Refused } {
+    let selection: str = match model { .Some(m) => contracts.encode(m), .None => "{\"instanceId\":\"codex\",\"model\":\"default\"}" }
+    let row = "{\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"id\":\"mcp:outside\",\"projectId\":${std.json.encode(project_id.clone())},\"title\":\"outside\",\"providerInstanceId\":\"codex\",\"modelSelection\":$selection,\"runtimeMode\":${contracts.encode(runtime_mode)},\"interactionMode\":${contracts.encode(interaction_mode)},\"branch\":null,\"worktreePath\":null,\"activeProviderThreadId\":null,\"lineage\":{\"parentThreadId\":null,\"relationshipToParent\":null,\"rootThreadId\":\"mcp:outside\"},\"forkedFrom\":null,\"createdAt\":\"1970-01-01T00:00:00.000Z\",\"updatedAt\":\"1970-01-01T00:00:00.000Z\",\"archivedAt\":null,\"deletedAt\":null}"
+    let .Ok(out) = try contracts.decode<contracts.OrchestrationV2AppThread>(row) else { fail unavailable_now() }
+    out
+}
+
+/// `worktreeCheckHint`, from the words of the failed check.
+priv fn launch_worktree_hint(e: orch_threads.LaunchFault, strategy: contracts.OrchestrationV2ThreadLaunchWorkspaceStrategy) -> str {
+    let remote: bool = match strategy { .Worktree(w) => w.start_from_origin == .Some(true), _ => false }
+    match e.tag {
+        "TaskFolderError" => "Pass `repositories` paths from the project's tracked Git folders."
+        "ThreadLaunchRepositoryUnusableError" => "Fix the repository's Git configuration, or use workspaceStrategy: {type: \"root\"}."
+        "ThreadLaunchNotRepositoryError" => "Use workspaceStrategy: {type: \"root\"}, or pass the projectId of a Git repository."
+        "ThreadLaunchBranchExistsError" => "Pass a branch name that does not exist yet, or omit branch to get a generated name."
+        "ThreadLaunchBranchConflictError" => "Use a name that does not nest under or contain an existing branch."
+        _ => "Pass a branch, tag, or commit that exists there${if remote { "; no remote of the project has it either." } else { ", or set startFromOrigin:true if it exists only on a remote." }}"
+    }
+}
+
+priv fn thread_import(c: ToolCall) -> Outcome needs { orch_threads.ThreadImportNeeds, DelegationNeeds, ImportNeeds, core.Bus, std.sys.Fs, std.sys.Process } fails { Refused } {
+    let input: contracts.OrchestratorMcpThreadImportInput = arguments_of(c)?
+    let caller = thread_writer(c.scope)?
+    let s = c.scope.clone()
+    // The receiving half of a move, which only arrives over a link.
+    let .Some(client) = s.client else { fail refuse_with("capability_denied", "Only a linked environment moving a thread here can import one.") }
+    if !client.linked { fail refuse_with("capability_denied", "Only a linked environment moving a thread here can import one.") }
+    let runtime_mode = match resolve_runtime_mode(caller.runtime_mode, input.runtime_mode) { .Ok(m) => m, .Err(o) => return o.clone() }
+    let interaction_mode = match resolve_interaction_mode(caller.interaction_mode, input.interaction_mode) { .Ok(m) => m, .Err(o) => return o.clone() }
+    if input.messages.any({ m => (try core.parse_iso(m.created_at)) is .Err(_) }) { fail invalid_request("Every message needs a createdAt that is a date.") }
+    let project = launch_project(input.project_id.value)?
+    if input.worktree_path.is_some() && input.bundle_.is_some() { fail invalid_request("A bundle lands in a new worktree; omit worktreePath.") }
+    let worktree: Option<str> = match input.worktree_path { .Some(w) => .Some(launch_project_worktree(project.workspace_root, w)?), .None => .None }
+    let cwd: str = match worktree { .Some(w) => w.clone(), .None => project.workspace_root.clone() }
+    let providers = with_workspace_models(provider_snapshots(), .Some(cwd))
+    let provider = find_provider(providers, input.model_selection.instance_id.value)
+    refuse_agent_mode(runtime_mode, options_in(input.model_selection), provider_descriptors(provider), [])?
+    // A mode this provider does not offer steps down, so the thread shows what it runs in.
+    let supported: Vec<contracts.RuntimeMode> = match provider { .Some(p) => p.supported_runtime_modes ?? [], .None => [] }
+    let offered = child_runtime_mode(runtime_mode, .None, ChildTarget { selection: input.model_selection.clone(), runtime_modes: supported })?
+    let asked = input.clone()
+    if worktree is .Some(w) { asked.worktree_path = .Some(w.clone()) }
+    let request = orch_threads.ImportRequest {
+        input: asked, runtime_mode: offered, interaction_mode,
+        link_origin: .Some(contracts.OrchestrationV2LinkOrigin { session_id: client.session_id.clone(), label: client.label.clone(), access: try contracts.decode<contracts.AuthMcpClientAccess>(std.json.encode(client.access.clone())) }),
+    }
+    let owner = upload_owner(c.scope)
+    let root: str = project.workspace_root.clone()
+    match (try orch_threads.import_thread(request, { => prepare_checkout(input, root, owner) }, { w => handoff_git.remove_worktree(root, w.worktree_path) })) {
+        .Ok(r) => .Value { json: contracts.encode(r) }
+        .Err(e) => {
+            let code: str = match e { .ProjectMismatch { .. } | .OtherLink { .. } => "invalid_request", _ => "orchestration_error" }
+            fail refuse_with(code, e.message())
+        }
+    }
+}

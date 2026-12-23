@@ -1,0 +1,381 @@
+/// `GitHubSourceControlProvider.ts`: GitHub as a `forge.Sources` layer.
+namespace forge_github
+
+const PULL_NOT_FOUND: str = "Pull request not found. Check the PR number or URL and try again."
+const REPOSITORY_NOT_FOUND: str = "Repository not found. Check the owner and name and try again."
+const BAD_REPOSITORY: str = "GitHub returned an invalid repository."
+const BAD_LIST: str = "GitHub returned an invalid change request list."
+const BAD_PULL: str = "GitHub returned an invalid pull request."
+const HEAD_LOOKUPS_PER_DOCUMENT: u64 = 50
+/// For heads matching 100 pull requests each, 50 lookups came near GitHub's ten seconds; 25 took seven.
+const BACKGROUND_HEAD_LOOKUPS: u64 = 25
+const HEAD_LOOKUP_MAX_BYTES: u64 = 16_000_000
+const REPOSITORY_ID_TTL_MS: i64 = 600_000
+const REPOSITORY_ID_FAILURE_TTL_MS: i64 = 30_000
+
+/// `GitHubFailure`: what went wrong in words a client may show.
+pub struct SourceFailure {
+    pub detail: str,
+    pub reason: Option<contracts.SourceControlFailureReason> = .None,
+    /// GitHub itself answered "not found".
+    pub absent: bool = false,
+    /// `detail` is fixed product text, which lookups may show in place of their generic message.
+    pub shown: bool = false,
+}
+
+priv fn source_failure(detail: str) -> SourceFailure { SourceFailure { detail: detail.clone() } }
+
+priv fn limit_reset(at: Option<i64>) -> str {
+    match at { .Some(ms) => "at ${core.iso(ms)[0..19].clone().replace("T", " ")} UTC", .None => "when the limit resets" }
+}
+
+/// `fromGitHubApiError`
+pub fn source_failed(e: ApiError, not_found: str = PULL_NOT_FOUND) -> SourceFailure {
+    let said: str = if e.message.trim().is_empty() { "GitHub request failed." } else { e.message.trim() }
+    match e.kind {
+        .CliMissing => SourceFailure { detail: "No GitHub credential on the server. Set GH_TOKEN, or install the GitHub CLI and run `gh auth login`.", reason: .Some(.MissingTool) }
+        .NotSignedIn => SourceFailure { detail: said, reason: .Some(.Unauthenticated) }
+        .Authentication => SourceFailure { detail: "GitHub is not authenticated. Run `gh auth login` (or set GH_TOKEN) and retry.", reason: .Some(.Unauthenticated) }
+        .RateLimit => SourceFailure { detail: "GitHub API rate limit exceeded. Requests resume ${limit_reset(e.retry_at)}.", reason: .Some(.RateLimited) }
+        .NotFound => SourceFailure { detail: not_found.clone(), reason: .Some(.NotFound), absent: true }
+        // 422 is GitHub's validation refusal: no commits between the branches, an unknown base or head.
+        .Response => SourceFailure { detail: said, reason: if e.is_forbidden() { .Some(.Forbidden) } else if e.status == 422 { .Some(.Invalid) } else { .None } }
+        .Request => SourceFailure { detail: said, reason: .Some(.Unreachable) }
+        _ => SourceFailure { detail: said }
+    }
+}
+
+priv fn wire_failure(repo: forge.Repo, operation: str, e: SourceFailure, reference: Option<str> = .None, repository: Option<str> = .None) -> contracts.SourceControlProviderError {
+    let out = forge.source_error(KIND, operation, repo.cwd, e.detail)
+    if reference is .Some(r) { out.reference = .Some(forge.safe_error_value(r)) }
+    if repository is .Some(r) { out.repository = .Some(forge.safe_error_value(r)) }
+    out.reason = e.reason
+    if e.shown { forge.with_user_detail(out, e.detail) } else { out }
+}
+
+/// REST below the root with the failure in this file's words. These calls may spend the reserve.
+priv fn source_rest(host: str, ctx: forge.Ctx, operation: str, method: str, path: str, body: str = "", not_found: str = PULL_NOT_FOUND, reserve: bool = true) -> str needs { GitHubApi } fails { SourceFailure } {
+    match (try GitHubApi.rest(RestCall { host: host.clone(), operation: operation.clone(), method: method.clone(), path: path.clone(), body: body.clone(), allow_reserve: .Some(reserve), ctx: ctx.clone() })) {
+        .Ok(response) => body_text(response)
+        .Err(e) => fail source_failed(e, not_found)
+    }
+}
+
+priv fn context_host(context: Option<forge.SourceContext>) -> Option<str> {
+    let c = context ?? return .None
+    match forge.web_url(c.provider.base_url) { .Some(u) => .Some(forge.url_host(u)), .None => .None }
+}
+
+priv fn checkout_remotes(repo: forge.Repo) -> (str, str) needs { Machine } {
+    let remotes = Machine.git(repo, ["remote", "-v"]) ?? return ("", "")
+    let marks = Machine.git(repo, ["config", "--get-regexp", "^remote\\..*\\.gh-resolved$$"]) ?? return ("", "")
+    (remotes, marks)
+}
+
+/// `resolveRepository`: `GH_REPO`, else gh's pick among the checkout's remotes.
+priv fn checkout_repository(repo: forge.Repo, host: Option<str>, context: Option<forge.SourceContext>) -> Locator needs { Machine } fails { SourceFailure } {
+    let hint: Option<str> = if host.is_some() { host.clone() } else { context_host(context) }
+    let default_host = forge.ascii_lower(hint.clone() ?? Machine.env("GH_HOST") ?? "github.com")
+    let named: str = (Machine.env("GH_REPO") ?? "").trim()
+    if !named.is_empty() && repository_of(named, default_host) is .Some(l) { return l.clone() }
+    let (remotes, marks) = checkout_remotes(repo)
+    let found = resolve_repository(remotes, marks, hint, default_host)
+    if found.locator is .Some(l) { return l.clone() }
+    if context is .Some(c) {
+        let remote = forge.normalize_git_remote_url(c.remote_url)
+        let path: str = match (try remote.find("/")).ok() { .Some(at) => remote[at + 1..remote.len()].clone(), .None => remote.clone() }
+        if repository_of("${found.host}/$path", found.host) is .Some(l) { return l.clone() }
+    }
+    fail source_failure("No GitHub repository on ${found.host} was found among this checkout's git remotes.")
+}
+
+priv fn locator_path(l: Locator) -> str { "repos/${forge.encode_component(l.owner)}/${forge.encode_component(l.name)}" }
+
+priv fn owner_head(selector: str) -> Option<(str, str)> {
+    let at = (try selector.find(":")).ok() ?? return .None
+    if at == 0 || at + 1 == selector.len() { return .None }
+    let owner: str = selector[0..at].clone()
+    if owner.contains("/") || owner.contains(" ") || owner.contains("\t") { return .None }
+    .Some((owner, selector[at + 1..selector.len()].clone()))
+}
+
+priv fn graphql_states(state: str) -> Vec<str> {
+    match state { "open" => ["OPEN"], "closed" => ["CLOSED"], "merged" => ["MERGED"], _ => ["OPEN", "CLOSED", "MERGED"] }
+}
+
+priv fn state_word(s: contracts.ChangeRequestState) -> str { match s { .Open => "open", .Closed => "closed", .Merged => "merged" } }
+
+/// `listByHead`
+priv fn list_by_head(repo: forge.Repo, l: Locator, head: str, state: str, wanted: i64, reserve: bool) -> Vec<contracts.ChangeRequest> needs { GitHubApi, Kept } fails { SourceFailure } {
+    let limit = std.num.clamp<i64>(wanted, 1, 100)
+    let selector: str = head.trim()
+    if owner_head(selector) is .Some(o) {
+        // GraphQL cannot filter heads by owner, and names like a fork's `main` match thousands.
+        let query = forge.form_query([("head", "${o.0}:${o.1}"), ("state", if state == "all" || state == "open" { state.clone() } else { "closed" }), ("sort", "created"), ("direction", "desc"), ("per_page", "100")])
+        let text = source_rest(l.host, repo.ctx, "listPullRequestsByHead", "GET", "${locator_path(l)}/pulls?$query", "", PULL_NOT_FOUND, reserve)?
+        let rows: std.json.Value = forge.parse_json(text) ?? .Null
+        if !rows.is_array() { fail source_failure(BAD_LIST) }
+        let out: Vec<contracts.ChangeRequest> = []
+        for raw in forge.jitems(rows) {
+            if out.len().to_i64() == limit { break }
+            if change_request_of(rest_node(raw)) is .Some(c) && (state == "all" || state_word(c.state) == state) { out.push(c.clone()) }
+        }
+        return out
+    }
+    let run = repo_vars(l.owner, l.name)
+    run.s("head", selector)
+    run.v("states", forge.jstrs(graphql_states(state)))
+    run.n("first", limit)
+    // A sweep of branches asks for many heads at once; they share documents.
+    let at = Target { host: l.host.clone(), operation: "listPullRequestsByHead", ctx: repo.ctx.clone() }
+    let key = "heads\n${normalize_host(l.host)}\n${repo.ctx.credential_scope}\n$reserve"
+    let ticket = Kept.join(key, run.done(), if reserve { HEAD_LOOKUPS_PER_DOCUMENT } else { BACKGROUND_HEAD_LOOKUPS })
+    if ticket.leads { Kept.settle(ticket.batch, run_slices(at, op_pull_requests_by_head(), Kept.collect_after(ticket.batch, if reserve { 50 } else { 500 }), .Some(reserve), HEAD_LOOKUP_MAX_BYTES)) }
+    let data = match Kept.looked(ticket).outcome {
+        .Ok(v) => v.clone()
+        .Err(e) => if e.kind is .Unreadable { fail source_failure(BAD_LIST) } else { fail source_failed(e) }
+    }
+    let repository = forge.jget(data, "repository")
+    if repository.is_null() { fail source_failure(PULL_NOT_FOUND) }
+    let out: Vec<contracts.ChangeRequest> = []
+    for node in issue_nodes(repository, "pullRequests") { if change_request_of(node) is .Some(c) { out.push(c.clone()) } }
+    out
+}
+
+/// `readPullRequest`
+priv fn read_change(repo: forge.Repo, context: Option<forge.SourceContext>, reference: str) -> contracts.ChangeRequest
+    needs { GitHubApi, Kept, Machine } fails { SourceFailure } {
+    let l: Option<Locator> = .None
+    let number: i64 = 0
+    match reference_of(reference) {
+        .Branch { head } => {
+            // `gh pr view <branch>` prefers an open pull request, then the newest of any state.
+            let base = checkout_repository(repo, context_host(context), context)?
+            for state in ["open", "all"] {
+                let found = list_by_head(repo, base, head, state, 1, true)?
+                if !found.is_empty() { return found[0].clone() }
+            }
+            fail source_failure(PULL_NOT_FOUND)
+        }
+        .Number { number: n } => { number = n }
+        .Url { locator, number: n } => {
+            number = n
+            l = .Some(locator.clone())
+        }
+    }
+    let at: Locator = l ?? checkout_repository(repo, context_host(context), context)?
+    let vars = repo_vars(at.owner, at.name)
+    vars.n("number", number)
+    let data = match (try gql(Target { host: at.host.clone(), operation: "getPullRequest", ctx: repo.ctx.clone() }, op_pull_request_by_number(), vars.done(), true)) {
+        .Ok(v) => v.clone()
+        .Err(e) => if e.kind is .Unreadable { fail source_failure(BAD_PULL) } else { fail source_failed(e) }
+    }
+    let node = pull_of(data)
+    if node.is_null() { fail source_failure(PULL_NOT_FOUND) }
+    change_request_of(node) ?? fail source_failure(BAD_PULL)
+}
+
+priv fn read_repository(repo: forge.Repo, l: Locator) -> RawRepository needs { GitHubApi } fails { SourceFailure } {
+    raw_repository(source_rest(l.host, repo.ctx, "getRepository", "GET", locator_path(l), "", REPOSITORY_NOT_FOUND)?) ?? fail source_failure(BAD_REPOSITORY)
+}
+
+/// GitHub serves a renamed repository under its old name too, with the same id. "" when it could not say.
+priv fn repository_id(repo: forge.Repo, host: str, path: str) -> str needs { GitHubApi, Kept } {
+    let key = "repository-id\n$host/$path"
+    if Kept.note(key) is .Some(id) { return id }
+    let parts = path.split("/")
+    let read = try source_rest(host, repo.ctx, "getRepository", "GET", locator_path(Locator { host: host.clone(), owner: parts[0].clone(), name: parts[1].clone() }))
+    let id: Option<i64> = match read { .Ok(text) => (try forge.shape_num(forge.parse_json(text) ?? .Null, "id")).ok(), .Err(_) => .None }
+    let text: str = match id { .Some(n) => "$n", .None => "" }
+    Kept.keep(key, text, if text.is_empty() { REPOSITORY_ID_FAILURE_TTL_MS } else { REPOSITORY_ID_TTL_MS })
+    text
+}
+
+priv fn viewer_login(repo: forge.Repo, host: str) -> str needs { GitHubApi } fails { SourceFailure } {
+    pull_text(forge.parse_json(source_rest(host, repo.ctx, "getViewer", "GET", "user")?) ?? .Null, "login") ?? fail source_failure("GitHub request failed.")
+}
+
+priv fn clone_urls(repo: forge.Repo, context: Option<forge.SourceContext>) -> contracts.SourceControlRepositoryCloneUrls
+    needs { GitHubApi, Machine } fails { SourceFailure } {
+    let host: str = repo.host.clone()
+    if host.is_empty() {
+        host = match (try checkout_repository(repo, .None, context)) { .Ok(l) => l.host.clone(), .Err(_) => Machine.env("GH_HOST") ?? "github.com" }
+    }
+    host = forge.ascii_lower(host)
+    let bare: str = repo.repository.trim()
+    if forge.ascii_lower(bare).ends_with(".git") { bare = bare[0..bare.len() - 4].clone() }
+    let l: Option<Locator> = repository_of(repo.repository, host)
+    if l.is_none() && !bare.is_empty() && !bare.contains("/") && words(bare).len() == 1 { l = .Some(Locator { host: host.clone(), owner: viewer_login(repo, host)?, name: bare }) }
+    let at: Locator = l ?? fail source_failure("Repositories are named owner/name.")
+    match (try read_repository(repo, at)) {
+        .Ok(r) => r.urls()
+        .Err(e) => if e.absent { fail SourceFailure { detail: forge.repository_not_found_detail(at.path()), shown: true } } else { fail e.clone() }
+    }
+}
+
+priv fn make_repository(repo: forge.Repo, visibility: contracts.SourceControlRepositoryVisibility) -> contracts.SourceControlRepositoryCloneUrls needs { GitHubApi, Machine } fails { SourceFailure } {
+    let env_host: str = forge.ascii_lower((Machine.env("GH_HOST") ?? "").trim())
+    let default_host: str = if env_host.is_empty() { "github.com" } else { env_host }
+    let l = repository_of(repo.repository, default_host)
+    let path: str = "user/repos"
+    let owner: str = "that"
+    if l is .Some(at) {
+        owner = at.owner.clone()
+        if forge.ascii_lower(viewer_login(repo, at.host)?) != forge.ascii_lower(owner) { path = "orgs/${forge.encode_component(owner)}/repos" }
+    }
+    let body = forge.jobj()
+    body.s("name", match l { .Some(at) => at.name.clone(), .None => repo.repository.trim() })
+    body.b("private", visibility is .Private)
+    let host: str = match l { .Some(at) => at.host.clone(), .None => default_host }
+    let text = source_rest(host, repo.ctx, "createRepository", "POST", path, std.json.encode(body.done()), "No organization named $owner that this account can create repositories in.")?
+    (raw_repository(text) ?? fail source_failure(BAD_REPOSITORY)).urls()
+}
+
+priv fn open_change(repo: forge.Repo, input: forge.CreateChange) needs { GitHubApi, Machine } fails { SourceFailure } {
+    let l = checkout_repository(repo, .None, input.context)?
+    let text: str = Machine.file(input.body_file) ?? fail source_failure("The pull request description could not be read.")
+    let body = forge.jobj()
+    body.s("base", input.base_ref_name)
+    body.s("head", input.head_selector)
+    body.s("title", input.title)
+    body.s("body", text)
+    // `gh` lets maintainers edit too; the API's own default is not documented.
+    body.b("maintainer_can_modify", true)
+    if input.draft { body.b("draft", true) }
+    let _ = source_rest(l.host, repo.ctx, "createPullRequest", "POST", "${locator_path(l)}/pulls", std.json.encode(body.done()))?
+}
+
+/// `resolveLink`: an issue or pull request on github.com. Automatic enrichment must not send the server's
+/// credentials to a host from a message.
+priv fn link_path(url: str) -> Option<str> {
+    let u = forge.web_url(url) ?? return .None
+    if forge.url_host(u) != "github.com" { return .None }
+    let parts = u.path.split("/")
+    if parts.len() < 5 || (parts[3] != "pull" && parts[3] != "issues") { return .None }
+    if !is_path_name(parts[1]) || !is_path_name(parts[2]) || positive(parts[4]).is_none() { return .None }
+    .Some("repos/${parts[1]}/${parts[2]}/issues/${parts[4]}")
+}
+
+priv fn is_path_name(s: str) -> bool {
+    for i in 0..s.len() { if !is_name_char(s.byte(i)) && s.byte(i) != '.' && s.byte(i) != '-' { return false } }
+    !s.is_empty()
+}
+
+/// `createsChangeRequestsIn`: whether `createChangeRequest` would target `repository`. An HTTPS remote
+/// keeps a non-default port in the context's host, and gh's mark is then ignored.
+priv fn targets(repo: forge.Repo, context: forge.SourceContext, repository: Option<str>) -> bool needs { GitHubApi, Kept, Machine } {
+    let host = context_host(.Some(context.clone()))
+    let target: Option<str> = match repository { .Some(r) => .Some(forge.ascii_lower(r)), .None => .None }
+    if repository_of(Machine.env("GH_REPO") ?? "", host.clone() ?? "") is .Some(l) {
+        let wanted: str = target ?? return false
+        let own: str = match forge.web_url("https://${l.host}") { .Some(u) => forge.url_host(u), .None => return false }
+        if host != .Some(own.clone()) { return false }
+        let selected = forge.ascii_lower(l.path())
+        if selected == wanted { return true }
+        let id = repository_id(repo, own, selected)
+        return !id.is_empty() && id == repository_id(repo, own, wanted)
+    }
+    let (remotes, marks) = checkout_remotes(repo)
+    match resolve_repository(remotes, marks, host, host.clone() ?? "github.com").locator {
+        .None => true
+        .Some(l) => target == .Some(forge.ascii_lower(l.path()))
+    }
+}
+
+/// `refineRepositoryIdentity`: a login confirms a GitHub Enterprise Server whose hostname does not say so.
+priv fn refined(identity: contracts.RepositoryIdentity) -> contracts.RepositoryIdentity needs { GitHubApi } {
+    let known = match identity.provider { .Some(p) => p.value != "unknown", .None => false }
+    if identity.root_path.is_none() || known { return identity.clone() }
+    let remote = forge.parse_git_remote_host(identity.locator.remote_url) ?? return identity.clone()
+    let context = forge.SourceContext { provider: forge.provider_info("unknown", remote.host, "https://${remote.host}"), remote_name: identity.locator.remote_name.clone(), remote_url: identity.locator.remote_url.clone() }
+    if claim_remote(context) is .Provider { .. } { contracts.RepositoryIdentity { provider: .Some(contracts.SourceControlProviderKind { value: KIND }), ..identity.clone() } } else { identity.clone() }
+}
+
+pub layer GitHubSources.Sources: forge.Sources
+    needs { forge.Sources, forge.Git, GitHubApi, Kept, Machine, std.Log } {
+    fn hosts(mut out: Vec<forge.SourceHost>) {
+        out.push(forge.SourceHost {
+            kind: KIND,
+            creates_draft_change_requests: true,
+            optional: ["resolveLink", "headBranchProbe", "readChangeRequestTemplate", "refineRepositoryIdentity", "resolveRemoteWebHost", "createsChangeRequestsIn", "recordBranchBase"],
+        })
+        forge.Sources.hosts(mut out)
+    }
+    fn list_change_requests(repo: forge.Repo, input: forge.ListChanges) -> Vec<contracts.ChangeRequest> fails { contracts.SourceControlProviderError } {
+        if repo.kind != KIND { return forge.Sources.list_change_requests(repo, input)? }
+        let open = input.state == "open"
+        let default_limit: i64 = if open { 1 } else { 20 }
+        match (try list_changes(repo, input, input.limit ?? default_limit, open || repo.ctx.interactive)) {
+            .Ok(rows) => rows.clone()
+            .Err(e) => fail wire_failure(repo, "listChangeRequests", e, .Some(input.head_selector.clone()))
+        }
+    }
+    fn get_change_request(repo: forge.Repo, context: Option<forge.SourceContext>, reference: str) -> contracts.ChangeRequest fails { contracts.SourceControlProviderError } {
+        if repo.kind != KIND { return forge.Sources.get_change_request(repo, context, reference)? }
+        match (try read_change(repo, context, reference)) { .Ok(c) => c.clone(), .Err(e) => fail wire_failure(repo, "getChangeRequest", e, .Some(reference.clone())) }
+    }
+    fn create_change_request(repo: forge.Repo, input: forge.CreateChange) fails { contracts.SourceControlProviderError } {
+        if repo.kind != KIND { return forge.Sources.create_change_request(repo, input)? }
+        if (try open_change(repo, input)) is .Err(e) { fail wire_failure(repo, "createChangeRequest", e, .Some(input.head_selector.clone())) }
+    }
+    fn repository_clone_urls(repo: forge.Repo, context: Option<forge.SourceContext>) -> contracts.SourceControlRepositoryCloneUrls fails { contracts.SourceControlProviderError } {
+        if repo.kind != KIND { return forge.Sources.repository_clone_urls(repo, context)? }
+        match (try clone_urls(repo, context)) { .Ok(u) => u.clone(), .Err(e) => fail wire_failure(repo, "getRepositoryCloneUrls", e, .None, .Some(repo.repository.clone())) }
+    }
+    fn create_repository(repo: forge.Repo, visibility: contracts.SourceControlRepositoryVisibility) -> contracts.SourceControlRepositoryCloneUrls fails { contracts.SourceControlProviderError } {
+        if repo.kind != KIND { return forge.Sources.create_repository(repo, visibility)? }
+        match (try make_repository(repo, visibility)) { .Ok(u) => u.clone(), .Err(e) => fail wire_failure(repo, "createRepository", e, .None, .Some(repo.repository.clone())) }
+    }
+    fn default_branch(repo: forge.Repo, context: Option<forge.SourceContext>) -> Option<str> fails { contracts.SourceControlProviderError } {
+        if repo.kind != KIND { return forge.Sources.default_branch(repo, context)? }
+        match (try default_branch_of(repo, context)) { .Ok(b) => if b.is_empty() { .None } else { .Some(b.clone()) }, .Err(e) => fail wire_failure(repo, "getDefaultBranch", e) }
+    }
+    fn checkout_change_request(repo: forge.Repo, context: Option<forge.SourceContext>, reference: str, force: bool) fails { contracts.SourceControlProviderError } {
+        if repo.kind != KIND { return forge.Sources.checkout_change_request(repo, context, reference, force)? }
+        if (try checkout_pull(repo, context, reference, force)) is .Err(e) { fail wire_failure(repo, "checkoutChangeRequest", e, .Some(reference.clone())) }
+    }
+    fn resolve_link(repo: forge.Repo, url: str) -> Option<forge.LinkSubject> fails { contracts.SourceControlProviderError } {
+        if repo.kind != KIND { return forge.Sources.resolve_link(repo, url)? }
+        let path = link_path(url) ?? return .None
+        let unread = "The linked subject could not be read."
+        let response = match (try GitHubApi.rest(RestCall { host: "github.com", operation: "resolveLink", path, max_bytes: 1_000_000, timeout_ms: 3_000, ctx: repo.ctx.clone() })) {
+            .Ok(r) => r.clone()
+            .Err(_) => fail forge.source_error(KIND, "resolveLink", repo.cwd, unread)
+        }
+        let v: std.json.Value = forge.parse_json(body_text(response)) ?? .Null
+        let title = (try forge.shape_str(v, "title")).ok() ?? fail forge.source_error(KIND, "resolveLink.decode", repo.cwd, unread)
+        .Some(forge.LinkSubject { title, body: forge.jstr_at(v, "body") })
+    }
+    fn head_branch_probe(kind: str, head_selectors: Vec<str>, state: str, owner_head_selector: Option<str>) -> Option<forge.HeadProbe> {
+        if kind != KIND { return forge.Sources.head_branch_probe(kind, head_selectors, state, owner_head_selector) }
+        // GitHub matches bare heads; a full page tells forks apart by owner. A default branch collides with
+        // most forks, so its owner-qualified lookup has GitHub filter by owner instead.
+        .Some(forge.HeadProbe { head_selectors: match owner_head_selector { .Some(s) if !s.is_empty() => [s.clone()], _ => [s.clone() for s in head_selectors if !s.contains(":")] }, limit: 100 })
+    }
+    fn change_request_template(repo: forge.Repo, treeish: str) -> Option<str> { if repo.kind == KIND { template_at(repo, treeish) } else { forge.Sources.change_request_template(repo, treeish) } }
+    fn refine_repository_identity(repo: forge.Repo, identity: contracts.RepositoryIdentity) -> contracts.RepositoryIdentity fails { contracts.SourceControlProviderError } {
+        if repo.kind == KIND { refined(identity) } else { forge.Sources.refine_repository_identity(repo, identity)? }
+    }
+    fn remote_web_host(repo: forge.Repo, context: forge.SourceContext) -> Option<str> fails { contracts.SourceControlProviderError } {
+        if repo.kind == KIND { api_host_for_remote(context.remote_url) } else { forge.Sources.remote_web_host(repo, context)? }
+    }
+    fn creates_change_requests_in(repo: forge.Repo, context: forge.SourceContext, repository: Option<str>) -> bool {
+        if repo.kind == KIND { targets(repo, context, repository) } else { forge.Sources.creates_change_requests_in(repo, context, repository) }
+    }
+    fn record_branch_base(repo: forge.Repo, branch: str, base_branch: str) {
+        if repo.kind != KIND { return forge.Sources.record_branch_base(repo, branch, base_branch) }
+        // `gh pr create` run in the checkout, as an agent in a T3 worktree often does, takes its base here.
+        if (try forge.Git.write_config(repo, "branch.$branch.gh-merge-base", base_branch)) is .Err(e) { std.Log.warn("Could not record the branch base for gh", [std.log.Field.Str("detail", e.detail)]) }
+    }
+    ..
+}
+
+priv fn list_changes(repo: forge.Repo, input: forge.ListChanges, limit: i64, reserve: bool) -> Vec<contracts.ChangeRequest> needs { GitHubApi, Kept, Machine } fails { SourceFailure } {
+    let base = checkout_repository(repo, context_host(input.context), input.context)?
+    let l: Locator = match input.repository { .Some(named) => repository_of(named, base.host) ?? fail source_failure("$named is not a GitHub repository."), .None => base }
+    list_by_head(repo, l, input.head_selector, input.state, limit, reserve)?
+}
+
+priv fn default_branch_of(repo: forge.Repo, context: Option<forge.SourceContext>) -> str needs { GitHubApi, Machine } fails { SourceFailure } {
+    read_repository(repo, checkout_repository(repo, context_host(context), context)?)?.default_branch
+}

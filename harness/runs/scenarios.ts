@@ -1,19 +1,26 @@
 // Turn control through a running server, judged by the rows it stored: queue, steer, interrupt,
-// parallel threads, approvals, a killed provider and a restart in the middle of a turn.
-//   node runs/scenarios.ts <server> [name...]
+// parallel threads, approvals, a killed provider, restarts, wakes, live output and usage limits. `compaction`
+// takes three minutes and runs only when named.
+//   [PROVIDER=codex] node runs/scenarios.ts <server> [name...]
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { createProject, modelSelection, reportActivity, session, TERMINAL_RUN } from "../lib/client.ts";
+import { CODEX, createProject, modelSelection, reportActivity, session, TERMINAL_RUN } from "../lib/client.ts";
 import { sleep } from "../lib/clock.ts";
+import { startFakeResponses } from "../lib/fakeResponses.mjs";
 import { type FakeApi, startFakeApi } from "../lib/fakeApi.ts";
 import { descendants } from "../lib/proc.ts";
 import type { Rpc } from "../lib/rpc.ts";
 import { removeRoot, type Server, start, target } from "../lib/server.ts";
 import * as fs from "node:fs";
+import * as os from "node:os";
 
 const [name = "blood", ...only] = process.argv.slice(2);
+const codexHome = CODEX ? fs.mkdtempSync(path.join(os.homedir(), ".t3h-codex-")) : "";
+const codexApi = CODEX ? await startFakeResponses(codexHome) : undefined;
+const env: Record<string, string> = CODEX ? { CODEX_HOME: codexHome } : {};
 
 class World {
   server: Server;
@@ -27,7 +34,7 @@ class World {
     this.projectId = projectId;
   }
   static async open(api: FakeApi, root?: string) {
-    const server = await start(target(name), api.port, root ? { root } : {});
+    const server = await start(target(name), api.port, root ? { root, env } : { env });
     const { rpc } = await session(server);
     await reportActivity(rpc, server.project);
     return { server, rpc };
@@ -139,6 +146,22 @@ class World {
 const expect = (what: string, got: unknown, wanted: unknown) => {
   if (JSON.stringify(got) !== JSON.stringify(wanted)) throw new Error(`${what}: got ${JSON.stringify(got)}, wanted ${JSON.stringify(wanted)}`);
 };
+/** Makes the fake API call a tool. */
+const call = (tool: string, input: object) => `[[tool:${tool}:${Buffer.from(JSON.stringify(input)).toString("base64url")}]]`;
+const systemctl = (...args: string[]) =>
+  spawnSync("systemctl", ["--user", ...args], { encoding: "utf8", env: { ...process.env, XDG_RUNTIME_DIR: `/run/user/${process.getuid!()}` } }).stdout;
+/** Units of this server's agents, oldest first. */
+const scopeOf = (pid: number, agent: string) =>
+  descendants(pid)
+    .sort((a, b) => a - b)
+    .flatMap((child) => {
+      try {
+        return new RegExp(`(t3code-${agent}-[0-9a-f]{8}\\.scope)`).exec(fs.readFileSync(`/proc/${child}/cgroup`, "utf8"))?.[1] ?? [];
+      } catch {
+        return [];
+      }
+    })
+    .filter((unit, i, all) => all.indexOf(unit) === i);
 const outline = (world: World, threadId: string) =>
   world
     .rows("turn_items", threadId)
@@ -203,7 +226,7 @@ const scenarios: Record<string, (w: World) => Promise<string>> = {
     await w.command("runtime-request.respond", { threadId: t, requestId: request.id, decision: "accept" });
     expect("run", (await w.ended(t, a)).status, "completed");
     expect("request", w.rows("runtime_requests", t).map((r) => r.status), ["resolved"]);
-    if (!fs.existsSync(path.join(w.server.project, "bench"))) throw new Error("the approved write did not happen");
+    if (!fs.existsSync(path.join(w.server.project, "bench"))) throw new Error(`the approved write did not happen: ${JSON.stringify(w.rows("turn_items", t).filter((i) => i.type !== "user_message"))}`);
     return `${waiting} while asking; ${outline(w, t)}`;
   },
   async childExit(w) {
@@ -232,6 +255,31 @@ const scenarios: Record<string, (w: World) => Promise<string>> = {
     const ms = await w.restart();
     if (ms > 9_000) throw new Error(`it took ${ms} ms to stop`);
     return w.afterRestart(t, a);
+  },
+  /** SIGTERM with a socket open, a turn running and a shell with a background job. */
+  async stop(w) {
+    const t = await w.thread();
+    await w.send(t, "[[slow:200:50]]");
+    await w.streaming(t, "para3");
+    const at = { threadId: t, terminalId: "term-1" };
+    await w.rpc.call("terminal.open", { ...at, cwd: w.server.project, cols: 80, rows: 24 });
+    await w.rpc.call("terminal.write", { ...at, data: "sleep 4711 & sleep 4712\r" });
+    const line = (pid: number) => { try { return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replaceAll("\0", " ").trim(); } catch { return ""; } };
+    const born = (pid: number) => { try { return fs.readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").at(-1)!.split(" ")[19]; } catch { return ""; } };
+    await w.until("the shell's jobs run", () => descendants(w.server.pid).filter((p) => /sleep 471/.test(line(p))).length === 2);
+    const kids = descendants(w.server.pid).map((pid) => ({ pid, line: line(pid).slice(0, 80), born: born(pid) }));
+    const alive = (pid: number) => fs.existsSync(`/proc/${pid}`) && !/\) Z /.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8"));
+    const from = Date.now();
+    process.kill(w.server.pid, "SIGTERM");
+    // The desktop app sends SIGKILL after five seconds (launcherWatch.ts).
+    while (alive(w.server.pid) && Date.now() - from < 20_000) await sleep(10);
+    const ms = Date.now() - from;
+    if (alive(w.server.pid)) throw new Error("it still runs 20 s after SIGTERM");
+    await sleep(300);
+    const left = kids.filter((k) => alive(k.pid) && born(k.pid) === k.born);
+    if (left.length > 0) throw new Error(`stopped in ${ms} ms, but left ${JSON.stringify(left)}`);
+    if (ms > 5_000) throw new Error(`it took ${ms} ms to stop`);
+    return `stopped in ${ms} ms, ${kids.length} children gone`;
   },
   async restartQueued(w) {
     const t = await w.thread();
@@ -275,11 +323,126 @@ const scenarios: Record<string, (w: World) => Promise<string>> = {
     expect("run", (await w.ended(t, b)).status, "completed");
     return `${w.sessions(t).map((s) => s.status).join(",")}; ${outline(w, t)}`;
   },
+  // The CLI starts a turn by itself when the background command ends.
+  async wake(w) {
+    const t = await w.thread();
+    const a = await w.send(t, CODEX ? "BACKGROUND[sleep 2; echo finished]" : `start it ${call("Bash", { command: "sleep 2; echo finished", description: "wait", run_in_background: true })}`);
+    const first = await w.ended(t, a);
+    const second = await w.until("the wake's run", () => w.rows("runs", t).find((r) => r.id !== first.id && r.status === "completed"));
+    await sleep(500);
+    const note = w.rows("messages", t).find((m) => m.id === second.userMessageId);
+    const c = await w.send(t, "and on");
+    expect("next run", (await w.ended(t, c)).status, "completed");
+    return `${note.createdBy}/${note.creationSource} ${JSON.stringify(note.notification)} ${JSON.stringify(note.text)}; ${outline(w, t)}`;
+  },
+  // Output shows while the command runs, before the item is stored with it.
+  async output(w) {
+    const t = await w.thread();
+    const seen: Array<{ at: number; text: string }> = [];
+    const a = await w.send(t, `run it ${call("Bash", { command: "for i in 1 2 3 4 5 6 7 8; do echo line$i; sleep 0.5; done", description: "count" })}`);
+    const item = await w.until("the command", () => w.rows("turn_items", t).find((i) => i.type === "command_execution"));
+    const watch = await w.rpc.subscribe("orchestration.subscribeCommandOutput", { threadId: t, itemId: item.id }, () => true, (x: any, frame: string) => seen.push({ at: Date.now(), text: frame }));
+    const run = await w.ended(t, a);
+    const live = seen.filter((x) => x.at < Date.parse(run.completedAt) - 1000).map((x) => x.text).join("");
+    watch.interrupt();
+    if (!live.includes("line3")) throw new Error(`no live output, only ${JSON.stringify(seen.map((x) => x.text.slice(0, 200)))}`);
+    const stored = w.rows("turn_items", t).find((i) => i.type === "command_execution");
+    return `live before the end; stored ${JSON.stringify(stored.output)} exit ${stored.exitCode}; ${outline(w, t)}`;
+  },
+  // A run that failed at a usage limit is armed, and goes on by itself when the limit ends.
+  async limit(w) {
+    await w.rpc.call("server.updateSettings", { patch: { autoResumeLimitedThreads: true } });
+    const t = await w.thread();
+    const a = await w.send(t, "work [[limit:6]]");
+    const first = await w.ended(t, a);
+    const failure = w.rows("turn_items", t).find((i) => i.type === "error")?.failure;
+    const armed = await w.until("the thread is armed", () => w.rows("threads", t)[0]?.limitRecovery);
+    const second = await w.until("it goes on", () => w.rows("runs", t).find((r) => r.id !== first.id && TERMINAL_RUN.has(r.status)), 40_000);
+    const early = Date.parse(second.requestedAt) < Date.parse(failure.resetAt);
+    return `${first.status} ${failure?.class}; armed ${armed.autoResume}; ${early ? "TOO EARLY" : "resumed after the reset"}: ${second.status} ${second.usageLimitContinuationOfRunId === first.id}; ${outline(w, t)}`;
+  },
+  // Force stop ends a run whose agent may not listen; the thread goes on.
+  async forceStop(w) {
+    const t = await w.thread();
+    const a = await w.send(t, "[[slow:200:50]]");
+    await w.streaming(t, "para3");
+    const at = Date.now();
+    const result: any = await w.rpc.call("orchestration.forceStopThread", { threadId: t, runId: w.run(t, a).id });
+    const run = await w.ended(t, a);
+    const ms = Date.now() - at;
+    if (ms > 9_000) throw new Error(`it took ${ms} ms`);
+    let wrong = "accepted";
+    try {
+      await w.rpc.call("orchestration.forceStopThread", { threadId: t, runId: "run:none" });
+    } catch (error) {
+      wrong = /superseded/.exec(String(error))?.[0] ?? String(error).slice(0, 300);
+    }
+    const b = await w.send(t, "after the stop");
+    expect("next run", (await w.ended(t, b)).status, "completed");
+    await sleep(1000);
+    const said = w.rows("turn_items", t).filter((i) => i.type === "error").map((i) => i.failure.message);
+    return `${JSON.stringify(result.outcome)} run ${run.status}; errors ${JSON.stringify(said)}; another run: ${wrong}; ${outline(w, t)}`;
+  },
+  // A command uses more memory than its scope may: the agent dies alone, and the run says why.
+  async memory(w) {
+    const calm = await w.thread();
+    const c = await w.send(calm, "[[slow:120:50]]");
+    await w.streaming(calm, "para3");
+    const t = await w.thread();
+    const eat = "sleep 3; exec node --max-old-space-size=8000 -e 'const a=[];for(;;)a.push(Buffer.alloc(2e7,1))'";
+    const a = await w.send(t, `eat ${call("Bash", { command: eat, description: "eat memory", timeout: 60000 })}`);
+    await w.until("the command", () => w.rows("turn_items", t).find((i) => i.type === "command_execution"));
+    const unit = await w.until("the agent's scope", () => scopeOf(w.server.pid, "claude").at(-1));
+    systemctl("set-property", "--runtime", unit, "MemoryMax=700M", "MemorySwapMax=0");
+    const run = await w.ended(t, a, 60_000);
+    const failure = w.rows("turn_items", t).find((i) => i.type === "error")?.failure;
+    expect("the other thread", (await w.ended(calm, c)).status, "completed");
+    const b = await w.send(t, "after it");
+    expect("next run", (await w.ended(t, b)).status, "completed");
+    return `run ${run.status} ${JSON.stringify(failure)}; ${outline(w, t)}`;
+  },
+};
+
+const slowScenarios: typeof scenarios = {
+  // Three minutes after a large turn, two before its five-minute cache expires.
+  async compaction(w) {
+    await w.rpc.call("server.updateSettings", { patch: { idleCompaction: "beforeCacheExpires" } });
+    const t = await w.thread();
+    const a = await w.send(t, "big [[tokens:205000]]");
+    const first = await w.ended(t, a);
+    const usage = w.rows("provider_turns", t).find((x) => x.tokenUsage)?.tokenUsage;
+    const second = await w.until("a compaction", () => w.rows("runs", t).find((r) => r.id !== first.id && TERMINAL_RUN.has(r.status)), 240_000);
+    const before = Math.round((Date.parse(usage.promptCacheExpiresAt) - Date.parse(second.requestedAt)) / 1000);
+    const prompt = w.rows("messages", t).find((m) => m.id === second.userMessageId);
+    return `${usage.usedTokens} tokens; ${prompt.text} ${prompt.createdBy}/${prompt.creationSource}/${prompt.idleCompaction} ${before} s before the cache expires: ${second.status}; ${outline(w, t)}`;
+  },
+};
+
+/** DUMP=<dir>: every projection row and event, with ids, times and this run's paths replaced, to diff two servers. */
+const dumpRows = (w: World, file: string) => {
+  const db = new DatabaseSync(path.join(w.server.baseDir, "userdata/statev2.sqlite"), { readOnly: true });
+  const tables = (db.prepare("select name from sqlite_master where type = 'table' and name like 'orchestration_v2_projection_%' order by name").all() as any[]).map((r) => r.name);
+  const seen = new Map<string, string>();
+  const plain = (text: string) =>
+    text
+      .replaceAll(w.server.root, "<root>")
+      .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\b[0-9a-f]{40}\b/g, (id) => seen.get(id) ?? (seen.set(id, `<id${seen.size}>`), seen.get(id)!))
+      .replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "<time>");
+  const sorted = (v: any): any => (Array.isArray(v) ? v.map(sorted) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
+  const out: Record<string, unknown[]> = {};
+  for (const table of tables) {
+    const columns = (db.prepare(`pragma table_info(${table})`).all() as any[]).map((c) => c.name);
+    if (!columns.includes("payload_json")) continue;
+    out[table] = (db.prepare(`select payload_json p from ${table} order by rowid`).all() as any[]).map((r) => JSON.parse(plain(JSON.stringify(sorted(JSON.parse(r.p))))));
+  }
+  out.events = (db.prepare("select event_type t, payload_json p from orchestration_events order by sequence").all() as any[]).map((r) => ({ type: r.t, ...JSON.parse(plain(r.p)) }));
+  db.close();
+  fs.writeFileSync(file, JSON.stringify(out, null, 1));
 };
 
 const api = await startFakeApi();
 let bad = 0;
-for (const [title, body] of Object.entries(scenarios)) {
+for (const [title, body] of [...Object.entries(scenarios), ...Object.entries(slowScenarios).filter(([title]) => only.includes(title))]) {
   if (only.length > 0 && !only.includes(title)) continue;
   const { server, rpc } = await World.open(api);
   const world = new World(server, api, rpc, await createProject(rpc, server.project));
@@ -297,7 +460,10 @@ for (const [title, body] of Object.entries(scenarios)) {
     db.close();
   }
   await world.server.stop();
+  if (process.env.DUMP) dumpRows(world, path.join(process.env.DUMP, `${title}.${name}.json`));
   removeRoot(world.server);
 }
 api.stop();
+codexApi?.stop();
+if (codexHome) fs.rmSync(codexHome, { recursive: true, force: true });
 process.exit(bad === 0 ? 0 : 1);

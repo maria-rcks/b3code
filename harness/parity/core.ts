@@ -188,7 +188,8 @@ export class Side {
   async stream(
     method: string,
     payload: unknown,
-    options: Options & { until?: (item: any) => boolean; idleMs?: number; during?: () => Promise<unknown> } = {},
+    /** `fold` names the state an item is; of several in a row with one name only the last is compared. */
+    options: Options & { until?: (item: any) => boolean; idleMs?: number; during?: () => Promise<unknown>; fold?: (item: any) => string } = {},
   ): Promise<any[]> {
     const name = options.as ?? method;
     if (!this.sent.has(method)) this.sent.set(method, payload);
@@ -220,7 +221,7 @@ export class Side {
     if (exit && exit._tag !== "Success") {
       this.record(name, options.label ?? "", "error", failure(exit), options);
     } else {
-      this.record(name, options.label ?? "", "success", { items, ended: exit !== undefined }, options);
+      this.record(name, options.label ?? "", "success", { items: options.fold ? items.filter((item, i) => i === items.length - 1 || options.fold!(items[i + 1]) !== options.fold!(item)) : items, ended: exit !== undefined }, options);
     }
     return items;
   }

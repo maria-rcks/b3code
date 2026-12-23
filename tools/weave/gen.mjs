@@ -5,6 +5,7 @@
 //   node tools/weave/gen.mjs           write the files
 //   node tools/weave/gen.mjs --check   fail when they are not what the registry asks for
 //   node tools/weave/gen.mjs --list    the worlds, what each provides, needs and carries
+//   node tools/weave/gen.mjs --unused  layers over a chain or a crossing service that no world has
 import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
@@ -52,6 +53,9 @@ function bare(src) {
   return out.join("")
 }
 
+/** Handles that must be handed on, never dropped: they need `gate.boxed`. */
+const LINEAR = /\b(Shared|Channel|Sink|Waker|Fd|Task|WaitFlag|Db)\b/
+
 const PAIRS = { "(": ")", "{": "}", "[": "]" }
 function closing(s, i) {
   let depth = 0
@@ -76,7 +80,7 @@ function split(s, sep = ",") {
 }
 const names = (s) => split(s).map((x) => x.replace(/\(.*$/s, "").trim())
 
-const services = new Map(), layers = new Map(), bundles = new Map(), types = new Set()
+const services = new Map(), layers = new Map(), bundles = new Map(), types = new Set(), fields = new Map()
 
 function header(s, i) {
   // After a name: `default Layer` or `(params)`, `: Service`, `needs {..}`, `fails {..}`, in that order, up to the body.
@@ -146,6 +150,10 @@ for (const file of [...walk(path.join(root, "pkg")), ...walk(path.join(root, "ve
     const [, , mods, kind, name] = m
     const full = `${ns}.${name}`
     if (/priv/.test(mods) && (kind === "struct" || kind === "enum" || kind === "type")) continue
+    if (kind === "struct") {
+      const o = s.indexOf("{", head.lastIndex)
+      if (o >= 0) fields.set(full, s.slice(o + 1, closing(s, o)).split(/[,\n]/).map((x) => /^\s*(?:pub\s+)?(\w+)\s*:/.exec(x)?.[1]).filter(Boolean))
+    }
     if (kind === "struct" || kind === "enum" || kind === "type") types.add(full)
     else if (kind === "bundle") {
       const o = s.indexOf("{", head.lastIndex), e = closing(s, o)
@@ -264,10 +272,64 @@ const camel = (s) => s.split(/[._]/).map((x) => x[0].toUpperCase() + x.slice(1))
 /** Stable from one registry to the next, so that adding a package leaves the other files alone. */
 function hash(s) { let h = 0x811c9dc5; for (const c of s) h = Math.imul(h ^ c.charCodeAt(0), 0x01000193) >>> 0; return h }
 
+// ---------------------------------------------------------------- trace names
+
+// A call through a gate is a service call, which the TypeScript server traces. These carry its span's
+// name; the rest are `Service.operation`, and waits, polls and accessors are not traced, as there.
+const SPAN_NAMES = {
+  "orch_model.EventSink.write": "orchestrationV2.EventSink.write",
+  "orch_model.EventSink.write_all": "orchestrationV2.EventSink.writeAll",
+  "orch_model.Orchestrator.dispatch": "orchestrationV2.dispatch.withReceipt",
+  "orch_model.Orchestrator.dispatch_within": "orchestrationV2.dispatch.withReceipt",
+  "orch_model.Records.thread": "ProjectionStore.readCanonicalProjection",
+  "orch_model.Records.find_thread": "ProjectionStore.getThread",
+  "orch_model.Records.run": "ProjectionStore.getRuntimeRecoveryProjection",
+  "orch_model.Records.project": "ProjectStoreV2.getById",
+  "orch_model.Records.projects": "ProjectStoreV2.listShells",
+  "orch_model.Effects.run": "OrchestrationEffectExecutorV2.execute",
+  "orch_core.EffectDesk.begin": "EffectOutbox.claim",
+  "orch_core.EffectDesk.finish": "EffectOutbox.succeed",
+  "orch_core.EffectDesk.cancel": "EffectOutbox.signalCancellations",
+  "orch_model.Instances.get": "ProviderInstanceRegistry.getInstance",
+  "orch_model.Adapters.capabilities": "ClaudeAdapterV2.getCapabilities",
+  "orch_model.Adapters.plan_selection": "RuntimePolicyV2.resolve",
+  "orch_threads.RunCheckpoints.baseline": "CheckpointService.captureBaseline",
+  "orch_threads.RunCheckpoints.capture": "CheckpointCaptureServiceV2.execute",
+  "orch_read.Transcripts.ensure": "orchestrationV2.threadManagement.ensureCommandTranscripts",
+  "settings.Settings.update": "serverSettings.updateSettings",
+}
+const UNTRACED = new Set(["core.Loops", "environment.Contrib", "rpc.Methods", "rpc.Observer", "rpc.Presence", "web.Routes", "web.Gate", "web.Sockets", "orch_model.Commits", "terminal.Mailbox", "terminal.Outputs", "codex_host.Children", "vcs.Lines", "git_actions.Progress", "telemetry.Providers", "telemetry.Wire"])
+const QUIET = /^(wait|await_|take|next|watch|tail|drain|stored|due|latest|current|version|is_|count|busy|touch|listen|unlisten|path|gauge|tick|ring|wake_fd|post|push|put_runs|stopping|peek|label|of$|continuation_key|has_background_work|applies_selection|workspace_held|cancelled|percent|step|mark_|info|ids|loaded|set_loaded)/
+
+// Polled about once a second here, where TypeScript waits on a queue.
+const POLLED = new Set(["orch_model.Records.events", "orch_model.Instances.list"])
+
+function traceNames() {
+  const rows = []
+  for (const s of [...carried].sort()) {
+    if (UNTRACED.has(s)) continue
+    ops(services.get(s).text).filter((o) => !o.priv).forEach((o, k) => {
+      const full = `${s}.${o.name}`
+      if (POLLED.has(full) || (!SPAN_NAMES[full] && QUIET.test(o.name))) return
+      const short = s.split(".").at(-1)
+      const camelOp = o.name.replace(/_(\w)/g, (_, c) => c.toUpperCase())
+      rows.push(`        (${hash(s) * 256 + k}, "${SPAN_NAMES[full] ?? `${short}.${camelOp}`}"),\n`)
+    })
+  }
+  return `${HEAD}\n/// The span of each traced call through a gate.\npriv fn trace_names() -> Vec<(u64, str)> {\n    [\n${rows.join("")}    ]\n}\n`
+}
+
 const HEAD = "/// Written by tools/weave/gen.mjs from registry.blood. Do not edit; run it again.\nnamespace server\n"
 const files = new Map()
 const carried = new Set(worlds.flatMap((w) => w.carries))
 const ids = new Map()
+
+/** A `catch` arm for one error among several: it can only take the error apart, so it is put together again. */
+function again(error, i, service, op) {
+  const parts = fields.get(error)
+  if (!parts) throw new Error(`${service}.${op.name}: ${error} is one of several errors and not a struct, so it cannot cross a gate`)
+  return `${error} { ${parts.join(", ")} } => .Err(.E${i}(${error} { ${parts.map((x) => `${x}: ${x}.clone()`).join(", ")} }))`
+}
 
 for (const s of [...carried].sort()) {
   const svc = services.get(s)
@@ -327,8 +389,8 @@ for (const s of [...carried].sort()) {
     const call = `${s}.${o.name}(${ps.map((x) => (x.mode ? `${x.mode} ` : "") + x.name).join(", ")})`
     if (errs.length === 0) answers += `            let end = ${call}\n`
     else if (errs.length === 1) answers += `            let end: ${ending} = try ${call}\n`
-    else answers += `            let end: ${ending} = try { .Ok(${call}?) } catch { ${errs.map((e, i) => `${e} => .Err(.E${i}(e))`).join(", ")} }\n`
-    answers += `            std.hot.box_new<${backType}>(${back.length > 1 ? `(move end, ${muts.map((x) => `move ${x.name}`).join(", ")})` : "move end"})\n        }\n`
+    else answers += `            let end: ${ending} = try { .Ok(${call}?) } catch { ${errs.map((e, i) => again(e, i, s, o)).join(", ")} }\n`
+    answers += `            ${LINEAR.test(backType) ? "gate.boxed" : "std.hot.box_new"}<${backType}>(${back.length > 1 ? `(move end, ${muts.map((x) => `move ${x.name}`).join(", ")})` : "move end"})\n        }\n`
   })
   out += calls
   out += `\npriv layer ${camel(p)}Via(at: u64): ${s} needs { gate.Gates } {\n${via}}\n`
@@ -364,6 +426,8 @@ for (const w of worlds) {
   out += "}\n"
   files.set(`world_${w.id}.blood`, out)
 }
+files.set("trace_names.blood", traceNames())
+
 {
   let out = HEAD
   out += "\n/// Every world, in the order they open: one that calls another comes after it.\n"
@@ -381,6 +445,15 @@ for (const w of worlds) {
 
 if (mode === "--list") {
   for (const w of order) console.log(`${String(place.get(w)).padStart(3)} ${w.entry}\n      layers ${w.own.length}, carries ${w.carries.join(" ") || "nothing"}\n      from ${[...w.via].map(([s, f]) => `${s} (${f?.entry ?? "all"})`).join(", ") || "nobody"}`)
+  process.exit(0)
+}
+if (mode === "--unused") {
+  const used = new Set(worlds.flatMap((w) => w.own)), chains = new Set([...Object.keys(TABLES), "orch_model.Adapters", "orch_model.Effects", "providers.Drivers", "web.Gate", "web.Sockets"])
+  const none = new Set()
+  for (const [name, l] of layers) if (!used.has(name) && targetsOf(name).some((t) => chains.has(t) || givers.has(t) || carried.has(t)) && !name.endsWith("Via") && l.rel.startsWith("pkg/")) none.add(`${name}  (${targetsOf(name).join(", ")})  ${l.rel}`)
+  console.log([...none].sort().join("\n"))
+  const idle = worlds.flatMap((w) => w.own).filter((l) => /\.(None|Unavailable|Unwired|Off|NoSessions|Refused|Broken)$/.test(l))
+  console.log(`\nstand-ins in the registry: ${idle.join(", ")}`)
   process.exit(0)
 }
 if (mode === "--check") {

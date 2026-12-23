@@ -36,8 +36,10 @@ text = swap(text, `      if (body === undefined) {`, `      const more: any = bo
         response = typeof more.text === "string" ? HttpServerResponse.text(more.text) : HttpServerResponse.jsonUnsafe(more, { status: request.method === "POST" ? 201 : 200 });
       } else if (body === undefined) {`);
 text = swap(text, `import { run, ScenarioError }`, `import { extraAnswer, extraRest } from "./fakeExtra.ts";\nimport { run, ScenarioError }`);
-// github.com itself, whose API lives on a host of its own: nothing has to recognize an unknown forge.
-text = swap(text, `const HOST = "bench.test";`, `const HOST = "github.com";`);
+// github.com itself, whose API lives on a host of its own, so nothing has to recognize an unknown forge.
+// FAKE_HOST=bench.test keeps the checkout's enterprise host, as the parity tool uses it.
+const host = process.env.FAKE_HOST ?? "github.com";
+text = swap(text, `const HOST = "bench.test";`, `const HOST = ${JSON.stringify(host)};`);
 // A CA and a certificate it signed: the Blood server refuses one self-signed certificate used as both.
 const certificate = /  yield\* run\("openssl", \[[\s\S]*?\]\);\n/.exec(text);
 if (certificate === null) throw new Error("the fake GitHub makes its certificate another way");
@@ -52,7 +54,9 @@ for (const use of ["NODE_EXTRA_CA_CERTS: certFile", "GIT_SSL_CAINFO: certFile", 
 text = swap(text, "if (request.url !== `${HOST}:443`)", "if (request.url !== `${HOST}:443` && request.url !== `api.${HOST}:443`)");
 text = swap(text, `const url = new URL(request.url, "https://127.0.0.1");`, `const url = new URL(request.url, "https://127.0.0.1");
     if ((request.headers.host ?? (request.headers as any)[":authority"] ?? "").startsWith("api.")) url.pathname = url.pathname === "/graphql" ? "/api/graphql" : \`/api/v3\${url.pathname}\`;`);
-text = swap(text, `      GH_TOKEN: "",`, `      GH_TOKEN: TOKEN,`);
+if (host === "github.com") text = swap(text, `      GH_TOKEN: "",`, `      GH_TOKEN: TOKEN,`);
+// A repository lookup needs the SSH address too.
+text = swap(text, "        private: false,\n        default_branch: \"main\",\n", "        private: false,\n        default_branch: \"main\",\n        ssh_url: `git@${host}:${OWNER}/${REPO}.git`,\n");
 const file = fileURLToPath(new URL("./patched.ts", import.meta.url));
 fs.writeFileSync(file, text);
 const { serveFakeGitHub } = (await import(file)) as typeof import("../../metrics/core/forge.ts");

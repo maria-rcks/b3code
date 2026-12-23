@@ -8,26 +8,60 @@ const TOKEN_EXCHANGE: str = "urn:ietf:params:oauth:grant-type:token-exchange"
 const BOOTSTRAP_TOKEN: str = "urn:t3:params:oauth:token-type:environment-bootstrap"
 const ACCESS_TOKEN: str = "urn:ietf:params:oauth:token-type:access_token"
 
-/// The session behind a request: this server's cookie, or a bearer token.
+/// The session behind a request: this server's cookie, a bearer or proof-bound token, the pre-rename
+/// cookie, or a development server's token cookie (`selectRequestCredential`).
 pub fn authenticate(req: http.Request) -> core.Session needs { Auth } fails { Error } {
-    if cookie_token(req) is .Some(token) {
-        // Cookies span ports, so another local site could ride on one.
-        if !same_origin(req) { fail .Invalid }
-        return Auth.verify(token)?
+    if cookie_token(req) is .Some(token) { return from_cookie(req, token)? }
+    if bearer_token(req) is .Some(token) { return Auth.verify(token)? }
+    if dpop_token(req) is .Some(token) { return Auth.verify_bound(token, asked(req, req.header("dpop")))? }
+    if legacy_cookie_token(req) is .Some(token) { return from_cookie(req, token)? }
+    // A rejected normal credential never falls back to the dev token.
+    if req.header("authorization").is_some() { fail .Invalid }
+    if dev_cookie_token(req) is .Some(token) { return from_cookie(req, token)? }
+    fail .Missing
+}
+
+priv fn from_cookie(req: http.Request, token: str) -> core.Session needs { Auth } fails { Error } {
+    // Cookies span ports, so another local site could ride on one.
+    if !trusted_origin(req) { fail .Invalid }
+    let session = Auth.verify(token)?
+    // `Authorization: DPoP` asks for a proof-bound session, which a cookie is not.
+    if dpop_token(req).is_some() { fail .Dpop { reason: .InvalidProof } }
+    session
+}
+
+priv fn dpop_token(req: http.Request) -> Option<str> {
+    let .Some(h) = req.header("authorization") else { return .None }
+    if h.len() < 5 || !std.text.eq_ignore_ascii_case(h[0..5], "dpop ") { return .None }
+    let token = h[5..h.len()].trim()
+    if token.is_empty() { .None } else { .Some(token) }
+}
+
+/// What a proof is bound to. The scheme honors a proxy that ends TLS, as `requestUrl` does.
+priv fn asked(req: http.Request, move proof: Option<str>) -> Asked {
+    let method: str = match req.method() { .Get => "GET", .Post => "POST", .Put => "PUT", .Patch => "PATCH", .Delete => "DELETE", .Head => "HEAD", .Options => "OPTIONS", _ => "OTHER" }
+    let scheme: str = if first_value(req.header("x-forwarded-proto")) == .Some("https") { "https" } else { "http" }
+    let host: str = req.header("host") ?? ""
+    let path: str = std.bytes.to_str(req.path()) ?? ""
+    Asked { proof, method, url: "$scheme://$host$path" }
+}
+
+/// `new URL(x).origin` of an `http(s)` URL.
+pub fn url_origin(url: str) -> str {
+    let .Ok(cut) = try url.find("://") else { return url.clone() }
+    let rest: str = url[cut + 3..url.len()].clone()
+    let end = rest.len()
+    for mark in ["/", "?", "#"] {
+        if (try rest.find(mark)) is .Ok(at) && at < end { end = at }
     }
-    let .Some(token) = bearer_token(req) else {
-        // A DPoP header is a credential this server cannot check yet.
-        if req.header("authorization").is_some() { fail .Invalid }
-        fail .Missing
-    }
-    Auth.verify(token)?
+    "${url[0..cut + 3]}${rest[0..end]}"
 }
 
 /// A session holding `scope`, or the response to send instead.
 pub fn require(req: http.Request, scope: str) -> core.Session needs { Auth, std.Log, std.sys.Random } fails { http.Answered } {
     let got = try authenticate(req)
     match got {
-        .Err(e) => fail http.Answered { answer: refusal(e, .InternalError) },
+        .Err(e) => fail http.Answered { answer: challenge(req, refusal(e, .InternalError)) },
         .Ok(s) => if s.has(scope) { s.clone() } else { fail http.Answered { answer: web.scope_required(scope) } },
     }
 }
@@ -35,9 +69,16 @@ pub fn require(req: http.Request, scope: str) -> core.Session needs { Auth, std.
 /// For routes a browser opens without headers (`<img>`, sockets): a `wsTicket`, else [[authenticate]].
 pub fn authenticate_upgrade(req: http.Request, use_for: str) -> core.Session needs { Auth } fails { Error } {
     if web.query(req, "wsTicket") is .Some(ticket) && !ticket.trim().is_empty() {
-        return Auth.verify_ticket(ticket, use_for)?
+        // Sockets cannot set headers, so their proof travels in the query.
+        let proof: Option<str> = match req.header("dpop") { .Some(h) => .Some(h.clone()), .None => web.query(req, "dpop") }
+        return Auth.verify_ticket(ticket, use_for, asked(req, move proof))?
     }
     authenticate(req)?
+}
+
+/// A request that signed in with a key is told which scheme failed.
+priv fn challenge(req: http.Request, move r: http.Response) -> http.Response {
+    if r.status == 401 && dpop_token(req).is_some() { r.with_header("www-authenticate", "DPoP") } else { r }
 }
 
 /// `reason` names the operation in the client's 500; the real error goes to the log.
@@ -46,6 +87,8 @@ pub fn refusal(e: Error, reason: contracts.EnvironmentInternalErrorReason) -> ht
         .Missing => web.auth_invalid(.MissingCredential)
         .Invalid => web.auth_invalid(.InvalidCredential)
         .ScopeNotGranted => web.invalid_request(.ScopeNotGranted)
+        .Dpop { reason } => web.answer(401, contracts.EnvironmentAuthInvalidError { reason: .InvalidCredential, dpop_failure_reason: .Some(wire_reason(reason)), trace_id: core.random_hex(16) })
+        .ApprovalPending => web.answer(403, contracts.EnvironmentConnectApprovalPendingError { trace_id: core.random_hex(16) })
         .Internal { message } => {
             std.Log.error("auth failed", [std.log.Field.Str("error", message)])
             web.internal_error(reason)
@@ -53,9 +96,39 @@ pub fn refusal(e: Error, reason: contracts.EnvironmentInternalErrorReason) -> ht
     }
 }
 
+priv fn wire_reason(r: DpopFailure) -> contracts.DpopFailureReason {
+    match r {
+        .TimeWindow => .TimeWindow, .KeyMismatch => .KeyMismatch, .RequestMismatch => .RequestMismatch,
+        .TokenMismatch => .TokenMismatch, .Replay => .Replay, .InvalidProof => .InvalidProof,
+    }
+}
+
 priv fn cookie_token(req: http.Request) -> Option<str> needs { Auth } {
     let .Some(header) = req.header("cookie") else { return .None }
     http.Cookie.get(header, Auth.cookie_name())
+}
+
+priv fn cookie_named(req: http.Request, name: str) -> Option<str> {
+    let .Some(header) = req.header("cookie") else { return .None }
+    match http.Cookie.get(header, name) { .Some(v) => if v.is_empty() { .None } else { .Some(v) }, .None => .None }
+}
+
+/// Servers reachable from other machines named their cookie `t3_session` before.
+priv fn legacy_cookie_token(req: http.Request) -> Option<str> needs { Auth } {
+    let .Some(name) = Auth.fallback_cookies().0 else { return .None }
+    cookie_named(req, name)
+}
+
+priv fn dev_cookie_token(req: http.Request) -> Option<str> needs { Auth } {
+    let .Some(name) = Auth.fallback_cookies().1 else { return .None }
+    cookie_named(req, name)
+}
+
+/// This server's own pages, the dev server, allowed development origins and the desktop app.
+priv fn trusted_origin(req: http.Request) -> bool needs { Auth } {
+    if same_origin(req) { return true }
+    let .Some(origin) = req.header("origin") else { return true }
+    Auth.allows_origin(origin)
 }
 
 priv fn bearer_token(req: http.Request) -> Option<str> {
@@ -129,7 +202,7 @@ priv fn known_scopes(scopes: Vec<str>) -> Vec<contracts.AuthEnvironmentScope> {
 priv fn permissions(scopes: Vec<str>) -> Vec<contracts.AuthEnvironmentScope> {
     contracts.decode<Vec<contracts.AuthEnvironmentScope>>(std.json.encode<Vec<str>>(scopes)) ?? []
 }
-priv fn method_of(method: str) -> contracts.ServerAuthSessionMethod { if method == COOKIE { .BrowserSessionCookie } else { .BearerAccessToken } }
+priv fn method_of(method: str) -> contracts.ServerAuthSessionMethod { if method == COOKIE { .BrowserSessionCookie } else if method == DPOP { .DpopAccessToken } else { .BearerAccessToken } }
 priv fn at(ms: i64) -> contracts.DateTime { contracts.DateTime { epoch_ms: ms } }
 
 pub layer Auth.Http: web.Routes needs { web.Routes, Auth, McpSessions, policy.Policy, std.Log, std.sys.Clock, std.sys.Random } {
@@ -138,7 +211,11 @@ pub layer Auth.Http: web.Routes needs { web.Routes, Auth, McpSessions, policy.Po
         out.add(.Post, "/api/auth/browser-session", "auth.browser")
         out.add(.Post, "/oauth/token", "auth.token")
         out.add(.Post, "/api/auth/pairing-token", "auth.pairing")
+        out.add(.Post, "/api/auth/pairing-links/revoke", "auth.revokeLink")
         out.add(.Post, "/api/auth/clients/revoke", "auth.revoke")
+        out.add(.Post, "/api/auth/clients/revoke-others", "auth.revokeOthers")
+        out.add(.Post, "/api/auth/connect-devices/approve", "auth.approveDevice")
+        out.add(.Post, "/api/auth/connect-devices/revoke", "auth.revokeDevice")
         out.add(.Post, "/api/auth/websocket-ticket", "auth.ticket")
         out.add(.Post, "/api/auth/websocket-ticket/{use}", "auth.ticket")
         web.Routes.list(mut out)
@@ -147,13 +224,30 @@ pub layer Auth.Http: web.Routes needs { web.Routes, Auth, McpSessions, policy.Po
         match name {
             "auth.session" => .Reply(session_state(req))
             "auth.browser" => .Reply(private(browser_session(req)))
-            "auth.token" => .Reply(private(token_exchange(req)))
+            "auth.token" => .Reply(token_exchange(req))
             "auth.pairing" => .Reply(pairing_token(req))
             "auth.revoke" => .Reply(private(revoke_client(req)))
-            "auth.ticket" => .Reply(private(mint_ticket(req)))
+            "auth.revokeLink" => .Reply(revoke_pairing_link(req))
+            "auth.revokeOthers" => .Reply(revoke_others(req))
+            "auth.approveDevice" => .Reply(approve_device_route(req))
+            "auth.revokeDevice" => .Reply(revoke_device_route(req))
+            "auth.ticket" => .Reply(mint_ticket(req))
             _ => web.Routes.handle(name, mut req)
         }
     }
+}
+
+/// A browser still holding the pre-rename cookie gets it under this server's name.
+priv fn relabelled(req: http.Request, session: core.Session, move answer: http.Response) -> http.Response needs { Auth } {
+    if session.method != COOKIE || cookie_token(req).is_some() || bearer_token(req).is_some() { return answer }
+    let .Some(token) = legacy_cookie_token(req) else { return answer }
+    private(answer.with_added_header("set-cookie", session_cookie(req, Auth.cookie_name(), token, session.expires_ms ?? 0)))
+}
+
+/// TLS ends at a proxy, which says so; plain LAN servers still need the cookie.
+priv fn session_cookie(req: http.Request, name: str, value: str, expires_ms: i64) -> str {
+    let secure = if first_value(req.header("x-forwarded-proto")) == .Some("https") { "; Secure" } else { "" }
+    "$name=$value; Path=/; Expires=${web.http_date(expires_ms)}; HttpOnly$secure; SameSite=Lax"
 }
 
 /// Answers that carry a credential must not be cached.
@@ -163,7 +257,7 @@ priv fn private(move r: http.Response) -> http.Response {
 
 priv fn session_state(req: http.Request) -> http.Response needs { Auth, std.Log, std.sys.Random } {
     match (try authenticate(req)) {
-        .Ok(s) => web.answer(200, contracts.AuthSessionState {
+        .Ok(s) => relabelled(req, s, web.answer(200, contracts.AuthSessionState {
             authenticated: true,
             auth: Auth.descriptor(),
             scopes: .Some(known_scopes(s.scopes)),
@@ -171,7 +265,7 @@ priv fn session_state(req: http.Request) -> http.Response needs { Auth, std.Log,
             session_method: .Some(method_of(s.method)),
             session_id: .Some(contracts.AuthSessionId { value: s.id.clone() }),
             expires_at: .Some(at(s.expires_ms ?? 0)),
-        }),
+        })),
         .Err(.Internal { message }) => refusal(.Internal { message }, .InternalError),
         .Err(_) => web.answer(200, contracts.AuthSessionState { authenticated: false, auth: Auth.descriptor() }),
     }
@@ -182,8 +276,8 @@ priv fn mint_ticket(req: http.Request) -> http.Response needs { Auth, std.Log, s
     if use_for is .Some(u) && u != "rpc" && u != "media" { return web.undecodable() }
     let made: Result<(str, i64), Error> = try { Auth.ticket(authenticate(req)?, use_for)? }
     match made {
-        .Ok(t) => web.answer(200, contracts.AuthWebSocketTicketResult { ticket: t.0.clone(), expires_at: at(t.1) }),
-        .Err(e) => refusal(e, .WebsocketTicketIssuanceFailed),
+        .Ok(t) => private(web.answer(200, contracts.AuthWebSocketTicketResult { ticket: t.0.clone(), expires_at: at(t.1) })),
+        .Err(e) => challenge(req, refusal(e, .WebsocketTicketIssuanceFailed)),
     }
 }
 
@@ -240,13 +334,50 @@ priv fn revoke_client(req: http.Request) -> http.Response needs { Auth, std.Log,
         .Ok(s) => s.clone()
         .Err(answered) => return answered.answer.clone()
     }
-    let body = std.bytes.to_str(req.body_bytes()) ?? ""
-    let .Ok(input) = try contracts.decode<contracts.AuthRevokeClientSessionInput>(body) else { return web.undecodable() }
-    // Signing yourself out goes through another route.
-    if input.session_id.value == session.id { return web.answer(403, contracts.EnvironmentOperationForbiddenError { trace_id: core.random_hex(16) }) }
-    match (try Auth.revoke(input.session_id.value)) {
-        .Ok(revoked) => web.json(200, "{\"revoked\":$revoked}")
+    let .Ok(input) = try contracts.decode<contracts.AuthRevokeClientSessionInput>(req.body_bytes()) else { return web.undecodable() }
+    match (try Auth.revoke_client(session.id, input.session_id.value)) {
+        .Ok(.Some(revoked)) => web.json(200, "{\"revoked\":$revoked}")
+        // Signing yourself out goes through another route.
+        .Ok(.None) => web.answer(403, contracts.EnvironmentOperationForbiddenError { trace_id: core.random_hex(16) })
         .Err(e) => refusal(e, .ClientSessionRevokeFailed)
+    }
+}
+
+priv fn revoke_pairing_link(req: http.Request) -> http.Response needs { Auth, std.Log, std.sys.Random } {
+    if (try require(req, "access:write")) is .Err(answered) { return answered.answer.clone() }
+    let .Ok(input) = try contracts.decode<contracts.AuthRevokePairingLinkInput>(req.body_bytes()) else { return web.undecodable() }
+    match (try Auth.revoke_pairing_link(input.id)) {
+        .Ok(revoked) => web.json(200, "{\"revoked\":$revoked}")
+        .Err(e) => refusal(e, .PairingLinkRevokeFailed)
+    }
+}
+
+priv fn revoke_others(req: http.Request) -> http.Response needs { Auth, std.Log, std.sys.Random } {
+    let session: core.Session = match (try require(req, "access:write")) {
+        .Ok(s) => s.clone()
+        .Err(answered) => return answered.answer.clone()
+    }
+    match (try Auth.revoke_other_clients(session.id)) {
+        .Ok(count) => web.json(200, "{\"revokedCount\":$count}")
+        .Err(e) => refusal(e, .ClientSessionRevokeFailed)
+    }
+}
+
+priv fn approve_device_route(req: http.Request) -> http.Response needs { Auth, std.Log, std.sys.Random } {
+    if (try require(req, "access:write")) is .Err(answered) { return answered.answer.clone() }
+    let .Ok(input) = try contracts.decode<contracts.AuthApproveConnectDeviceInput>(req.body_bytes()) else { return web.undecodable() }
+    match (try Auth.approve_connect_device(input.pairing_link_id)) {
+        .Ok(approved) => web.json(200, "{\"approved\":$approved}")
+        .Err(e) => refusal(e, .ConnectDeviceApproveFailed)
+    }
+}
+
+priv fn revoke_device_route(req: http.Request) -> http.Response needs { Auth, std.Log, std.sys.Random } {
+    if (try require(req, "access:write")) is .Err(answered) { return answered.answer.clone() }
+    let .Ok(input) = try contracts.decode<contracts.AuthRevokeConnectDeviceInput>(req.body_bytes()) else { return web.undecodable() }
+    match (try Auth.revoke_connect_device(input.proof_key_thumbprint)) {
+        .Ok(revoked) => web.json(200, "{\"revoked\":$revoked}")
+        .Err(e) => refusal(e, .ConnectDeviceRevokeFailed)
     }
 }
 
@@ -265,28 +396,56 @@ priv fn requested_scopes(pairs: [(str, str)]) -> Option<Vec<str>> {
 priv fn token_exchange(req: http.Request) -> http.Response needs { Auth, std.Log, std.sys.Clock, std.sys.Random } {
     let body = std.bytes.to_str(req.body_bytes()) ?? ""
     let pairs = http.Form.parse(body)
+    let source = form_field(pairs, "subject_token_type")
+    // A token renews its own session when it is the subject.
+    let renewing = source == .Some(ACCESS_TOKEN)
     let known = form_field(pairs, "grant_type") == .Some(TOKEN_EXCHANGE)
         && form_field(pairs, "requested_token_type") == .Some(ACCESS_TOKEN)
-        && form_field(pairs, "subject_token_type") == .Some(BOOTSTRAP_TOKEN)
+        && (renewing || source == .Some(BOOTSTRAP_TOKEN))
     let code = form_field(pairs, "subject_token")
     if !known || code.is_none() { return web.undecodable() }
     let want = requested_scopes(pairs)
     if want is .Some(w) && w.is_empty() { return web.invalid_request(.InvalidScope) }
-    // A client that sends a proof expects a token bound to its key.
-    if req.header("dpop").is_some() { return web.auth_invalid(.InvalidCredential) }
+    let proof: Option<Proof> = match req.header("dpop") {
+        .Some(h) => match (try Auth.check_request(asked(req, .Some(h.clone())))) {
+            .Ok(p) => .Some(p.clone()),
+            .Err(e) => return refusal(e, .AccessTokenIssuanceFailed).with_header("www-authenticate", "DPoP"),
+        },
+        .None => .None,
+    }
+    private(issue_token(req, pairs, renewing, code ?? "", want, proof))
+}
+
+priv fn issue_token(req: http.Request, pairs: [(str, str)], renewing: bool, code: str, want: Option<Vec<str>>, move proof: Option<Proof>) -> http.Response needs { Auth, std.Log, std.sys.Clock, std.sys.Random } {
+    if renewing {
+        if want.is_some() { return web.invalid_request(.InvalidScope) }
+        let .Some(p) = proof else { return web.auth_invalid(.InvalidCredential).with_header("www-authenticate", "DPoP") }
+        return match (try Auth.renew(code, p)) {
+            .Ok(made) => token_answer(made, .DPoP),
+            .Err(e) => refusal(e, .AccessTokenIssuanceFailed),
+        }
+    }
     let client = client_info(req)
     if form_field(pairs, "client_label") is .Some(v) { client.label = .Some(v) }
     if form_field(pairs, "client_device_type") is .Some(v) { client.device_type = v }
     if form_field(pairs, "client_os") is .Some(v) { client.os = .Some(v) }
-    match (try Auth.exchange(code ?? "", want, client, BEARER, .None)) {
-        .Ok(made) => web.answer(200, contracts.AuthAccessTokenResult {
-            access_token: made.token.clone(),
-            token_type: .Bearer,
-            expires_in: std.num.max((made.expires_ms - core.now_ms()) / 1000, 0).to_f64(),
-            scope_: std.text.join(made.session.scopes, " "),
-        }),
+    let made: Result<Issued, Error> = match proof {
+        .Some(p) => try Auth.exchange_bound(code, want, client, p.thumbprint),
+        .None => try Auth.exchange(code, want, client, BEARER, .None),
+    }
+    match made {
+        .Ok(made) => token_answer(made, if proof.is_some() { .DPoP } else { .Bearer }),
         .Err(e) => refusal(e, .AccessTokenIssuanceFailed),
     }
+}
+
+priv fn token_answer(made: Issued, kind: contracts.AuthAccessTokenResultTokenType) -> http.Response needs { std.sys.Clock } {
+    web.answer(200, contracts.AuthAccessTokenResult {
+        access_token: made.token.clone(),
+        token_type: kind,
+        expires_in: std.num.max((made.expires_ms - core.now_ms()) / 1000, 0).to_f64(),
+        scope_: std.text.join(made.session.scopes, " "),
+    })
 }
 
 priv fn browser_session(req: http.Request) -> http.Response needs { Auth, std.Log, std.sys.Random } {
@@ -304,9 +463,12 @@ priv fn browser_session(req: http.Request) -> http.Response needs { Auth, std.Lo
                 session_method: .BrowserSessionCookie,
                 expires_at: at(made.expires_ms),
             })
-            // TLS ends at a proxy, which says so; plain LAN servers still need the cookie.
-            let secure = if first_value(req.header("x-forwarded-proto")) == .Some("https") { "; Secure" } else { "" }
-            answer.with_added_header("set-cookie", "${Auth.cookie_name()}=${made.token}; Path=/; Expires=${web.http_date(made.expires_ms)}; HttpOnly$secure; SameSite=Lax")
+            let name: str = made.cookie ?? Auth.cookie_name()
+            let cookied = answer.with_added_header("set-cookie", session_cookie(req, name, made.token, made.expires_ms))
+            // The dev token's cookie only counts when the session cookie is gone.
+            if made.cookie.is_some() {
+                cookied.with_added_header("set-cookie", session_cookie(req, Auth.cookie_name(), "", 0))
+            } else { cookied }
         }
     }
 }

@@ -2,6 +2,11 @@
 /// queues jobs for the workers, and writes what their feeds hold as clients acknowledge. It never
 /// runs a method, touches the database or blocks on anything but readiness.
 ///
+/// A connection that negotiated `permessage-deflate` has a [[Wire]]. Its texts wait in `Wire.texts` until
+/// [[flush]]: a few small ones are compressed there, anything bigger by a [[Press]] thread that takes
+/// the stream along, and what is sent meanwhile waits for its return. So order holds and no
+/// message keeps the reactor from the other sockets.
+///
 /// Flow control is the client's: a stream has at most `window` chunks unacknowledged, and
 /// everything queued meanwhile goes into the next chunk. A connection that stops reading fills its
 /// feeds, not the server: past [[core.FEED_MAX_BYTES]] it is closed.
@@ -20,6 +25,34 @@ const PART_BYTES: u64 = 49_152
 /// Unsent bytes one connection may hold before it counts as gone.
 const MAX_UNSENT_BYTES: u64 = 268_435_456
 const READ_BYTES: u64 = 65_536
+/// Text one [[flush]] compresses on the reactor, and what all flushes of one turn do together.
+const INLINE_BYTES: u64 = 8_192
+const INLINE_TURN_BYTES: u64 = 65_536
+/// Compressed and restored size of a client's message handled on the reactor.
+const INLINE_PAYLOAD_BYTES: u64 = 16_384
+const INLINE_TEXT_BYTES: u64 = 262_144
+/// Messages up to this size leave a parked stream parked.
+const TINY_BYTES: u64 = 64
+/// Connections that keep their 256 KB of match tables, and how long an idle one does.
+const WARM_STREAMS: u64 = 64
+const WARM_MS: u64 = 5_000
+/// Unread bytes a connection may hold while a message of its is being restored.
+const HELD_BYTES: u64 = 1_048_576
+
+/// What compression a connection has. While a [[Press]] thread holds a stream, an empty one is in its place.
+priv struct Wire {
+    /// `.None`: nothing is compressed and nothing below is used.
+    agreed: Option<Deflated> = .None,
+    out: deflate.Deflater,
+    out_away: bool = false,
+    back: deflate.Inflater,
+    back_away: bool = false,
+    /// Not compressed yet.
+    texts: Vec<str> = [],
+    waiting: u64 = 0,
+    /// When the last message above [[TINY_BYTES]] was compressed.
+    used_ms: u64 = 0,
+}
 
 priv struct Conn {
     fd: i32,
@@ -29,6 +62,8 @@ priv struct Conn {
     /// Fragments of a message still arriving.
     partial: std.bytes.Bytes = std.bytes.Bytes.new(),
     in_message: bool = false,
+    compressed: bool = false,
+    wire: Wire,
     session: core.Session,
     query: str,
     mark: Mark,
@@ -38,6 +73,9 @@ priv struct Conn {
     requests: Map<str, u64>,
     beat_ms: u64,
     watching_write: bool = false,
+    /// Enough unread bytes wait; the poller then says only once that there are more.
+    held: bool = false,
+    held_watch: bool = false,
     /// A close frame is queued; the socket ends once it is written.
     closing: bool = false,
     dead: bool = false,
@@ -72,24 +110,31 @@ priv struct Reactor {
     backlog: Vec<(Lane, Job)> = [],
     /// Requests with a pull due once they have rested.
     resting: Vec<u64> = [],
+    /// Connections with match tables, the one used last at the end.
+    warm: Vec<u64> = [],
+    inline_left: u64 = 0,
+    workspace: deflate.Workspace = deflate.Workspace.new(),
 }
 
 /// Serves sockets from [[Door]] until it is told to stop.
-pub fn serve_sockets(move table: Table) needs { Observer, core.Bus, Door, Queue, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } fails { std.sys.IoError } {
+pub fn serve_sockets(move table: Table) needs { Press, Observer, core.Bus, Door, Queue, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } fails { std.sys.IoError } {
     let r = Reactor { table: move table, poll: std.sys.Poll.open()?, conns: Map.new(), requests: Map.new() }
     let waker = r.poll.waker(std.sys.WAKE_TOKEN)?
     core.Bus.install_waker(waker.share())
+    Press.install_waker(waker.share())
     Door.install_waker(move waker)
     let events: Vec<std.sys.PollEvent> = []
     let ready: Vec<u64> = []
     while !Door.stopping() {
         events.clear()
         core.wait_woken(mut r.poll, mut events, next_timeout(r))?
+        r.inline_left = INLINE_TURN_BYTES
         admit(mut r)
         for ev in events {
             if ev.token.raw == std.sys.WAKE_TOKEN.raw { continue }
             on_event(mut r, ev)
         }
+        collect_pressed(mut r)
         ready.clear()
         core.Bus.take_ready(mut ready)
         for feed in ready { deliver(mut r, feed) }
@@ -100,6 +145,7 @@ pub fn serve_sockets(move table: Table) needs { Observer, core.Bus, Door, Queue,
     }
     core.Bus.clear_waker()
     Door.clear_waker()
+    Press.clear_waker()
     for id in r.conns.keys() {
         with_conn(mut r, id, { mut c => close_with(mut c, 1001) })
         flush(mut r, id)
@@ -130,10 +176,16 @@ priv fn next_timeout(r: Reactor) -> Option<u64> needs { std.sys.Clock } {
 }
 
 /// Starts the pulls whose rest is over.
-priv fn wake_rested(mut r: Reactor) needs { Observer, core.Bus, Queue, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn wake_rested(mut r: Reactor) needs { Press, Observer, core.Bus, Queue, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if r.resting.is_empty() { return }
     let waiting: Vec<u64> = std.mem.take(mut r.resting)
-    for feed in waiting { advance(mut r, feed) }
+    for feed in waiting {
+        advance(mut r, feed)
+        if r.requests.get_view(feed) is .Some(q) {
+            let conn = q.conn
+            flush(mut r, conn)
+        }
+    }
 }
 
 priv fn with_conn(mut r: Reactor, id: u64, f: (mut Conn) -> ()) {
@@ -144,14 +196,14 @@ priv fn with_conn(mut r: Reactor, id: u64, f: (mut Conn) -> ()) {
 }
 
 /// Takes the sockets and expulsions other threads left at the door.
-priv fn admit(mut r: Reactor) needs { Observer, Door, core.Bus, Queue, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
+priv fn admit(mut r: Reactor) needs { Press, Observer, Door, core.Bus, Queue, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
     let sockets: Vec<Incoming> = []
     let expelled: Vec<str> = []
     Door.collect(mut sockets, mut expelled)
     for s in move sockets {
         let id = r.next
         r.next += 1
-        let Incoming { fd, rx, session, query } = move s
+        let Incoming { fd, rx, session, query, deflated } = move s
         let watched = try std.sys.Poll.register(mut r.poll, fd, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))
         if watched.is_err() {
             close_fd(fd)
@@ -167,6 +219,7 @@ priv fn admit(mut r: Reactor) needs { Observer, Door, core.Bus, Queue, std.sys.N
             mark,
             query: move query,
             requests: Map.new(),
+            wire: new_wire(deflated),
             beat_ms: clock_ms() + HEARTBEAT_MS,
         })
         // The first request often arrives with the upgrade.
@@ -194,7 +247,7 @@ priv fn close_fd(fd: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move f)
 }
 
-priv fn on_event(mut r: Reactor, ev: std.sys.PollEvent) needs { Observer, core.Bus, Queue, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
+priv fn on_event(mut r: Reactor, ev: std.sys.PollEvent) needs { Press, Observer, core.Bus, Queue, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
     let id = ev.token.raw
     if ev.readable || ev.hangup {
         if r.backlog.is_empty() && read_socket(mut r, id) { read_messages(mut r, id) }
@@ -206,7 +259,8 @@ priv fn on_event(mut r: Reactor, ev: std.sys.PollEvent) needs { Observer, core.B
 priv fn read_socket(mut r: Reactor, id: u64) -> bool needs { std.sys.Net } {
     let open = true
     with_conn(mut r, id, { mut c =>
-        for _turn in 0..16 {
+        c.held = c.wire.back_away && c.rx.len() >= HELD_BYTES
+        for _turn in 0..(if c.held { 0u64 } else { 16u64 }) {
             let f = std.os.from_raw(c.fd)
             let got = try std.sys.Net.recv_upto(f, mut c.rx, READ_BYTES)
             let _ = std.os.into_raw(move f)
@@ -225,32 +279,141 @@ priv fn read_socket(mut r: Reactor, id: u64) -> bool needs { std.sys.Net } {
 }
 
 /// Handles every whole frame that arrived.
-priv fn read_messages(mut r: Reactor, id: u64) needs { Observer, core.Bus, Queue, std.sys.Clock, std.Log } {
+priv fn read_messages(mut r: Reactor, id: u64) needs { Observer, core.Bus, Queue, Press, std.sys.Clock, std.Log } {
     let texts: Vec<str> = []
-    with_conn(mut r, id, { mut c => take_messages(mut c, mut texts) })
-    for text in texts {
-        for m in parse_frame(text) { on_message(mut r, id, m) }
+    let job: Option<PressJob> = .None
+    with_conn(mut r, id, { mut c => take_messages(mut c, id, mut texts, mut job) })
+    for text in texts { on_text(mut r, id, text) }
+    if move job is .Some(j) { hand_over(mut r, move j) }
+}
+
+priv fn on_text(mut r: Reactor, id: u64, text: str) needs { Observer, core.Bus, Queue, std.sys.Clock, std.Log } {
+    for m in parse_frame(text) { on_message(mut r, id, m) }
+}
+
+/// Queues work for the compressing threads, or does it here when their queue is full.
+priv fn hand_over(mut r: Reactor, move job: PressJob) needs { Press } {
+    if Press.offer(move job) is .Some(back) { Press.done(press(move back, mut r.workspace)) }
+}
+
+priv fn new_wire(deflated: Option<Deflated>) -> Wire {
+    let agreed = deflated ?? Deflated {}
+    Wire { agreed: deflated, out: deflate.Deflater.new(agreed.server_bits), back: deflate.Inflater.new(agreed.client_bits) }
+}
+
+/// Takes back the streams the compressing threads are done with.
+priv fn collect_pressed(mut r: Reactor) needs { Observer, core.Bus, Queue, Press, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
+    let results: Vec<Pressed> = []
+    Press.collect(mut results)
+    for one in move results {
+        match move one {
+            .Deflated { conn, stream, frames } => {
+                deflater_back(mut r, conn, move stream, frames)
+                if r.conns.contains(conn) { keep_warm(mut r, conn) }
+                flush(mut r, conn)
+            }
+            .Inflated { conn, stream, text } => {
+                let refused: u16 = match text { .Err(code) => code, .Ok(_) => 0 }
+                inflater_back(mut r, conn, move stream, refused)
+                if text is .Ok(t) && r.conns.contains(conn) { on_text(mut r, conn, t) }
+                read_messages(mut r, conn)
+                flush(mut r, conn)
+            }
+        }
     }
 }
 
+priv fn deflater_back(mut r: Reactor, id: u64, move stream: deflate.Deflater, frames: std.bytes.Bytes) {
+    if r.conns.index_of_opt(id) is .Some(at) {
+        let all: [Conn] = r.conns.values_view_mut()
+        if !all[at].closing { all[at].tx.push_bytes(frames) }
+        all[at].wire.out = move stream
+        all[at].wire.out_away = false
+    }
+}
+
+priv fn inflater_back(mut r: Reactor, id: u64, move stream: deflate.Inflater, refused: u16) {
+    if r.conns.index_of_opt(id) is .Some(at) {
+        let all: [Conn] = r.conns.values_view_mut()
+        all[at].wire.back = move stream
+        all[at].wire.back_away = false
+        if refused != 0 { close_with(mut all[at], refused) }
+    }
+}
+
+/// Moves `id` to the end of the warm streams and parks the one unused longest when there are too many.
+priv fn keep_warm(mut r: Reactor, id: u64) {
+    r.warm.retain { x => x != id }
+    r.warm.push(id)
+    if r.warm.len() > WARM_STREAMS {
+        let oldest = r.warm[0]
+        r.warm.retain { x => x != oldest }
+        with_conn(mut r, oldest, { mut c =>
+            park(mut c)
+            c.wire.used_ms = 0
+        })
+    }
+}
+
+priv fn park(mut c: Conn) { if !c.wire.out_away { c.wire.out.park() } }
+
+/// Compresses what waits: here when it is little and the turn has time left, else on another thread.
+priv fn press_texts(mut r: Reactor, id: u64) needs { Press, std.sys.Clock } {
+    let now = clock_ms()
+    let left = r.inline_left
+    let shared = r.conns.len() > 1
+    let ws: deflate.Workspace = std.mem.replace(mut r.workspace, deflate.Workspace.new())
+    let job: Option<PressJob> = .None
+    let warmed = false
+    with_conn(mut r, id, { mut c =>
+        if !c.wire.texts.is_empty() && !c.wire.out_away && !c.closing {
+            let texts: Vec<str> = std.mem.take(mut c.wire.texts)
+            let size = c.wire.waiting
+            c.wire.waiting = 0
+            let agreed = c.wire.agreed ?? Deflated {}
+            let tiny = size <= TINY_BYTES
+            if tiny || (size <= INLINE_BYTES && size <= left && (c.wire.out.is_warm() || c.wire.out.sent() < 1024)) {
+                for text in texts { press_text(mut c.wire.out, agreed.server_forgets, shared, text, mut ws, mut c.tx) }
+                left -= std.num.min(size, left)
+                // Too little to keep tables for.
+                if tiny && c.wire.used_ms == 0 { park(mut c) }
+            } else {
+                let stream = std.mem.replace(mut c.wire.out, deflate.Deflater.new())
+                c.wire.out_away = true
+                job = .Some(.Deflate { conn: id, stream: move stream, forgets: agreed.server_forgets, texts: move texts })
+            }
+            if !tiny {
+                c.wire.used_ms = std.num.max(now, 1)
+                warmed = true
+            }
+        }
+    })
+    r.workspace = move ws
+    r.inline_left = left
+    if warmed { keep_warm(mut r, id) }
+    if move job is .Some(j) { hand_over(mut r, move j) }
+}
+
 /// Decodes frames into whole messages, answering control frames on the way.
-priv fn take_messages(mut c: Conn, mut texts: Vec<str>) {
+/// `job` is a compressed one too big to restore here; what follows it stays in `rx`.
+priv fn take_messages(mut c: Conn, id: u64, mut texts: Vec<str>, mut job: Option<PressJob>) {
     let at: u64 = 0
-    while !c.closing && at < c.rx.len() {
-        match http.ws_decode_frame(c.rx.view_range(at, c.rx.len()), MAX_MESSAGE_BYTES) {
+    let deflated = c.wire.agreed.is_some()
+    while !c.closing && !c.wire.back_away && at < c.rx.len() {
+        match http.ws_decode_frame(c.rx.view_range(at, c.rx.len()), MAX_MESSAGE_BYTES, deflated, false) {
             .Incomplete => break,
             .TooLarge { .. } => close_with(mut c, 1009),
             .Malformed => close_with(mut c, 1002),
             .Frame { frame, consumed } => {
                 at += consumed
-                take_frame(mut c, frame, mut texts)
+                take_frame(mut c, id, frame, mut texts, mut job)
             }
         }
     }
     if at > 0 { c.rx.consume(at) }
 }
 
-priv fn take_frame(mut c: Conn, f: http.WsFrame, mut texts: Vec<str>) {
+priv fn take_frame(mut c: Conn, id: u64, f: http.WsFrame, mut texts: Vec<str>, mut job: Option<PressJob>) {
     if !f.masked { return close_with(mut c, 1002) }
     match f.opcode {
         8 => close_with(mut c, 1000)
@@ -261,7 +424,11 @@ priv fn take_frame(mut c: Conn, f: http.WsFrame, mut texts: Vec<str>) {
             if c.partial.len() + f.payload.len() > MAX_MESSAGE_BYTES { return close_with(mut c, 1009) }
             c.partial.push_bytes(f.payload)
             c.in_message = !f.fin
-            if f.fin {
+            if f.opcode != 0 { c.compressed = f.compressed }
+            if f.fin && c.compressed {
+                let whole = std.mem.replace(mut c.partial, std.bytes.Bytes.new())
+                take_compressed(mut c, id, std.bytes.Bytes.into_vec(move whole), mut texts, mut job)
+            } else if f.fin {
                 match (try c.partial.to_str()) {
                     .Ok(text) => texts.push(text),
                     .Err(_) => close_with(mut c, 1007),
@@ -273,9 +440,29 @@ priv fn take_frame(mut c: Conn, f: http.WsFrame, mut texts: Vec<str>) {
     }
 }
 
+/// Restores a message here if that is quick, or makes it a job.
+priv fn take_compressed(mut c: Conn, id: u64, move payload: Vec<u8>, mut texts: Vec<str>, mut job: Option<PressJob>) {
+    let forgets = (c.wire.agreed ?? Deflated {}).client_forgets
+    if payload.len() <= INLINE_PAYLOAD_BYTES {
+        match (restore_text(mut c.wire.back, forgets, mut payload, INLINE_TEXT_BYTES, true)) {
+            .Ok(text) => {
+                texts.push(text.clone())
+                return
+            }
+            .Err(1009) => {}
+            .Err(code) => return close_with(mut c, code)
+        }
+    }
+    let stream = std.mem.replace(mut c.wire.back, deflate.Inflater.new())
+    c.wire.back_away = true
+    job = .Some(.Inflate { conn: id, stream: move stream, forgets, payload: move payload })
+}
+
+/// Queues a close frame. Texts not compressed yet are dropped.
 priv fn close_with(mut c: Conn, code: u16) {
     if c.closing { return }
     c.closing = true
+    c.wire.texts.clear()
     let body: [u8; 2] = [(code >> 8).to_u8(), (code & 255).to_u8()]
     http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_CLOSE, body, .None)
 }
@@ -284,11 +471,17 @@ priv fn close_with(mut c: Conn, code: u16) {
 priv fn send_text(mut c: Conn, text: str) {
     if c.closing || c.dead { return }
     if c.parts {
-        for part in split_frame(text) { http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_TEXT, part, .None) }
+        for part in split_frame(text) { queue_text(mut c, part) }
     } else {
-        http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_TEXT, text, .None)
+        queue_text(mut c, text)
     }
-    if c.tx.len() - c.sent > MAX_UNSENT_BYTES { c.dead = true }
+    if c.tx.len() - c.sent + c.wire.waiting > MAX_UNSENT_BYTES { c.dead = true }
+}
+
+priv fn queue_text(mut c: Conn, text: str) {
+    if c.wire.agreed.is_none() { return http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_TEXT, text, .None) }
+    c.wire.waiting += text.len()
+    c.wire.texts.push(text.clone())
 }
 
 /// `splitSocketFrame`: every part but the last starts with a record separator.
@@ -340,7 +533,7 @@ priv fn with_request(mut r: Reactor, feed: u64, f: (mut Request) -> ()) {
 
 /// `requiredScopesForRpcCall` picks these methods' scopes from the payload, so the handler checks
 /// them all with `Call.require`: a session with only `providers:manage` may save a provider.
-priv fn scoped_by_payload(m: contracts.RpcMethod) -> bool { m == .ServerUpdateSettings || m == .ServerRetryResourceTelemetry }
+priv fn scoped_by_payload(m: contracts.RpcMethod) -> bool { m == .ServerUpdateSettings || m == .ServerRetryResourceTelemetry || m == .AssetsCreateUrl }
 
 priv fn start(mut r: Reactor, conn: u64, id: str, tag: str, payload: str, discard: bool, notification: bool) needs { Observer, core.Bus, Queue, std.Log } {
     if !notification && request_of(r, conn, id).is_some() { return }
@@ -399,8 +592,9 @@ priv fn retry_backlog(mut r: Reactor) needs { Queue } {
 }
 
 /// Moves what a feed holds into its request and sends what the window allows.
-priv fn deliver(mut r: Reactor, feed: u64) needs { Observer, core.Bus, Queue, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
-    // Not a request's: code that watches a topic for itself takes and closes its own feed.
+priv fn deliver(mut r: Reactor, feed: u64) needs { Press, Observer, core.Bus, Queue, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
+    // Not a request's: someone in this process waits on it (a setup script on its terminal), and
+    // closes it. A request's own feed is closed where the request is forgotten.
     let .Some(q) = r.requests.get_view(feed) else { return }
     let conn = q.conn
     let silent = q.silent
@@ -510,21 +704,26 @@ priv fn finish_request(mut r: Reactor, feed: u64, exit: str) needs { core.Bus, O
 priv fn forget(mut c: Conn, id: str) { let _ = c.requests.remove(id) }
 
 /// Writes what is queued and watches for room when the kernel is full.
-priv fn flush(mut r: Reactor, id: u64) needs { std.sys.Net, std.sys.Poll } {
-    let want: Option<bool> = .None
+priv fn flush(mut r: Reactor, id: u64) needs { Press, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    press_texts(mut r, id)
+    let want: Option<std.sys.Interest> = .None
     let fd: i32 = -1
     with_conn(mut r, id, { mut c =>
         write_out(mut c)
         fd = c.fd
         let more = c.sent < c.tx.len()
-        if more != c.watching_write && !c.dead {
+        let held = c.held && c.wire.back_away
+        if (more != c.watching_write || held != c.held_watch) && !c.dead {
             c.watching_write = more
-            want = .Some(more)
+            c.held_watch = held
+            let bits = std.sys.Interest.of(.Readable)
+            if more { bits = bits.with(.Writable) }
+            if held { bits = bits.with(.Edge) }
+            want = .Some(bits)
         }
         if c.closing && !more { c.dead = true }
     })
-    if want is .Some(more) {
-        let bits = if more { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    if want is .Some(bits) {
         if (try std.sys.Poll.modify(mut r.poll, fd, std.sys.Token { raw: id }, bits)).is_err() {
             with_conn(mut r, id, { mut c => c.dead = true })
         }
@@ -552,19 +751,28 @@ priv fn write_out(mut c: Conn) needs { std.sys.Net } {
 }
 
 /// Heartbeats, and the end of sessions that expired.
-priv fn beat(mut r: Reactor) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn beat(mut r: Reactor) needs { Press, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let now = clock_ms()
     let due: Vec<u64> = []
     r.conns.for_each { id, c => if c.beat_ms <= now { due.push(id) } }
     if due.is_empty() { return }
+    let idle: Vec<u64> = []
     let wall = core.now_ms()
     for id in due {
         with_conn(mut r, id, { mut c =>
             c.beat_ms = now + HEARTBEAT_MS
             if c.session.expires_ms is .Some(at) && at <= wall { close_with(mut c, 1000) } else { send_text(mut c, PONG) }
+            if c.wire.out.is_warm() && c.wire.used_ms + WARM_MS <= now { idle.push(id) }
         })
         flush(mut r, id)
+        with_conn(mut r, id, { mut c =>
+            if idle.contains(id) {
+                park(mut c)
+                c.wire.used_ms = 0
+            }
+        })
     }
+    r.warm.retain { x => !idle.contains(x) }
 }
 
 /// Closes connections that ended and everything they had open.
@@ -573,6 +781,7 @@ priv fn sweep(mut r: Reactor) needs { Observer, core.Bus, Queue, std.sys.Net, st
     r.conns.for_each { id, c => if c.dead { dead.push(id) } }
     for id in dead {
         let .Some(c) = r.conns.remove(id) else { continue }
+        r.warm.retain { x => x != id }
         let mine: Vec<u64> = []
         r.requests.for_each { feed, q => if q.conn == id { mine.push(feed) } }
         for feed in mine {

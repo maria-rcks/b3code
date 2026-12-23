@@ -66,7 +66,7 @@ try {
   const client = await Rpc.connect(origin, session);
 
   check("the server's /mcp refuses without a credential", (await post(`${origin}/mcp`, rpc(1, "ping"))).status === 401);
-  const apps = await client.call("mcpApps.toolInfo", { threadId: "t", turnItemId: "i" }).catch((e) => e.message);
+  const apps = await client.call("mcpApps.toolInfo", { threadId: "t", itemId: "i", name: "x" }).catch((e) => e.message);
   check("mcpApps answers a typed error", String(apps).includes("McpAppRequestError"), String(apps).slice(0, 200));
 
   const states = async () => Object.fromEntries((await client.call("mcpGateway.servers")).servers.map((s) => [s.name, [s.signIn, s.unavailable ?? "", Boolean(s.icon)]]));
@@ -86,6 +86,12 @@ try {
   check("agents' own config files", found.servers.map((s) => s.name).join() === "mine,remote" && found.servers[0].transport.env[0].value === "" && found.servers[0].dropped.join() === "timeout" && found.servers[1].transport.headers[0].value === "Bearer ${REMOTE_TOKEN}", JSON.stringify(found).slice(0, 200));
   const settingsText = fs.readFileSync(path.join(base, "userdata", "settings.json"), "utf8");
   check("no token in settings", !settingsText.includes("access-") && !settingsText.includes("refresh-"));
+
+  // The probe's credential names this thread; the tools refuse a caller they cannot find.
+  const callerRoot = path.join(root, "caller-project");
+  fs.mkdirSync(callerRoot, { recursive: true });
+  await client.call("projects.mutate", { type: "project.create", commandId: "e2e-project", projectId: "e2e-project", title: "e2e", workspaceRoot: callerRoot });
+  await client.call("orchestration.dispatchCommand", { type: "thread.create", commandId: "e2e-thread", threadId: "thread-probe", projectId: "e2e-project", title: "caller", modelSelection: { instanceId: "claudeAgent", model: "claude-haiku-4-5" }, runtimeMode: "full-access", interactionMode: "default", branch: null, worktreePath: null, createdBy: "user", creationSource: "web" });
 
   const relay = await start(probe, [base, `${probePort}`, "live"], /Listening/);
   const authorization = /Authorization: (Bearer \S+)/.exec(relay.out())[1];

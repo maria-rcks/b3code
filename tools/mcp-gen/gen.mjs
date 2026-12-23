@@ -87,6 +87,17 @@ const outputs = new Map();
   if (missing.length) console.error(`no 2026-07-28 listing for: ${missing.join(", ")}`);
 }
 
+// The rig's stubbed services let the message toolkit register before the HTML ones. A real server
+// lists `send_to_user` after them.
+for (const { names } of lists) {
+  const at = names.indexOf("send_to_user");
+  const html = names.indexOf("html_preview");
+  if (at >= 0 && html > at) {
+    names.splice(at, 1);
+    names.splice(html, 0, "send_to_user");
+  }
+}
+
 // One registration order that every list is a subsequence of.
 const after = new Map([...tools.keys()].map((name) => [name, new Set()]));
 for (const { names } of lists)

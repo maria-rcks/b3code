@@ -1,0 +1,211 @@
+/// What an environment serves to the environments linked to it (`linkThreadHttp.ts`, `http.ts`): a
+/// thread's stream, history pages and items, and pairing codes for a full-access link. Each takes the
+/// link's own bearer, as `/mcp` does, and no browser.
+///
+/// Covers [[Watching]], [[Watching.Live]], [[Watching.Http]], [[Watching.Loops]].
+namespace peer
+
+priv const RECHECK_MS: i64 = 30_000
+priv const PING_MS: i64 = 20_000
+priv const SNAPSHOT_ROWS: i64 = 600
+priv const SNAPSHOT_USER_TURNS: u64 = 20
+priv const STREAMS_LOOP: str = "peer.streams"
+
+priv struct Watcher { stream: u64, token: str, thread_id: str, cursor: i64, checked_ms: i64, pinged_ms: i64 }
+
+priv struct Hub { watchers: Vec<Watcher> = [], running: bool = false }
+
+priv fn fresh_hub() -> std.sync.Shared<std.sync.Mutex<Hub>> { std.sync.Shared.new_mutex<Hub>(Hub {}) }
+
+/// The open streams of linked environments.
+pub shareable service Watching {
+    fn add(token: str, thread_id: str) -> Option<u64>
+    /// Sends what is new to every stream until none is left.
+    fn serve()
+}
+
+pub bundle WatchNeeds = { auth.McpSessions, settings.Settings, orch_model.Commits, orch_read.Transcripts, store.Store, web.Streams, core.Spawner, std.Log, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+
+pub layer Watching.Live: Watching needs { WatchNeeds } {
+    let hub: std.sync.Shared<std.sync.Mutex<Hub>> = fresh_hub()
+
+    fn add(token: str, thread_id: str) -> Option<u64> { open_watch(hub, token, thread_id) }
+    fn serve() { serve_streams(hub) }
+}
+
+priv fn event_item(e: orch_thread_view.WireEvent) -> str {
+    contracts.encode(contracts.OrchestrationV2ThreadStreamItemWire.Event(contracts.OrchestrationV2ThreadStreamItemWireEvent { sequence: e.sequence, event: e.event.clone() }))
+}
+
+priv fn push_item(stream: u64, json: str) -> bool needs { web.Streams } { web.Streams.push(stream, web.sse(json)) }
+
+priv fn open_watch(hub: std.sync.Shared<std.sync.Mutex<Hub>>, token: str, thread_id: str) -> Option<u64> needs { WatchNeeds } {
+    let .Ok(snapshot) = try orch_thread_view.window_json(thread_id, SNAPSHOT_ROWS, SNAPSHOT_USER_TURNS) else { return .None }
+    let .Ok(sequence) = try { std.json.Cursor.new(snapshot).field("snapshotSequence")?.as_i64()? } else { return .None }
+    let stream = web.Streams.open()
+    let _ = push_item(stream, snapshot)
+    let now = core.now_ms()
+    let w = Watcher { stream, token: token.clone(), thread_id: thread_id.clone(), cursor: sequence, checked_ms: now, pinged_ms: now }
+    let start = std.sync.Shared.with_mutex(hub, { mut h =>
+        h.watchers.push(move w)
+        let idle = !h.running
+        h.running = true
+        idle
+    })
+    if start { core.Spawner.start(STREAMS_LOOP, "") }
+    .Some(stream)
+}
+
+/// Whether the link's session and the beta still admit it.
+priv fn admitted(token: str) -> bool needs { auth.McpSessions, settings.Settings } {
+    if !links_on() { return false }
+    (try auth.McpSessions.verify(token)).is_ok()
+}
+
+priv fn step(mut w: Watcher) -> bool needs { auth.McpSessions, settings.Settings, store.Store, web.Streams, std.Log, std.sys.Fs, std.sys.Clock } {
+    let read = try orch_thread_view.wire_events(w.thread_id, w.cursor)
+    // A failed read closes the response; the linking environment reports it and reconnects.
+    let events: Vec<orch_thread_view.WireEvent> = match move read { .Ok(e) => e, .Err(_) => return false }
+    for e in events {
+        w.cursor = e.sequence
+        if !push_item(w.stream, event_item(e)) { return false }
+    }
+    let now = core.now_ms()
+    if now - w.checked_ms >= RECHECK_MS {
+        w.checked_ms = now
+        if !admitted(w.token) { return false }
+    }
+    if now - w.pinged_ms < PING_MS { return web.Streams.alive(w.stream) }
+    w.pinged_ms = now
+    web.Streams.push(w.stream, web.SSE_PING)
+}
+
+priv fn take_watchers(hub: std.sync.Shared<std.sync.Mutex<Hub>>, serving: bool) -> Vec<Watcher> {
+    std.sync.Shared.with_mutex(hub, { mut h =>
+        if h.watchers.is_empty() && !serving { h.running = false }
+        std.mem.take(mut h.watchers)
+    })
+}
+
+priv fn serve_streams(hub: std.sync.Shared<std.sync.Mutex<Hub>>) needs { auth.McpSessions, settings.Settings, orch_model.Commits, store.Store, web.Streams, std.Log, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let seen: i64 = 0
+    let watchers: Vec<Watcher> = []
+    loop {
+        let fresh = take_watchers(hub, !watchers.is_empty())
+        for w in move fresh { watchers.push(move w) }
+        if watchers.is_empty() { return }
+        let head = orch_model.Commits.wait(seen, 250)
+        if std.tasks.scope_cancelled() { return }
+        let kept: Vec<Watcher> = []
+        for w in move watchers {
+            if step(mut w) { kept.push(move w) } else { web.Streams.finish(w.stream) }
+        }
+        watchers = kept
+        seen = head
+    }
+}
+
+pub layer Watching.Loops: core.Loops needs { core.Loops, Watching } {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: STREAMS_LOOP, on_demand: true })
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) {
+        match name {
+            "peer.streams" => Watching.serve()
+            _ => core.Loops.run(name, arg)
+        }
+    }
+}
+
+priv fn refusal(status: u16, error: str) -> http.Response { web.json(status, "{\"error\":\"$error\"}").with_header("cache-control", "no-store") }
+
+priv fn bearer(req: http.Request) -> Option<str> {
+    let .Some(h) = req.header("authorization") else { return .None }
+    if h.len() < 7 || !std.text.eq_ignore_ascii_case(h[0..7], "bearer ") { return .None }
+    let token = h[7..h.len()].trim()
+    if token.is_empty() { .None } else { .Some(token) }
+}
+
+priv struct Admitted { token: str, thread_id: str }
+
+/// Admits a peer link's session to one thread of this environment, or says why not.
+priv fn admit_link(req: http.Request) -> Result<Admitted, http.Response> needs { auth.McpSessions, settings.Settings, store.Store, orch_model.Records } {
+    if req.header("origin").is_some() { return .Err(refusal(403, "origin_not_allowed")) }
+    let .Some(token) = bearer(req) else { return .Err(refusal(401, "unauthorized")) }
+    let .Ok(session) = try auth.McpSessions.verify(token) else { return .Err(refusal(401, "unauthorized")) }
+    if !session.peer_link { return .Err(refusal(403, "not_a_link_session")) }
+    if !links_on() { return .Err(refusal(403, "linked_environments_off")) }
+    let thread_id: str = web.query(req, "thread") ?? ""
+    if thread_id.is_empty() { return .Err(refusal(400, "invalid_request")) }
+    match (try orch_model.Records.find_thread(thread_id)) {
+        .Err(_) => .Err(refusal(500, "thread_read_failed"))
+        .Ok(.None) => .Err(refusal(404, "thread_not_found"))
+        .Ok(.Some(t)) => if t.deleted_at.is_some() { .Err(refusal(404, "thread_not_found")) } else { .Ok(Admitted { token, thread_id }) }
+    }
+}
+
+priv fn page_answer(json: str) -> http.Response { web.json(200, json).with_header("cache-control", "no-store") }
+
+priv fn history(req: http.Request, a: Admitted) -> http.Response needs { orch_model.Reads } {
+    let cursor: str = web.query(req, "cursor") ?? ""
+    if cursor.is_empty() { return refusal(400, "invalid_request") }
+    match (try orch_model.Reads.history_page(a.thread_id, cursor, false)) {
+        .Ok(page) => page_answer(contracts.encode(page))
+        .Err(_) => refusal(500, "thread_read_failed")
+    }
+}
+
+priv fn item(req: http.Request, a: Admitted) -> http.Response needs { store.Store, orch_read.Transcripts, std.sys.Fs, std.sys.Clock } {
+    let id: str = web.query(req, "item") ?? ""
+    if id.is_empty() { return refusal(400, "invalid_request") }
+    match move (try orch_output.turn_item_detail(a.thread_id, id)) {
+        .Ok(found) => page_answer(contracts.encode(contracts.OrchestrationV2GetTurnItemResult { item: move found }))
+        .Err(_) => refusal(500, "thread_read_failed")
+    }
+}
+
+priv fn no_store(status: u16, body: str) -> http.Response { web.json(status, body).with_header("cache-control", "no-store").with_header("pragma", "no-cache") }
+
+priv fn client_pairing(req: http.Request) -> http.Response needs { IssueNeeds } {
+    // A browser never holds a link's token.
+    if req.header("origin").is_some() { return no_store(403, contracts.encode(contracts.EnvironmentHttpForbiddenError { message: "This route does not accept browser requests." })) }
+    let session: Option<auth.ClientSession> = match bearer(req) { .Some(token) => (try auth.McpSessions.verify(token)).ok(), .None => .None }
+    let .Some(caller) = session else { return no_store(401, contracts.encode(contracts.EnvironmentHttpUnauthorizedError { message: "Only a linked environment's session is accepted here." })) }
+    let .Ok(input) = try contracts.decode<contracts.PeerLinkClientPairingRequest>(req.body_bytes()) else { return web.undecodable() }
+    match (try issue_for_link(caller, input)) {
+        .Ok(made) => no_store(200, contracts.encode(made))
+        .Err(e) => if e.message.is_empty() {
+            no_store(500, contracts.encode(contracts.EnvironmentHttpInternalServerError { message: "The pairing could not be created." }))
+        } else {
+            no_store(403, contracts.encode(contracts.EnvironmentHttpForbiddenError { message: e.message.clone() }))
+        }
+    }
+}
+
+pub bundle RouteNeeds = { Watching, IssueNeeds, orch_model.Records, orch_model.Reads, orch_read.Transcripts }
+
+pub layer Watching.Http: web.Routes needs { web.Routes, RouteNeeds } {
+    fn list(mut out: web.Table) {
+        out.add(.Get, "/api/links/thread/stream", "peer.stream")
+        out.add(.Get, "/api/links/thread/history", "peer.history")
+        out.add(.Get, "/api/links/thread/item", "peer.item")
+        out.add(.Post, "/api/peer-link/client-pairing", "peer.pairing")
+        web.Routes.list(mut out)
+    }
+    fn handle(name: str, mut req: http.Request) -> http.Outcome {
+        match name {
+            "peer.stream" => match (admit_link(req)) {
+                .Err(r) => .Reply(r.clone())
+                .Ok(a) => match Watching.add(a.token, a.thread_id) {
+                    .Some(stream) => web.event_stream(stream)
+                    .None => .Reply(refusal(500, "thread_read_failed"))
+                }
+            }
+            "peer.history" => match (admit_link(req)) { .Err(r) => .Reply(r.clone()), .Ok(a) => .Reply(history(req, a)) }
+            "peer.item" => match (admit_link(req)) { .Err(r) => .Reply(r.clone()), .Ok(a) => .Reply(item(req, a)) }
+            "peer.pairing" => .Reply(client_pairing(req))
+            _ => web.Routes.handle(name, mut req)
+        }
+    }
+}

@@ -1,0 +1,362 @@
+/// `t3_worktree_list`, `t3_worktree_status` and `t3_worktree_handoff` (`WorktreeMcpService.ts`,
+/// `toolkits/worktree/handlers.ts`).
+///
+/// Covers [[WorktreeNeeds]], [[Handoffs]], [[Handoffs.Live]], [[Handoffs.Loops]],
+/// [[worktree_failure]].
+namespace mcp
+
+/// What a handoff leaves to do once it answered: read the new checkout's status and wait for the
+/// setup script.
+pub struct AfterHandoff { pub worktree_path: str, pub script: Option<projects.StartedScript> = .None }
+
+pub shareable service Handoffs {
+    /// `false` while another handoff of the thread runs: two would each make a worktree.
+    fn begin(thread_id: str) -> bool
+    fn end(thread_id: str)
+    fn keep(after: AfterHandoff) -> u64
+    fn take(id: u64) -> Option<AfterHandoff>
+}
+
+priv struct HandoffDesk { busy: Set<str> = Set.new(), next: u64 = 1, kept: Map<u64, AfterHandoff> = Map.new() }
+
+priv fn handoff_desk() -> std.sync.Shared<std.sync.Mutex<HandoffDesk>> { std.sync.Shared.new_mutex<HandoffDesk>(HandoffDesk {}) }
+
+priv fn desk_keep(mut d: HandoffDesk, after: AfterHandoff) -> u64 {
+    let id = d.next
+    d.next += 1
+    d.kept.insert(id, copy_after(after))
+    id
+}
+
+priv fn copy_after(a: AfterHandoff) -> AfterHandoff {
+    AfterHandoff { worktree_path: a.worktree_path.clone(), script: match a.script { .Some(s) => .Some(copy_script(s)), .None => .None } }
+}
+
+priv fn copy_script(s: projects.StartedScript) -> projects.StartedScript {
+    projects.StartedScript { thread_id: s.thread_id.clone(), script: s.script.clone(), terminal_id: s.terminal_id.clone(), trigger: s.trigger, feed: s.feed, shell: s.shell, pid: s.pid }
+}
+
+pub layer Handoffs.Live: Handoffs {
+    let desk: std.sync.Shared<std.sync.Mutex<HandoffDesk>> = handoff_desk()
+    fn begin(thread_id: str) -> bool { std.sync.Shared.with_mutex(desk, { mut d => d.busy.insert(thread_id.clone()) }) }
+    fn end(thread_id: str) { std.sync.Shared.with_mutex(desk, { mut d => { let _ = d.busy.remove(thread_id) } }) }
+    fn keep(after: AfterHandoff) -> u64 { std.sync.Shared.with_mutex(desk, { mut d => desk_keep(mut d, after) }) }
+    fn take(id: u64) -> Option<AfterHandoff> { std.sync.Shared.with_mutex(desk, { mut d => d.kept.remove(id) }) }
+}
+
+const HANDOFF_LOOP: str = "mcp.after-handoff"
+
+/// Finishes one handoff. Apart from the loop, which is a layer many others stand on.
+pub shareable service HandoffEnd { fn finish(id: u64) }
+
+pub layer HandoffEnd.Live: HandoffEnd needs {
+    Handoffs, orch_model.Records, projects.ScriptTerminal, policy.Policy, core.Bus, vcs.Lines, vcs.Memory, vcs.Hosting, vcs.Preferences,
+    std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+} {
+    fn finish(id: u64) {
+        let .Some(after) = Handoffs.take(id) else { return }
+        let _ = try vcs.refresh_status(after.worktree_path, false)
+        if after.script is .Some(s) {
+            provide { HandoffScript } { let _ = projects.finish_script(copy_script(s), .None) }
+        }
+    }
+}
+
+pub layer Handoffs.Loops: core.Loops needs { core.Loops, HandoffEnd } {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: HANDOFF_LOOP, on_demand: true })
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) {
+        if name != HANDOFF_LOOP { return core.Loops.run(name, arg) }
+        let number: Option<u64> = try std.num.parse_u64(arg)
+        HandoffEnd.finish(number ?? 0)
+    }
+}
+
+/// The thread's modes decide whether the script may be typed, as they are when the shell is ready.
+priv layer HandoffScript: projects.ScriptWatch needs { orch_model.Records, policy.Policy } {
+    fn line(_terminal_id: str, _line: str) {}
+    fn may_write(thread_id: str) -> bool { handoff_commands(thread_id) == .Permitted }
+}
+
+pub bundle WorktreeNeeds = {
+    Handoffs, orch_model.Records, orch_model.Orchestrator, projects.Projects, projects.Threads, projects.ScriptTerminal, settings.Settings, store.Store,
+    folders.Deps, vcs.Lines, vcs.Memory, vcs.Hosting, vcs.Preferences, core.Spawner, std.sys.Random,
+}
+
+priv fn worktree_call(c: ToolCall) -> Outcome needs { WorktreeNeeds } {
+    match c.name {
+        "t3_worktree_list" => worktree_list(c)
+        "t3_worktree_status" => worktree_status(c)
+        _ => worktree_handoff(c)
+    }
+}
+
+/// A `WorktreeMcpFailure`.
+pub fn worktree_failure(code: str, message: str) -> Outcome {
+    .Failure { tag: "WorktreeMcpFailure", json: "{\"_tag\":\"WorktreeMcpFailure\",\"code\":\"$code\",\"message\":${std.json.encode(message.clone())}}", message: message.clone() }
+}
+
+priv fn operation_failed(prefix: str, message: str) -> Outcome { worktree_failure("operation_failed", "$prefix: $message") }
+
+/// `GitCommandError.message`.
+priv fn git_message(e: vcs.GitError) -> str {
+    let why: str = if e.reason.is_empty() { "" } else { " (${e.reason})" }
+    "Git command failed in ${e.op} (${e.cwd}): ${e.detail}$why"
+}
+
+// ---- list and status ---------------------------------------------------------------------------
+
+priv fn worktree_list(c: ToolCall) -> Outcome needs {
+    orch_model.Records, projects.Projects, store.Store, core.Bus, vcs.Lines, vcs.Memory, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} {
+    let args = work_args(c)
+    if linked_target(c.scope, args) is .Some(target) { return linked_call(c.scope, target, .None) }
+    let caller = match load_caller(c.scope) { .Ok(x) => move x, .Err(o) => return o }
+    let id = match resolve_thread_id(caller, work_text(args, "threadId")) { .Ok(t) => t.clone(), .Err(o) => return o }
+    let row = match (try orch_model.Records.find_thread(id)) {
+        .Err(_) => return unavailable()
+        .Ok(found) => match found { .Some(t) if t.deleted_at.is_none() => t.clone(), _ => return thread_not_found(c.scope, id, "The thread was not found.").outcome }
+    }
+    let found = match work_project(row.project_id.value) { .Ok(p) => p.clone(), .Err(o) => return o }
+    let .Some(project) = found else { return failure("invalid_request", "The project was not found.") }
+    // Storage cleanup removes a worktree but keeps its path on the thread.
+    let kept: str = row.worktree_path ?? ""
+    let cwd: str = if !kept.is_empty() && folders.exists(kept) { kept } else { project.workspace_root.clone() }
+    let .Ok(input) = try contracts.decode<contracts.VcsListRefsInput>(work_object(args, ["environmentId", "threadId"], ",\"cwd\":${std.json.encode(cwd)}")) else { return .Internal }
+    match (try vcs.list_refs(input)) { .Ok(refs) => .Value { json: contracts.encode(refs) }, .Err(_) => unavailable() }
+}
+
+/// The calling thread, as `loadThread` of the service reads it.
+priv fn worktree_thread(id: str) -> Result<contracts.OrchestrationV2AppThread, Outcome> needs { orch_model.Records } {
+    match (try orch_model.Records.find_thread(id)) {
+        .Ok(.Some(t)) if t.deleted_at.is_none() => .Ok(t.clone())
+        _ => .Err(worktree_failure("thread_not_found", "Thread '$id' was not found."))
+    }
+}
+
+priv fn worktree_project(id: str, thread_id: str) -> Result<contracts.Project, Outcome> needs { projects.Projects } {
+    match (try projects.Projects.get(id, false)) {
+        .Ok(.Some(p)) => .Ok(p.clone())
+        .Ok(.None) => .Err(worktree_failure("project_not_found", "Project '$id' was not found for thread '$thread_id'."))
+        .Err(e) => .Err(operation_failed("Unable to read project $id", e.message()))
+    }
+}
+
+priv fn starts_from_origin(project_id: str) -> Result<bool, Outcome> needs { settings.Settings } {
+    match (try settings.Settings.current()) {
+        .Ok(now) => .Ok(work_setting(now, project_id, "newWorktreesStartFromOrigin").as_bool() ?? false)
+        .Err(_) => .Err(operation_failed("Unable to read server settings", "Server settings could not be read."))
+    }
+}
+
+priv fn worktree_status(c: ToolCall) -> Outcome needs { orch_model.Records, projects.Projects, settings.Settings } {
+    let .Some(t) = c.scope.thread else { return .Internal }
+    let row = match worktree_thread(t.thread_id) { .Ok(r) => r.clone(), .Err(o) => return o }
+    let project = match worktree_project(row.project_id.value, t.thread_id) { .Ok(p) => p.clone(), .Err(o) => return o }
+    let origin = match starts_from_origin(project.id.value) { .Ok(b) => b, .Err(o) => return o }
+    .Value { json: contracts.encode(contracts.WorktreeMcpStatusResult {
+        attached: row.worktree_path.is_some(), worktree_path: row.worktree_path.clone(), branch: row.branch.clone(),
+        project_workspace_root: project.workspace_root.clone(), default_start_from_origin: origin,
+    }) }
+}
+
+// ---- handing off -------------------------------------------------------------------------------
+
+/// `projectCommandsForAgent` for the thread as it is now. One that cannot be read might be below Full
+/// access.
+priv fn handoff_commands(thread_id: str) -> folders.ProjectCommands needs { orch_model.Records, policy.Policy } {
+    let id: str = thread_id.clone()
+    let .Ok(.Some(row)) = try orch_model.Records.find_thread(id) else { return .AgentBelowFullAccess }
+    let fenced: bool = match row.link_origin {
+        .Some(o) => !o.adopted && (match o.access { .Some(a) => auth.access_name(a) != "full-access", .None => true })
+        .None => false
+    }
+    folders.commands_for_agent(fenced, runtime_name(row.runtime_mode), interaction_name(row.interaction_mode))
+}
+
+priv fn worktree_handoff(c: ToolCall) -> Outcome needs {
+    Handoffs, orch_model.Records, orch_model.Orchestrator, projects.Projects, projects.Threads, projects.ScriptTerminal, settings.Settings,
+    folders.Deps, vcs.Lines, vcs.Memory, vcs.Hosting, vcs.Preferences, core.Spawner, std.sys.Random,
+} {
+    let .Some(t) = c.scope.thread else { return .Internal }
+    if writing_caller(c.scope) is .Err(o) { return o }
+    if !Handoffs.begin(t.thread_id) {
+        return worktree_failure("handoff_in_progress", "A worktree handoff is already in progress for thread '${t.thread_id}'.")
+    }
+    defer Handoffs.end(t.thread_id)
+    perform_handoff(t, work_args(c))
+}
+
+/// Why the thread cannot move, if it cannot. `archived` is what an archived thread hears.
+priv fn handoff_blocked(row: contracts.OrchestrationV2AppThread, archived: str) -> Option<Outcome> {
+    if row.worktree_path is .Some(path) { return .Some(worktree_failure("already_in_worktree", "Thread '${row.id.value}' is already attached to worktree '$path'.")) }
+    if row.archived_at.is_some() { return .Some(worktree_failure("invalid_request", "Thread '${row.id.value}' $archived")) }
+    .None
+}
+
+/// A branch of that name exists: where it is checked out decides what to say.
+priv fn branch_taken(cwd: str, branch: str) -> Outcome needs { core.Bus, vcs.Lines, vcs.Memory, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let at: str = ""
+    if (try vcs.list_refs(contracts.VcsListRefsInput { cwd: cwd.clone(), query: .Some(branch.clone()), ref_kind: .Some(.Local) })) is .Ok(found) {
+        for r in found.refs { if r.name == branch && r.is_remote != .Some(true) && r.worktree_path is .Some(p) { at = p.clone() } }
+    }
+    let held: str = if at.is_empty() { "" } else { " and is checked out at '$at'" }
+    let also: str = if at.is_empty() { "" } else { " and its worktree" }
+    worktree_failure("invalid_request", "Branch '$branch' already exists$held. Choose a different branch name, or delete the existing branch$also first.")
+}
+
+priv struct HandoffMade { path: str, branch: str, task_folder: str = "", started_from_origin: bool }
+
+priv fn handoff_make(move planned: Option<folders.Plan>, cwd: str, branch: str, move start: folders.Start, move asked_base: Option<str>, from_origin: bool, fetched: bool, thread_id: str) -> Result<HandoffMade, Outcome> needs {
+    orch_model.Records, folders.Deps, vcs.Lines, vcs.Preferences,
+} {
+    let .Some(p) = move planned else {
+        let made = try vcs.create_worktree(vcs.NewWorktree {
+            cwd: cwd.clone(), ref_name: start.ref_name.clone(), new_ref_name: branch.clone(), base_ref_name: start.base_ref_name.clone(),
+            default_parent: core.Config.paths().worktrees_dir, home: core.Config.env("HOME") ?? "/",
+        }, vcs.Preferences.read(cwd))
+        return match made {
+            .Ok(w) => .Ok(HandoffMade { path: w.path.clone(), branch: w.branch.clone(), started_from_origin: fetched })
+            .Err(e) => .Err(operation_failed("Unable to create the worktree", git_message(e)))
+        }
+    }
+    let ask = folders.CreateAsk { plan: p, branch: branch.clone(), project_start: start, base_branch: asked_base, start_from_origin: from_origin }
+    match (try folders.create(ask, { => handoff_commands(thread_id) }, { _, _ => {} }, { _, _, _ => {} })) {
+        .Err(e) => .Err(operation_failed("Unable to create the worktree", e.detail))
+        // A layout command is handed the branch name, not the fetched commit.
+        .Ok(m) => .Ok(HandoffMade { path: m.folder.project_path.clone(), branch: m.branch.clone(), task_folder: m.folder.root.clone(), started_from_origin: !m.laid_out_by_project && (fetched || m.started_from_origin) })
+    }
+}
+
+priv fn handoff_undo(m: HandoffMade, cwd: str, thread_id: str) needs { orch_model.Records, folders.Deps, vcs.Lines } {
+    if !m.task_folder.is_empty() {
+        let gone = try folders.remove(m.task_folder, folders.RemoveAsk { force: true, forget: true, delete_branch: .Some(m.branch.clone()) }, { => handoff_commands(thread_id) }, { _ => folders.Verdict {} })
+        if gone is .Err(e) { std.Log.warn("Could not remove a worktree that was not used", [std.log.Field.Str("path", m.task_folder), std.log.Field.Str("error", e.detail)]) }
+        return
+    }
+    if (try vcs.remove_worktree(cwd, m.path, true)) is .Err(e) {
+        std.Log.warn("Could not remove a worktree that was not used", [std.log.Field.Str("path", m.path), std.log.Field.Str("error", e.detail)])
+        return
+    }
+    let _ = vcs.git_ok(cwd, ["branch", "-D", "--", m.branch.clone()])
+}
+
+priv fn handoff_id(kind: str, t: ThreadCaller, operation: str, id: str) -> str { "$kind:mcp:${scheduled.percent(t.provider_session_id)}:$operation:$id" }
+
+/// Binds the thread, unless it moved or was archived while the worktree was made. Answers how the
+/// continuation goes on.
+priv fn handoff_bind(t: ThreadCaller, m: HandoffMade, prompt: Option<str>) -> Result<contracts.WorktreeMcpContinuationStatus, Outcome> needs { orch_model.Records, orch_model.Orchestrator, std.sys.Random, std.Log } {
+    let row = match worktree_thread(t.thread_id) { .Ok(r) => r.clone(), .Err(o) => return .Err(o) }
+    if handoff_blocked(row, "was archived while the worktree was being created; the handoff was rolled back.") is .Some(o) { return .Err(o) }
+    let id = core.uuid()
+    let after: Option<contracts.OrchestrationV2CommandThreadMetadataUpdateContinuation> = match prompt {
+        .Some(text) => .Some(contracts.OrchestrationV2CommandThreadMetadataUpdateContinuation { message_id: contracts.MessageId { value: handoff_id("message", t, "worktree-continuation", id) }, text: text.clone() })
+        .None => .None
+    }
+    // Binding detaches the session and ends the caller; a later send could lose the race.
+    let sent = try orch_model.Orchestrator.dispatch(.ThreadMetadataUpdate(contracts.OrchestrationV2CommandThreadMetadataUpdate {
+        command_id: contracts.CommandId { value: handoff_id("command", t, "worktree-handoff", id) }, thread_id: row.id.clone(),
+        branch: .Some(.Some(m.branch.clone())), worktree_path: .Some(.Some(m.path.clone())), expected_worktree_path: .Some(.None), continuation: after,
+    }))
+    match sent {
+        .Err(e) => {
+            std.Log.warn("worktree handoff could not bind the thread", [std.log.Field.Str("threadId", t.thread_id), std.log.Field.Str("detail", e.detail)])
+            .Err(operation_failed("Unable to re-point the thread at the worktree", e.message))
+        }
+        .Ok(done) => {
+            if prompt.is_none() { return .Ok(.Skipped(contracts.WorktreeMcpContinuationStatusSkipped {})) }
+            let started = false
+            for e in done.events { if e.event is .RunCreated(r) && r.payload.status != .Queued { started = true } }
+            .Ok(.Scheduled(contracts.WorktreeMcpContinuationStatusScheduled { delivery: if started { .Started } else { .Queued } }))
+        }
+    }
+}
+
+const HANDOFF_ENDS: str = "Handoff recorded. Changing the workspace detaches this provider session, so the current turn ends shortly after this call; "
+const HANDOFF_STAYS: str = "The worktree is not removed automatically when the thread is deleted."
+
+priv fn perform_handoff(t: ThreadCaller, args: std.json.Value) -> Outcome needs {
+    Handoffs, orch_model.Records, orch_model.Orchestrator, projects.Projects, projects.Threads, projects.ScriptTerminal, settings.Settings,
+    folders.Deps, vcs.Lines, vcs.Memory, vcs.Hosting, vcs.Preferences, core.Spawner, std.sys.Random,
+} {
+    let row = match worktree_thread(t.thread_id) { .Ok(r) => r.clone(), .Err(o) => return o }
+    if handoff_blocked(row, "is archived and cannot be handed off to a worktree.") is .Some(o) { return o }
+    let project = match worktree_project(row.project_id.value, t.thread_id) { .Ok(p) => p.clone(), .Err(o) => return o }
+    let cwd: str = project.workspace_root.clone()
+    let branch: str = work_text(args, "branch") ?? ""
+    let asked_base = work_text(args, "baseRef")
+    let planned = match (try folders.plan(project.id.value)) { .Ok(p) => move p, .Err(e) => return operation_failed("Unable to read the project's repositories", e.detail) }
+    if (try folders.require_some_repository(planned)) is .Err(e) { return worktree_failure("invalid_request", e.detail) }
+    let is_repository: bool = match planned { .Some(p) => p.project_is_repository, .None => true }
+    let status = match (try vcs.local_status(cwd, false)) { .Ok(s) => s.clone(), .Err(e) => return operation_failed("Unable to read git status", git_message(e)) }
+    if is_repository {
+        if !status.is_repo { return worktree_failure("invalid_request", "Project workspace '$cwd' is not a git repository.") }
+        match (try folders.Repos.branches(cwd)) {
+            .Err(e) => return operation_failed("Unable to list branches", "Git command failed in GitVcsDriver.listLocalBranchNames ($cwd): ${e.detail}")
+            .Ok(names) => if names.contains(branch) { return branch_taken(cwd, branch) }
+        }
+    }
+    let base: str = match asked_base {
+        .Some(b) => b.clone()
+        // Each repository starts from its own default branch.
+        .None => if !is_repository { "HEAD" } else {
+            match status.ref_name { .Some(name) => name.clone(), .None => return worktree_failure("invalid_request", "Could not determine the current branch of the project workspace (detached HEAD?). Pass baseRef explicitly.") }
+        }
+    }
+    let from_origin: bool = match work_flag(args, "startFromOrigin") {
+        .Some(b) => b
+        .None => match starts_from_origin(project.id.value) { .Ok(b) => b, .Err(o) => return o }
+    }
+    let start = folders.Start { ref_name: base.clone(), base_ref_name: base.clone() }
+    let fetched = false
+    if from_origin && is_repository {
+        match (try folders.Repos.fetch_base(cwd, base, .None)) {
+            .Err(e) => return operation_failed("Unable to fetch the remote base of '$base'", "Git command failed in GitVcsDriver.fetchWorktreeBaseCommit ($cwd): ${e.detail}")
+            .Ok(.Some(remote)) => {
+                start = folders.Start { ref_name: remote.0.clone(), base_ref_name: "refs/remotes/${remote.1}" }
+                fetched = true
+            }
+            .Ok(.None) => {}
+        }
+    }
+    let made = match handoff_make(move planned, cwd, branch, move start, move asked_base, from_origin, fetched, t.thread_id) { .Ok(m) => move m, .Err(o) => return o }
+    let prompt = work_text(args, "continuationPrompt")
+    let continuation = match handoff_bind(t, made, prompt) {
+        .Ok(c) => c.clone()
+        .Err(o) => {
+            handoff_undo(made, cwd, t.thread_id)
+            return o
+        }
+    }
+    let wants_script = work_flag(args, "runSetupScript") ?? true
+    let allowed: folders.ProjectCommands = if wants_script { handoff_commands(t.thread_id) } else { .RequestNotPermitted }
+    let after = AfterHandoff { worktree_path: made.path.clone() }
+    let script: contracts.WorktreeMcpSetupScriptStatus = .Skipped(contracts.WorktreeMcpContinuationStatusSkipped {})
+    if allowed == .Permitted {
+        script = match (try projects.begin_script(projects.ScriptRun { thread_id: t.thread_id.clone(), project_id: project.id.value.clone(), project_cwd: cwd.clone(), worktree_path: made.path.clone() })) {
+            .Ok(.Started(s)) => {
+                after.script = .Some(copy_script(s))
+                .Started(contracts.WorktreeMcpSetupScriptStatusStarted { script_name: s.script.name.clone(), terminal_id: s.terminal_id.clone() })
+            }
+            .Ok(.SkippedForLink) => .Skipped(contracts.WorktreeMcpContinuationStatusSkipped {})
+            .Ok(.NoScript) => .NoScript(contracts.WorktreeMcpSetupScriptStatusNoScript {})
+            .Err(e) => {
+                std.Log.warn("worktree handoff setup script failed", [std.log.Field.Str("threadId", t.thread_id), std.log.Field.Str("detail", e.message)])
+                .Failed(contracts.WorktreeMcpContinuationStatusFailed { detail: e.message.clone() })
+            }
+        }
+    }
+    core.Spawner.start(HANDOFF_LOOP, "${Handoffs.keep(after)}")
+    let goes_on: str = if prompt.is_some() {
+        "the queued continuation prompt then starts the next turn inside the worktree with the conversation preserved. "
+    } else {
+        "the conversation continues inside the worktree when the thread receives its next message. Pass continuationPrompt to resume automatically. "
+    }
+    let unrun: str = if allowed == .AgentBelowFullAccess { " Project setup scripts do not run for a handoff from a thread below Full access." } else { "" }
+    .Value { json: contracts.encode(contracts.WorktreeMcpHandoffResult {
+        worktree_path: made.path.clone(), branch: made.branch.clone(), base_ref: base, started_from_origin: made.started_from_origin,
+        setup_script: script, continuation, note: "$HANDOFF_ENDS$goes_on$HANDOFF_STAYS$unrun",
+    }) }
+}

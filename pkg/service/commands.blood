@@ -1,0 +1,233 @@
+/// `t3 service` and the hidden commands a service manager and an update run (`cli/service.ts`,
+/// `cli/serviceLauncher.ts`, `cli/servicePreflight.ts`), and what runs every command of this package.
+///
+/// Covers [[run_command]], [[reconcile]], [[Reconciled]].
+namespace service
+
+pub bundle CliNeeds = {
+    Sys, storage.HostSys, Asked, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.sys.Signals, std.tasks.Tasks,
+}
+
+/// Runs a command of this package; `.None` for any other. Called from the entry and not a layer of
+/// `t3cli.Commands`: the threads of a download may not use services a layer holds.
+pub fn run_command(c: t3cli.Call) -> Option<t3cli.Exit> needs { CliNeeds } {
+    match c.path {
+        "__service-launcher" | "__service-preflight" | "app" | "install" | "update" | "uninstall" | "status" | "up" | "service install" | "service update" | "service restart" | "service uninstall" | "service status" | "service protect" => .Some(run_known(c)),
+        _ => .None,
+    }
+}
+
+priv fn run_known(c: t3cli.Call) -> t3cli.Exit needs { CliNeeds } {
+    try {
+        match c.path {
+            "__service-launcher" => launcher_command(),
+            "__service-preflight" => { t3cli.print(preflight(c.text("database-path") ?? "", c.int("launcher-protocol") ?? 0)); .Done }
+            "app" => app_command(c)?,
+            "install" => install_command()?,
+            "update" => update_command(c)?,
+            _ => provide { core.Bus.Live, core.Leases.Live, lifecycle.InstallWatch.Quiet, lifecycle.Installer.Live } { managed(c)? },
+        }
+    } catch {
+        ServiceError { tag, message } => .Failed(t3cli.Failure { tag: tag.clone(), message: message.clone() }),
+        t3cli.Failure { tag, message, code } => .Failed(t3cli.Failure { tag: tag.clone(), message: message.clone(), code }),
+    }
+}
+
+/// What the commands around the service need.
+priv bundle Managing = { lifecycle.Installer, core.Bus, core.Leases, Asked, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks }
+
+priv fn managed(c: t3cli.Call) -> t3cli.Exit needs { Managing } fails { ServiceError, t3cli.Failure } {
+    match c.path {
+        "service install" => service_install(c, false)?
+        "service update" => service_install(c, true)?
+        "service restart" => service_restart(c)?
+        "service uninstall" => service_uninstall(c)?
+        "service status" => service_status(c)?
+        "service protect" => return service_protect(c)?
+        "uninstall" => uninstall_command(c)?
+        "status" => status_command(c)?
+        _ => up_command(c)?
+    }
+    .Done
+}
+
+/// The paths of the home a command is for, made when they are not there.
+priv fn home_paths(c: t3cli.Call) -> core.Paths needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { t3cli.Failure } {
+    let r = t3cli.resolve_server(c, .Offline)?
+    core.ensure_dirs(r.info.paths) catch { std.sys.IoError { path, kind } => fail t3cli.Failure { tag: "PlatformError", message: "Could not prepare $path: $kind" } }
+    r.info.paths.clone()
+}
+
+priv fn machine_of(c: t3cli.Call) -> Machine needs { Managing } fails { t3cli.Failure } { let p = home_paths(c)?; machine(p.base_dir, p.logs_dir) }
+
+priv fn self_program() -> str needs { std.sys.Process } { (try std.sys.Process.self_path()).ok() ?? "" }
+
+/// `[service-launcher] <why>` and 1 when it cannot go on; the service manager starts it again.
+priv fn launcher_command() -> t3cli.Exit needs { CliNeeds } {
+    let env: Vec<str> = []
+    for kv in std.sys.Env.vars() { env.push("${kv.0}=${kv.1}") }
+    let ended = provide { core.Bus.Live, storage.Disk.Host } { try run_launcher(env) }
+    match ended { .Ok(_) => .Done, .Err(e) => { t3cli.print_error("[service-launcher] ${e.message}"); .Status(1) } }
+}
+
+pub enum Reconciled { Same, Changed { was_installed: bool, plan: lifecycle.Plan } }
+
+/// Installs or repairs the service unless it is current.
+pub fn reconcile(m: Machine, allow_downgrade: bool) -> Reconciled needs { lifecycle.Installer, core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { ServiceError } {
+    let s = status(m)?
+    // Before the downgrade check, which reads this home's state, not the service's.
+    if s.other is .Some(theirs) { fail other_home_error(m, theirs) }
+    if s.installed && s.current { return .Same }
+    if s.supported && !s.installed {
+        // A new service listens on this machine only, until `t3 up` opens the local network.
+        let entries = read_service_env(m.base_dir)
+        if env_value(entries, "T3CODE_LAN").is_none() && env_value(entries, "T3CODE_HOST").is_none() { write_service_env(m.base_dir, [("T3CODE_LAN", .Some("false"))])? }
+    }
+    if s.version is .Some(v) { if !allow_downgrade && lifecycle.compare_versions(m.version, v) < 0 { fail downgrade_error(v, m.version) } }
+    .Changed { was_installed: s.installed, plan: install(m, allow_downgrade, true)? }
+}
+
+pub fn change_text(was_installed: bool, p: lifecycle.Plan) -> str {
+    if p.handed_off { return "Service update to t3@${core.SERVER_VERSION} queued. This session will disconnect.\nLog: ${p.log}" }
+    "Service ${if was_installed { "updated" } else { "installed" }} · t3@${core.SERVER_VERSION}\nLog: ${p.log}"
+}
+
+priv fn service_install(c: t3cli.Call, deprecated: bool) needs { Managing } fails { ServiceError, t3cli.Failure } {
+    let m = machine_of(c)?
+    if deprecated { t3cli.print("`t3 service update` is deprecated: run `t3 update` to move to a newer release, or `t3 service install` to repair the service. Repairing now.") }
+    match reconcile(m, c.on("allow-downgrade"))? {
+        .Same => t3cli.print("T3 Code service is already ${if deprecated { "using" } else { "installed with" }} t3@${core.SERVER_VERSION} (${self_program()}).")
+        .Changed { was_installed, plan } => {
+            t3cli.print(change_text(was_installed, plan))
+            if !was_installed && !deprecated { t3cli.print("Run `${t3cli.hint("up", c.text("base-dir"), [])}` to choose how your other devices reach it.") }
+        }
+    }
+}
+
+priv fn service_restart(c: t3cli.Call) needs { Managing } fails { ServiceError, t3cli.Failure } {
+    let m = machine_of(c)?
+    let s = status(m)?
+    let on = match s.version { .Some(v) => " on t3@$v", .None => "" }
+    t3cli.print(match restart(m)? {
+        .Now => "Restarted the T3 Code service$on."
+        .Queued => "Queued a restart of the T3 Code service$on. This session runs inside the service and disconnects when it goes down.\nLogs: ${m.log()}"
+        .Skipped => match s.other {
+            .Some(theirs) => "The T3 Code service serves $theirs, so it was not restarted. Pass `${base_dir_flag(theirs)}` to restart it."
+            .None => if s.installed { "A T3 Code service definition was found, but its T3 home could not be determined, so it was not restarted. Check ${m.unit}." } else { "T3 Code service is not installed." }
+        }
+    })
+}
+
+priv fn service_uninstall(c: t3cli.Call) needs { Managing } fails { ServiceError, t3cli.Failure } {
+    let m = machine_of(c)?
+    // A unit that cannot be read stays removable; only one known to serve another home is kept.
+    if (try status(m)) is .Ok(s) && s.other is .Some(theirs) {
+        t3cli.print("The T3 Code service serves $theirs, so it was not removed. Pass `${base_dir_flag(theirs)}` to remove it.")
+        return
+    }
+    t3cli.print(if uninstall(m)? { "Removed the T3 Code service." } else { "T3 Code service is not installed." })
+}
+
+const NO_CONTROLLER: str = "the kernel's memory cgroup controller is disabled. Add `cgroup_enable=memory` to the kernel command line and reboot."
+
+priv fn protection_lines(p: Option<Protection>) -> Vec<str> {
+    let .Some(x) = p else { return [] }
+    let out: Vec<str> = [
+        if !x.controller { "  Memory protection: unavailable, $NO_CONTROLLER" }
+        else if x.unprotected is .Some(u) { "  Memory protection: off, $u grants none. Run `t3 service protect`." }
+        else { "  Memory protection: on${if x.by_command { " (t3 service protect)" } else { "" }}" },
+    ]
+    if x.score is .Some(n) { out.push("  OOM score: $n") }
+    out
+}
+
+/// What the status names as commands to run.
+pub struct StatusHints { pub install: str, pub restart: str, pub update: str }
+
+pub fn status_text(m: Machine, s: Status, hints: StatusHints, p: Option<Protection>) -> str {
+    let title = "T3 Code service"
+    if !s.supported { return "$title\n  Status: unavailable on this machine\n  Supported on: Linux with systemd, macOS with launchd, Windows with Task Scheduler" }
+    if !s.installed { return "$title\n  Status: not installed\n  Next: Run `${hints.install}`." }
+    if s.other is .Some(theirs) { return "$title\n  Status: installed for another T3 home\n  Base dir: $theirs\n  Next: Pass `${base_dir_flag(theirs)}` to manage it." }
+    let version = s.version ?? m.version
+    let newer = !s.current && s.version is .Some(v) && lifecycle.compare_versions(v, m.version) > 0
+    let state = if newer { "installed · t3@$version (newer than this t3@${m.version} CLI)" } else if s.current { "installed · t3@$version" } else { "needs an update or repair" }
+    let out: Vec<str> = [title, "  Status: $state", "  Unit: ${m.unit}", "  Logs: ${m.log()}"]
+    for l in protection_lines(p) { out.push(l.clone()) }
+    for x in s.problems { out.push("  [${x.name()}] ${x.explain(hints.install, hints.restart)}") }
+    if newer { out.push("  Next: Run `${hints.update}` to match it, or pass `--allow-downgrade` to `${hints.install}` explicitly.") }
+    else if !s.current { out.push("  Next: Run `${hints.install}` to repair it.") }
+    std.text.join(out, "\n")
+}
+
+priv fn service_status(c: t3cli.Call) needs { Managing } fails { ServiceError, t3cli.Failure } {
+    let m = machine_of(c)?
+    let s = status(m)?
+    let p: Option<Protection> = if s.installed && m.linux() { read_protection(lifecycle.parent_of(m.unit)) } else { .None }
+    let base = c.text("base-dir")
+    let version: str = s.version.clone() ?? m.version.clone()
+    let hints = StatusHints { install: t3cli.hint("service install", base, []), restart: t3cli.hint("service restart", base, []), update: t3cli.hint("update", base, [version]) }
+    t3cli.print(status_text(m, s, hints, p))
+}
+
+// ---- protect -------------------------------------------------------------------------------------
+
+/// A person who quits the question ends the command.
+priv fn agreed(c: t3cli.Call, message: str) -> bool needs { Asked } fails { Quit } {
+    if c.on("yes") { true } else { confirm(message, false) ?? fail Quit {} }
+}
+
+priv struct Quit {}
+
+priv fn drop_in_lines(all: Vec<DropIn>) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in all { let ls = d.contents.trim_end().split("\n"); out.push("  ${d.path}: ${std.text.join(ls.slice(1, ls.len()), " ")}") }
+    out
+}
+
+priv fn service_protect(c: t3cli.Call) -> t3cli.Exit needs { Managing } fails { ServiceError, t3cli.Failure } {
+    try { protect(c)?; .Done } catch {
+        Quit {} => .Status(130),
+        ServiceError { tag, message } => fail ServiceError { tag: tag.clone(), message: message.clone() },
+        t3cli.Failure { tag, message, code } => fail t3cli.Failure { tag: tag.clone(), message: message.clone(), code },
+    }
+}
+
+priv fn protect(c: t3cli.Call) needs { Managing } fails { ServiceError, t3cli.Failure, Quit } {
+    let unsupported = "Service protection needs Linux with systemd."
+    if !(std.os.target() is .Linux) { t3cli.print(unsupported); return }
+    let uid = user_id()
+    // Before the home's folders are made, which root would then own.
+    if uid == .Some(0) { t3cli.print("Run `t3 service protect` as the user that runs T3 Code, without sudo. It asks for sudo when it needs root."); return }
+    let m = machine_of(c)?
+    let remote = remote_units()
+    let (.Some(id), .Some(reach)) = (uid, remote) else { t3cli.print(unsupported); return }
+    if m.unit.is_empty() { t3cli.print(unsupported); return }
+    let dir = lifecycle.parent_of(m.unit)
+    if c.on("undo") {
+        let every: Vec<str> = [u.clone() for u in REMOTE_UNITS]
+        let .Some(there_now) = installed_protection(protection_plan(id, dir, every)) else { t3cli.print("T3 Code service protection is not set up."); return }
+        let out: Vec<str> = ["Removes:"]
+        for d in there_now.system { out.push("  ${d.path}${if d.shared { " (kept while another user is protected)" } else { "" }}") }
+        for d in there_now.user { out.push("  ${d.path}") }
+        out.push("  ${there_now.defaults.path}")
+        t3cli.print(std.text.join(out, "\n"))
+        if !agreed(c, "Remove T3 Code service protection?")? { return }
+        remove_protection(there_now)?
+        t3cli.print("Removed T3 Code service protection. The server's OOM score returns to normal after `t3 service restart`.")
+        return
+    }
+    t3cli.print("Keeps T3 Code running when agents fill this machine's memory:\n  - reserves memory for the T3 Code server, so the kernel takes memory from agents first\n  - makes the out-of-memory killer pick agents before the server\nIt adds systemd drop-in files and changes nothing else. Undo with `t3 service protect --undo`.")
+    let names: Vec<str> = [u.replace(".service", "") for u in reach]
+    let also = !reach.is_empty() && agreed(c, "Also protect ${std.text.join(names, " and ")} so you can still reach this machine under memory pressure?")?
+    let plan = protection_plan(id, dir, if also { reach } else { [] })
+    let mine: Vec<DropIn> = [plan.defaults.clone()]
+    for d in plan.user { mine.push(d.clone()) }
+    t3cli.print("Drop-ins it writes, as root through sudo:\n${std.text.join(drop_in_lines(plan.system), "\n")}\nAs you:\n${std.text.join(drop_in_lines(mine), "\n")}")
+    let controller = memory_controller()
+    if !controller { t3cli.print("Only the OOM scores can apply: $NO_CONTROLLER") }
+    if !agreed(c, "Apply these settings?")? { return }
+    apply_protection(plan)?
+    t3cli.print(if controller { "Protected T3 Code. Memory protection applies now; the server takes its OOM score after `t3 service restart`. Undo with `t3 service protect --undo`." }
+        else { "Protected T3 Code's OOM score; the server takes it after `t3 service restart`. Memory protection applies once the kernel's memory controller is enabled. Undo with `t3 service protect --undo`." })
+}

@@ -1,0 +1,79 @@
+#!/usr/bin/env node
+// A scripted ACP agent. What a prompt asks for decides what it does: PERMIT asks to run a command,
+// HANG answers only a cancel, CRASH exits in the middle of a reply. Anything else is answered at once
+// with how many prompts its session has seen, which survives a restart through session/load.
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as readline from "node:readline";
+
+if (process.argv.includes("--version")) { console.log("scripted-acp 1.0.0"); process.exit(0); }
+const store = path.join(process.cwd(), "..", "acp-agent-state.json");
+const state = () => { try { return JSON.parse(fs.readFileSync(store, "utf8")); } catch { return { next: 1, sessions: {} }; } };
+const save = (s) => fs.writeFileSync(store, JSON.stringify(s));
+const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+const update = (sessionId, u) => send({ method: "session/update", params: { sessionId, update: u } });
+const say = (sessionId, text) => update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+const hanging = new Map();
+const asked = new Map();
+let nextId = 1;
+let loaded = false;
+// fx runs `fx acp` and writes the session's mode; Kiro's arguments are longer.
+const options = process.argv.length === 3
+  ? [{ id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "ask", options: ["ask", "auto", "full-access"].map((value) => ({ value, name: value })) }]
+  : undefined;
+
+const prompt = (id, { sessionId, prompt: blocks }) => {
+  const all = blocks.map((b) => b.text ?? "").join("\n");
+  const text = /<user_request>\n([\s\S]*?)\n<\/user_request>/.exec(all)?.[1] ?? blocks[0]?.text ?? "";
+  const s = state();
+  const count = (s.sessions[sessionId] = (s.sessions[sessionId] ?? 0) + 1);
+  save(s);
+  if (text.includes("CRASH")) {
+    say(sessionId, "about to crash");
+    setTimeout(() => process.exit(3), 100);
+  } else if (text.includes("HANG")) {
+    say(sessionId, "working");
+    hanging.set(sessionId, id);
+  } else if (text.includes("PERMIT")) {
+    const toolCall = { toolCallId: `tool-${count}`, title: "Run `touch permitted`", kind: "execute", status: "pending", rawInput: { command: "touch permitted" } };
+    update(sessionId, { sessionUpdate: "tool_call", ...toolCall });
+    const request = nextId++;
+    asked.set(request, (answer) => {
+      const chosen = answer?.outcome?.optionId ?? answer?.outcome?.outcome;
+      update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: toolCall.toolCallId, status: chosen === "once" ? "completed" : "failed", rawOutput: { exitCode: 0 } });
+      say(sessionId, `permission answered ${chosen}`);
+      send({ id, result: { stopReason: "end_turn" } });
+    });
+    send({ id: request, method: "session/request_permission", params: { sessionId, toolCall, options: [{ optionId: "once", name: "Allow", kind: "allow_once" }, { optionId: "no", name: "Deny", kind: "reject_once" }] } });
+  } else {
+    say(sessionId, `reply ${count}${loaded ? " after load" : ""}: ${text}`);
+    send({ id, result: { stopReason: "end_turn" } });
+  }
+};
+
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method, params, result } = JSON.parse(line);
+  if (method === undefined) return asked.get(id)?.(result);
+  if (method === "initialize")
+    return send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } }, authMethods: [] } });
+  if (method === "session/new") {
+    const s = state();
+    const sessionId = `scripted-${s.next++}`;
+    save(s);
+    return send({ id, result: { sessionId, ...(options ? { configOptions: options } : {}) } });
+  }
+  if (method === "session/load") {
+    if (!(params.sessionId in state().sessions)) return send({ id, error: { code: -32602, message: "unknown session" } });
+    loaded = true;
+    return send({ id, result: options ? { configOptions: options } : {} });
+  }
+  if (method === "session/set_config_option") return send({ id, result: { configOptions: options.map((o) => ({ ...o, currentValue: params.value })) } });
+  if (method === "session/prompt") return prompt(id, params);
+  if (method === "session/cancel") {
+    const waiting = hanging.get(params.sessionId);
+    if (waiting !== undefined) send({ id: waiting, result: { stopReason: "cancelled" } });
+    hanging.delete(params.sessionId);
+    return;
+  }
+  if (id !== undefined) send({ id, result: {} });
+}).on("close", () => process.exit(0));
