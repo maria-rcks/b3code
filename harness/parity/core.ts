@@ -53,12 +53,14 @@ export class Side {
     this.target = target;
   }
 
-  async boot() {
+  /** `extra` adds to the server's environment and settings, for a group with a server of its own. */
+  async boot(extra: { root?: string; env?: Record<string, string>; settings?: object } = {}) {
     this.api ??= await startFakeApi();
     this.forge ??= await startForge();
     this.memo.clear();
     this.server = await start(this.target, this.api.port, {
-      env: this.forge.env,
+      root: extra.root,
+      env: { ...this.forge.env, ...extra.env },
       settings: {
         textGenerationModelSelection: { instanceId: "claudeAgent", model: "claude-haiku-4-5" },
         enableProviderUpdateChecks: false,
@@ -76,6 +78,7 @@ export class Side {
             },
           },
         },
+        ...extra.settings,
       },
     });
     this.token = await exchange(this.server.origin, this.server.credential);

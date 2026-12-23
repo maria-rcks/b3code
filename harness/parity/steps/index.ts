@@ -1,5 +1,6 @@
 import type { Side } from "../core.ts";
 import { assetGroups } from "./assets.ts";
+import { deviceGroups } from "./device.ts";
 import { previewGroups } from "./preview.ts";
 import { connectGroups } from "./connect.ts";
 import { feedbackGroups } from "./feedback.ts";
@@ -24,6 +25,7 @@ export const groups: Group[] = [
   ...serverGroups,
   ...assetGroups,
   ...previewGroups,
+  ...deviceGroups,
   ...workspaceGroups,
   ...projectGroups,
   ...forgeGroups,

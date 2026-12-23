@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs the Expo Simulators host of both servers against fake-expo.mjs and compares what they answered
+# Runs the Expo Simulators host of both servers against harness/lib/fakeExpo.mjs and compares what they answered
 # and what they asked Expo. On a VM, from the repository root: tools/eas-e2e/run.sh ~/t3code
 set -eu
 ts=$1
@@ -13,7 +13,7 @@ trap 'rm -rf "$work" "$step"; [ -z "$fakes" ] || kill $fakes' EXIT
 side() { # name port command...
   name=$1 port=$2
   shift 2
-  node "$here/fake-expo.mjs" "$port" "$work/$name-ca" >"$work/$name-ready" 2>&1 &
+  node "$here/../../harness/lib/fakeExpo.mjs" "$port" "$work/$name-ca" >"$work/$name-ready" 2>&1 &
   fakes="$fakes $!"
   until grep -q ready "$work/$name-ready"; do sleep 0.1; done
   NODE_USE_ENV_PROXY=1 HTTPS_PROXY=http://127.0.0.1:$port NO_PROXY=127.0.0.1,localhost NODE_EXTRA_CA_CERTS="$work/$name-ca/ca.pem" EXPO_TOKEN=fake-token \

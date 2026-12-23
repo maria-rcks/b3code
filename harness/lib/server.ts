@@ -112,7 +112,8 @@ export const start = async (t: Target, apiPort: number, options: StartOptions = 
   const baseDir = path.join(root, "base");
   const home = path.join(root, "home");
   const project = path.join(root, "project");
-  if (options.root === undefined) {
+  // A caller may prepare a root; a stopped server's root already has its project and is left alone.
+  if (options.root === undefined || !fs.existsSync(project)) {
     fs.mkdirSync(path.join(baseDir, "userdata"), { recursive: true });
     fs.mkdirSync(home, { recursive: true });
     makeRepo(project);
