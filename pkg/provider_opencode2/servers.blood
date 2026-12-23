@@ -1,0 +1,348 @@
+/// The OpenCode servers sessions share: one `opencode serve` per provider instance, started when
+/// first needed and stopped 30 seconds after its last user let go.
+namespace provider_opencode2;
+
+/// Which server an instance uses.
+pub struct ServerSpec {
+    /// Sessions with the same key share a server.
+    key: str
+    binary: str = "opencode"
+    /// A server someone else runs; empty to start one.
+    url: str = ""
+    password: str = ""
+    /// The child's working directory and whole environment.
+    cwd: str = ""
+    env: Vec<str> = []
+}
+
+pub struct Lease {
+    key: str
+    generation: u64
+    endpoint: Endpoint
+    version: str
+    external: bool
+}
+
+pub struct ServerError {
+    /// Safe to show: no credentials and no server text beyond a failed start's own output.
+    detail: str
+}
+
+pub shareable service Servers {
+    /// Blocks while the server starts, up to 30 seconds.
+    fn borrow(spec: ServerSpec) -> Lease fails { ServerError }
+    fn release(lease: Lease)
+    /// Whether the process behind a lease is gone. Never true for a server someone else runs.
+    fn exited(lease: Lease) -> bool
+    /// Drops a configured server's verified version, so the next borrow reads it again.
+    fn forget(key: str)
+    /// Drains the children's output and stops idle ones; call it about once a second.
+    fn tend()
+    fn stop_all()
+}
+
+struct Running {
+    lease: Lease
+    proc: agentproc.Proc
+    borrowers: u64
+    idle_since: u64 = 0
+    stopping: bool = false
+}
+
+struct Pool {
+    generation: u64 = 0
+    running: Vec<Running> = []
+    starting: Vec<str> = []
+    external: Vec<Lease> = []
+}
+
+const IDLE_MS: u64 = 30_000
+const START_MS: u64 = 30_000
+const INFO_MS: u64 = 5_000
+
+fn new_pool() -> std.sync.Shared<std.sync.Mutex<Pool>> { std.sync.Shared.new_mutex<Pool>(Pool {}) }
+
+pub layer Servers.Live: Servers needs { Sockets, agentproc.Os, std.sys.Clock, std.sys.Random } {
+    let pool: std.sync.Shared<std.sync.Mutex<Pool>> = new_pool()
+
+    fn borrow(spec: ServerSpec) -> Lease fails { ServerError } { borrow_from(pool, spec)? }
+    fn release(lease: Lease) { std.sync.Shared.with_mutex(pool) { mut p => pool_release(mut p, lease) } }
+    fn exited(lease: Lease) -> bool {
+        if lease.external { return false }
+        std.sync.Shared.with_mutex(pool) { mut p => pool_exited(mut p, lease) }
+    }
+    fn forget(key: str) { std.sync.Shared.with_mutex(pool) { mut p => pool_forget(mut p, key) } }
+    fn tend() { std.sync.Shared.with_mutex(pool) { mut p => pool_tend(mut p) } }
+    fn stop_all() { std.sync.Shared.with_mutex(pool) { mut p => pool_stop(mut p) } }
+}
+
+/// The first line of output that names the address: `... server listening on http://...`.
+pub fn listening_url(line: str) -> str {
+    let low = lower(line)
+    let .Some(at) = index_of(low, "server listening on", 0) else { return "" }
+    let from = at + 19
+    let start = from
+    while start < line.len() && is_space(line.byte(start)) { start += 1 }
+    let rest = low[start..low.len()]
+    if start == from || !(rest.starts_with("http://") || rest.starts_with("https://")) { return "" }
+    let end = start
+    while end < line.len() && !is_space(line.byte(end)) { end += 1 }
+    line[start..end].clone()
+}
+
+fn borrow_from(pool: view std.sync.Shared<std.sync.Mutex<Pool>>, spec: ServerSpec) -> Lease needs { Sockets, agentproc.Os, std.sys.Clock, std.sys.Random } fails { ServerError } {
+    if !spec.url.trim().is_empty() { return borrow_external(pool, spec)? }
+    let deadline = now_ms() + START_MS * 2
+    loop {
+        let found = std.sync.Shared.with_mutex(pool) { mut p => pool_take(mut p, spec.key) }
+        match found {
+            .Have(lease) => return lease.clone()
+            .Mine => break
+            // Another session is starting it.
+            .Wait => {
+                if now_ms() > deadline { fail ServerError { detail: "Timed out waiting for the OpenCode server." } }
+                pause_ms(50)
+            }
+        }
+    }
+    let started = try start_server(spec)
+    match started {
+        .Ok(r) => std.sync.Shared.with_mutex(pool) { mut p => pool_add(mut p, spec.key, move r) }
+        .Err(e) => {
+            std.sync.Shared.with_mutex(pool) { mut p => pool_failed(mut p, spec.key) }
+            fail e
+        }
+    }
+}
+
+fn pause_ms(ms: u64) needs { std.os.Libc } { wait_for([], -1, ms) }
+
+enum Claim {
+    Have(Lease)
+    Mine
+    Wait
+}
+
+fn pool_take(mut p: Pool, key: str) -> Claim needs { agentproc.Os, std.sys.Clock } {
+    p.reap()
+    for i in 0..p.running.len() {
+        if p.running[i].lease.key != key || p.running[i].stopping { continue }
+        p.running[i].borrowers += 1
+        return .Have(p.running[i].lease.clone())
+    }
+    if p.starting.contains(key) { return .Wait }
+    p.starting.push(key.clone())
+    .Mine
+}
+
+fn pool_failed(mut p: Pool, key: str) {
+    let kept: Vec<str> = []
+    for k in p.starting { if k != key { kept.push(k.clone()) } }
+    p.starting = kept
+}
+
+fn pool_add(mut p: Pool, key: str, move r: Running) -> Lease {
+    pool_failed(mut p, key)
+    p.generation += 1
+    let lease = Lease { key: key.clone(), generation: p.generation, endpoint: r.lease.endpoint.clone(), version: r.lease.version.clone(), external: false }
+    let entry = r
+    entry.lease = lease.clone()
+    p.running.push(entry)
+    lease
+}
+
+fn pool_release(mut p: Pool, lease: Lease) needs { std.sys.Clock } {
+    for i in 0..p.running.len() {
+        if p.running[i].lease.generation != lease.generation || lease.external { continue }
+        if p.running[i].borrowers > 0 { p.running[i].borrowers -= 1 }
+        if p.running[i].borrowers == 0 { p.running[i].idle_since = now_ms() }
+    }
+}
+
+/// Reads and drops output, so a full pipe never blocks the server, and forgets the dead.
+fn Pool.reap(mut p: Pool) needs { agentproc.Os, std.sys.Clock } {
+    let i: u64 = 0
+    let now = now_ms()
+    while i < p.running.len() {
+        let lines: Vec<str> = []
+        p.running[i].proc.pump(mut lines)
+        let _ = p.running[i].proc.tick(now)
+        if p.running[i].proc.finished().is_some() { let _ = try p.running.swap_remove(i) } else { i += 1 }
+    }
+}
+
+fn pool_exited(mut p: Pool, lease: Lease) -> bool needs { agentproc.Os, std.sys.Clock } {
+    p.reap()
+    for r in p.running { if r.lease.generation == lease.generation { return r.stopping } }
+    true
+}
+
+fn pool_forget(mut p: Pool, key: str) {
+    let kept: Vec<Lease> = []
+    for l in p.external { if l.key != key { kept.push(l.clone()) } }
+    p.external = kept
+}
+
+fn pool_tend(mut p: Pool) needs { agentproc.Os, std.sys.Clock } {
+    p.reap()
+    let now = now_ms()
+    for i in 0..p.running.len() {
+        if p.running[i].borrowers > 0 || p.running[i].stopping || now < p.running[i].idle_since + IDLE_MS { continue }
+        p.running[i].stopping = true
+        p.running[i].proc.stop(now)
+    }
+}
+
+fn pool_stop(mut p: Pool) needs { agentproc.Os, std.sys.Clock } {
+    let now = now_ms()
+    for i in 0..p.running.len() {
+        p.running[i].stopping = true
+        p.running[i].proc.stop(now)
+    }
+    while !p.running.is_empty() && now_ms() < now + 3_000 {
+        p.reap()
+        if !p.running.is_empty() { pause_ms(20) }
+    }
+    for i in 0..p.running.len() { p.running[i].proc.kill() }
+    p.running.clear()
+}
+
+fn info_request() -> Request { request("server.info", "GET", "/api/info", INFO_MS) }
+
+/// The version, once the server proves to be OpenCode 2. Only its info endpoint proves readiness.
+fn verify(e: Endpoint) -> str needs { Sockets, std.sys.Clock } fails { ServerError } {
+    let reply = exchange(e, info_request(), INFO_MS)
+    if reply.lost == "timeout" { fail ServerError { detail: "Timed out waiting for the OpenCode server." } }
+    if reply.lost == "transport" { fail ServerError { detail: "Could not reach the OpenCode server." } }
+    if reply.status == 401 { fail ServerError { detail: "The OpenCode server rejected the server password." } }
+    if reply.status < 200 || reply.status >= 300 { fail ServerError { detail: "The OpenCode server returned HTTP ${reply.status}." } }
+    let version = text(reply.body, "version")
+    // Undecodable success may be 1.x's HTML page.
+    if version.is_empty() || int_at(reply.body, "pid").is_none() { fail ServerError { detail: "The server is not an OpenCode 2 server." } }
+    version
+}
+
+fn borrow_external(pool: view std.sync.Shared<std.sync.Mutex<Pool>>, spec: ServerSpec) -> Lease needs { Sockets, std.sys.Clock } fails { ServerError } {
+    let known = std.sync.Shared.with_mutex(pool) { p => pool_external(p, spec.key) }
+    if known is .Some(lease) { return lease.clone() }
+    let .Some(endpoint) = Endpoint.parse(spec.url, spec.password) else {
+        fail ServerError { detail: "This build reaches OpenCode servers over http:// only." }
+    }
+    let version = verify(endpoint)?
+    let lease = Lease { key: spec.key.clone(), generation: 0, endpoint, version, external: true }
+    std.sync.Shared.with_mutex(pool) { mut p => p.external.push(lease.clone()) }
+    lease
+}
+
+fn pool_external(p: Pool, key: str) -> Option<Lease> {
+    for l in p.external { if l.key == key { return .Some(l.clone()) } }
+    .None
+}
+
+fn free_port() -> u16 needs { std.sys.Net } fails { ServerError } {
+    try {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = try std.sys.Net.local_port(fd)
+        std.sys.Net.close_quiet(move fd)
+        match port {
+            .Ok(p) => p
+            .Err(e) => fail e
+        }
+    } catch { std.sys.IoError { .. } => fail ServerError { detail: "Failed to find an available port." } }
+}
+
+/// OPENCODE_PASSWORD overrides 1.x's OPENCODE_SERVER_PASSWORD, so an inherited one is dropped.
+fn server_env(env: Vec<str>, password: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let config = false
+    for entry in env {
+        if entry.starts_with("OPENCODE_SERVER_PASSWORD=") || entry.starts_with("OPENCODE_PASSWORD=") { continue }
+        if entry.starts_with("OPENCODE_CONFIG_CONTENT=") { config = true }
+        out.push(entry.clone())
+    }
+    out.push("OPENCODE_PASSWORD=$password")
+    if !config { out.push("OPENCODE_CONFIG_CONTENT={}") }
+    out
+}
+
+fn start_server(spec: ServerSpec) -> Running needs { Sockets, agentproc.Os, std.sys.Clock, std.sys.Random } fails { ServerError } {
+    // OpenCode requires a password and prints a generated one otherwise, so T3 supplies its own
+    // and keeps it in memory.
+    let secret = (try std.sys.Random.bytes(32)).ok() ?? fail ServerError { detail: "The system gave no random bytes for a password." }
+    let password = std.enc.base64_str(secret, .UrlNoPad)
+    let attempt: u64 = 0
+    loop {
+        attempt += 1
+        let started = try start_attempt(spec, password)
+        match move started {
+            .Ok(r) => return r
+            .Err(e) => {
+                // Shared opencode.db locks clear by themselves; other failures repeat.
+                let low = lower(e.detail)
+                if attempt > 3 || !(low.contains("sqlite_busy") || low.contains("database is locked")) { fail e }
+                pause_ms(250)
+            }
+        }
+    }
+}
+
+fn start_attempt(spec: ServerSpec, password: str) -> Running needs { Sockets, agentproc.Os, std.sys.Clock } fails { ServerError } {
+    let port = free_port()?
+    let child = agentproc.Spec.new(spec.binary)
+    child.args = ["serve", "--hostname=127.0.0.1", "--port=$port"]
+    child.cwd = spec.cwd.clone()
+    child.env = server_env(spec.env, password)
+    child.limits = agentproc.Limits { stop_grace_ms: 0, kill_grace_ms: 1_000, stderr_tail: 65_536 }
+    let spawned = try agentproc.spawn(child)
+    let proc = match move spawned {
+        .Ok(p) => p
+        .Err(e) => fail ServerError { detail: "Failed to spawn OpenCode server process: ${spec.binary} (errno ${e.code})" }
+    }
+    let deadline = now_ms() + START_MS
+    let said: Vec<str> = []
+    loop {
+        let lines: Vec<str> = []
+        proc.pump(mut lines)
+        for line in lines {
+            let url = listening_url(line)
+            if url.is_empty() {
+                said.push(line.clone())
+                continue
+            }
+            let checked = try verified(url, password)
+            match checked {
+                .Ok(lease) => return Running { lease: lease.clone(), proc: move proc, borrowers: 1 }
+                .Err(e) => {
+                    proc.kill()
+                    fail e.clone()
+                }
+            }
+        }
+        if proc.finished() is .Some(exit) {
+            let detail = "OpenCode server exited before startup completed (code: ${exit.code ?? 255})."
+            let out = std.text.join(said, "\n").trim()
+            let errors = proc.stderr_tail().trim()
+            if !out.is_empty() { detail.push("\n\nstdout:\n$out") }
+            if !errors.is_empty() { detail.push("\n\nstderr:\n$errors") }
+            fail ServerError { detail: detail.replace(password, "[REDACTED]") }
+        }
+        if now_ms() >= deadline {
+            proc.kill()
+            fail ServerError { detail: "Timed out waiting for OpenCode server start after ${START_MS}ms." }
+        }
+        proc.wait(100)
+    }
+}
+
+fn verified(url: str, password: str) -> Lease needs { Sockets, std.sys.Clock } fails { ServerError } {
+    let .Some(endpoint) = Endpoint.parse(url, password) else { fail ServerError { detail: "OpenCode announced an address this build cannot reach." } }
+    let version = verify(endpoint)?
+    Lease { key: "", generation: 0, endpoint, version, external: false }
+}
+
+test "the server's address and environment" {
+    assert listening_url("opencode server listening on http://127.0.0.1:4096") == "http://127.0.0.1:4096"
+    assert listening_url("Server listening on  http://127.0.0.1:1 (ready)") == "http://127.0.0.1:1"
+    assert listening_url("listening on http://127.0.0.1:1") == ""
+    assert server_env(["A=1", "OPENCODE_SERVER_PASSWORD=x"], "p") == ["A=1", "OPENCODE_PASSWORD=p", "OPENCODE_CONFIG_CONTENT={}"]
+}

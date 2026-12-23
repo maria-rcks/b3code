@@ -1,0 +1,626 @@
+/// A session's live side: the event stream, requests in flight and the server's own operations,
+/// all on the thread that runs the session. While one request waits for its answer, events and
+/// other operations keep being handled, so nothing is held up and no other thread is needed.
+namespace provider_opencode2;
+
+struct Held {
+    ticket: orch_model.Ticket
+    since_ms: u64
+}
+
+/// The live connection of a [[Core]].
+pub struct Io {
+    lease: Option<Lease> = .None
+    spec: Option<ServerSpec> = .None
+    session: str = ""
+    /// The event stream.
+    events: Conn = Conn {}
+    frames: Frames = Frames {}
+    /// Event data not handled yet.
+    queue: Vec<str> = []
+    /// Events are read but not handled while a reconnect settles what the gap hid.
+    hold: bool = false
+    /// The event stream ended.
+    lost: bool = false
+    recovering: bool = false
+    /// The server knows the session is open; its operations are taken from here on.
+    ready: bool = false
+    /// The server took no more events: end the session.
+    over: bool = false
+    /// Operations taken from the host that must wait for another one.
+    held: Vec<Held> = []
+    close_ticket: Option<u64> = .None
+    /// Open connections free for another read.
+    idle: Vec<Conn> = []
+    /// Commands whose execution started; their replies only matter for the log.
+    detached: Vec<Conn> = []
+    exit_checked_ms: u64 = 0
+    exited: bool = false
+    poll_shells_ms: u64 = 0
+    shared_windows: u64 = 0
+}
+
+/// The server the session's calls go to; it changes when the session reconnects.
+service Line {
+    fn endpoint() -> Endpoint
+    fn retarget(e: Endpoint)
+}
+
+fn new_line(e: Endpoint) -> std.sync.Shared<std.sync.Mutex<Endpoint>> { std.sync.Shared.new_mutex<Endpoint>(e.clone()) }
+
+layer Line.At(e: view Endpoint): Line {
+    let held: std.sync.Shared<std.sync.Mutex<Endpoint>> = new_line(e)
+    fn endpoint() -> Endpoint { std.sync.Shared.with_mutex(held) { x => x.clone() } }
+    fn retarget(e: Endpoint) { std.sync.Shared.with_mutex(held) { mut x => x = e.clone() } }
+}
+
+/// A call without its own limit still ends when the server stays silent this long.
+const DEFAULT_WAIT_MS: u64 = 600_000
+
+layer Native.Live: Native needs { Line, Sockets, std.sys.Clock, std.sys.Random, std.Log } {
+    fn send(r: Request) -> Reply { exchange(Line.endpoint(), r, if r.timeout_ms == 0 { 60_000 } else { r.timeout_ms }) }
+    fn now() -> str { core.now_iso() }
+    fn uuid() -> str { core.uuid() }
+    fn log(line: str) { std.Log.warn(line, [std.log.Field.Str("provider", DRIVER)]) }
+}
+
+/// The services everything below runs on.
+bundle Wires = { Line, Native, Host, Sockets, Servers, orch_model.SessionHost, std.sys.Clock, std.Log }
+
+fn typed<T: contracts.Codec>(v: std.json.Value) -> T fails { contracts.DecodeError } {
+    let words = encode(v)
+    contracts.decode<T>(words)?
+}
+
+fn wire<T: contracts.Codec>(x: T) -> std.json.Value { std.json.Value.parse(contracts.encode(x)) ?? null() }
+
+/// Hands the server what the adapter published.
+fn Core.publish(mut c: Core) needs { Wires } {
+    if c.io.over { return }
+    let events: Vec<contracts.ProviderAdapterV2Event> = []
+    for e in std.mem.take(mut c.out) {
+        let event = try typed<contracts.ProviderAdapterV2Event>(e)
+        match move event {
+            .Ok(v) => events.push(v)
+            .Err(bad) => Native.log("OpenCode event ${text(e, "type")} does not fit the contract: expected ${bad.expected} at byte ${bad.at}")
+        }
+    }
+    if !events.is_empty() && !orch_model.SessionHost.emit(c.io.session, events) { c.io.over = true }
+    for offer in std.mem.take(mut c.offers) { Host.offer_continuation(c.io.session, offer) }
+}
+
+const SILENT_MS: u64 = 45_000
+
+/// Reads the event stream and handles what arrived.
+fn Core.absorb(mut c: Core) needs { Wires } {
+    let now = now_ms()
+    c.io.events.pump(now)
+    if !c.io.events.body.is_empty() {
+        let bytes = std.mem.take(mut c.io.events.body)
+        c.io.frames.feed(bytes.view_of(), mut c.io.queue)
+    }
+    if c.io.events.broken || c.io.events.done || now > c.io.events.heard_ms + SILENT_MS { c.io.lost = true }
+    if !c.io.hold {
+        for frame in std.mem.take(mut c.io.queue) {
+            let value = try { std.json.Value.parse(frame)? } catch { std.json.Bad { .. } => continue }
+            if decode_event(value) is .Some(e) { c.receive(e) }
+        }
+    }
+    c.publish()
+    c.tend_detached(now)
+}
+
+fn Core.tend_detached(mut c: Core, now: u64) needs { Wires } {
+    let i: u64 = 0
+    while i < c.io.detached.len() {
+        c.io.detached[i].pump(now)
+        if !c.io.detached[i].done && !c.io.detached[i].broken {
+            i += 1
+            continue
+        }
+        let reply = c.io.detached[i].reply()
+        if !reply.ok() { Native.log("OpenCode command failed after it started: ${reply.why()}") }
+        c.io.detached[i].close()
+        let _ = try c.io.detached.swap_remove(i)
+    }
+}
+
+fn Core.server_exited(mut c: Core) -> bool needs { Wires } {
+    let now = now_ms()
+    if c.io.exited || now < c.io.exit_checked_ms + 250 { return c.io.exited }
+    c.io.exit_checked_ms = now
+    if c.io.lease is .Some(lease) { c.io.exited = Servers.exited(lease) }
+    c.io.exited
+}
+
+struct Flight {
+    conn: Conn
+    request: Request
+    deadline: u64
+    /// Sent on a connection the server may have closed meanwhile.
+    reused: bool
+}
+
+fn Core.take_off(mut c: Core, r: Request) -> Flight needs { Wires } {
+    let now = now_ms()
+    let deadline = now + if r.timeout_ms == 0 { DEFAULT_WAIT_MS } else { r.timeout_ms }
+    let e = Line.endpoint()
+    let conn = Conn {}
+    let reused = false
+    // Only reads share connections: resending one the server dropped is harmless.
+    if r.method == "GET" {
+        if (try c.io.idle.pop()).ok() is .Some(free) {
+            conn = free
+            reused = true
+        }
+    }
+    if !reused { conn = Conn { fd: dial(e, std.num.min<u64>(10_000, deadline - now)) } }
+    conn.begin(e, r, "application/json")
+    Flight { conn, request: r.clone(), deadline, reused }
+}
+
+/// The reply once there is one.
+fn Core.land(mut c: Core, mut f: Flight) -> Option<Reply> needs { Wires } {
+    let now = now_ms()
+    if f.conn.fd < 0 && !f.conn.done { return .Some(Reply { lost: if c.server_exited() { "exited" } else { "transport" } }) }
+    f.conn.pump(now)
+    if f.conn.done {
+        let reply = f.conn.reply()
+        if f.conn.reusable() && c.io.idle.len() < 4 { c.io.idle.push(std.mem.replace(mut f.conn, Conn {})) } else { f.conn.close() }
+        return .Some(reply)
+    }
+    if f.conn.broken {
+        let silent = f.conn.head.is_none() && f.conn.rx.is_empty()
+        f.conn.close()
+        if f.reused && silent {
+            let e = Line.endpoint()
+            f.conn = Conn { fd: dial(e, 10_000) }
+            f.conn.begin(e, f.request, "application/json")
+            f.reused = false
+            return .None
+        }
+        return .Some(Reply { lost: if c.server_exited() { "exited" } else { "transport" } })
+    }
+    let lost: str = if now >= f.deadline { "timeout" } else if c.io.over { "closed" } else if c.server_exited() { "exited" } else { "" }
+    if lost.is_empty() { return .None }
+    f.conn.close()
+    .Some(Reply { lost })
+}
+
+fn Core.rest(c: Core, conn: Conn, wake: i32, ms: u64) needs { Wires } {
+    let fds: Vec<(i32, i16)> = [(conn.fd, conn.wants()), (c.io.events.fd, c.io.events.wants())]
+    for d in c.io.detached { fds.push((d.fd, d.wants())) }
+    wait_for(fds, wake, if c.io.held.is_empty() { ms } else { std.num.min<u64>(ms, 50) })
+}
+
+/// Calls while nothing but events may run in between.
+layer Outside.Live: Outside needs { Wires } {
+    fn send(mut c: Core, r: Request) -> Reply {
+        let f = c.take_off(r)
+        loop {
+            if c.land(mut f) is .Some(reply) { return reply.clone() }
+            c.absorb()
+            c.rest(f.conn, -1, 250)
+        }
+    }
+    fn command(mut c: Core, session: str, r: Request) -> Option<Reply> {
+        let f = c.take_off(r)
+        loop {
+            if c.land(mut f) is .Some(reply) { return .Some(reply.clone()) }
+            c.absorb()
+            if c.command_starts.lookup(session) == .Some(true) {
+                c.io.detached.push(std.mem.replace(mut f.conn, Conn {}))
+                return .None
+            }
+            c.rest(f.conn, -1, 250)
+        }
+    }
+    fn pause(mut c: Core, ms: u64) {
+        let until = now_ms() + ms
+        while now_ms() < until && !c.io.over {
+            c.absorb()
+            c.rest(Conn {}, -1, until - std.num.min<u64>(now_ms(), until))
+        }
+    }
+    fn reconnect(mut c: Core) -> Option<Connection> { c.reconnect_live() }
+    fn server_alive(c: Core) -> bool { if c.io.lease is .Some(lease) { !lease.external && !Servers.exited(lease) } else { false } }
+    fn await_stream(mut c: Core, _ms: u64) { c.absorb() }
+}
+
+fn Core.reconnect_live(mut c: Core) -> Option<Connection> needs { Wires } {
+    let spec: ServerSpec = if c.io.spec is .Some(s) { s.clone() } else { return .None }
+    let next = try Servers.borrow(spec)
+    let lease: Lease = match next {
+        .Ok(l) => l.clone()
+        .Err(e) => {
+            Native.log("Could not reach the OpenCode server again: ${e.detail}")
+            return .None
+        }
+    }
+    // The old lease goes after the new one is held, so a server that lives is not stopped.
+    let previous = std.mem.replace(mut c.io.lease, .Some(lease.clone()))
+    if previous is .Some(old) { Servers.release(old) }
+    Line.retarget(lease.endpoint)
+    c.io.exited = false
+    for i in 0..c.io.idle.len() { c.io.idle[i].close() }
+    c.io.idle.clear()
+    if !c.subscribe() { return .None }
+    .Some(Connection { version: lease.version.clone(), external: lease.external })
+}
+
+/// Opens the event stream. It is accepted before any call is made, so none of its events is missed.
+fn Core.subscribe(mut c: Core) -> bool needs { Wires } {
+    let e = Line.endpoint()
+    c.io.events.close()
+    c.io.events = Conn { fd: dial(e, 10_000), heard_ms: now_ms() }
+    c.io.frames = Frames {}
+    c.io.queue = []
+    c.io.lost = false
+    if c.io.events.fd < 0 { return false }
+    c.io.events.begin(e, request("event.subscribe", "GET", "/api/event", 0), "text/event-stream")
+    let deadline = now_ms() + 10_000
+    loop {
+        let now = now_ms()
+        c.io.events.pump(now)
+        if c.io.events.head is .Some(h) {
+            if h.status >= 200 && h.status < 300 && !c.io.events.broken { return true }
+        }
+        if c.io.events.broken || c.io.events.head.is_some() || now >= deadline {
+            c.io.events.close()
+            return false
+        }
+        wait_for([(c.io.events.fd, c.io.events.wants())], -1, deadline - now)
+    }
+}
+
+// Operations of the server, which may start while another one waits for OpenCode.
+
+fn Core.tend(mut c: Core) needs { Wires, Outside } {
+    if c.io.lost && !c.io.recovering && !c.closing && !c.has_failed() { c.recover() }
+    c.serve_tickets()
+}
+
+fn Core.recover(mut c: Core) needs { Wires, Outside } {
+    c.io.recovering = true
+    c.io.hold = true
+    c.stream_lost()
+    c.io.hold = false
+    c.io.recovering = false
+    c.publish()
+}
+
+/// The same calls, with other operations running in between. The layer below it serves those, so
+/// stacking it allows as many operations in flight as there are layers.
+layer Outside.Nested: Outside needs { Wires, Outside } {
+    fn send(mut c: Core, r: Request) -> Reply {
+        let f = c.take_off(r)
+        loop {
+            if c.land(mut f) is .Some(reply) { return reply.clone() }
+            c.absorb()
+            c.tend()
+            c.rest(f.conn, orch_model.SessionHost.wake_fd(c.io.session), 250)
+        }
+    }
+    fn command(mut c: Core, session: str, r: Request) -> Option<Reply> {
+        let f = c.take_off(r)
+        loop {
+            if c.land(mut f) is .Some(reply) { return .Some(reply.clone()) }
+            c.absorb()
+            c.tend()
+            if c.command_starts.lookup(session) == .Some(true) {
+                c.io.detached.push(std.mem.replace(mut f.conn, Conn {}))
+                return .None
+            }
+            c.rest(f.conn, orch_model.SessionHost.wake_fd(c.io.session), 250)
+        }
+    }
+    fn pause(mut c: Core, ms: u64) {
+        let until = now_ms() + ms
+        while now_ms() < until && !c.io.over {
+            c.absorb()
+            c.tend()
+            c.rest(Conn {}, orch_model.SessionHost.wake_fd(c.io.session), until - std.num.min<u64>(now_ms(), until))
+        }
+    }
+    ..
+}
+
+/// Whether an operation can run now, or must wait for one below it on the stack.
+fn Core.may_run(c: Core, h: Held, now: u64) -> bool {
+    let starts = h.ticket.op is .StartTurn(_) | .ResumeTurn(_) | .CompactThread(_)
+    // A turn waits out a reconnect, at most 30 seconds, and then fails with its reason.
+    if starts && c.io.recovering && now < h.since_ms + 30_000 { return false }
+    let session = gate_of(h.ticket.op)
+    session.is_empty() || !c.gates.contains(session)
+}
+
+/// The session an operation has to itself, or "".
+fn gate_of(op: orch_model.SessionOp) -> str {
+    match op {
+        .StartTurn(i) => native_of(i.provider_thread)
+        .ResumeTurn(i) => native_of(i.provider_thread)
+        .CompactThread(i) => native_of(i.provider_thread)
+        .RollbackThread { provider_thread, .. } => native_of(provider_thread)
+        .ForkThread(i) => native_of(i.source_provider_thread)
+        _ => ""
+    }
+}
+
+fn native_of(t: contracts.OrchestrationV2ProviderThread) -> str { text(get(wire(t), "nativeThreadRef"), "nativeId") }
+
+fn Core.serve_tickets(mut c: Core) needs { Wires, Outside } {
+    if !c.io.ready { return }
+    let now = now_ms()
+    while orch_model.SessionHost.next(c.io.session) is .Some(t) { c.io.held.push(Held { ticket: t.clone(), since_ms: now }) }
+    let i: u64 = 0
+    while i < c.io.held.len() && !c.io.over {
+        if !c.may_run(c.io.held[i], now) {
+            i += 1
+            continue
+        }
+        let next = (try c.io.held.remove(i)).ok() ?? return
+        c.serve(next.ticket)
+        i = 0
+    }
+}
+
+/// Runs a session's operations and events until it ends. The adapter's own state stays here.
+fn session_loop(input: orch_model.OpenSession, spec: ServerSpec, lease: Lease) needs { Wires, Outside, Windows } fails { orch_model.AdapterError } {
+    let o = obj()
+    o.s("threadId", input.thread_id)
+    o.s("providerSessionId", input.provider_session_id)
+    o.v("modelSelection", wire(input.model_selection))
+    o.v("runtimePolicy", wire(input.runtime_policy))
+    let config = Config { instance: input.instance.instance_id.clone(), cwd: spec.cwd.clone() }
+    let c = Core.new(o.done(), config, Connection { version: lease.version.clone(), external: lease.external })
+    c.io.lease = .Some(lease.clone())
+    c.io.spec = .Some(spec.clone())
+    c.io.session = input.provider_session_id.clone()
+    let refused: str = if c.subscribe() { "" } else { "The OpenCode server did not accept an event subscription." }
+    if refused.is_empty() {
+        c.open()
+        let record = try typed<contracts.OrchestrationV2ProviderSession>(c.provider_session_record())
+        match move record {
+            .Ok(session) => {
+                orch_model.SessionHost.opened(c.io.session, orch_model.OpenedSession { session, traits: session_traits() })
+                c.io.ready = true
+            }
+            .Err(bad) => { refused = "the session record does not fit the contract: expected ${bad.expected}" }
+        }
+    }
+    while refused.is_empty() && !c.io.over && !c.closing && !c.has_failed() {
+        c.absorb()
+        c.run_jobs()
+        c.tend()
+        let now = now_ms()
+        if c.has_shells() && now >= c.io.poll_shells_ms {
+            c.io.poll_shells_ms = now + 2_000
+            c.poll_shells()
+        }
+        c.publish()
+        if c.windows.len() != c.io.shared_windows {
+            c.io.shared_windows = c.windows.len()
+            Windows.put(input.instance.instance_id, c.windows)
+        }
+        if c.has_jobs() || c.closing || c.io.over || c.has_failed() { continue }
+        let conn = Conn {}
+        c.rest(conn, orch_model.SessionHost.wake_fd(c.io.session), if c.has_shells() { 500 } else { 5_000 })
+    }
+    c.closing = true
+    c.close()
+    c.publish()
+    c.io.events.close()
+    for i in 0..c.io.idle.len() { c.io.idle[i].close() }
+    for i in 0..c.io.detached.len() { c.io.detached[i].close() }
+    if c.io.lease is .Some(held) { Servers.release(held) }
+    for h in std.mem.take(mut c.io.held) { orch_model.SessionHost.reply(h.ticket.id, .Failed(orch_model.AdapterError.of(.SessionStopped, DRIVER, "", ""))) }
+    if c.io.close_ticket is .Some(ticket) { orch_model.SessionHost.reply(ticket, .Done) }
+    if !refused.is_empty() { fail orch_model.AdapterError.of(.OpenSession, DRIVER, c.io.session, refused) }
+    if c.has_failed() { fail orch_model.AdapterError.of(.EventStream, DRIVER, c.io.session, c.stream_failure) }
+}
+
+fn session_traits() -> orch_model.SessionTraits {
+    orch_model.SessionTraits { resume_turn: true, compact_thread: true, stop_task: true, await_background_tasks: true, unload_thread: true }
+}
+
+fn turn_record(i: orch_model.TurnInput) -> std.json.Value {
+    let o = obj()
+    if i.agent_feedback is .Some(f) { o.v("agentFeedback", wire(f)) }
+    o.v("appThread", wire(i.app_thread))
+    o.s("threadId", i.thread_id)
+    o.s("runId", i.run_id)
+    o.v("runOrdinal", std.json.Value.from_i64(i.run_ordinal))
+    o.v("providerTurnOrdinal", std.json.Value.from_i64(i.provider_turn_ordinal))
+    if i.resume { o.b("resume", true) }
+    o.s("attemptId", i.attempt_id)
+    o.s("rootNodeId", i.root_node_id)
+    o.v("providerThread", wire(i.provider_thread))
+    o.v("message", wire(i.message))
+    o.v("modelSelection", wire(i.model_selection))
+    o.v("runtimePolicy", wire(i.runtime_policy))
+    o.done()
+}
+
+/// The answer to an operation, and the id its error names.
+struct Answer {
+    value: std.json.Value = .Null
+    kind: str = "done"
+}
+
+fn Core.serve(mut c: Core, t: orch_model.Ticket) needs { Wires, Outside } {
+    if t.op is .Close {
+        c.closing = true
+        c.io.close_ticket = .Some(t.id)
+        return
+    }
+    let answer = try c.perform(t.op)
+    // An answer follows the events that led to it.
+    c.publish()
+    let reply: orch_model.SessionReply = match move answer {
+        .Ok(a) => try { session_reply(a)? } catch { contracts.DecodeError { at, expected } => .Failed(orch_model.AdapterError.of(.Protocol, DRIVER, "an answer does not fit the contract", "expected $expected at byte $at")) }
+        .Err(e) => .Failed(adapter_error(t.op, e))
+    }
+    orch_model.SessionHost.reply(t.id, reply)
+}
+
+fn thread_field(t: contracts.OrchestrationV2ProviderThread) -> Obj {
+    let o = obj()
+    o.v("providerThread", wire(t))
+    o
+}
+
+fn done_answer() -> Answer { Answer {} }
+
+fn Core.perform(mut c: Core, op: orch_model.SessionOp) -> Answer needs { Wires, Outside } fails { OpError } {
+    match op {
+        .EnsureThread { thread_id, title, model_selection, runtime_policy, existing, .. } => {
+            let o = obj()
+            o.s("threadId", thread_id)
+            if title is .Some(words) { o.s("title", words) }
+            o.v("modelSelection", wire(model_selection))
+            o.v("runtimePolicy", wire(runtime_policy))
+            if existing is .Some(known) { o.v("existingProviderThread", wire(known)) }
+            Answer { value: c.ensure_thread(o.done())?, kind: "thread" }
+        }
+        .ResumeThread { provider_thread, model_selection, runtime_policy, .. } => {
+            let o = thread_field(provider_thread)
+            if model_selection is .Some(m) { o.v("modelSelection", wire(m)) }
+            if runtime_policy is .Some(p) { o.v("runtimePolicy", wire(p)) }
+            Answer { value: c.resume_thread(o.done())?, kind: "thread" }
+        }
+        .StartTurn(i) => {
+            c.start_turn(turn_record(i))?
+            done_answer()
+        }
+        .ResumeTurn(i) => {
+            c.resume_turn(with(turn_record(i), "messageId", get(wire(i.message), "messageId")))?
+            done_answer()
+        }
+        .CompactThread(i) => {
+            c.compact_thread(turn_record(i))?
+            done_answer()
+        }
+        .SteerTurn(i) => {
+            let o = thread_field(i.provider_thread)
+            o.s("threadId", i.thread_id)
+            o.s("runId", i.run_id)
+            o.s("providerTurnId", i.provider_turn_id)
+            o.v("message", wire(i.message))
+            c.steer_turn(o.done())?
+            done_answer()
+        }
+        .InterruptTurn { provider_thread, provider_turn_id, request_runtime_restart } => {
+            let o = thread_field(provider_thread)
+            o.s("providerTurnId", provider_turn_id)
+            o.b("requestRuntimeRestart", request_runtime_restart)
+            c.interrupt_turn(o.done())?
+            done_answer()
+        }
+        .StopTask { provider_thread, task_id } => {
+            c.stop_task(wire(provider_thread), task_id)?
+            done_answer()
+        }
+        .AwaitBackgroundTasks { provider_thread, task_ids, awaited } => Answer { value: string_list(c.await_background_tasks(wire(provider_thread), task_ids, awaited)), kind: "ids" }
+        .UnloadThread { provider_thread, .. } => {
+            c.unload_thread(wire(provider_thread))
+            done_answer()
+        }
+        .RespondToRuntimeRequest { request_id, decision, answers_json, .. } => {
+            let o = obj()
+            o.s("requestId", request_id)
+            if decision is .Some(d) { o.v("decision", wire(d)) }
+            if answers_json is .Some(a) { o.v("answers", std.json.Value.parse(a) ?? null()) }
+            c.respond(o.done())?
+            done_answer()
+        }
+        .ReadThreadSnapshot { provider_thread } => Answer { value: c.read_snapshot(wire(provider_thread))?, kind: "snapshot" }
+        .RollbackThread { provider_thread, target, provider_thread_turns } => {
+            let o = thread_field(provider_thread)
+            let to = obj()
+            if target is .ProviderTurn { provider_turn, .. } {
+                to.s("type", "provider_turn")
+                to.v("providerTurn", wire(provider_turn))
+            } else { to.s("type", "thread_start") }
+            o.v("target", to.done())
+            let turns: Vec<std.json.Value> = []
+            for turn in provider_thread_turns { turns.push(wire(turn)) }
+            o.v("providerThreadTurns", list(turns))
+            Answer { value: c.rollback_thread(o.done())?, kind: "snapshot" }
+        }
+        .ForkThread(i) => {
+            let o = obj()
+            o.v("sourceProviderThread", wire(i.source_provider_thread))
+            if i.source_provider_turns is .Some(all) {
+                let turns: Vec<std.json.Value> = []
+                for turn in all { turns.push(wire(turn)) }
+                o.v("sourceProviderTurns", list(turns))
+            }
+            if i.provider_turn_id is .Some(id) { o.s("providerTurnId", id) }
+            o.s("targetThreadId", i.target_thread_id)
+            o.v("ownerNodeId", opt_str(i.owner_node_id))
+            if i.runtime_policy is .Some(p) { o.v("runtimePolicy", wire(p)) }
+            Answer { value: c.fork_thread(o.done())?, kind: "thread" }
+        }
+        .HasBackgroundWork { provider_thread_id, .. } => {
+            let found = false
+            if provider_thread_id is .Some(id) {
+                for s in c.threads.values() { if c.thread_id(s) == id && c.has_background(s) { found = true } }
+            } else { found = c.has_pending_background_work() }
+            Answer { value: jbool(found), kind: "flag" }
+        }
+        _ => fail OpError { tag: "Unsupported", detail: "this operation" }
+    }
+}
+
+fn session_reply(a: Answer) -> orch_model.SessionReply fails { contracts.DecodeError } {
+    match a.kind {
+        "thread" => .Thread(typed<contracts.OrchestrationV2ProviderThread>(a.value)?)
+        "snapshot" => {
+            let messages: Vec<contracts.OrchestrationV2ConversationMessage> = []
+            for m in list_at(a.value, "messages") { messages.push(typed<contracts.OrchestrationV2ConversationMessage>(m)?) }
+            .Snapshot(orch_model.ThreadSnapshot { provider_thread: typed<contracts.OrchestrationV2ProviderThread>(get(a.value, "providerThread"))?, messages })
+        }
+        "ids" => {
+            let ids: Vec<str> = []
+            for i in items(a.value) { ids.push(i.as_str() ?? "") }
+            .Ids(ids)
+        }
+        "flag" => .Flag(a.value.as_bool() ?? false)
+        _ => .Done
+    }
+}
+
+fn adapter_error(op: orch_model.SessionOp, e: OpError) -> orch_model.AdapterError {
+    let subject: str = match op {
+        .EnsureThread { thread_id, .. } => thread_id.clone()
+        .ResumeThread { provider_thread, .. } => text(wire(provider_thread), "id")
+        .StartTurn(i) => i.run_id.clone()
+        .ResumeTurn(i) => i.run_id.clone()
+        .CompactThread(i) => i.run_id.clone()
+        .SteerTurn(i) => i.run_id.clone()
+        .InterruptTurn { provider_turn_id, .. } => provider_turn_id.clone()
+        .RespondToRuntimeRequest { request_id, .. } => request_id.clone()
+        .ReadThreadSnapshot { provider_thread } => text(wire(provider_thread), "id")
+        .RollbackThread { provider_thread, .. } => text(wire(provider_thread), "id")
+        .ForkThread(i) => text(wire(i.source_provider_thread), "id")
+        _ => ""
+    }
+    let tag: orch_model.AdapterErrorTag = match e.tag {
+        "ProviderAdapterEnsureThreadError" => .EnsureThread
+        "ProviderAdapterResumeThreadError" => .ResumeThread
+        "ProviderAdapterTurnStartError" => .TurnStart
+        "ProviderAdapterSteerRunError" => .SteerRun
+        "ProviderAdapterInterruptError" => .Interrupt
+        "ProviderAdapterInterruptTimeoutError" => .InterruptTimeout
+        "ProviderAdapterReadThreadSnapshotError" => .ReadThreadSnapshot
+        "ProviderAdapterRollbackThreadError" => .RollbackThread
+        "ProviderAdapterForkThreadError" => .ForkThread
+        "ProviderAdapterEventStreamError" => .EventStream
+        "Unsupported" => .Unsupported
+        _ => .Protocol
+    }
+    let detail = tag == .Protocol || tag == .Unsupported
+    let out = orch_model.AdapterError.of(tag, DRIVER, if detail { e.detail } else { subject }, e.detail)
+    if !e.reason.is_empty() { out.reason = .Some(e.reason.clone()) }
+    out
+}

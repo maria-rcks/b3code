@@ -1,0 +1,336 @@
+/// A nonblocking HTTP/1.1 client over plain sockets: requests, the event stream, and one `poll`
+/// for all of them, so a session needs no thread besides its own.
+namespace provider_opencode2;
+
+/// Where a server listens, and the credentials to reach it.
+pub struct Endpoint {
+    host: str
+    port: u16
+    /// A path every request is below, without its last slash.
+    base: str = ""
+    /// The `Authorization` value.
+    auth: str = ""
+}
+
+/// `None` for a URL this client cannot reach: anything but `http://`.
+pub fn Endpoint.parse(url: str, password: str) -> Option<Endpoint> {
+    let u = (try http.parse_url(url.trim())).ok() ?? return .None
+    if u.scheme is .Https { return .None }
+    let base = u.target.clone()
+    if index_of(base, "?", 0) is .Some(at) { base = base[0..at].clone() }
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    // OpenCode 2 accepts only HTTP Basic auth, always with this user name.
+    let auth = "Basic ${std.enc.base64_str(std.bytes.of_str("opencode:$password"), .Standard)}"
+    .Some(Endpoint { host: u.host.clone(), port: if u.port == 0 { 80 } else { u.port }, base, auth })
+}
+
+/// Largest response body a request accepts.
+const MAX_BODY: u64 = 67_108_864
+const MAX_HEAD: u64 = 262_144
+const READ_BUDGET: u64 = 1_048_576
+const F_DUPFD_CLOEXEC: i32 = 1030
+
+/// One connection and what is under way on it. Its descriptor is raw and closed by `close`.
+pub struct Conn {
+    fd: i32 = -1
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    head: Option<http.ReplyHead> = .None
+    decoder: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    /// Body bytes still to come, for a body of a stated length.
+    left: u64 = 0
+    /// Decoded body bytes nobody has taken yet.
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    done: bool = false
+    broken: bool = false
+    /// When the last byte arrived.
+    heard_ms: u64 = 0
+}
+
+pub bundle Sockets = { std.os.Libc, std.sys.Net, std.sys.Dns }
+
+/// A connected nonblocking socket, or -1. Waits at most `timeout_ms`.
+fn dial(e: Endpoint, timeout_ms: u64) -> i32 needs { Sockets } {
+    let names: Vec<str> = if e.host == "localhost" { ["127.0.0.1", "::1"] } else {
+        (try std.sys.Dns.resolve(e.host)).ok() ?? return -1
+    }
+    for name in names {
+        let addr: std.sys.SocketAddr = if (try std.sys.Ipv4Addr.parse(name)).ok() is .Some(v4) {
+            std.sys.SocketAddr.v4(v4, e.port)
+        } else if (try std.sys.Ipv6Addr.parse(name)).ok() is .Some(v6) {
+            std.sys.SocketAddr.v6(v6, e.port)
+        } else { continue }
+        let raw = try { connect_raw(addr, timeout_ms)? } catch { std.sys.IoError { .. } | std.os.Errno { .. } => -1 }
+        if raw >= 0 { return raw }
+    }
+    -1
+}
+
+fn connect_raw(addr: std.sys.SocketAddr, timeout_ms: u64) -> i32 needs { std.os.Libc, std.sys.Net } fails { std.sys.IoError, std.os.Errno } {
+    let wait = std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: ((timeout_ms % 1000) * 1_000_000).to_i64() }
+    let fd = std.sys.Net.connect(addr, .Some(wait))?
+    let raw = try std.os.Libc.fcntl(fd.borrow().raw_fd(), F_DUPFD_CLOEXEC, 10)
+    std.sys.Net.close_quiet(move fd)
+    match raw {
+        .Ok(copy) => {
+            std.os.fcntl_nonblocking(copy, true)?
+            copy
+        }
+        .Err(e) => fail e
+    }
+}
+
+pub fn Conn.close(mut c: Conn) needs { std.os.Libc } {
+    if c.fd >= 0 { std.sys.close_raw(c.fd) }
+    c.fd = -1
+}
+
+/// Queues `r` on a connection that has nothing under way.
+fn Conn.begin(mut c: Conn, e: Endpoint, r: Request, accept: str) {
+    let query: str = ""
+    for q in r.query {
+        query.push(if query.is_empty() { "?" } else { "&" })
+        query.push("${encode_uri_component(q.0)}=${encode_uri_component(q.1)}")
+    }
+    let body: str = if r.body.is_null() { "" } else { encode(r.body) }
+    c.out.push_str("${r.method} ${e.base}${r.path}$query HTTP/1.1\r\nHost: ${e.host}:${e.port}\r\nAuthorization: ${e.auth}\r\nAccept: $accept\r\n")
+    if !body.is_empty() { c.out.push_str("Content-Type: application/json\r\n") }
+    if r.method != "GET" { c.out.push_str("Content-Length: ${body.len()}\r\n") }
+    c.out.push_str("\r\n")
+    c.out.push_str(body)
+    c.head = .None
+    c.decoder = http.ChunkedDecoder.new()
+    c.left = 0
+    c.body.clear()
+    c.done = false
+}
+
+/// Moves bytes both ways without blocking.
+fn Conn.pump(mut c: Conn, now_ms: u64) needs { std.os.Libc } {
+    if c.fd < 0 || c.broken { return }
+    while !c.out.is_empty() {
+        let wrote: i64 = try { std.os.Libc.write(c.fd, c.out.view_of())? } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN && code != std.os.EINTR { c.broken = true }
+                0
+            }
+        }
+        if wrote <= 0 { break }
+        c.out.consume(wrote.to_u64())
+    }
+    let chunk: [u8; 16384] = [0; 16384]
+    let taken: u64 = 0
+    let ended = false
+    while taken < READ_BUDGET {
+        let n: i64 = try { std.os.Libc.read(c.fd, mut chunk)? } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN && code != std.os.EINTR { ended = true }
+                -1
+            }
+        }
+        if n < 0 { break }
+        if n == 0 {
+            ended = true
+            break
+        }
+        c.rx.push_bytes(chunk[0..n.to_u64()])
+        taken += n.to_u64()
+    }
+    if taken > 0 { c.heard_ms = now_ms }
+    let fine = try {
+        c.read_reply()?
+        true
+    } catch { http.BadReply { .. } => false }
+    if !fine { c.broken = true }
+    if ended && !c.done {
+        // A body without framing ends with its connection; anything else was cut off.
+        let open = if c.head is .Some(h) { h.framing is .UntilClose } else { false }
+        if open { c.done = true } else { c.broken = true }
+        c.broken = c.broken || !c.done
+    }
+    if ended { c.close() }
+}
+
+fn Conn.read_reply(mut c: Conn) fails { http.BadReply } {
+    if c.done { return }
+    if c.head.is_none() {
+        // The parser fails on a head that is not complete, so look for its end first.
+        loop {
+            if !head_complete(c.rx.view_of()) {
+                if c.rx.len() > MAX_HEAD { fail http.BadReply { at: MAX_HEAD } }
+                return
+            }
+            let head = http.parse_reply_head(c.rx.view_of(), false)?
+            c.rx.consume(head.body_start)
+            if head.status >= 200 {
+                if head.framing is .Sized { len } { c.left = len }
+                if head.framing is .Empty { c.done = true }
+                c.head = .Some(head)
+                break
+            }
+        }
+    }
+    if c.done { return }
+    let .Some(head) = c.head else { return }
+    if head.framing is .Chunked {
+        let used = c.decoder.feed(c.rx.view_of(), mut c.body)?
+        c.rx.consume(used)
+        if c.decoder.is_done() { c.done = true }
+    } else if head.framing is .Sized { .. } {
+        let take = std.num.min<u64>(c.left, c.rx.len())
+        c.body.push_bytes(c.rx.view_of()[0..take])
+        c.rx.consume(take)
+        c.left -= take
+        if c.left == 0 { c.done = true }
+    } else {
+        c.body.push_bytes(c.rx.view_of())
+        c.rx.clear()
+    }
+    if c.body.len() > MAX_BODY { fail http.BadReply { at: MAX_BODY } }
+}
+
+fn head_complete(d: [u8]) -> bool {
+    let at: u64 = 0
+    while at + 3 < d.len() {
+        if d[at] == '\r' && d[at + 1] == '\n' && d[at + 2] == '\r' && d[at + 3] == '\n' { return true }
+        at += 1
+    }
+    false
+}
+
+fn Conn.header(c: Conn, name: str) -> str {
+    let .Some(h) = c.head else { return "" }
+    for line in h.headers.split("\n") {
+        let .Some(colon) = index_of(line, ":", 0) else { continue }
+        let key: str = line[0..colon].clone()
+        let value: str = line[colon + 1..line.len()].clone()
+        if lower(key).trim() == name { return value.trim() }
+    }
+    ""
+}
+
+/// The reply once `done`, as the adapter reads it.
+fn Conn.reply(c: Conn) -> Reply {
+    if c.broken { return Reply { lost: "transport" } }
+    let status: u64 = if c.head is .Some(h) { h.status.to_u64() } else { 0 }
+    if c.body.is_empty() { return Reply { status } }
+    let kind = lower(c.header("content-type"))
+    if kind.starts_with("image/") || kind.starts_with("application/octet-stream") {
+        let o = obj()
+        o.s("base64", std.enc.base64_str(c.body.view_of(), .Standard))
+        o.n("bytes", c.body.len())
+        return Reply { status, body: o.done() }
+    }
+    let body = try { std.json.Value.parse_bytes(c.body.view_of())? } catch { std.json.Bad { .. } => return Reply { status, lost: if status >= 200 && status < 300 { "decode" } else { "" } } }
+    Reply { status, body }
+}
+
+/// Whether the connection can carry another request.
+fn Conn.reusable(c: Conn) -> bool { c.fd >= 0 && c.done && !c.broken && c.rx.is_empty() && lower(c.header("connection")) != "close" }
+
+fn Conn.wants(c: Conn) -> i16 { if c.out.is_empty() { std.os.POLLIN } else { std.os.POLLIN | std.os.POLLOUT } }
+
+/// Sleeps until one of the connections, or `wake`, has something to do. At most 15 connections.
+fn wait_for(conns: Vec<(i32, i16)>, wake: i32, timeout_ms: u64) needs { std.os.Libc } {
+    let fds = std.os.poll_batch(wake, std.os.POLLIN)
+    let n: u64 = 1
+    for c in conns {
+        if c.0 < 0 || n >= 16 { continue }
+        fds.items[n] = std.os.PollFd { fd: c.0, events: c.1, revents: 0i16 }
+        n += 1
+    }
+    // An interrupted or failed poll only means looking early.
+    let _ = try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(n), std.num.min<u64>(timeout_ms, 60_000).to_i32())
+}
+
+/// One whole request on its own connection, blocking the calling thread for at most `timeout_ms`.
+pub fn exchange(e: Endpoint, r: Request, timeout_ms: u64) -> Reply needs { Sockets, std.sys.Clock } {
+    let c = Conn { fd: dial(e, timeout_ms) }
+    if c.fd < 0 { return Reply { lost: "transport" } }
+    let deadline = now_ms() + timeout_ms
+    c.begin(e, r, "application/json")
+    let reply = c.finish(deadline)
+    c.close()
+    reply
+}
+
+/// Waits for the request under way.
+fn Conn.finish(mut c: Conn, deadline: u64) -> Reply needs { std.os.Libc, std.sys.Clock } {
+    loop {
+        let now = now_ms()
+        c.pump(now)
+        if c.done || c.broken { return c.reply() }
+        if now >= deadline { return Reply { lost: "timeout" } }
+        wait_for([(c.fd, c.wants())], -1, deadline - now)
+    }
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Splits an event stream into its frames' data.
+pub struct Frames {
+    line: std.bytes.Bytes = std.bytes.Bytes.new()
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    has_data: bool = false
+}
+
+/// The data of every event `bytes` completes, in order. Comments and other fields are dropped.
+pub fn Frames.feed(mut f: Frames, bytes: [u8], mut out: Vec<str>) {
+    for b in bytes {
+        if b != '\n' {
+            f.line.push_byte(b)
+            continue
+        }
+        let end = f.line.len()
+        if end > 0 && f.line.view_of()[end - 1] == '\r' { f.line.truncate(end - 1) }
+        if f.line.is_empty() {
+            if f.has_data { out.push(f.data.to_str() ?? "") }
+            f.data.clear()
+            f.has_data = false
+            continue
+        }
+        let line = f.line.view_of()
+        if line.len() >= 5 && line[0] == 'd' && line[1] == 'a' && line[2] == 't' && line[3] == 'a' && line[4] == ':' {
+            let from: u64 = if line.len() > 5 && line[5] == ' ' { 6 } else { 5 }
+            if f.has_data { f.data.push_byte('\n') }
+            f.data.push_bytes(line[from..line.len()])
+            f.has_data = true
+        }
+        f.line.clear()
+    }
+}
+
+test "event frames survive any split" {
+    let source = ": hi\r\ndata: {\"a\":1}\r\n\r\nevent: x\ndata: one\ndata: two\n\n\n"
+    for cut in 0..source.len() {
+        let f = Frames {}
+        let out: Vec<str> = []
+        let bytes = std.bytes.of_str(source)
+        f.feed(bytes.view_of()[0..cut], mut out)
+        f.feed(bytes.view_of()[cut..bytes.len()], mut out)
+        assert out == ["{\"a\":1}", "one\ntwo"]
+    }
+}
+
+test "endpoints" {
+    let e = Endpoint.parse("http://127.0.0.1:4096/base/", "pä") ?? Endpoint { host: "", port: 0 }
+    assert e.port == 4096
+    assert e.base == "/base"
+    assert e.auth == "Basic b3BlbmNvZGU6cMOk"
+    assert Endpoint.parse("https://x", "").is_none()
+}
+
+test "replies arrive in pieces" {
+    let c = Conn {}
+    c.rx.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"")
+    c.read_reply()?
+    assert !c.done
+    c.rx.push_str("\r\n3\r\n:1}\r\n0\r\n\r\n")
+    c.read_reply()?
+    assert c.done
+    assert encode(c.reply().body) == "{\"a\":1}"
+    let refused = Conn {}
+    refused.rx.push_str("HTTP/1.1 404 Not Found\r\nContent-Length: 32\r\n\r\n{\"_tag\":\"SessionNotFoundError\"}  ")
+    refused.read_reply()?
+    assert refused.reply().tag() == "SessionNotFoundError"
+}
