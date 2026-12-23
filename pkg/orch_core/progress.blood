@@ -1,0 +1,365 @@
+/// What a delegated task has come to: whether its child still works, which of the child's runs carries
+/// the result, and the text the parent gets. Pure rules over the child's rows, ported from
+/// subagentProjection.ts and RestartBackgroundNote.ts.
+///
+/// The child's rows are a [[contracts.OrchestrationV2ThreadProjection]] holding `runs`, the user
+/// `messages` that mark monitor updates and wakes, `subagents` and `provider_threads`.
+///
+/// Covers [[task_progress]], [[task_runs]], [[task_result_run]], [[task_awaits_work]], [[run_outcome]],
+/// [[subagent_result]], [[wake_detail]], [[subagent_title]], [[subagent_thread]].
+namespace orch_core
+
+// ---- statuses ----------------------------------------------------------------------------------
+
+/// The status a task ends with when its run ends like this; `.None` while the run goes on.
+pub fn task_terminal_status(s: contracts.OrchestrationV2RunStatus) -> Option<contracts.OrchestrationV2TurnItemStatus> {
+    match s {
+        .Completed => .Some(.Completed)
+        .Failed => .Some(.Failed)
+        .Cancelled | .RolledBack => .Some(.Cancelled)
+        .Interrupted => .Some(.Interrupted)
+        .Preparing | .Queued | .Starting | .Running | .Waiting => .None
+    }
+}
+
+pub fn is_terminal_task(s: contracts.OrchestrationV2TurnItemStatus) -> bool { s is .Completed | .Failed | .Cancelled | .Interrupted }
+
+/// A node's status for its task's. Nodes have one more, `rolled_back`, which no task ends with.
+pub fn node_status(s: contracts.OrchestrationV2TurnItemStatus) -> contracts.OrchestrationV2ExecutionNodeStatus {
+    match s {
+        .Idle => .Idle
+        .Pending => .Pending
+        .Running => .Running
+        .Waiting => .Waiting
+        .Completed => .Completed
+        .Failed => .Failed
+        .Cancelled => .Cancelled
+        .Interrupted => .Interrupted
+    }
+}
+
+/// A shell or monitor lost in a restart matters only when the agent said it waited on it.
+priv fn is_awaited_work(w: contracts.OrchestrationV2RestartCancelledBackgroundWork) -> bool { w.awaited || !(w.kind is .Shell | .Monitor) }
+
+/// The run's status, or `interrupted` when a restart took work it was waiting on.
+pub fn run_outcome(r: contracts.OrchestrationV2Run) -> contracts.OrchestrationV2RunStatus {
+    if r.status is .Completed | .Cancelled && r.restart_cancelled_background_work is .Some(lost) && lost.any({ w => is_awaited_work(w) }) { return .Interrupted }
+    r.status
+}
+
+// ---- which run counts --------------------------------------------------------------------------
+
+/// Monitor-update runs that are never a task's work: queued ones, which can wait on a usage limit
+/// without a hold, and completed ones, which only acknowledged the update. One executing, or one that
+/// ended without completing, may have stopped or lost the work the task waits on.
+priv fn monitor_update_runs(messages: Vec<contracts.OrchestrationV2ConversationMessage>, runs: Vec<contracts.OrchestrationV2Run>, queued_only: bool) -> Set<str> {
+    let updates: Set<str> = Set.new()
+    for m in messages {
+        if m.run_id is .Some(id) && m.notification is .Some(n) && n.source is .Monitor(_) && n.outcome is .Updated { let _ = updates.insert(id.value.clone()) }
+    }
+    let out: Set<str> = Set.new()
+    for r in runs { if (r.status is .Queued || (r.status is .Completed && !queued_only)) && updates.contains(r.id.value) { let _ = out.insert(r.id.value.clone()) } }
+    out
+}
+
+/// The same task's completed runs before `run`, latest first: where its report is when `run` completed
+/// without saying anything. Ends at another task's run or at any other outcome.
+pub fn task_report_runs(all: contracts.OrchestrationV2ThreadProjection, run: contracts.OrchestrationV2Run) -> Vec<contracts.OrchestrationV2Run> {
+    if !(run.status is .Completed) { return [] }
+    let monitors = monitor_update_runs(all.messages, all.runs, false)
+    let earlier: Vec<contracts.OrchestrationV2Run> = []
+    for r in all.runs { if r.id != run.id && r.started_at.is_some() && !(r.status is .RolledBack) && !monitors.contains(r.id.value) && ran_after(run, r) { earlier.push(r.clone()) } }
+    earlier.sort_by { a, b => if ran_after(a, b) { .Less } else { .Greater } }
+    let end: u64 = 0
+    while end < earlier.len() && earlier[end].status is .Completed && earlier[end].delegated_task_id == run.delegated_task_id { end += 1 }
+    earlier.truncate(end)
+    earlier
+}
+
+/// A child's own task that keeps it from being done. Publishing a result precedes scheduling the wake,
+/// so an undelivered result still counts between those two transactions.
+pub fn holds_completion(t: contracts.OrchestrationV2Subagent) -> bool {
+    is_work_active(t.status) || (!(t.status is .Idle) && t.completion_delivery is .Some(d) && d.state is .Pending | .Claimed)
+}
+
+@derive(Copy, Eq, Show)
+pub enum TaskState { Working, WaitingForChildren, ResultAvailable }
+
+pub struct TaskProgress {
+    pub state: TaskState,
+    pub result_run: Option<contracts.OrchestrationV2Run>,
+    /// Working only because of a held message the user wrote, which a cancel does not wait for.
+    pub only_awaits_user_run: bool = false,
+}
+
+/// `delegatedTaskProgress`. `unsettled`: the task has no result and no cancel, so a monitor-woken run
+/// that completed continued its wait and is its work, not an acknowledgement after its report.
+pub fn task_progress(all: contracts.OrchestrationV2ThreadProjection, unsettled: bool) -> TaskProgress {
+    let monitors = monitor_update_runs(all.messages, all.runs, unsettled)
+    // Held wakes wait on nobody, but a held message the user wrote is the child's next work.
+    let written: Set<str> = Set.new()
+    for m in all.messages { if m.created_by is .User && m.notification.is_none() && m.run_id is .Some(id) { let _ = written.insert(id.value.clone()) } }
+    let active: bool = false
+    let awaits_user: bool = false
+    let at: Option<u64> = .None
+    for i in 0..all.runs.len() {
+        let status = all.runs[i].status
+        if status is .RolledBack || monitors.contains(all.runs[i].id.value) { continue }
+        if is_held(all.runs[i]) {
+            if written.contains(all.runs[i].id.value) { awaits_user = true }
+        } else if !is_terminal_run(all.runs[i]) {
+            active = true
+        } else if (all.runs[i].started_at.is_some() || all.runs[i].ordinal == 1) && !(at is .Some(j) && !ran_after(all.runs[i], all.runs[j])) {
+            at = .Some(i)
+        }
+    }
+    let result: Option<contracts.OrchestrationV2Run> = match at { .Some(i) => .Some(all.runs[i].clone()), .None => .None }
+    let children = all.subagents.any({ t => holds_completion(t) }) || all.provider_threads.any({ t => t.pending_background_tasks.any({ w => background_task_holds(w) }) })
+    TaskProgress {
+        state: if active || awaits_user || result.is_none() { .Working } else if children { .WaitingForChildren } else { .ResultAvailable },
+        only_awaits_user_run: awaits_user && !active && result.is_some(),
+        result_run: result,
+    }
+}
+
+/// A queued run waiting for a person to resume the queue.
+pub fn is_held(r: contracts.OrchestrationV2Run) -> bool { r.status is .Queued && r.queue_held == .Some(true) }
+
+/// A follow-up task's runs: those tagged with it, and the untagged wakes for subagents they started.
+pub fn task_runs(all: contracts.OrchestrationV2ThreadProjection, task_id: str) -> Vec<contracts.OrchestrationV2Run> {
+    let owned: Set<str> = Set.new()
+    let untagged: Set<str> = Set.new()
+    for r in all.runs {
+        if r.delegated_task_id is .Some(id) {
+            if id.value == task_id { let _ = owned.insert(r.id.value.clone()) }
+        } else {
+            let _ = untagged.insert(r.id.value.clone())
+        }
+    }
+    let grew = owned.len() > 0
+    while grew {
+        grew = false
+        for m in all.messages {
+            let .Some(id) = m.run_id else { continue }
+            let .Some(wake) = m.delegated_completion else { continue }
+            if untagged.contains(id.value) && !owned.contains(id.value) && owned.contains(wake.parent_run_id.value) { grew = owned.insert(id.value.clone()) || grew }
+        }
+    }
+    [r.clone() for r in all.runs if owned.contains(r.id.value)]
+}
+
+/// Whether these runs still owe a subagent they started its result, or await background work they started.
+pub fn task_awaits_work(runs: Vec<contracts.OrchestrationV2Run>, subagents: Vec<contracts.OrchestrationV2Subagent>, provider_threads: Vec<contracts.OrchestrationV2ProviderThread>) -> bool {
+    let ids: Set<str> = Set.new()
+    for r in runs { let _ = ids.insert(r.id.value.clone()) }
+    for t in subagents { if t.run_id is .Some(id) && ids.contains(id.value) && holds_completion(t) { return true } }
+    for t in provider_threads {
+        for w in t.pending_background_tasks { if orch_model.task_run_id(w) is .Some(id) && ids.contains(id) && background_task_holds(w) { return true } }
+    }
+    false
+}
+
+/// A follow-up task's latest run, passing over queued work it no longer waits on. Executing work
+/// reports the task's state; a reordered queue can finish a newer run before an older one.
+pub fn task_result_run(runs: Vec<contracts.OrchestrationV2Run>) -> Option<contracts.OrchestrationV2Run> {
+    let executing: Option<u64> = .None
+    let queued: Option<u64> = .None
+    let awaited: Option<u64> = .None
+    let newest: Option<u64> = .None
+    for i in 0..runs.len() {
+        newest = newer(runs, newest, i)
+        if cancelled_before_start(runs[i]) || is_held(runs[i]) { continue }
+        awaited = newer(runs, awaited, i)
+        if is_active_run(runs[i]) { executing = newer(runs, executing, i) }
+        if runs[i].status is .Queued { queued = newer(runs, queued, i) }
+    }
+    let at: Option<u64> = if executing.is_some() { executing } else if queued.is_some() { queued } else if awaited.is_some() { awaited } else { newest }
+    match at { .Some(i) => .Some(runs[i].clone()), .None => .None }
+}
+
+priv fn newer(runs: Vec<contracts.OrchestrationV2Run>, best: Option<u64>, i: u64) -> Option<u64> {
+    if best is .Some(j) && runs[i].ordinal <= runs[j].ordinal { best } else { .Some(i) }
+}
+
+/// `cancelCoversRun`: `run` is the task's latest work run. A cancel also covers it when the run the
+/// cancel stopped can never be a result: it ended before starting, or it completed as a monitor
+/// acknowledgement.
+pub fn cancel_covers_run(all: contracts.OrchestrationV2ThreadProjection, cancelled: Option<contracts.RunId>, run: contracts.OrchestrationV2Run) -> bool {
+    let .Some(id) = cancelled else { return false }
+    if id == run.id { return true }
+    let .Some(stopped) = find_run(all.runs, id.value) else { return false }
+    if stopped.completed_at.is_none() { return false }
+    let never = stopped.started_at.is_none() || (stopped.status is .Completed && monitor_update_runs(all.messages, [stopped.clone()], false).contains(id.value))
+    never && ran_after(stopped, run)
+}
+
+// ---- the result --------------------------------------------------------------------------------
+
+pub struct TaskResult { pub text: str, pub message_id: Option<contracts.MessageId> = .None, pub turn_item_id: Option<contracts.TurnItemId> = .None }
+
+/// Turn item types [[subagent_result]] reads.
+pub const RESULT_ITEM_TYPES: Vec<str> = ["assistant_message", "error", "system_notice", "run_interrupt_result"]
+
+/// The text a finished task reports. `all.runs` scopes where a run that completed without saying
+/// anything finds its report; `messages` and `turn_items` must hold the assistant records of each.
+pub fn subagent_result(all: contracts.OrchestrationV2ThreadProjection, run: contracts.OrchestrationV2Run) -> TaskResult {
+    let own = result_of_run(all, run)
+    if !(run.status is .Completed) || own.message_id.is_some() || own.turn_item_id.is_some() || stop_notice(all.turn_items, run).is_some() { return own }
+    for earlier in task_report_runs(all, run) {
+        let report = result_of_run(all, earlier)
+        if report.message_id.is_some() || report.turn_item_id.is_some() { return report }
+    }
+    own
+}
+
+/// The provider's stop reason for a run, which its result ends with. Codex ends a hook-stopped turn as
+/// completed or interrupted, depending on its version.
+priv fn stop_notice(items: Vec<contracts.OrchestrationV2TurnItem>, run: contracts.OrchestrationV2Run) -> Option<str> {
+    let reason = orch_model.run_signal_turn_item_id(run.id.value, "provider-stop-reason")
+    let interrupt = orch_model.run_signal_turn_item_id(run.id.value, "interrupt-result")
+    for item in items {
+        let id = orch_model.item_id(item)
+        if (id != reason && id != interrupt) || orch_model.item_status(item) is .Cancelled { continue }
+        match item {
+            .SystemNotice(x) => return .Some(x.message.clone())
+            .RunInterruptResult(x) => return .Some(x.message.clone())
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn blank(s: str) -> bool { contracts.trim_js(s).is_empty() }
+
+priv fn result_of_run(all: contracts.OrchestrationV2ThreadProjection, run: contracts.OrchestrationV2Run) -> TaskResult {
+    let said: Option<contracts.OrchestrationV2TurnItemAssistantMessage> = .None
+    let failed: Option<contracts.OrchestrationV2TurnItemError> = .None
+    for item in all.turn_items {
+        match item {
+            .AssistantMessage(x) => if x.run_id == .Some(run.id.clone()) && !blank(x.text) && !(said is .Some(s) && x.ordinal <= s.ordinal) { said = .Some(x.clone()) }
+            .Error(x) => if run.status is .Failed && x.run_id == .Some(run.id.clone()) && !(failed is .Some(f) && x.ordinal <= f.ordinal) { failed = .Some(x.clone()) }
+            _ => {}
+        }
+    }
+    // Prefer turn item order; providers can finalize messages with identical timestamps.
+    let message: Option<contracts.OrchestrationV2ConversationMessage> = .None
+    for m in all.messages {
+        if m.run_id != .Some(run.id.clone()) || !(m.role is .Assistant) || blank(m.text) { continue }
+        if said is .Some(s) && m.id == s.message_id {
+            message = .Some(m.clone())
+            break
+        }
+        if message is .Some(k) && (m.updated_at.epoch_ms < k.updated_at.epoch_ms || (m.updated_at.epoch_ms == k.updated_at.epoch_ms && m.created_at.epoch_ms <= k.created_at.epoch_ms)) { continue }
+        message = .Some(m.clone())
+    }
+    let report: Option<str> = match message { .Some(m) => .Some(m.text.clone()), .None => match said { .Some(s) => .Some(s.text.clone()), .None => .None } }
+    let text: str = ""
+    if failed is .Some(f) {
+        text = f.failure.message.clone()
+        if said is .Some(s) && s.ordinal < f.ordinal { text = "$text\n\nLast assistant message before the run failed:\n\n${report ?? ""}" }
+    } else {
+        text = report ?? (if run.status is .Completed { "Child task completed without an assistant result." } else { "Child task ended with status ${wire(contracts.encode(run.status))}." })
+        if stop_notice(all.turn_items, run) is .Some(notice) { text = "$text\n\n$notice" }
+    }
+    let model: Option<str> = match latest_turn_for_attempt(all.provider_turns, run.active_attempt_id) { .Some(t) => t.model.clone(), .None => .None }
+    if model is .Some(ran) && ran != run.model_selection.model { text = "Requested model ${run.model_selection.model}; the provider reported running $ran.\n\n$text" }
+    let message_id: Option<contracts.MessageId> = .None
+    if failed.is_none() { message_id = match message { .Some(m) => .Some(m.id.clone()), .None => match said { .Some(s) => .Some(s.message_id.clone()), .None => .None } } }
+    TaskResult { text, message_id, turn_item_id: match failed { .Some(f) => .Some(f.id.clone()), .None => match said { .Some(s) => .Some(s.id.clone()), .None => .None } } }
+}
+
+/// The name inside an encoded enum.
+pub fn wire(json: str) -> str { json.replace("\"", "") }
+
+const INLINE_BYTES: u64 = 16_000
+
+/// What a wake tells the parent: each task's result while they fit, and where to read the others.
+pub fn wake_detail(task_ids: Vec<contracts.NodeId>, tasks: Vec<contracts.OrchestrationV2Subagent>) -> str {
+    let left = INLINE_BYTES
+    let out: Vec<str> = []
+    for id in task_ids {
+        // A follow-up gets a fresh task id; the child thread links it to the task the agent started.
+        let label: str = "Delegated task ${id.value}"
+        let result: Option<str> = .None
+        let found: bool = false
+        for t in tasks {
+            if t.id != id { continue }
+            found = true
+            if t.title is .Some(title) { label.push(" ($title)") }
+            if t.child_thread_id is .Some(thread) { label.push(" in child thread ${thread.value}") }
+            label.push(" [${wire(contracts.encode(t.status))}]")
+            result = t.result.clone()
+            break
+        }
+        if !found { label.push(" reached a terminal state") }
+        if result is .Some(r) {
+            let detail: str = "$label:\n$r"
+            if detail.len() <= left {
+                left -= detail.len()
+                out.push(detail)
+                continue
+            }
+        }
+        out.push("$label. Use task_status with taskId ${id.value} to read the result.")
+    }
+    std.text.join(out, "\n\n")
+}
+
+// ---- the child thread --------------------------------------------------------------------------
+
+/// A child's title: what the agent called the task, or the start of its prompt.
+pub fn subagent_title(parent_title: str, title: Option<str>, prompt: str, ordinal: i64) -> str {
+    let named: str = match title { .Some(t) => contracts.trim_js(t).to_owned(), .None => "" }
+    let detail: str = if named.is_empty() { contracts.trim_js(prompt).to_owned() } else { named }
+    if detail.is_empty() { return "$parent_title subagent $ordinal" }
+    if contracts.len16(detail) <= 72 { return detail }
+    "${detail[0..prefix16(detail, 69)]}..."
+}
+
+/// Bytes of the longest prefix within `units` UTF-16 units that splits no character.
+priv fn prefix16(s: str, units: u64) -> u64 {
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < s.len() {
+        let c = s.byte(at)
+        let size: u64 = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+        used += if size == 4 { 2 } else { 1 }
+        if used > units { break }
+        at += size
+    }
+    at
+}
+
+pub struct ChildSpec {
+    pub id: str,
+    pub node_id: str,
+    pub title: str,
+    pub model_selection: contracts.ModelSelection,
+    pub provider_thread_id: Option<contracts.ProviderThreadId> = .None,
+    pub created_by: contracts.OrchestrationV2Actor,
+    pub creation_source: contracts.OrchestrationV2CreationSource,
+    pub now: contracts.DateTime,
+}
+
+/// `makeSubagentChildThread`: what a child inherits from its parent thread and what starts over.
+pub fn subagent_thread(parent: contracts.OrchestrationV2AppThread, x: ChildSpec) -> contracts.OrchestrationV2AppThread {
+    contracts.OrchestrationV2AppThread {
+        // The remote parent delegated the parent thread, not its subagents.
+        delegated_from: .None,
+        created_by: x.created_by, creation_source: x.creation_source,
+        id: contracts.ThreadId { value: x.id.clone() }, title: x.title.clone(),
+        title_regeneration: .Some(.None), title_renamed: .Some(false),
+        linked_pull_request: .Some(.None), pull_requests: .Some([]), history_origin: .None,
+        provider_instance_id: x.model_selection.instance_id.clone(), model_selection: x.model_selection.clone(),
+        active_provider_thread_id: x.provider_thread_id.clone(),
+        lineage: contracts.OrchestrationV2AppThreadLineage { parent_thread_id: .Some(parent.id.clone()), relationship_to_parent: .Some(.Subagent), root_thread_id: parent.lineage.root_thread_id.clone() },
+        forked_from: .Some(.Node(contracts.OrchestrationV2AppThreadForkedFromNode { node_id: contracts.NodeId { value: x.node_id.clone() } })),
+        created_at: x.now, updated_at: x.now, archived_at: .None, settled_override: .None, settled_at: .None,
+        snoozed_until: .Some(.None), snoozed_at: .Some(.None), pinned_at: .Some(.None), pin_order_key: .Some(.None),
+        auto_settle_disabled_at: .Some(.None),
+        // A guest link belongs to the thread it was made for.
+        guest_share: .Some(.None),
+        last_visited_at: .None, deleted_at: .None,
+        ..parent.clone()
+    }
+}
