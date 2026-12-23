@@ -274,11 +274,13 @@ Gaps in what is ported:
 
 ## preview
 
-- **No server-side browser** (`ServerBrowser`, `ServerBrowserPage`, contexts, streams, recordings, downloads, about
-  9,000 lines over Chrome's DevTools protocol). A `runtime: "server"` tab opens and reports `LoadFailed`;
-  `/api/preview-stream/*` is not registered; browser profiles are not kept. Desktop-runtime tabs work.
-- **Automation routing** to the desktop or web client (`DesktopBrowserChannel`, `PreviewAutomationBroker`) is not ported;
-  it is reached through the MCP preview tools.
+- **No server-side browser** (`ServerBrowser`, `ServerBrowserPage`, `ServerBrowserContexts`, `ServerBrowserStream`,
+  `SessionControl`, about 9,000 lines). A `runtime: "server"` tab opens and reports `LoadFailed`, and
+  `/api/preview-stream/*` is not registered. To write it: a long-lived CDP session on `html_render/chrome.blood`'s
+  transport, then screencast frames over a `web.Sockets` route.
+- **Automation, recordings, browser artifacts** (`PreviewAutomationBroker`, `DesktopBrowserChannel`) sit on that
+  browser: the broker's only client is the server browser, and the desktop app reaches it over `--bootstrap-fd`
+  descriptors, which `serve` does not accept. No RPC carries automation.
 - **Terminal attribution** of local servers needs the terminal package to call `preview.Ports.register_terminal`.
 - **Local servers** are found on Linux only (`/proc`); Stop signals each process of the job rather than its group.
 - **Preview tabs** are not closed when their thread is deleted.
