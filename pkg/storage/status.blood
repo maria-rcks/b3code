@@ -1,0 +1,200 @@
+/// Database space while the server runs (`persistence/DatabaseStorage.ts`): free pages go back to the
+/// disk a little every minute, clients watch the size, and Settings can ask for the offline repair.
+///
+/// Covers [[Space]], [[Space.Live]], [[Space.Rpc]], [[Space.Loops]], [[SPACE_TOPIC]].
+namespace storage
+
+pub const SPACE_TOPIC: str = "storage.database"
+/// Bounds a pass to a minute of churn.
+const PAGES_PER_PASS: u64 = 1024
+const COMPACT_EVERY_MS: i64 = 21_600_000
+
+pub shareable service Space {
+    /// Returns free pages to the file system on databases that can do it while open.
+    fn reclaim()
+    /// Reads the sizes again and tells clients when they changed.
+    fn refresh()
+    /// The last sizes read, and the sequence of the event that carried them.
+    fn status() -> (u64, Option<contracts.DatabaseStorageStatus>)
+    /// Checks for room, records the request and stops the server, whose shutdown runs the repair.
+    fn request_reclaim() fails { ReclaimRefused }
+    /// Deletes covered history when the last pass is six hours old.
+    fn compact_if_due()
+}
+
+@derive(Eq, Show)
+pub struct ReclaimRefused { pub reason: str }
+
+priv struct SpaceState { seq: u64 = 0, status: Option<contracts.DatabaseStorageStatus> = .None, failure: Option<str> = .None }
+
+priv struct SpaceFacts { command: str, targets_this: bool }
+
+pub layer Space.Live: Space needs { core.Config, core.Bus, store.Store, Disk, History, lifecycle.Supervisor, core.Spawner, std.sys.Fs, std.sys.Process, std.sys.Clock, std.Log } {
+    let facts: SpaceFacts = space_facts()
+    let st: std.sync.Shared<std.sync.Mutex<SpaceState>> = first_space()
+
+    fn reclaim() { free_pages() }
+    fn refresh() {
+        if !facts.targets_this { return }
+        match (try store.read { mut d => pages(mut d)? }) {
+            .Err(e) => std.Log.warn("database storage inspection failed", [std.log.Field.Str("error", e.message)])
+            .Ok(p) => {
+                let restarts = lifecycle.Supervisor.restarts()
+                let changed = std.sync.Shared.with_mutex(st, { mut s => note_space(mut s, p, facts.command, restarts) })
+                if changed is .Some(e) { core.Bus.publish(e) }
+            }
+        }
+    }
+    fn status() -> (u64, Option<contracts.DatabaseStorageStatus>) { std.sync.Shared.with_mutex(st, { mut s => (s.seq, s.status.clone()) }) }
+    fn request_reclaim() fails { ReclaimRefused } {
+        if !facts.targets_this || !lifecycle.Supervisor.restarts() { fail ReclaimRefused { reason: "Stop T3 Code on this machine, then run: ${facts.command}" } }
+        prepare_reclaim()?
+        std.sync.Shared.with_mutex(st, { mut s => s.failure = .None })
+        // The reply goes out before the restart closes this connection.
+        core.Spawner.start("storage.restart", "")
+        std.Log.info("restarting to reclaim database space")
+    }
+    fn compact_if_due() { prune_history() }
+}
+
+/// The command a person runs offline, and whether it would repair this database: `doctor --base-dir`
+/// opens `userdata`, not a dev server's folder.
+priv fn space_facts() -> SpaceFacts needs { core.Config, std.sys.Fs, std.sys.Process } {
+    let p = core.Config.paths()
+    let command = lifecycle.host_command("doctor", ["--base-dir", p.base_dir.clone()], core.Config.env("PATH") ?? "", core.Config.env("T3CODE_CLI_PATH") ?? "")
+    let normal = std.path.join(std.path.join(p.base_dir, "userdata"), base_name(p.db))
+    SpaceFacts { command, targets_this: std.path.normalize(p.db) == std.path.normalize(normal) }
+}
+
+priv fn first_space() -> std.sync.Shared<std.sync.Mutex<SpaceState>> needs { core.Config, std.sys.Fs } {
+    let failure: Option<str> = try std.sys.Fs.read_text(reclaim_files(core.Config.paths().db).failure)
+    std.sync.Shared.new_mutex<SpaceState>(SpaceState { failure })
+}
+
+/// Most passes change nothing, and every event reaches each open Storage page.
+priv fn note_space(mut s: SpaceState, p: Pages, command: str, restarts: bool) -> Option<core.Event> {
+    let next = contracts.DatabaseStorageStatus {
+        database_bytes: (p.count * p.size).to_f64(),
+        reclaimable_bytes: (p.free * p.size).to_f64(),
+        incremental_vacuum_enabled: p.auto_vacuum == 2,
+        compact_command: command.clone(),
+        can_reclaim: .Some(restarts),
+        reclaim_failure: s.failure.clone(),
+    }
+    let json = contracts.encode(next)
+    if s.status is .Some(was) && contracts.encode(was) == json { return .None }
+    s.seq += 1
+    s.status = .Some(next)
+    .Some(core.Event { topic: SPACE_TOPIC, seq: s.seq, json })
+}
+
+priv fn free_pages() needs { store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    let p: Pages = match (try store.read { mut d => pages(mut d)? }) { .Ok(p) => p, .Err(_) => return }
+    if p.auto_vacuum != 2 || p.free == 0 { return }
+    let left = std.num.min(p.free.to_u64(), PAGES_PER_PASS)
+    // A few pages per transaction, so nobody waits long for the writer.
+    while left > 0 {
+        let now = std.num.min(left, 64)
+        left -= now
+        if (try store.write { mut d => vacuum_pages(mut d, now)? }) is .Err(e) {
+            std.Log.warn("database space reclamation failed", [std.log.Field.Str("error", e.message)])
+            return
+        }
+    }
+}
+
+priv fn vacuum_pages(mut d: db.Db, n: u64) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } { let _ = db.run(mut d, "PRAGMA incremental_vacuum($n)", [])? }
+
+priv fn prepare_reclaim() needs { core.Config, store.Store, Disk, std.sys.Fs, std.sys.Clock } fails { ReclaimRefused } {
+    let path = core.Config.paths().db
+    let files = reclaim_files(path)
+    let unready = "Could not prepare the repair. Try again."
+    try {
+        let p = store.read { mut d => pages(mut d)? }?
+        // A stale dialog can ask after another client's repair.
+        if p.auto_vacuum != 0 { fail ReclaimRefused { reason: "This database already shrinks on its own. Nothing to reclaim." } }
+        if shortfall(path, (p.count - p.free) * p.size)? is .Some(s) {
+            fail ReclaimRefused { reason: "Reclaiming needs ${gib(s.needed)} of free disk space on this machine. ${gib(s.free)} is free." }
+        }
+        remove_if_there(files.failure)?
+        std.sys.write_text(files.request, "${core.now_ms()}")?
+    } catch {
+        ReclaimRefused { reason } => fail ReclaimRefused { reason: reason.clone() },
+        _ => fail ReclaimRefused { reason: unready },
+    }
+}
+
+/// Even a pass that deletes nothing scans the event store, so its time is kept in a file: a restart
+/// must not start another before six hours are over.
+priv fn stamp_path() -> str needs { core.Config } { std.path.join(core.Config.paths().state_dir, "compacted-at-v2") }
+
+priv fn prune_history() needs { core.Config, History, std.sys.Fs, std.sys.Clock, std.Log } {
+    let last: i64 = std.num.parse_i64(((try std.sys.Fs.read_text(stamp_path())).ok() ?? "").trim()) ?? 0
+    if core.now_ms() - last < COMPACT_EVERY_MS { return }
+    match (try History.prune_online()) {
+        .Err(e) => std.Log.warn("orchestration history compaction failed", [std.log.Field.Str("error", e.message)])
+        // Nothing here can prune yet: no stamp, so the first build that can does it at once.
+        .Ok(.None) => {}
+        .Ok(.Some(p)) => {
+            let _ = try std.sys.write_text(stamp_path(), "${core.now_ms()}")
+            if p.events > 0 || p.receipts > 0 || p.rows > 0 {
+                std.Log.info("compacted orchestration history", [std.log.Field.Int("deletedEventCount", p.events), std.log.Field.Int("deletedReceiptCount", p.receipts), std.log.Field.Int("purgedRowCount", p.rows)])
+            }
+        }
+    }
+}
+
+pub layer Space.Rpc: rpc.Methods needs { rpc.Methods, Space, core.Bus } {
+    fn list(mut out: rpc.Table) {
+        out.add(.ServerGetDatabaseStorage, .Fast)
+        out.add(.ServerReclaimDatabaseSpace, .Slow)
+        rpc.Methods.list(mut out)
+    }
+    fn call(c: rpc.Call) -> rpc.Exit {
+        match c.method {
+            .ServerReclaimDatabaseSpace => match (try Space.request_reclaim()) {
+                .Ok(_) => rpc.Exit.void()
+                .Err(e) => rpc.Exit.fail(contracts.ServerReclaimDatabaseSpaceError.DatabaseReclaimError(contracts.DatabaseReclaimError { reason: e.reason.clone() }))
+            }
+            _ => rpc.Methods.call(c)
+        }
+    }
+    fn open(c: rpc.Call) -> rpc.Exit {
+        match c.method {
+            .ServerGetDatabaseStorage => {
+                core.Bus.follow(c.feed, SPACE_TOPIC)
+                let (seq, now) = Space.status()
+                let _ = c.push(contracts.ServerGetDatabaseStorageSuccess { value: now })
+                core.Bus.skip_through(c.feed, seq)
+                .Open
+            }
+            _ => rpc.Methods.open(c)
+        }
+    }
+    fn pull(c: rpc.Call) -> rpc.Exit { rpc.Methods.pull(c) }
+}
+
+pub layer Space.Loops: core.Loops needs { core.Loops, Space, lifecycle.Supervisor, std.tasks.Tasks } {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: "storage.sizes" })
+        out.push(core.Loop { name: "storage.space", every_ms: 60_000, first_ms: 60_000 })
+        out.push(core.Loop { name: "storage.history", every_ms: 600_000, first_ms: 60_000 })
+        out.push(core.Loop { name: "storage.restart", on_demand: true })
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) {
+        match name {
+            "storage.sizes" => Space.refresh()
+            "storage.space" => { Space.reclaim(); Space.refresh() }
+            "storage.history" => { Space.compact_if_due(); Space.refresh() }
+            "storage.restart" => {
+                let _ = try std.tasks.sleep(std.time.millis(500))
+                lifecycle.Supervisor.stop()
+            }
+            _ => core.Loops.run(name, arg)
+        }
+    }
+}
+
+/// What a server lists to include this package.
+pub bundle Live = { Disk.Host, History.Keep, Space.Live, Space.Rpc, Space.Loops }
