@@ -1,0 +1,278 @@
+/// What T3 knows about each instance's account: whether it is signed in, its models, commands, thinking levels
+/// and limits. Starting the agent is slow (it unpacks about 1 GB), so the health check starts nothing and
+/// sessions report what they learn here.
+///
+/// Covers [[Setup]], [[setup_of]], [[launch]], [[Prepared]], [[Account]], [[Accounts]], [[Accounts.Live]].
+namespace provider_antigravity
+
+const DRIVER: str = "antigravity"
+
+/// One configured instance, ready to start agents from.
+pub struct Setup {
+    pub id: str
+    pub enabled: bool
+    pub auth: AuthConfig
+    pub binary_path: str
+    /// The server's environment with the instance's own variables. Holds secrets.
+    pub base: agentproc.Env
+    pub home: str
+    pub directories: InstanceDirectories
+}
+
+fn auth_method(m: contracts.AntigravityAuthMethod) -> AuthMethod {
+    match m { .OauthPersonal => .Personal, .OauthBusiness => .Business, .GeminiApiKey => .GeminiKey, .AgentPlatform => .AgentPlatform }
+}
+
+/// `.None` for other drivers and for settings that do not decode.
+pub fn setup_of(i: orch_model.Instance) -> Option<Setup> needs { core.Config } {
+    if i.driver != DRIVER { return .None }
+    let read = try contracts.decode<contracts.AntigravitySettings>(std.bytes.of_str(i.config_json))
+    let .Ok(c) = read else { return .None }
+    let base = agentproc.Env { entries: core.Config.environ() }
+    for v in i.environment { base.set(v.0, v.1) }
+    .Some(Setup {
+        id: i.instance_id.clone(),
+        enabled: i.enabled,
+        auth: AuthConfig {
+            method: auth_method(c.auth_method),
+            // The registry has already read a referenced key from its secret provider.
+            api_key: match c.api_key { .Str(key) => key.clone(), _ => "" },
+            gcp_project: c.gcp_project.clone(),
+            gcp_location: c.gcp_location.clone(),
+        },
+        binary_path: c.binary_path.clone(),
+        home: base.get("HOME") ?? "/",
+        base,
+        directories: instance_directories(core.Config.paths().state_dir, i.instance_id),
+    })
+}
+
+pub fn Setup.lookup(s: Setup) -> Lookup { Lookup { binary_path: s.binary_path.clone(), home: s.home.clone(), env: s.base.clone() } }
+
+/// A process about to start: give `executable` back with `Runtime.drop_lease` once it has ended.
+pub struct Prepared { pub executable: Executable, pub spec: agentproc.Spec }
+
+/// Leases the executable and prepares the profile. `extra` are a thread's own variables.
+pub fn launch(s: Setup, cwd: str, extra: Vec<(str, str)>) -> Prepared needs { Runtime, core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs, std.Log } fails { SetupFault } {
+    if s.auth.issue() is .Some(why) { fail SetupFault { detail: why.clone() } }
+    let e = Runtime.lease(s.lookup()) catch { InstallFault { detail, .. } => fail SetupFault { detail } }
+    let unlinked: Vec<str> = []
+    let made = try prepare_profile(ProfileInput { directory: s.directories.profile.clone(), user_home: s.home.clone(), base: s.base.clone(), auth: AuthConfig { ..s.auth.clone() } }, mut unlinked)
+    if !unlinked.is_empty() { std.Log.warn("Antigravity user configuration is not linked into the profile", [std.log.Field.Str("entries", std.text.join(unlinked, ", "))]) }
+    match made {
+        .Ok(profile) => {
+            let env = s.base.clone()
+            for v in extra { env.set(v.0, v.1) }
+            Prepared { spec: agent_spec(e.path, profile, cwd, env, s.auth), executable: e }
+        }
+        .Err(why) => {
+            Runtime.drop_lease(e)
+            fail why.clone()
+        }
+    }
+}
+
+/// Why this version cannot serve T3 Code, or `.None`.
+pub fn incompatibility(e: Executable, version: str) -> Option<str> needs { providers.Manifest } {
+    if version.is_empty() { return .None }
+    let action = if e.source == .Managed { "Update it in Antigravity setup" } else { "Update the Antigravity executable at ${e.path}" }
+    let a = providers.compatibility(providers.Manifest.current(), DRIVER, .Some(version.clone()))
+    if a is .Some(found) && found.status is .Broken { return .Some("Antigravity $version does not work with this T3 Code release. $action, then retry.") }
+    if serves_t3_code(version) { return .None }
+    .Some("Antigravity $version only serves allowlisted editors, not T3 Code. $action to 1.5.1 or newer, then retry.")
+}
+
+// ---- accounts
+
+@derive(Copy, Eq, Show)
+pub enum SignedIn { Unknown, Yes, No }
+
+pub struct Account {
+    pub id: str
+    pub signed_in: SignedIn = .Unknown
+    pub version: Option<str> = .None
+    pub models: Vec<contracts.ServerProviderModel> = []
+    pub commands: Vec<contracts.ServerProviderSlashCommand> = []
+    pub modes: Vec<contracts.RuntimeMode> = []
+    pub usage: Option<contracts.ServerProviderUsageLimits> = .None
+    pub usage_ms: Option<i64> = .None
+    priv levels: Vec<Observed> = []
+    priv default_model: Option<str> = .None
+    /// A PATH or custom executable that reported a version T3 refuses, by its identity on disk.
+    pub refused: Option<(str, str)> = .None
+}
+
+pub shareable service Accounts {
+    fn get(id: str) -> Account
+    /// A session opened: the account works, and these are its models. A resumed session's own choices are not defaults.
+    fn session_started(id: str, version: str, setup: std.json.Value, resumed: bool)
+    /// `from_probe`: the options are a model's defaults, not one thread's.
+    fn options_changed(id: str, options: std.json.Value, from_probe: bool)
+    fn commands_changed(id: str, commands: std.json.Value)
+    /// A sign-in finished; it may be another account, so limits are forgotten.
+    fn signed_in(id: str)
+    /// The account is gone, or an agent said it needs one.
+    fn signed_out(id: str)
+    fn usage_read(id: str, limits: contracts.ServerProviderUsageLimits)
+    fn usage_started(id: str)
+    fn refused(id: str, executable: Option<(str, str)>)
+    /// What a cached status remembers, for an account nobody has asked about yet.
+    fn remember(id: str, cached: contracts.ServerProvider)
+}
+
+fn account(mut all: Vec<Account>, id: str, change: (mut Account) -> ()) {
+    for a in mut all {
+        if a.id != id { continue }
+        change(mut a)
+        return
+    }
+    let a = Account { id: id.clone(), modes: runtime_modes(.Null) }
+    change(mut a)
+    all.push(move a)
+}
+
+fn observe(mut a: Account, options: std.json.Value, authoritative: bool) {
+    let .Some(model) = model_config(options) else { return }
+    let slug = text_at(model, "currentValue") ?? ""
+    if slug.is_empty() || !is_text(model, "type", "select") { return }
+    let next = thinking_config(options)
+    let known: Option<Observed> = .None
+    for l in a.levels { if l.model == slug { known = .Some(Observed { model: slug.clone(), config: l.config.clone() }) } }
+    let learned: Option<Observed> = if authoritative { .Some(Observed { model: slug.clone(), config: next }) } else { merge_live_thinking(known, next) }
+    let .Some(l) = learned else { return }
+    a.levels.retain { x => x.model != slug }
+    a.levels.push(Observed { model: slug, config: l.config.clone() })
+}
+
+fn new_accounts() -> std.sync.Shared<std.sync.Mutex<Vec<Account>>> { std.sync.Shared.new_mutex<Vec<Account>>([]) }
+
+/// The registry asks the driver again, which costs no process, and publishes the answer.
+fn republish(id: str) needs { core.Spawner } { core.Spawner.start("providers.probe", id) }
+
+pub layer Accounts.Live: Accounts needs { core.Spawner, std.sys.Clock } {
+    let all: std.sync.Shared<std.sync.Mutex<Vec<Account>>> = new_accounts()
+
+    fn get(id: str) -> Account {
+        std.sync.Shared.with_mutex(all, { mut s =>
+            for a in s { if a.id == id { return Account { ..a.clone() } } }
+            Account { id: id.clone(), modes: runtime_modes(.Null) }
+        })
+    }
+    fn session_started(id: str, version: str, setup: std.json.Value, resumed: bool) {
+        let first = std.sync.Shared.with_mutex(all, { mut s =>
+            let first = false
+            account(mut s, id) { mut a =>
+                first = a.usage.is_none() || (a.usage is .Some(u) && u.unavailable.is_some())
+                if !resumed && session_model(setup) is .Some(m) { a.default_model = .Some(m.clone()) }
+                observe(mut a, at(setup, "configOptions"), !resumed)
+                a.signed_in = .Yes
+                if !version.is_empty() { a.version = .Some(version.clone()) }
+                a.models = models_of_session(setup, a.levels, a.default_model, !resumed)
+                a.modes = runtime_modes(setup)
+            }
+            first
+        })
+        if first { core.Spawner.start(USAGE_LOOP, id) }
+        republish(id)
+    }
+    fn options_changed(id: str, options: std.json.Value, from_probe: bool) {
+        std.sync.Shared.with_mutex(all, { mut s => account(mut s, id) { mut a =>
+            observe(mut a, options, from_probe)
+            if a.signed_in != .Yes { return }
+            let setup = rec()
+            setup.v("configOptions", options)
+            a.models = models_of_session(setup.done(), a.levels, a.default_model, from_probe)
+        } })
+        republish(id)
+    }
+    fn commands_changed(id: str, commands: std.json.Value) {
+        std.sync.Shared.with_mutex(all, { mut s => account(mut s, id) { mut a => if a.signed_in != .No { a.commands = native_commands(commands) } } })
+        republish(id)
+    }
+    fn signed_in(id: str) {
+        std.sync.Shared.with_mutex(all, { mut s => account(mut s, id) { mut a =>
+            a.usage = .None
+            a.usage_ms = .None
+        } })
+    }
+    fn signed_out(id: str) {
+        std.sync.Shared.with_mutex(all, { mut s => account(mut s, id) { mut a =>
+            let version = a.version.clone()
+            a = Account { id: id.clone(), signed_in: .No, version, modes: runtime_modes(.Null) }
+        } })
+        republish(id)
+    }
+    fn usage_read(id: str, limits: contracts.ServerProviderUsageLimits) {
+        std.sync.Shared.with_mutex(all, { mut s => account(mut s, id) { mut a =>
+            // A failed read keeps the limits it could not replace.
+            let failed = limits.unavailable is .Some(u) && u.reason is .ProbeFailed
+            let good = a.usage is .Some(old) && old.unavailable.is_none()
+            if !(failed && good) && a.signed_in != .No { a.usage = .Some(limits.clone()) }
+        } })
+        republish(id)
+    }
+    fn usage_started(id: str) {
+        let now = core.now_ms()
+        std.sync.Shared.with_mutex(all, { mut s => account(mut s, id) { mut a => a.usage_ms = .Some(now) } })
+    }
+    fn refused(id: str, executable: Option<(str, str)>) {
+        std.sync.Shared.with_mutex(all, { mut s => account(mut s, id) { mut a => a.refused = executable.clone() } })
+    }
+    fn remember(id: str, cached: contracts.ServerProvider) {
+        std.sync.Shared.with_mutex(all, { mut s => account(mut s, id) { mut a =>
+            if a.signed_in != .Unknown || a.version.is_some() { return }
+            a.version = cached.version.clone()
+            a.commands = cached.slash_commands.clone()
+            a.models = [m.clone() for m in cached.models if !m.is_custom]
+            if cached.supported_runtime_modes is .Some(m) && !m.is_empty() { a.modes = m.clone() }
+        } })
+    }
+}
+
+// ---- limits
+
+const USAGE_LOOP: str = "antigravity.usage"
+const USAGE_EVERY_MS: i64 = 300_000
+
+fn copy_private(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.parent(to) ?? "/"
+    std.sys.Fs.make_dir_all(folder)?
+    set_mode(folder, 0o700)?
+    let bytes = std.sys.Fs.read(from)?
+    let _ = remove_quiet(to)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), .CreateNew, 0o600)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+fn usage_token(s: Setup) -> str { "${s.directories.profile}/usage-home/.gemini/antigravity-cli/antigravity-oauth-token" }
+
+/// Runs `agy usage --json` with the instance's sign-in.
+pub fn read_usage(s: Setup) -> contracts.ServerProviderUsageLimits needs { Runtime, core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs, std.Log } {
+    let checked = core.now_iso()
+    // API-key and Agent Platform sign-ins have no account quota.
+    if !s.auth.method.uses_browser() { return no_limits(checked, .Unsupported, "") }
+    let token = "${s.directories.profile}/antigravity-acp/antigravity-oauth-token"
+    if !on_disk(token) {
+        let _ = remove_quiet(usage_token(s))
+        return no_limits(checked, .Unsupported, SIGN_IN_FOR_USAGE)
+    }
+    let got = try Runtime.lease(s.lookup())
+    let .Ok(e) = got else { return no_limits(checked, .ProbeFailed, USAGE_FAILED) }
+    defer Runtime.drop_lease(e)
+    if e.version is .Some(v) && parse_version(v) is .Some(n) && !n.at_least(USAGE_MIN_VERSION) { return no_limits(checked, .Unsupported, UPDATE_FOR_USAGE) }
+    // Copy each time so the read follows the instance's current sign-in, not an older account.
+    if (try copy_private(token, usage_token(s))).is_err() { return no_limits(checked, .ProbeFailed, USAGE_FAILED) }
+    let home = "${s.directories.profile}/usage-home"
+    let ran = try core.run(core.Cmd {
+        program: e.path.clone(), args: ["usage", "--json"], cwd: home.clone(),
+        env: .Some(usage_environment(s.base, home, ca_bundle(s.base)).into_entries()), timeout_ms: USAGE_TIMEOUT_MS, max_bytes: MAX_USAGE_BYTES,
+    })
+    let .Ok(r) = ran else { return no_limits(checked, .ProbeFailed, USAGE_FAILED) }
+    if r.code == 0 { return usage_limits(r.stdout.to_str() ?? "", checked) }
+    if std.text.ascii_lower_str(r.stderr).contains("please sign in") { return no_limits(checked, .Unsupported, SIGN_IN_FOR_USAGE) }
+    // A PATH or custom executable has no known version until it rejects the subcommand.
+    if r.stderr.contains("unexpected argument \"usage\"") { return no_limits(checked, .Unsupported, UPDATE_FOR_USAGE) }
+    std.Log.warn("Antigravity usage read failed", [std.log.Field.Uint("exitCode", r.code)])
+    no_limits(checked, .ProbeFailed, USAGE_FAILED)
+}

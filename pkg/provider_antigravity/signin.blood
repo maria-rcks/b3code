@@ -1,0 +1,728 @@
+/// Signing in and out from a client. One flow per instance: it stops the instance's processes, shows Google's
+/// link to the client that asked, and succeeds only when a fresh agent opened a session and listed its models.
+///
+/// `agy acp --login` prints a link to a page that shows a code; other methods authenticate over ACP, where the
+/// agent listens on this machine for Google's redirect.
+///
+/// Covers [[SignIn]], [[SignIn.Live]], [[Desk]], [[Loopback]].
+namespace provider_antigravity
+
+const FLOW_MS: i64 = 300_000
+/// Once initialized, a healthy agent shows the Google link within seconds; its bundled Python has no IPv4
+/// fallback, so broken IPv6 stalls each request. Startup is timed separately: the runtime unpacks on every launch.
+const NO_RESPONSE_HINT_MS: i64 = 30_000
+const STARTUP_HINT_MS: i64 = 90_000
+const STOP_WAIT_MS: i64 = 15_000
+const LOGIN_LOOP: str = "antigravity.sign-in"
+const CATALOG_LOOP: str = "antigravity.catalog"
+
+const EXPIRED: str = "Google sign-in expired. Start sign-in again."
+const NOT_DELIVERED: str = "Could not deliver the sign-in response. Start sign-in again."
+
+/// Google's redirect, delivered to the agent's listener on this machine: one GET, no proxy, no redirects.
+pub shareable service Loopback {
+    /// Whether the listener took it.
+    fn deliver(c: Callback) -> bool
+}
+
+pub layer Loopback.Live: Loopback needs { std.sys.Net } {
+    fn deliver(c: Callback) -> bool {
+        try {
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(c.port), .Some(std.os.Timespec { sec: 10, nsec: 0 }))?
+            defer { let _ = try std.sys.Net.close(move fd) }
+            std.sys.Net.send(fd, std.bytes.of_str("GET ${c.path_and_query} HTTP/1.1\r\nHost: 127.0.0.1:${c.port}\r\nConnection: close\r\n\r\n"))?
+            let got = std.bytes.Bytes.new()
+            while got.len() < 12 { if std.sys.Net.recv(fd, mut got)? == 0 { break } }
+            // `HTTP/1.1 2xx`
+            got.len() >= 12 && got.view_of()[9] == '2'
+        } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+// ---- state
+
+@derive(Copy, Eq)
+enum Busy { Idle, SigningIn, SigningOut }
+
+struct Flow {
+    id: str
+    owner: str
+    expires_ms: i64
+    feed: core.Feed
+    pending: Option<Authorization> = .None
+    initialized: bool = false
+    sent: bool = false
+    /// The user's code for `--login`, until the process takes it.
+    code: Option<str> = .None
+}
+
+struct Desk {
+    id: str
+    /// Whose flow the state describes; everyone may see it when `.None`.
+    owner: Option<str> = .None
+    phase: contracts.ProviderAuthStatePhase = .Idle
+    flow_id: Option<str> = .None
+    url: Option<str> = .None
+    expires_ms: Option<i64> = .None
+    message: Option<str> = .None
+    code_login: bool = false
+    busy: Busy = .Idle
+    flow: Option<Flow> = .None
+    /// Processes of this instance, each stopped by cancelling its feed.
+    running: Vec<core.Feed> = []
+    /// Client sessions that asked to follow this desk.
+    watchers: Vec<str> = []
+}
+
+fn new_desks() -> std.sync.Shared<std.sync.Mutex<Vec<Desk>>> { std.sync.Shared.new_mutex<Vec<Desk>>([]) }
+
+/// Each client session has its own topic, because a flow's link is only for the session that started it.
+fn auth_topic(id: str, owner: str) -> str { "provider.auth.antigravity:$id:$owner" }
+
+/// Where the instance's desk is, made on first use.
+fn desk_at(mut all: Vec<Desk>, id: str) -> u64 {
+    for i in 0..all.len() { if all[i].id == id { return i } }
+    all.push(Desk { id: id.clone() })
+    all.len() - 1
+}
+
+/// What one client may see: another client's flow without its link.
+fn visible(d: Desk, owner: str) -> contracts.ProviderAuthState {
+    let mine = d.owner.is_none() || d.owner == .Some(owner.clone())
+    let busy = d.phase is .Starting | .Waiting | .Verifying
+    let shows = mine && d.phase is .Waiting && d.url.is_some() && d.flow_id.is_some()
+    let interaction: Option<contracts.ProviderAuthInteraction> = if !shows { .None } else if d.code_login {
+        .Some(.Credentials(contracts.ProviderAuthInteractionCredentials {
+            id: d.flow_id.clone() ?? "",
+            fields: [contracts.ProviderAuthInteractionCredentialsFieldsItem { name: "code", label: "Code from the Antigravity page", secret: false }],
+        }))
+    } else {
+        .Some(.Browser(contracts.ProviderAuthInteractionBrowser { id: d.flow_id.clone() ?? "", url: d.url.clone() ?? "", requires_consent: false, accepts_callback: .Some(true) }))
+    }
+    contracts.ProviderAuthState {
+        instance_id: contracts.ProviderInstanceId { value: d.id.clone() },
+        phase: d.phase,
+        flow_id: if mine { d.flow_id.clone() } else { .None },
+        authorization_url: if mine { d.url.clone() } else { .None },
+        expires_at: if mine && d.expires_ms is .Some(ms) { .Some(iso(ms)) } else { .None },
+        message: if !mine && busy { .Some("Sign-in is in progress in another client.") } else { d.message.clone() },
+        interaction: .Some(interaction),
+        credential_owner: .Some(.Provider),
+    }
+}
+
+fn add_watcher(mut d: Desk, owner: str) { if !d.watchers.contains(owner) { d.watchers.push(owner.clone()) } }
+fn drop_watcher(mut d: Desk, owner: str) { d.watchers.retain { w => w != owner } }
+
+/// Sends every watching session what it may see now.
+fn changed(desks: std.sync.Shared<std.sync.Mutex<Vec<Desk>>>, id: str) needs { core.Bus } {
+    let watchers = std.sync.Shared.with_mutex(desks, { mut all =>
+        let i = desk_at(mut all, id)
+        all[i].watchers.clone()
+    })
+    for owner in watchers {
+        let topic = auth_topic(id, owner)
+        if core.Bus.listeners(topic) > 0 {
+            core.Bus.publish(core.Event { topic, json: contracts.encode(seen_by(desks, id, owner)) })
+            continue
+        }
+        std.sync.Shared.with_mutex(desks, { mut all =>
+            let i = desk_at(mut all, id)
+            drop_watcher(mut all[i], owner)
+        })
+    }
+}
+
+fn end_flow(mut d: Desk, phase: contracts.ProviderAuthStatePhase, message: str) {
+    d.flow = .None
+    d.busy = .Idle
+    d.phase = phase
+    d.url = .None
+    d.expires_ms = .None
+    d.message = .Some(message.clone())
+}
+
+fn my_flow(d: Desk, owner: str, flow_id: str, now: i64) -> Flow fails { SetupFault } {
+    if d.flow is .Some(f) && f.id == flow_id && f.owner == owner {
+        if now >= f.expires_ms { fail SetupFault { detail: EXPIRED } }
+        return Flow { ..f.clone() }
+    }
+    fail SetupFault { detail: "This sign-in is no longer active in this client." }
+}
+
+// ---- transitions, each run while the desks are locked
+
+/// `true` when a new flow began, `false` when this client already has one.
+fn begin_flow(mut d: Desk, f: Flow, uses_browser: bool) -> bool fails { SetupFault } {
+    if d.flow is .Some(old) && old.owner == f.owner && d.busy == .SigningIn { return false }
+    if d.busy != .Idle { fail SetupFault { detail: "Antigravity setup is already in progress." } }
+    d.busy = .SigningIn
+    d.owner = .Some(f.owner.clone())
+    d.phase = .Starting
+    d.flow_id = .Some(f.id.clone())
+    d.url = .None
+    d.expires_ms = .Some(f.expires_ms)
+    d.code_login = false
+    d.message = .Some(if uses_browser { "Starting Google sign-in." } else { "Checking credentials." })
+    d.flow = .Some(Flow { ..f.clone() })
+    true
+}
+
+fn answered(mut d: Desk, f: Flow, code: Option<str>) {
+    d.flow = .Some(Flow { sent: true, code: code.clone(), ..f.clone() })
+    d.phase = .Verifying
+    d.url = .None
+    d.message = .Some("Waiting for Google to finish sign-in.")
+}
+
+const ALREADY_SENT: str = "The sign-in response was already sent. Wait for Google to finish."
+const WANTS_CODE: str = "Paste the code from the Antigravity page, or that page's full URL."
+
+fn take_redirect(mut d: Desk, owner: str, flow_id: str, now: i64, url: str) -> Callback fails { SetupFault } {
+    let f = my_flow(d, owner, flow_id, now)?
+    if f.sent { fail SetupFault { detail: ALREADY_SENT } }
+    let .Some(pending) = f.pending else { fail SetupFault { detail: "Wait for the Google sign-in link before you send a redirect URL." } }
+    if d.code_login { fail SetupFault { detail: WANTS_CODE } }
+    let c = check_callback(pending, url) catch { BadCallback { detail } => fail SetupFault { detail } }
+    answered(mut d, f, .None)
+    c
+}
+
+fn take_response(mut d: Desk, owner: str, flow_id: str, now: i64, interaction_id: str, code: Option<str>) fails { SetupFault } {
+    let f = my_flow(d, owner, flow_id, now)?
+    if f.sent { fail SetupFault { detail: ALREADY_SENT } }
+    let .Some(pending) = f.pending else { fail SetupFault { detail: "Wait for the Google sign-in link before you send a code." } }
+    let good: Option<str> = if d.code_login && interaction_id == f.id { login_response(pending, code ?? "") } else { .None }
+    if good.is_none() { fail SetupFault { detail: WANTS_CODE } }
+    answered(mut d, f, good)
+}
+
+/// The user's code, once, for the process that waits for it.
+fn take_code(mut d: Desk) -> Option<str> {
+    let .Some(f) = d.flow else { return .None }
+    let code = f.code.clone()
+    if code.is_some() { d.flow = .Some(Flow { code: .None, ..f.clone() }) }
+    code
+}
+
+fn owns(d: Desk, flow_id: str) -> bool { d.flow is .Some(f) && f.id == flow_id }
+
+fn say_on(mut d: Desk, flow_id: str, only_starting: bool, phase: contracts.ProviderAuthStatePhase, message: str) -> bool {
+    if !owns(d, flow_id) || (only_starting && !(d.phase is .Starting)) { return false }
+    d.phase = phase
+    d.url = .None
+    d.message = .Some(message.clone())
+    true
+}
+
+/// `true` when the link is new.
+fn link_on(mut d: Desk, flow_id: str, link: Authorization, code: bool) -> bool fails { Halt } {
+    let .Some(f) = d.flow else { return false }
+    if f.id != flow_id { return false }
+    if f.pending is .Some(old) {
+        if old.url == link.url { return false }
+        fail .Failed("Google sign-in failed. Start sign-in again.")
+    }
+    d.flow = .Some(Flow { pending: .Some(Authorization { url: link.url.clone(), redirect_uri: link.redirect_uri.clone(), state: link.state.clone() }), ..f.clone() })
+    d.code_login = code
+    d.phase = .Waiting
+    d.url = .Some(link.url.clone())
+    d.message = .Some(if code { "Open the Google sign-in link, then paste the code from the Antigravity page here." } else { "Open the Google sign-in link. If you are remote, paste the redirect URL here." })
+    true
+}
+
+fn mark_initialized(mut d: Desk) { if d.flow is .Some(f) { d.flow = .Some(Flow { initialized: true, ..f.clone() }) } }
+
+/// What a flow that ran out of time was waiting for.
+fn late(d: Desk) -> str {
+    if !(d.phase is .Starting) { return EXPIRED.clone() }
+    if d.flow is .Some(f) && f.initialized { return "Antigravity could not reach Google. Check this machine's network connection, then start sign-in again." }
+    "Antigravity did not respond. Its runtime may not run on this machine."
+}
+
+/// Ends a flow and answers the feed that stops its thread.
+fn abandon_on(mut d: Desk, flow_id: str, phase: contracts.ProviderAuthStatePhase, message: str) -> Option<core.Feed> {
+    let .Some(f) = d.flow else { return .None }
+    if f.id != flow_id { return .None }
+    let feed = f.feed
+    end_flow(mut d, phase, message)
+    .Some(feed)
+}
+
+fn finish_on(mut d: Desk, flow_id: str, ended: Result<(), Halt>, uses_browser: bool) -> bool {
+    if !owns(d, flow_id) { return false }
+    match ended {
+        .Ok(_) => end_flow(mut d, .Succeeded, if uses_browser { "Signed in with Google." } else { "Connected to Antigravity." })
+        .Err(.Failed { detail }) => end_flow(mut d, .Failed, detail)
+        .Err(.Stopped) => end_flow(mut d, .Cancelled, "Google sign-in was cancelled.")
+    }
+    true
+}
+
+fn begin_sign_out(mut d: Desk) -> Option<core.Feed> fails { SetupFault } {
+    if d.busy == .SigningOut { fail SetupFault { detail: "Antigravity setup is already stopping." } }
+    let feed: Option<core.Feed> = if d.flow is .Some(f) { .Some(f.feed) } else { .None }
+    if feed.is_some() { end_flow(mut d, .Cancelled, "Google sign-in was cancelled by sign-out.") }
+    d.busy = .SigningOut
+    feed
+}
+
+fn end_sign_out(mut d: Desk, done: bool) {
+    d.busy = .Idle
+    d.owner = .None
+    d.flow_id = .None
+    d.phase = if done { .Idle } else { .Failed }
+    d.message = .Some(if done { "Signed out of Google." } else { "Antigravity sign-out failed. Try again." })
+}
+
+fn admit_on(mut d: Desk, feed: core.Feed) fails { SetupFault } {
+    if d.busy != .Idle { fail SetupFault { detail: "Antigravity sign-in or sign-out is in progress. Try again after it finishes." } }
+    d.running.push(feed)
+}
+
+fn dismiss(mut d: Desk, feed: core.Feed) { d.running.retain { f => f != feed } }
+
+fn clear_failure(mut d: Desk) -> bool {
+    if d.busy != .Idle || !(d.phase is .Failed | .Cancelled) { return false }
+    d.owner = .None
+    d.phase = .Idle
+    d.flow_id = .None
+    d.message = .None
+    true
+}
+
+// ---- a running flow
+
+enum Halt {
+    /// Cancelled, or replaced: whoever did it has already said so.
+    Stopped
+    Failed { detail: str }
+}
+
+/// Everything the flow's own thread needs.
+struct Errand { setup: Setup, id: str, feed: core.Feed, expires_ms: i64, uses_browser: bool }
+
+fn Errand.check(e: Errand, desks: std.sync.Shared<std.sync.Mutex<Vec<Desk>>>) needs { core.Bus, std.sys.Clock } fails { Halt } {
+    if core.Bus.is_cancelled(e.feed) { fail .Stopped }
+    if core.now_ms() < e.expires_ms { return }
+    fail .Failed(std.sync.Shared.with_mutex(desks, { mut all =>
+        let i = desk_at(mut all, e.setup.id)
+        late(all[i])
+    }))
+}
+
+fn Errand.say(e: Errand, desks: std.sync.Shared<std.sync.Mutex<Vec<Desk>>>, only_starting: bool, phase: contracts.ProviderAuthStatePhase, message: str) needs { core.Bus } {
+    let said = std.sync.Shared.with_mutex(desks, { mut all =>
+        let i = desk_at(mut all, e.setup.id)
+        say_on(mut all[i], e.id, only_starting, phase, message)
+    })
+    if said { changed(desks, e.setup.id) }
+}
+
+/// Shows Google's link to the client that asked.
+fn Errand.show_link(e: Errand, desks: std.sync.Shared<std.sync.Mutex<Vec<Desk>>>, link: Authorization, code: bool) needs { core.Bus } fails { Halt } {
+    let shown = std.sync.Shared.with_mutex(desks, { mut all =>
+        let i = desk_at(mut all, e.setup.id)
+        link_on(mut all[i], e.id, link, code)?
+    })
+    if shown { changed(desks, e.setup.id) }
+}
+
+/// What a client may read about an agent's failure. The agent's own text can hold tokens, so only known texts pass.
+fn safe_failure(e: AgentError, uses_browser: bool) -> str {
+    match e {
+        .Exited { code, signal, .. } => {
+            let how = if signal is .Some(s) { " after signal $s" } else if code is .Some(c) { " with code $c" } else { "" }
+            return "Antigravity exited unexpectedly$how. Start sign-in again."
+        }
+        .Refused { method, code, message, .. } => {
+            if message.contains("SUBSCRIPTION_REQUIRED") { return "Google requires an eligible Antigravity subscription for this account." }
+            let low = std.text.ascii_lower_str(message)
+            if low.contains("access_denied") || low.contains("denied access") || low.contains("cancelled") { return "Google sign-in was not approved. Start sign-in again." }
+            if method == "session/new" && code == -32603 { return "Antigravity authenticated, but could not initialize a session or load models." }
+            if !uses_browser && code == -32602 { return "Antigravity rejected the configured credentials. Check the provider settings." }
+        }
+        .Spawn { .. } => return "Could not start Antigravity sign-in."
+        _ => {}
+    }
+    if uses_browser { "Google sign-in failed. Start sign-in again." } else { "Antigravity could not authenticate with the configured credentials." }
+}
+
+/// Waits for an answer while showing links, hints and the time limit.
+fn Errand.ask(e: Errand, desks: std.sync.Shared<std.sync.Mutex<Vec<Desk>>>, mut a: Agent, method: str, params: std.json.Value, hint_ms: i64, hint: str) -> std.json.Value needs { agentproc.Os, core.Bus, std.sys.Clock } fails { Halt } {
+    let asked = try a.request(method, params)
+    let id = match asked { .Ok(n) => n, .Err(why) => fail .Failed(safe_failure(why, e.uses_browser)) }
+    let hint_at = core.now_ms() + hint_ms
+    let hinted = hint.is_empty()
+    loop {
+        a.step(POLL_MS)
+        if a.shows_links { for link in a.links { e.show_link(desks, link, false)? } }
+        let got = try a.reply(id, method)
+        match got {
+            .Err(why) => fail .Failed(safe_failure(why, e.uses_browser)),
+            .Ok(answer) => if answer is .Some(v) { break v.clone() }
+        }
+        e.check(desks)?
+        if !hinted && core.now_ms() >= hint_at {
+            hinted = true
+            e.say(desks, true, .Starting, hint)
+        }
+    }
+}
+
+/// Runs `agy acp --login`, whose link leads to a page with a code for its standard input.
+fn Errand.login(e: Errand, desks: std.sync.Shared<std.sync.Mutex<Vec<Desk>>>, spec: agentproc.Spec) needs { agentproc.Os, core.Bus, std.sys.Clock } fails { Halt } {
+    let s = agentproc.Spec.new(spec.program)
+    s.args = spec.args.clone()
+    s.args.push("--login")
+    s.cwd = spec.cwd.clone()
+    // Without a display it prints the link only, instead of opening a browser on this machine.
+    let env = agentproc.Env { entries: spec.env.clone() }
+    env.remove_all(["DISPLAY", "WAYLAND_DISPLAY"])
+    s.env = env.into_entries()
+    let started = try agentproc.spawn(s)
+    let .Ok(child) = move started else { fail .Failed("Could not start Antigravity sign-in.") }
+    let result = try e.follow_login(desks, mut child)
+    if child.finished().is_none() { child.kill() }
+    if result is .Err(why) { fail why.clone() }
+}
+
+fn Errand.follow_login(e: Errand, desks: std.sync.Shared<std.sync.Mutex<Vec<Desk>>>, mut child: agentproc.Proc) needs { agentproc.Os, core.Bus, std.sys.Clock } fails { Halt } {
+    loop {
+        child.wait(POLL_MS)
+        let lines: Vec<str> = []
+        child.pump(mut lines)
+        for line in lines {
+            let text = trim(line)
+            if !text.starts_with("https://accounts.google.com/") { continue }
+            let link = try parse_authorization_url(text, .Code)
+            match link { .Ok(l) => e.show_link(desks, l, true)?, .Err(_) => fail .Failed("Antigravity returned an invalid Google sign-in link.") }
+        }
+        let code = std.sync.Shared.with_mutex(desks, { mut all =>
+            let i = desk_at(mut all, e.setup.id)
+            take_code(mut all[i])
+        })
+        if code is .Some(c) && (try child.send(c)).is_err() { fail .Failed("Antigravity sign-in stopped unexpectedly.") }
+        if child.finished() is .Some(x) {
+            if x.success() { return }
+            fail .Failed("Antigravity could not finish Google sign-in. Start sign-in again.")
+        }
+        e.check(desks)?
+    }
+}
+
+fn running_of(desks: std.sync.Shared<std.sync.Mutex<Vec<Desk>>>, id: str) -> Vec<core.Feed> {
+    std.sync.Shared.with_mutex(desks, { mut all =>
+        let i = desk_at(mut all, id)
+        all[i].running.clone()
+    })
+}
+
+fn seen_by(desks: std.sync.Shared<std.sync.Mutex<Vec<Desk>>>, id: str, owner: str) -> contracts.ProviderAuthState {
+    std.sync.Shared.with_mutex(desks, { mut all =>
+        let i = desk_at(mut all, id)
+        visible(all[i], owner)
+    })
+}
+
+fn forget_process(desks: std.sync.Shared<std.sync.Mutex<Vec<Desk>>>, id: str, feed: core.Feed) needs { core.Bus } {
+    std.sync.Shared.with_mutex(desks, { mut all =>
+        let i = desk_at(mut all, id)
+        dismiss(mut all[i], feed)
+    })
+    core.Bus.close(feed)
+}
+
+/// Stops every process of the instance and waits until each has ended.
+fn stop_all(desks: std.sync.Shared<std.sync.Mutex<Vec<Desk>>>, id: str) needs { core.Bus, std.sys.Clock } {
+    let running = running_of(desks, id)
+    for f in running { core.Bus.cancel(f) }
+    let until = core.now_ms() + STOP_WAIT_MS
+    while core.now_ms() < until && !running_of(desks, id).is_empty() { std.sys.Clock.sleep(std.time.millis(25)) }
+}
+
+/// A folder for one setup session, which the agent records in its profile.
+fn scratch_folder(kind: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    let path = "/tmp/t3-antigravity-$kind-${core.uuid()}"
+    let _ = try std.sys.Fs.create_dir_mode(path, 0o700)
+    path
+}
+
+/// Publishes a session's models, then selects each once: thinking levels differ per model, and the agent reports
+/// them only for the selected one.
+fn publish_catalog(mut a: Agent, id: str, version: str, s: SetupSession, cancel: core.Feed) needs { Accounts, agentproc.Os, core.Bus, std.sys.Clock } {
+    Accounts.session_started(id, version, s.setup, false)
+    let config = at(s.setup, "configOptions")
+    let current = current_model(config)
+    if thinking_config(config).is_some() && current is .Some(mine) {
+        let order: Vec<str> = [text_at(o, "value") ?? "" for o in model_options(config)]
+        order.push(mine.clone())
+        for model in order {
+            let answer = try select_model(mut a, s.id, model, cancel)
+            if answer is .Ok(options) && is_list(options) { Accounts.options_changed(id, options, true) }
+            if core.Bus.is_cancelled(cancel) { return }
+        }
+    }
+    a.step(0)
+    for u in a.updates {
+        let update = at(u, "update")
+        if is_text(update, "sessionUpdate", "available_commands_update") { Accounts.commands_changed(id, at(update, "availableCommands")) }
+        if is_text(update, "sessionUpdate", "config_option_update") { Accounts.options_changed(id, at(update, "configOptions"), true) }
+    }
+}
+
+fn Errand.run(e: Errand, desks: std.sync.Shared<std.sync.Mutex<Vec<Desk>>>) needs { Runtime, Accounts, providers.Manifest, agentproc.Os, core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.Log } fails { Halt } {
+    stop_all(desks, e.setup.id)
+    e.check(desks)?
+    let cwd = scratch_folder("setup")
+    defer { let _ = remove_quiet(cwd) }
+    let ready = launch(e.setup, cwd, []) catch { SetupFault { detail } => fail .Failed(detail) }
+    defer Runtime.drop_lease(ready.executable)
+    let by_code = e.setup.auth.method == .Personal
+    if by_code { e.login(desks, ready.spec)? }
+    let agent = Agent.open(ready.spec) catch { why => fail .Failed(safe_failure(why, e.uses_browser)) }
+    agent.shows_links = !by_code
+    let session = ""
+    let result = try e.authenticate(desks, mut agent, ready.executable, cwd, mut session)
+    agent.close()
+    let _ = remove_session_files(e.setup.directories.profile, if session.is_empty() { .None } else { .Some(session) }, cwd)
+    if result is .Err(why) { fail why.clone() }
+}
+
+fn Errand.authenticate(e: Errand, desks: std.sync.Shared<std.sync.Mutex<Vec<Desk>>>, mut a: Agent, x: Executable, cwd: str, mut session: str) needs { Accounts, providers.Manifest, agentproc.Os, core.Bus, std.sys.Clock } fails { Halt } {
+    let slow = "Antigravity has not started after 90 seconds. Its runtime may be stuck starting on this machine."
+    let hello = read_greeting(e.ask(desks, mut a, "initialize", initialize_params(), STARTUP_HINT_MS, slow)?)
+    if incompatibility(x, hello.version) is .Some(why) { fail .Failed(why.clone()) }
+    std.sync.Shared.with_mutex(desks, { mut all =>
+        let i = desk_at(mut all, e.setup.id)
+        mark_initialized(mut all[i])
+    })
+    let who = rec()
+    who.s("methodId", e.setup.auth.method.wire())
+    let stalled = "Antigravity has not reached Google after 30 seconds. Check this machine's network connection. Broken IPv6 is a common cause."
+    let _ = e.ask(desks, mut a, "authenticate", who.done(), NO_RESPONSE_HINT_MS, stalled)?
+    let open = rec()
+    open.s("cwd", cwd)
+    open.v("mcpServers", list([]))
+    let setup = e.ask(desks, mut a, "session/new", open.done(), NO_RESPONSE_HINT_MS, stalled)?
+    session = text_at(setup, "sessionId") ?? ""
+    e.say(desks, false, .Verifying, "Checking Antigravity access and models.")
+    // A new sign-in may be another account.
+    Accounts.signed_in(e.setup.id)
+    publish_catalog(mut a, e.setup.id, hello.version, SetupSession { id: session.clone(), setup }, e.feed)
+    e.check(desks)?
+}
+
+// ---- signing out
+
+fn log_out(s: Setup, feed: core.Feed) needs { Runtime, agentproc.Os, core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.Log } fails { SetupFault } {
+    let failed = SetupFault { detail: "Antigravity sign-out failed. Try again." }
+    let cwd = scratch_folder("setup")
+    defer { let _ = remove_quiet(cwd) }
+    let ready = launch(s, cwd, [])?
+    defer Runtime.drop_lease(ready.executable)
+    let agent = Agent.open(ready.spec) catch { _ => fail failed.clone() }
+    let done = try {
+        let hello = handshake(mut agent, HANDSHAKE_TIMEOUT_MS, feed)?
+        if hello.logs_out { let _ = agent.call("logout", rec().done(), HANDSHAKE_TIMEOUT_MS, feed)? }
+        hello.logs_out
+    }
+    agent.close()
+    match done {
+        .Ok(could) => if !could { fail SetupFault { detail: "This Antigravity version does not support sign-out. Update the provider." } }
+        .Err(why) => fail SetupFault { detail: if why is .TimedOut { .. } { "Antigravity sign-out timed out." } else { failed.detail.clone() } }
+    }
+}
+
+// ---- the service
+
+pub shareable service SignIn {
+    fn state(id: str, owner: str) -> contracts.ProviderAuthState
+    /// Sends this session every later change of what it may see. Send [[SignIn]]`.state` right after.
+    fn watch(id: str, owner: str, feed: core.Feed)
+    /// Starts a flow, or answers the one this client already has.
+    fn start(s: Setup, owner: str) -> contracts.ProviderAuthState fails { SetupFault }
+    /// Google's redirect URL, pasted by a client on another machine.
+    fn complete(id: str, owner: str, flow_id: str, callback_url: str) -> contracts.ProviderAuthState fails { SetupFault }
+    /// The code from the Antigravity page.
+    fn respond(id: str, owner: str, flow_id: str, interaction_id: str, code: Option<str>) -> contracts.ProviderAuthState fails { SetupFault }
+    fn cancel(id: str, owner: str, flow_id: str) -> contracts.ProviderAuthState fails { SetupFault }
+    /// Stops the instance's processes and signs out.
+    fn sign_out(s: Setup) -> contracts.ProviderAuthState fails { SetupFault }
+    /// Asks to run a process of this instance. Stop it when the feed is cancelled, then [[SignIn]]`.leave`.
+    fn admit(id: str) -> core.Feed fails { SetupFault }
+    fn leave(id: str, feed: core.Feed)
+    /// A session worked, so an earlier flow's failure no longer describes sign-in.
+    fn worked_elsewhere(id: str)
+    /// The bodies of this package's loops.
+    fn run_flow(s: Setup)
+    fn run_catalog(s: Setup)
+}
+
+/// Ends a flow someone gave up on or that failed outside its own thread.
+fn abandon(desks: std.sync.Shared<std.sync.Mutex<Vec<Desk>>>, id: str, flow_id: str, phase: contracts.ProviderAuthStatePhase, message: str) needs { core.Bus } {
+    let feed = std.sync.Shared.with_mutex(desks, { mut all =>
+        let i = desk_at(mut all, id)
+        abandon_on(mut all[i], flow_id, phase, message)
+    })
+    if feed is .Some(f) {
+        core.Bus.cancel(f)
+        changed(desks, id)
+    }
+}
+
+fn admit_at(desks: std.sync.Shared<std.sync.Mutex<Vec<Desk>>>, id: str) -> core.Feed needs { core.Bus } fails { SetupFault } {
+    let feed = core.Bus.feed()
+    std.sync.Shared.with_mutex(desks, { mut all =>
+        let i = desk_at(mut all, id)
+        admit_on(mut all[i], feed)?
+    })
+    feed
+}
+
+pub layer SignIn.Live: SignIn needs { Runtime, Accounts, Loopback, providers.Manifest, agentproc.Os, core.Bus, core.Spawner, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.Log } {
+    let desks: std.sync.Shared<std.sync.Mutex<Vec<Desk>>> = new_desks()
+
+    fn state(id: str, owner: str) -> contracts.ProviderAuthState { seen_by(desks, id, owner) }
+
+    fn watch(id: str, owner: str, feed: core.Feed) {
+        // First, or a change in between would find nobody listening and forget the session.
+        core.Bus.follow(feed, auth_topic(id, owner))
+        std.sync.Shared.with_mutex(desks, { mut all =>
+            let i = desk_at(mut all, id)
+            add_watcher(mut all[i], owner)
+        })
+    }
+
+    fn start(s: Setup, owner: str) -> contracts.ProviderAuthState fails { SetupFault } {
+        let feed = core.Bus.feed()
+        let f = Flow { id: core.uuid(), owner: owner.clone(), expires_ms: core.now_ms() + FLOW_MS, feed }
+        let begun = std.sync.Shared.with_mutex(desks, { mut all =>
+            let i = desk_at(mut all, s.id)
+            begin_flow(mut all[i], f, s.auth.method.uses_browser())?
+        })
+        if begun {
+            changed(desks, s.id)
+            core.Spawner.start(LOGIN_LOOP, s.id)
+        } else {
+            core.Bus.close(feed)
+        }
+        seen_by(desks, s.id, owner)
+    }
+
+    fn complete(id: str, owner: str, flow_id: str, callback_url: str) -> contracts.ProviderAuthState fails { SetupFault } {
+        let now = core.now_ms()
+        let callback = std.sync.Shared.with_mutex(desks, { mut all =>
+            let i = desk_at(mut all, id)
+            take_redirect(mut all[i], owner, flow_id, now, callback_url)?
+        })
+        changed(desks, id)
+        if !Loopback.deliver(callback) {
+            abandon(desks, id, flow_id, .Failed, NOT_DELIVERED)
+            fail SetupFault { detail: NOT_DELIVERED }
+        }
+        seen_by(desks, id, owner)
+    }
+
+    fn respond(id: str, owner: str, flow_id: str, interaction_id: str, code: Option<str>) -> contracts.ProviderAuthState fails { SetupFault } {
+        let now = core.now_ms()
+        std.sync.Shared.with_mutex(desks, { mut all =>
+            let i = desk_at(mut all, id)
+            take_response(mut all[i], owner, flow_id, now, interaction_id, code)?
+        })
+        changed(desks, id)
+        seen_by(desks, id, owner)
+    }
+
+    fn cancel(id: str, owner: str, flow_id: str) -> contracts.ProviderAuthState fails { SetupFault } {
+        let now = core.now_ms()
+        let _ = std.sync.Shared.with_mutex(desks, { mut all =>
+            let i = desk_at(mut all, id)
+            my_flow(all[i], owner, flow_id, now)?
+        })
+        abandon(desks, id, flow_id, .Cancelled, "Google sign-in was cancelled.")
+        seen_by(desks, id, owner)
+    }
+
+    fn sign_out(s: Setup) -> contracts.ProviderAuthState fails { SetupFault } {
+        let old = std.sync.Shared.with_mutex(desks, { mut all =>
+            let i = desk_at(mut all, s.id)
+            begin_sign_out(mut all[i])?
+        })
+        if old is .Some(f) { core.Bus.cancel(f) }
+        changed(desks, s.id)
+        stop_all(desks, s.id)
+        let feed = core.Bus.feed()
+        let done = try log_out(s, feed)
+        core.Bus.close(feed)
+        if done.is_ok() {
+            Accounts.signed_out(s.id)
+            let _ = remove_quiet(usage_token(s))
+        }
+        let ok = done.is_ok()
+        std.sync.Shared.with_mutex(desks, { mut all =>
+            let i = desk_at(mut all, s.id)
+            end_sign_out(mut all[i], ok)
+        })
+        changed(desks, s.id)
+        if done is .Err(why) { fail why.clone() }
+        seen_by(desks, s.id, "")
+    }
+
+    fn admit(id: str) -> core.Feed fails { SetupFault } { admit_at(desks, id)? }
+    fn leave(id: str, feed: core.Feed) { forget_process(desks, id, feed) }
+
+    fn worked_elsewhere(id: str) {
+        let cleared = std.sync.Shared.with_mutex(desks, { mut all =>
+            let i = desk_at(mut all, id)
+            clear_failure(mut all[i])
+        })
+        if cleared { changed(desks, id) }
+    }
+
+    fn run_flow(s: Setup) {
+        let flow = std.sync.Shared.with_mutex(desks, { mut all =>
+            let i = desk_at(mut all, s.id)
+            all[i].flow.clone()
+        })
+        let .Some(f) = flow else { return }
+        let uses_browser = s.auth.method.uses_browser()
+        let e = Errand { setup: Setup { ..s.clone() }, id: f.id.clone(), feed: f.feed, expires_ms: f.expires_ms, uses_browser }
+        let ended = try e.run(desks)
+        let finished = std.sync.Shared.with_mutex(desks, { mut all =>
+            let i = desk_at(mut all, s.id)
+            finish_on(mut all[i], f.id, ended, uses_browser)
+        })
+        core.Bus.close(f.feed)
+        if finished { changed(desks, s.id) }
+    }
+
+    /// Reads the models again after the runtime changed.
+    fn run_catalog(s: Setup) {
+        let admitted = try admit_at(desks, s.id)
+        let .Ok(feed) = admitted else { return }
+        let cwd = scratch_folder("setup")
+        let read = try refresh_catalog(s, cwd, feed)
+        let _ = remove_quiet(cwd)
+        forget_process(desks, s.id, feed)
+        if read is .Err(e) && e.needs_sign_in() { Accounts.signed_out(s.id) }
+    }
+}
+
+fn refresh_catalog(s: Setup, cwd: str, feed: core.Feed) needs { Runtime, Accounts, providers.Manifest, agentproc.Os, core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs, std.Log } fails { AgentError } {
+    let ready = launch(s, cwd, []) catch { SetupFault { detail } => fail .Transport(detail) }
+    defer Runtime.drop_lease(ready.executable)
+    let agent = Agent.open(ready.spec)?
+    let opened: Result<str, AgentError> = try {
+        let hello = handshake(mut agent, HANDSHAKE_TIMEOUT_MS, feed)?
+        if incompatibility(ready.executable, hello.version) is .Some(why) { fail AgentError.Transport(why.clone()) }
+        let session = new_session(mut agent, s.auth.method, cwd, HANDSHAKE_TIMEOUT_MS, feed)?
+        publish_catalog(mut agent, s.id, hello.version, session, feed)
+        session.id.clone()
+    }
+    agent.close()
+    match opened {
+        .Ok(id) => { let _ = remove_session_files(s.directories.profile, .Some(id.clone()), cwd) }
+        .Err(why) => fail why.clone()
+    }
+}
