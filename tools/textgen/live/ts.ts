@@ -20,11 +20,14 @@ const program = Effect.gen(function* () {
   NodeFS.mkdirSync(config.attachmentsDir, { recursive: true });
   NodeFS.copyFileSync(`${dir}/dot.png`, `${config.attachmentsDir}/thread-00000000-0000-4000-8000-000000000001.png`);
   const results: unknown[] = [];
+  const made = new Map<string, any>();
   for (const c of cases) {
     NodeFS.writeFileSync(`${dir}/case`, c.name);
     const own = { launchArgs: c.launchArgs ?? "", customModels: c.customModels ?? [] };
-    let generation;
-    if (c.selection.instanceId === "codex") {
+    const key = JSON.stringify([c.selection.instanceId, own, c.snapshot ?? null]);
+    let generation = made.get(key);
+    if (generation) {
+    } else if (c.selection.instanceId === "codex") {
       const settings = Schema.decodeSync(CodexSettings)({ binaryPath: `${dir}/codex`, ...own });
       generation = yield* makeCodexTextGeneration(settings, process.env, Effect.succeed(c.snapshot));
     } else {
@@ -33,6 +36,7 @@ const program = Effect.gen(function* () {
       const environment = yield* mergeClaudeProcessEnvironment(settings, undefined, process.env);
       generation = yield* makeClaudeTextGeneration(settings, environment);
     }
+    made.set(key, generation);
     const common = { cwd: `${dir}/work`, modelSelection: c.selection, ...(c.attachments ? { attachments: c.attachments } : {}) };
     const run: Effect.Effect<any, any> = {
       commit: () => generation.generateCommitMessage({ ...common, ...c.input }),

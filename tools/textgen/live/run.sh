@@ -11,7 +11,7 @@ dir=/tmp/textgen-e2e
 rm -rf "$dir" /tmp/textgen-ts /tmp/textgen-blood
 work=$checkout/apps/server/scripts/textgen-live
 mkdir -p "$work"
-cp "$here/ts.ts" "$work/"
+cp "$here/ts.ts" "$here/api.ts" "$work/"
 api=
 trap '[ -n "$api" ] && kill "$api" 2>/dev/null; rm -rf "$work"' EXIT
 claude=$(command -v claude)
@@ -35,3 +35,18 @@ side() { # name command...
 side ts bash -c "cd '$checkout/apps/server' && node scripts/textgen-live/ts.ts"
 side blood /tmp/textgen-live "$dir"
 node "$here/compare.mjs" /tmp/textgen-ts /tmp/textgen-blood "$dir"
+
+apis() { # name command...
+  local name=$1; shift
+  rm -rf "$dir"; mkdir -p "$dir/work" "$dir/base"
+  node "$here/api.mjs" serve "$dir" & api=$!
+  while [ ! -s "$dir/port" ]; do sleep 0.1; done
+  node "$here/api.mjs" write "$dir"
+  env -i HOME="$dir" PATH="$PATH" TEXTGEN_DIR="$dir" timeout 200 "$@"
+  kill "$api"; wait "$api" 2>/dev/null || true; api=
+  sed "s/127\.0\.0\.1:$(cat "$dir/port")/127.0.0.1:PORT/g" -i "$dir"/*.json*
+  rm -rf "/tmp/textgen-api-$name"; cp -r "$dir" "/tmp/textgen-api-$name"
+}
+apis ts bash -c "cd '$checkout/apps/server' && node scripts/textgen-live/api.ts"
+apis blood /tmp/textgen-live "$dir" api
+node "$here/api.mjs" compare /tmp/textgen-api-ts /tmp/textgen-api-blood

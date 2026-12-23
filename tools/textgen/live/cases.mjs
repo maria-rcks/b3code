@@ -28,6 +28,10 @@ export const cases = [
   { name: "wrong-shape", op: "commit", selection: haiku, input: { ...commit, stagedPatch: "p" }, reply: { subject: 4 } },
   { name: "api-error", op: "title", selection: haiku, input: { message: "hi" }, reply: "error:400:prompt is too long" },
   { name: "bad-settings", op: "title", selection: haiku, launchArgs: "--settings {nope}", input: { message: "hi" }, reply: { title: "x" } },
+  { name: "old-cli", op: "title", selection: haiku, oldCli: true, input: { message: "hi" }, reply: { title: "Hi", needsRefinement: false } },
+  { name: "text-only", op: "branch", selection: sel("claude-sonnet-5-5"), textOnly: true, attachments: [image], input: { message: "x", naming: { mode: "semantic", prefix: "", instructions: "" } }, reply: { branch: "fix/a" } },
+  // The model is remembered as text-only: no image attempt the second time.
+  { name: "text-only-again", op: "branch", selection: sel("claude-sonnet-5-5"), textOnly: true, attachments: [image], input: { message: "y", naming: { mode: "semantic", prefix: "", instructions: "" } }, reply: { branch: "fix/b" } },
   // Codex, through a CLI that records what it is given.
   { name: "codex-commit", op: "commit", selection: codex("gpt-6-luna"), snapshot, input: { ...commit }, reply: { subject: "Fix", body: "" } },
   { name: "codex-title", op: "title", selection: codex("openai.gpt-6-astra", [{ id: "reasoningEffort", value: "high" }, { id: "serviceTier", value: "priority" }]), snapshot, input: { message: "hi" }, reply: { title: "Hi", needsRefinement: false } },
@@ -35,6 +39,7 @@ export const cases = [
   { name: "codex-mcp", op: "branch", selection: codex("gpt-6-luna", [{ id: "fastMode", value: true }]), snapshot, attachments: [image], launchArgs: "-c model_provider=x --strict-config --enable foo -c mcp_servers={a={enabled=true}}", servers: [{ name: "a", enabled: true }, { name: "b.c", enabled: true }, { name: "off", enabled: false }], input: { message: "hi", naming: { mode: "semantic", prefix: "", instructions: "" } }, reply: { branch: "fix/Thing Here" } },
   { name: "codex-old", op: "transcription", selection: codex("gpt-6-luna"), snapshot: { ...snapshot, version: "0.149.0" }, input: { prompt: "clean" }, reply: { transcription: "Clean." } },
   { name: "codex-fails", op: "title", selection: codex("gpt-6-luna"), snapshot, input: { message: "hi" }, reply: "stream disconnected: 401 Unauthorized" },
+  { name: "codex-list-fails", op: "title", selection: codex("gpt-6-luna"), snapshot, listFails: true, input: { message: "hi" }, reply: { title: "x", needsRefinement: false } },
   { name: "codex-shape", op: "commit", selection: codex("gpt-6-luna"), snapshot, input: { ...commit, stagedPatch: "p" }, reply: { subject: "a" } },
 ];
 

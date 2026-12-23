@@ -13,7 +13,8 @@ fs.appendFileSync(
   `${dir}/argv.jsonl`,
   JSON.stringify({ case: name, args, stdin, env, cwd: process.cwd(), schema: list ? null : fs.readFileSync(at("--output-schema"), "utf8") }) + "\n",
 );
-if (list) process.stdout.write(JSON.stringify(c.servers ?? []));
+if (list && c.listFails) process.exit(2);
+else if (list) process.stdout.write(JSON.stringify(c.servers ?? []));
 else if (typeof c.reply === "string") {
   process.stderr.write(c.reply);
   process.exit(1);

@@ -132,7 +132,127 @@ const cases: Array<[string, () => [unknown, unknown]]> = [
   }],
 ];
 
+// Which model runs: `TextGeneration.generate` with its registry and settings replaced.
+const contracts = await load("packages/contracts/src/index.ts");
+const shared = await load("packages/shared/src/serverSettings.ts");
+const textGeneration = await load("apps/server/src/textGeneration/TextGeneration.ts");
+const settingsModule = await load("apps/server/src/serverSettings.ts");
+const textGenerators = await load("apps/server/src/textGeneration/TextGenerators.ts");
+const gate = await load("apps/server/src/provider/ProviderInstallationGate.ts");
+const registry = await load("apps/server/src/provider/ProviderInstanceRegistry.ts");
+const sources = await load("apps/server/src/sourceControl/SourceControlProviderRegistry.ts");
+const Effect = await load("apps/server/node_modules/effect/dist/Effect.js");
+const Layer = await load("apps/server/node_modules/effect/dist/Layer.js");
+const Schema = await load("apps/server/node_modules/effect/dist/Schema.js");
+
+const IDS = ["codex", "claudeAgent", "cursor", "grok", "opencode", "antigravity", "work", "mine", "api"];
+const DRIVERS = ["codex", "claudeAgent", "cursor", "grok", "opencode", "pi", "muse", "antigravity"];
+const MODELS = ["gpt-6-luna", "gpt-6-astra", "claude-haiku-5-5", "composer-2", "local-x", "default"];
+const selection = () => ({ instanceId: pick(IDS), model: pick(MODELS) });
+const settingsFor = () => {
+  const providerInstances: Record<string, unknown> = {};
+  for (let i = int(4); i > 0; i--) {
+    const id = pick(IDS.filter((x) => x !== "api"));
+    providerInstances[id] = {
+      driver: DRIVERS.includes(id) && chance(0.8) ? id : pick(DRIVERS),
+      ...(chance(0.3) ? { enabled: chance(0.5) } : {}),
+      config: { ...(chance(0.2) ? { enabled: chance(0.5) } : {}), ...(chance(0.3) ? { customModels: ["local-x"] } : {}) },
+    };
+  }
+  const project = {
+    ...(chance(0.4) ? { textGenerationModelSelection: selection() } : {}),
+    ...(chance(0.3) ? { sourceControlWriterModelSelection: chance(0.3) ? null : selection() } : {}),
+    ...(chance(0.2) ? { reviewGuideModelSelection: selection() } : {}),
+    ...(chance(0.4) ? { providerInstances: { [pick(IDS)]: { enabled: chance(0.4) } } } : {}),
+  };
+  return Schema.decodeSync(contracts.ServerSettings)({
+    providerInstances,
+    textGenerators: chance(0.3) ? { api: { kind: "anthropic", baseUrl: "https://x.test/v1", ...(chance(0.4) ? { enabled: false } : {}) } } : {},
+    projectSettingsOverrides: chance(0.5) ? { p1: project } : {},
+    textGenerationModelSelection: selection(),
+    ...(chance(0.5) ? { sourceControlWriterModelSelection: selection() } : {}),
+    ...(chance(0.4) ? { reviewGuideModelSelection: selection() } : {}),
+    ...(chance(0.4) ? { speechPostProcessingModelSelection: selection() } : {}),
+    ...(chance(0.4) ? { defaultModelSelection: selection() } : {}),
+  });
+};
+const snapshot = (instanceId: string) => ({
+  instanceId,
+  driver: DRIVERS.includes(instanceId) ? instanceId : pick(DRIVERS),
+  enabled: chance(0.8),
+  installed: chance(0.85),
+  version: null,
+  status: pick(["ready", "ready", "warning", "error"]),
+  auth: { status: pick(["authenticated", "authenticated", "unauthenticated", "unknown"]) },
+  checkedAt: "2026-01-01T00:00:00.000Z",
+  ...(chance(0.1) ? { availability: "unavailable" } : {}),
+  ...(chance(0.15) ? { supportsTextGeneration: false } : {}),
+  models: MODELS.filter(() => chance(0.5)).map((slug) => ({ slug, name: slug, isCustom: false, capabilities: null, ...(chance(0.15) ? { supportsTextGeneration: false } : {}) })),
+  slashCommands: [],
+  skills: [],
+  ...(chance(0.25) ? { usageLimits: { checkedAt: "2026-01-01T00:00:00.000Z", windows: [{ id: pick(["primary", "individual", "apiPercentUsed", "gemini-5h"]), kind: "session", label: "w", usedPercent: 100 }] } } : {}),
+});
+const resolveCase = async () => {
+  const settings = settingsFor();
+  const providers = IDS.filter(() => chance(0.55)).map(snapshot);
+  const asked = selection();
+  const operation = pick(["generateThreadTitle", "generateCommitMessage", "generateReviewGuide"]);
+  const projectId = chance(0.6) ? "p1" : "";
+  let chosen = "";
+  const record = (input: any) => {
+    chosen = `${input.modelSelection.instanceId}/${input.modelSelection.model}`;
+    return Effect.succeed({ title: "t", subject: "s", body: "", stops: [] });
+  };
+  const service = { generateThreadTitle: record, generateCommitMessage: record, generateReviewGuide: record };
+  const decode = Schema.decodeUnknownSync(contracts.ServerProvider);
+  const deps = Layer.mergeAll(
+    Layer.succeed(registry.ProviderInstanceRegistry, {
+      listInstances: Effect.succeed(providers.map((p) => ({ snapshot: { getSnapshot: Effect.succeed(decode(p)) } }))),
+      getInstance: () => Effect.succeed({ textGeneration: service }),
+    }),
+    Layer.succeed(sources.SourceControlProviderRegistry, { resolveLink: () => undefined }),
+    Layer.succeed(settingsModule.ServerSettingsService, { getSettings: Effect.succeed(settings) }),
+    Layer.succeed(gate.ProviderInstallationGate, { execute: (_: unknown, effect: unknown) => effect }),
+    Layer.succeed(textGenerators.TextGenerators, {
+      runner: (id: string) =>
+        Effect.succeed(
+          Object.hasOwn(settings.textGenerators, id)
+            ? () => Effect.sync(() => ((chosen = `${asked.instanceId}/${asked.model}`), { title: "t", subject: "s", body: "" }))
+            : undefined,
+        ),
+    }),
+  );
+  const run = Effect.gen(function* () {
+    const generation = yield* textGeneration.make;
+    yield* generation[operation]({
+      cwd: "/x", message: "m", branch: null, stagedSummary: "", stagedPatch: "", linkedContext: "l", projectCwd: "/x",
+      number: 1, title: "", description: "", baseBranch: "", baseCommit: "", settledReview: "",
+      modelSelection: asked, projectId: projectId || null,
+    });
+  });
+  const failed = await Effect.runPromise(run.pipe(Effect.provide(deps), Effect.match({ onSuccess: () => "", onFailure: (e: any) => e.detail })));
+  const text = (s: any) => `${s.instanceId}/${s.model}`;
+  const decoded = providers.map((p) => decode(p));
+  const id = projectId || null;
+  return {
+    fn: "resolve",
+    input: { settings: Schema.encodeSync(contracts.ServerSettings)(settings), providers, selection: asked, operation, projectId },
+    expected: [
+      failed || chosen,
+      text(shared.resolveSourceControlWriterModelSelection(effective(settings, id), decoded, id)),
+      text(shared.resolveReviewGuideModelSelection(effective(settings, id), decoded, id)),
+      text(shared.resolveSpeechPostProcessingModelSelection(settings, decoded)),
+    ],
+  };
+};
+const projectSettings = await load("packages/shared/src/projectSettings.ts");
+/** Callers resolve the project's overrides before picking. */
+function effective(settings: any, projectId: string | null) {
+  return projectSettings.resolveProjectSettings(settings, projectId).settings;
+}
+
 const lines: string[] = [];
+for (let i = 0; i < count * 4; i++) lines.push(JSON.stringify(await resolveCase()));
 for (const [fn, make] of cases) {
   for (let i = 0; i < count; i++) {
     const [input, expected] = make();

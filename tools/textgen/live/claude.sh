@@ -11,5 +11,15 @@ fs.appendFileSync(
   `${dir}/argv.jsonl`,
   JSON.stringify({ case: fs.readFileSync(`${dir}/case`, "utf8"), args, settingsFile: file, stdin: stdin.toString(), cwd: process.cwd() }) + "\n",
 );
+const c = JSON.parse(fs.readFileSync(`${dir}/cases.json`, "utf8")).find((x) => x.name === fs.readFileSync(`${dir}/case`, "utf8"));
+// Older CLIs and text-only endpoints, which the runner retries around.
+if (c.oldCli && args.includes("--no-session-persistence")) {
+  process.stderr.write("error: unknown option '--no-session-persistence'\n");
+  process.exit(1);
+}
+if (c.textOnly && args.includes("stream-json")) {
+  process.stdout.write(JSON.stringify({ type: "result", is_error: true, result: "API Error: 400 image input is not supported by this model" }) + "\n");
+  process.exit(1);
+}
 const done = spawnSync(process.env.TEXTGEN_CLAUDE, args, { input: stdin, stdio: ["pipe", "inherit", "inherit"] });
 process.exit(done.status ?? 1);
