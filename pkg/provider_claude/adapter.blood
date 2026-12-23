@@ -99,6 +99,8 @@ struct Turn {
     calls: Map<str, Call> = Map.new()
     rejected_limits: Map<str, std.json.Value> = Map.new()
     assistant_limited: bool = false
+    /// The limit named on the last reply: its `type`, and `resetAt` or null. Null when it named none.
+    assistant_limit: std.json.Value = .Null
     announced_limits: Map<str, bool> = Map.new()
     authentication_failed: bool = false
     retry: Option<Retry> = .None
@@ -116,6 +118,8 @@ struct Turn {
     /// CLI notices already shown, so a result repeating one adds no reply.
     notices: Map<str, bool> = Map.new()
     compaction: std.json.Value = .Null
+    /// `{message}` of the last compaction that failed, else null.
+    compaction_failure: std.json.Value = .Null
     compacting_bytes: u64 = 0
     compaction_tokens: u64 = 0
     /// A turn Claude started itself, to report background work.
@@ -160,6 +164,7 @@ struct Pending {
 
 pub struct Config {
     instance_id: str = "claudeAgent"
+    /// The model's context window, 0 when only Claude knows it.
     context_window: u64 = 200_000
     auto_compact_window: u64 = 0
     /// Why auto mode is off here (`managed-settings`, `user-settings`, `project-settings`,
@@ -175,6 +180,12 @@ pub struct Config {
     ledger: std.json.Value = .Null
     /// Model aliases the CLI accepts (`haiku`) to the catalog's slugs, for sub-agent launches.
     model_aliases: Map<str, str> = Map.new()
+    /// The catalog's own model names, for the model a reply reports.
+    known_models: Vec<str> = []
+    /// Host of the custom API endpoint this session talks to, or "".
+    api_endpoint_host: str = ""
+    /// The model behind the `seven_day_overage_included` limit, or "".
+    overage_name: str = ""
     /// The instance never offers to compact a session on resume.
     idle_compaction_off: bool = false
 }
@@ -207,6 +218,8 @@ pub struct Adapter {
     priv wake: Vec<std.json.Value> = []
     priv wake_wanted: bool = false
     priv wake_detail: str = ""
+    /// A user turn's result also ended the buffered wake turn, which gets no result of its own.
+    priv wake_absorbed: bool = false
     priv announced_auto: bool = false
     priv message_uuids: Vec<str> = []
     priv plans: Plans = Plans {}
@@ -223,6 +236,8 @@ pub struct Adapter {
     /// The session id the CLI last announced.
     priv native_session: str = ""
     priv close_wanted: bool = false
+    /// The process's Claude Code version, once it said so.
+    priv version: str = ""
     priv echo: Echo = .Unknown
     /// This process was started with `--resume`.
     priv resumed: bool = false
@@ -363,8 +378,20 @@ fn Adapter.emit_usage_record(a: Adapter, token_usage: std.json.Value, mut out: V
     out.push(e.done())
 }
 
+/// The catalog's window, else the one Claude last reported, else 0.
 fn Adapter.context_window(a: Adapter) -> u64 {
-    if a.window > 0 { a.window } else { a.config.context_window }
+    if a.config.context_window > 0 { a.config.context_window } else { a.window }
+}
+
+/// `resolveClaudeReportedModelSlug`: Claude reports the dated id it ran.
+fn Adapter.model_slug(a: Adapter, reported: str) -> str {
+    if a.config.model_aliases.lookup(reported.clone()) is .Some(slug) { return slug }
+    let b: [u8] = reported
+    if b.len() < 10 || b[b.len() - 9] != '-' { return reported.clone() }
+    for c in b[b.len() - 8..] { if c < '0' || c > '9' { return reported.clone() } }
+    let bare: str = reported[0..reported.len() - 9].clone()
+    if a.config.known_models.contains(bare.clone()) { return bare }
+    a.config.model_aliases.lookup(bare) ?? reported.clone()
 }
 
 // Calls from the orchestrator.
@@ -439,27 +466,57 @@ pub fn Adapter.start_turn(
     message.done()
 }
 
+/// A session task's lifecycle result: it can come before a wake's real turn, and ends none.
+fn is_empty_wake_result(msg: std.json.Value) -> bool {
+    text(msg, "type") == "result" && text(get(msg, "origin"), "kind") == "task-notification" && text(msg, "subtype") == "success"
+        && !flag(msg, "is_error") && (number_at(msg, "num_turns") ?? 1) == 0 && text(msg, "result").is_empty() && result_status(msg, "") == "completed"
+}
+
+/// A frame only a root turn has.
+fn is_root_frame(msg: std.json.Value) -> bool {
+    let kind = text(msg, "type")
+    (kind == "system" && text(msg, "subtype") == "init") || ((kind == "user" || kind == "assistant" || kind == "stream_event") && get(msg, "parent_tool_use_id").is_null())
+}
+
 /// Replays what arrived between turns into the continuation turn.
 fn Adapter.drain_wake(mut a: Adapter, now: str, mut out: Vec<std.json.Value>) {
     let buffered = a.wake.clone()
     a.wake.clear()
     a.wake_wanted = false
     a.wake_detail = ""
+    let absorbed = std.mem.replace(mut a.wake_absorbed, false)
     let thread = a.input("providerThread")
     a.thread = with(with(thread, "status", jstr("active")), "updatedAt", jstr(now))
     if buffered.is_empty() {
         a.finalize("completed", .Null, .Null, now, mut out)
         return
     }
-    let last: std.json.Value = .Null
+    // The last real result settles the turn; the CLI can add empty successes after a failure.
+    let tail: std.json.Value = .Null
+    let settles: std.json.Value = .Null
+    let opens_after = false
+    let opened = false
+    let reports_task = false
     for entry in buffered {
         if text(entry, "type") == "result" {
-            last = entry.clone()
-        } else {
-            a.deliver(entry, now, mut out)
+            tail = entry.clone()
+            opens_after = false
+            if !is_empty_wake_result(entry) { settles = entry.clone() }
+            continue
         }
+        if text(entry, "subtype") == "init" { opens_after = true }
+        if is_root_frame(entry) { opened = true }
+        if text(entry, "subtype") == "task_notification" && a.bg.due.contains(text(entry, "task_id")) { reports_task = true }
     }
-    if !last.is_null() { a.deliver(last, now, mut out) }
+    // An empty turn's result must not settle the turn Claude opened after it.
+    let superseded = opens_after && !tail.is_null() && (number_at(tail, "num_turns") ?? 1) == 0 && !flag(tail, "is_error") && result_status(tail, "") == "completed"
+    for entry in buffered { if text(entry, "type") != "result" { a.deliver(entry, now, mut out) } }
+    if settles.is_null() { settles = tail }
+    if !settles.is_null() && !superseded {
+        a.deliver(settles, now, mut out)
+    } else if a.active && (absorbed || (reports_task && !opened)) {
+        a.finalize("completed", .Null, .Null, now, mut out)
+    }
 }
 
 fn Adapter.announce_auto(mut a: Adapter, now: str, mut out: Vec<std.json.Value>) {
@@ -690,15 +747,10 @@ pub fn Adapter.query_exited(mut a: Adapter, now: str, mut out: Vec<std.json.Valu
     a.report_phase("", now, mut out)
 }
 
+/// `makeProviderFailure`: bounded, without secrets.
 fn provider_failure(message: str, code: Option<str>, class: str, retryable: Option<bool>) -> std.json.Value {
-    let o = obj()
-    o.s("class", class)
-    let end = if message.len() > 4096 { message.floor_char_boundary(4096) } else { message.len() }
-    let bounded: str = message[0..end].clone()
-    if bounded.is_empty() { o.s("message", "Provider turn failed.") } else { o.s("message", bounded) }
-    if code is .Some(c) { o.s("code", c) } else { o.null("code") }
-    if retryable is .Some(r) { o.b("retryable", r) } else { o.null("retryable") }
-    o.done()
+    let o = provider_opencode.provider_failure(.Some(message.clone()), code ?? "", class)
+    if retryable is .Some(r) && get(o, "retryable").is_null() { with(o, "retryable", jbool(r)) } else { o }
 }
 
 // Permissions and questions.
@@ -1521,7 +1573,12 @@ fn retry_item(a: Adapter, retry: Retry, status: str, now: str) -> std.json.Value
     o.null("parentItemId")
     o.n("ordinal", retry.ordinal)
     o.s("status", status)
-    o.s("title", "Provider retry")
+    o.s("title", match status {
+        "completed" => "Provider recovered",
+        "failed" => if text(retry.failure, "class") == "usage_limit" { "Usage limit reached" } else { "Provider error" },
+        "interrupted" | "cancelled" => "Provider retry stopped",
+        _ => "Provider retry",
+    })
     o.s("startedAt", retry.started)
     if status == "running" { o.null("completedAt") } else { o.s("completedAt", now) }
     o.s("updatedAt", now)
@@ -1589,7 +1646,7 @@ fn Adapter.rate_limit(mut a: Adapter, msg: std.json.Value, now: str, mut out: Ve
     if a.turn.announced_limits.contains(key.clone()) { return }
     a.turn.announced_limits.insert(key.clone(), true)
     let native = "usage-limit:${a.turn.id}:$key"
-    let notice = describe_usage_limit(info, now)
+    let notice = describe_usage_limit(info, now, a.config.overage_name)
     a.notice(native, notice, notice, now, mut out)
 }
 
@@ -1611,32 +1668,28 @@ fn Adapter.notice(mut a: Adapter, native: str, title: str, message: str, now: st
     out.push(event("turn_item.updated", "turnItem", o.done()))
 }
 
-fn describe_usage_limit(info: std.json.Value, now: str) -> str {
+fn describe_usage_limit(info: std.json.Value, now: str, overage_name: str) -> str {
     let window: str = match text(info, "rateLimitType") {
         "five_hour" => "5-hour ",
         "seven_day" => "7-day ",
         "seven_day_opus" => "7-day Opus ",
         "seven_day_sonnet" => "7-day Sonnet ",
-        "seven_day_overage_included" => "7-day model ",
+        "seven_day_overage_included" => if overage_name.is_empty() { "7-day model " } else { "7-day $overage_name " },
         "overage" => "overage ",
         _ => "",
     }
-    let notice = "Claude ${window}usage limit reached."
-    let .Some(seconds) = number_at(info, "resetsAt") else { return notice }
+    let wait = ""
     let now_ms = millis_from_iso(now)
-    if seconds * 1000 <= now_ms { return notice }
-    let minutes = (seconds * 1000 - now_ms + 59_999) / 60_000
-    let hours = minutes / 60
-    let rest = minutes % 60
-    let wait: str = if hours >= 48 {
-        "${hours / 24} days"
-    } else if hours >= 1 {
-        if rest == 0 { "$hours h" } else { "$hours h $rest min" }
-    } else {
-        "$minutes min"
+    if number_at(info, "resetsAt") is .Some(seconds) && seconds * 1000 > now_ms && seconds * 1000 - now_ms <= USAGE_LIMIT_MAX_WAIT_MS {
+        let minutes = (seconds * 1000 - now_ms + 59_999) / 60_000
+        let (hours, rest) = (minutes / 60, minutes % 60)
+        wait = if hours == 0 { " in ${minutes}m" } else if rest == 0 { " in ${hours}h" } else { " in ${hours}h ${rest}m" }
     }
-    "$notice Resets in $wait."
+    "Claude usage limit reached. This turn is paused until the ${window}limit resets$wait."
 }
+
+/// A longer wait is a bad clock, not a limit.
+const USAGE_LIMIT_MAX_WAIT_MS: u64 = 2_592_000_000
 
 /// Frames that arrive with no turn running.
 fn Adapter.idle_message(mut a: Adapter, msg: std.json.Value, now: str, mut out: Vec<std.json.Value>) {
@@ -1787,6 +1840,7 @@ fn Adapter.deliver(mut a: Adapter, msg: std.json.Value, now: str, mut out: Vec<s
         // The mode Claude started in, which its settings can hold below the one asked for.
         if !a.received_init && !text(msg, "permissionMode").is_empty() { a.config.opened_permission_mode = text(msg, "permissionMode") }
         a.received_init = true
+        a.version = text(msg, "claude_code_version")
         a.native_session = text(msg, "session_id")
         // Older CLIs restart their model totals on resume.
         if a.resumed && !restores_ledger(text(msg, "claude_code_version")) {
@@ -1797,7 +1851,7 @@ fn Adapter.deliver(mut a: Adapter, msg: std.json.Value, now: str, mut out: Vec<s
     }
     if a.active {
         let requesting = (kind == "system" && subtype == "status" && text(msg, "status") == "requesting")
-            || (kind == "command_lifecycle" && text(msg, "state") == "started" && text(msg, "uuid") == a.turn.prompt_uuid)
+            || (kind == "command_lifecycle" && text(msg, "state") == "started" && text(msg, "command_uuid") == a.turn.prompt_uuid)
         if requesting {
             a.requests += 1
             a.silent = true
@@ -1805,7 +1859,7 @@ fn Adapter.deliver(mut a: Adapter, msg: std.json.Value, now: str, mut out: Vec<s
                 a.requested = true
                 a.report_phase("connecting", now, mut out)
             }
-        } else if !parent && !(kind == "system" && subtype.starts_with("task_")) {
+        } else if !parent && !(kind == "system" && subtype.starts_with("task_") && !(subtype == "task_started" && (number_at(msg, "spawn_depth") ?? 1) <= 1)) {
             a.silent = false
             if a.phase == "connecting" { a.report_phase("", now, mut out) }
         }
@@ -1819,6 +1873,8 @@ fn Adapter.deliver(mut a: Adapter, msg: std.json.Value, now: str, mut out: Vec<s
         a.idle_message(msg, now, mut out)
         return
     }
+    // The API answering again is recovery: a long text or tool input block emits nothing else.
+    if kind == "stream_event" && text(get(msg, "event"), "type") == "message_start" { a.complete_retry(now, mut out) }
     if !a.turn.continuation && !a.turn.echoed {
         a.gate(msg, now, mut out)
         return
@@ -1998,10 +2054,15 @@ fn Adapter.route(mut a: Adapter, msg: std.json.Value, now: str, mut out: Vec<std
         let model = text(message, "model")
         if !model.is_empty() && model != "<synthetic>" {
             if !a.turn.models.contains(model.clone()) { a.turn.models.push(model.clone()) }
-            a.turn.model = model
+            a.turn.model = a.model_slug(model)
         }
         a.turn.cursor = text(msg, "uuid")
         a.turn.assistant_limited = text(msg, "error") == "rate_limit"
+        a.turn.assistant_limit = .Null
+        let limit = get(get(msg, "api_error_params"), "rate_limit_info")
+        if a.turn.assistant_limited && text(limit, "status") == "rejected" && !overage_allowed(limit) {
+            a.turn.assistant_limit = with(obj_of("type", jstr(string_at(limit, "rateLimitType") ?? "unknown")), "resetAt", reset_at(limit))
+        }
         if text(msg, "error") == "authentication_failed" { a.turn.authentication_failed = true }
     }
     if kind == "system" && subtype == "api_retry" {
@@ -2013,12 +2074,13 @@ fn Adapter.route(mut a: Adapter, msg: std.json.Value, now: str, mut out: Vec<std
         if !synthetic { a.complete_retry(now, mut out) }
         let usage = get(message, "usage")
         if !usage.is_null() && !synthetic {
-            if a.turn.usage.is_null() || a.turn.usage_message != text(message, "id") {
+            // Null usage under the same message is what compaction outdated.
+            if a.turn.usage_message.is_empty() || a.turn.usage_message != text(message, "id") {
                 a.turn.usage_message = text(message, "id")
                 a.turn.usage = usage.clone()
                 a.turn.requested_at = ""
                 a.emit_usage(usage, now, mut out)
-            } else if input_tokens_of(a.turn.usage) == 0 && input_tokens_of(usage) > 0 {
+            } else if !a.turn.usage.is_null() && input_tokens_of(a.turn.usage) == 0 && input_tokens_of(usage) > 0 {
                 let output = std.num.max<u64>(number_at(usage, "output_tokens") ?? 0, number_at(a.turn.usage, "output_tokens") ?? 0)
                 a.turn.usage = with(usage, "output_tokens", jnum(output))
                 a.emit_usage(a.turn.usage, now, mut out)
@@ -2055,6 +2117,8 @@ fn Adapter.route(mut a: Adapter, msg: std.json.Value, now: str, mut out: Vec<std
             if text(block, "type") == "text" { parts.push(text(block, "text")) }
         }
         if parts.is_empty() || is_goal_acknowledgement(msg) { return }
+        // Claude Code echoes /compact's output as a reply; the compaction item already reports it.
+        if has(msg, "local_command_source") && is_compaction_command(a.input("message")) { return }
         let value: str = if streamed.is_none() { parts } else { unstreamed }
         if value.is_empty() { return }
         let uuid: str = text(msg, "uuid")
@@ -2111,7 +2175,7 @@ fn terminal_error(reason: str) -> Option<str> {
         "structured_output_retry_exhausted" => .Some("Claude could not produce the requested structured output."),
         "tool_deferred_unavailable" => .Some("Claude could not resume a deferred tool call: the tool is no longer available."),
         "turn_setup_failed" => .Some("Claude could not start the turn."),
-        "blocking_limit" | "prompt_too_long" => .Some("The context window is full. Compact the thread or start a new one."),
+        "blocking_limit" | "prompt_too_long" => .Some("Claude stopped: the prompt exceeds the model's context window. Run /compact or start a new thread."),
         "rapid_refill_breaker" => .Some("Claude stopped: the context refilled too quickly after compaction."),
         "image_error" => .Some("Claude stopped: an image in the conversation could not be processed."),
         "model_error" => .Some("Claude stopped: the model returned an error."),
@@ -2134,17 +2198,83 @@ fn result_status(result: std.json.Value, hint: str) -> str {
     "failed"
 }
 
-/// `providerFailureFromResult`, or `null` for a successful result.
-fn result_failure(result: std.json.Value, hint: str, usage_limited: bool) -> std.json.Value {
+/// Seconds of a gateway's `(reset after 1h 2m 3s)` at `at`, and where it ends.
+fn cooldown_at(words: str, at: u64) -> Option<(u64, u64)> {
+    if !words.matches_at(at, "(reset after ") { return .None }
+    let i = at + 13
+    let total: u64 = 0
+    for unit in [("h", 3600u64), ("m", 60u64), ("s", 1u64)] {
+        let (n, end) = digits_at(words, i)
+        if end == i || !words.matches_at(end, unit.0) { continue }
+        // A number this long is no date T3 could show.
+        if end - i > 9 { return .Some((0, words.len())) }
+        total += n * unit.1
+        i = end + 1
+        if unit.0 != "s" && words.matches_at(i, " ") { i += 1 }
+    }
+    if words.matches_at(i, ")") { .Some((total, i + 1)) } else { .None }
+}
+
+/// The cooldown of a gateway that wrapped the upstream's 429 into a 503.
+fn wrapped_cooldown(words: str) -> u64 {
+    if !words.starts_with("API Error: 503 [") { return 0 }
+    let line: str = words.split("\n")[0].clone()
+    let close = std.text.find(line, "]") ?? return 0
+    if close < 17 || !line.matches_at(close, "] [429]: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",") { return 0 }
+    let found: u64 = 0
+    let from = close
+    loop {
+        let at = std.text.find_from(line, "} (reset after ", from) ?? return found
+        if cooldown_at(line, at + 2) is .Some(c) { found = c.0 }
+        from = at + 1
+    }
+}
+
+/// The cooldown a 429's text names. CLIProxyAPI nests upstream errors in its message; only its own counts.
+fn text_cooldown(words: str) -> u64 {
+    if !words.starts_with("API Error:") { return 0 }
+    let proxy = "API Error: Request rejected (429) · All credentials for model "
+    if words.starts_with(proxy) {
+        let at = std.text.find_from(words, " are cooling down", proxy.len()) ?? return 0
+        let i = at + 17
+        if words.matches_at(i, " via provider ") {
+            i += 14
+            while i < words.len() && words.byte(i) != ' ' && words.byte(i) != '(' && words.byte(i) != ')' { i += 1 }
+        }
+        if cooldown_at(words, i + 1) is .Some(c) { return c.0 }
+        if !words.matches_at(i, " (last error: ") { return 0 }
+        let from = i
+        loop {
+            let next = std.text.find_from(words, ") (reset after ", from) ?? return 0
+            if cooldown_at(words, next + 2) is .Some(c) && c.1 == words.len() { return c.0 }
+            from = next + 1
+        }
+    }
+    let from: u64 = 0
+    loop {
+        let at = std.text.find_from(words, "(reset after ", from) ?? return 0
+        if cooldown_at(words, at) is .Some(c) { return c.0 }
+        from = at + 1
+    }
+}
+
+fn after_seconds(now: str, seconds: u64) -> std.json.Value { if seconds == 0 { .Null } else { jstr(iso_from_millis(millis_from_iso(now) + seconds * 1000)) } }
+
+/// `providerFailureFromResult`, or `null` for a successful result. A usage limit's failure has the
+/// `resetAt` its own text names, or null.
+fn result_failure(result: std.json.Value, hint: str, usage_limited: bool, now: str) -> std.json.Value {
     let success = text(result, "subtype") == "success"
     let api = number_at(result, "api_error_status")
     let status = api ?? 0
-    let class: str = if (success && status == 429) || usage_limited { "usage_limit" } else { "provider_error" }
     let reason = text(result, "terminal_reason")
     let answer = text(result, "result")
+    if hint.is_empty() && success && flag(result, "is_error") && reason == "api_error" && status == 503 {
+        let seconds = wrapped_cooldown(answer)
+        if seconds > 0 { return with(provider_failure("Claude API rate limit reached. Try again later.", .Some("api_error_429"), "usage_limit", .Some(true)), "resetAt", after_seconds(now, seconds)) }
+    }
+    let class: str = if (success && status == 429) || usage_limited { "usage_limit" } else { "provider_error" }
     let api_message: str = if success && reason == "api_error" && answer.trim().starts_with("API Error:") {
-        let end = if answer.len() > 500 { answer.floor_char_boundary(500) } else { answer.len() }
-        answer[0..end].clone()
+        provider_opencode.utf16_prefix(text(provider_failure(answer, .None, class, .None), "message"), 500)
     } else {
         ""
     }
@@ -2152,15 +2282,19 @@ fn result_failure(result: std.json.Value, hint: str, usage_limited: bool) -> std
         "Claude API is overloaded (529). Try again shortly."
     } else if success && status == 429 {
         "Claude API rate limit reached. Try again later."
-    } else if reason == "api_error" {
-        if !hint.is_empty() { hint.clone() } else if !api_message.is_empty() { api_message.clone() } else { terminal_error(reason) ?? "" }
+    } else if (reason == "api_error" || reason == "blocking_limit") && !hint.is_empty() {
+        hint.clone()
+    } else if reason == "api_error" && !api_message.is_empty() {
+        api_message.clone()
     } else {
         terminal_error(reason) ?? ""
     }
     let listed = ""
-    for e in items(get(result, "errors")) {
-        let t = (e.as_str() ?? "").trim()
-        if listed.is_empty() && !t.is_empty() && !t.starts_with("[ede_diagnostic]") { listed = t.clone() }
+    if !success || flag(result, "is_error") {
+        for e in items(get(result, "errors")) {
+            let t = e.as_str() ?? ""
+            if listed.is_empty() && !t.starts_with("[ede_diagnostic]") { listed = t.clone() }
+        }
     }
     if !success {
         let message: str = if !listed.is_empty() {
@@ -2186,17 +2320,47 @@ fn result_failure(result: std.json.Value, hint: str, usage_limited: bool) -> std
     }
     let code: str = if api is .Some(s_) { "api_error_$s_" } else if !reason.is_empty() { reason.clone() } else { "sdk_result_error" }
     let retryable: Option<bool> = if status == 429 || status == 529 { .Some(true) } else { .None }
-    provider_failure(message, .Some(code), class, retryable)
+    let failure = provider_failure(message, .Some(code), class, retryable)
+    if class == "usage_limit" { with(failure, "resetAt", after_seconds(now, if status == 429 { text_cooldown(answer) } else { 0 })) } else { failure }
+}
+
+/// The version a gateway sent in place of the session's own, when the session itself is new enough.
+fn rewritten_version(result: std.json.Value, installed: str) -> str {
+    if text(result, "subtype") != "success" || text(result, "terminal_reason") != "api_error" { return "" }
+    let words: str = text(result, "result").trim().clone()
+    let head = "API Error: 400 Claude Code "
+    let middle = " does not support this model; version "
+    if !words.starts_with(head) { return "" }
+    let at = std.text.find(words, middle) ?? return ""
+    let end = std.text.find_from(words, " or newer is required.", at) ?? return ""
+    let reported: str = words[head.len()..at].clone()
+    let required: str = words[at + middle.len()..end].clone()
+    if version_order(reported, installed) is .Some(first) && first < 0 && version_order(installed, required) is .Some(second) && second >= 0 { reported } else { "" }
+}
+
+/// Below, at or above zero as `x` is older, the same or newer than `y`; `.None` when either is no version.
+fn version_order(x: str, y: str) -> Option<i64> {
+    let (a, b) = (x.split("."), y.split("."))
+    if a.len() < 3 || b.len() < 3 { return .None }
+    for i in 0..3u64 {
+        let (n, n_end) = digits_at(a[i], 0)
+        let (m, m_end) = digits_at(b[i], 0)
+        if n_end == 0 || m_end == 0 { return .None }
+        if n != m { return .Some(if n < m { -1 } else { 1 }) }
+    }
+    .Some(0)
 }
 
 fn Adapter.result(mut a: Adapter, result: std.json.Value, now: str, mut out: Vec<std.json.Value>) {
+    // A background task's lifecycle result ends no turn of the user's.
+    if !a.turn.continuation && (number_at(result, "num_turns") ?? 1) == 0 && text(get(result, "origin"), "kind") == "task-notification" { return }
     let success = text(result, "subtype") == "success"
     let reason = text(result, "terminal_reason")
     let api = number_at(result, "api_error_status")
-    let reported = number_at(get(get(result, "modelUsage"), text(a.input("modelSelection"), "model")), "contextWindow") ?? 0
+    let reported = reported_context_window(get(result, "modelUsage"), text(a.input("modelSelection"), "model")) ?? 0
     if reported > 0 && reported != a.window {
         a.window = reported
-        if !a.turn.usage.is_null() { a.emit_usage(a.turn.usage, now, mut out) }
+        if !a.turn.usage.is_null() { a.emit_usage(a.turn.usage, now, mut out) } else if a.turn.compaction_tokens > 0 { a.emit_compacted_usage(now, mut out) }
     }
     // Text the reply frames never carried still has to show.
     let skip = (success && flag(result, "is_error")) || result_status(result, "") == "failed"
@@ -2226,28 +2390,30 @@ fn Adapter.result(mut a: Adapter, result: std.json.Value, now: str, mut out: Vec
     let limited = !a.turn.authentication_failed && (!a.turn.rejected_limits.is_empty() || a.turn.assistant_limited)
         && (!success || api is .None || (api ?? 0) == 429)
         && (reason.is_empty() || reason == "api_error" || reason == "blocking_limit")
+    let rewritten = rewritten_version(result, a.version)
     let hint: str = if success && (api ?? 0) == 403 {
         text(result, "result")
     } else if a.turn.authentication_failed {
         signed_out_message(a.config.config_dir, text(get(a.turn.input, "runtimePolicy"), "cwd"))
     } else if limited {
         "Claude usage limit reached. Send the message again once the limit resets."
+    } else if !rewritten.is_empty() && !a.config.api_endpoint_host.is_empty() {
+        "The custom API endpoint ${a.config.api_endpoint_host} reported Claude Code $rewritten, but this session runs Claude Code ${a.version}. Running claude update will not fix this; the endpoint or a proxy behind it rewrote the version."
     } else {
         ""
     }
-    let failure = if a.turn.interrupted { null() } else { result_failure(result, hint, limited) }
-    if text(failure, "class") == "usage_limit" {
-        // The latest reset among the limits that rejected the turn, unless one is unknown.
-        let latest = ""
-        let unknown = a.turn.rejected_limits.is_empty()
-        for at in a.turn.rejected_limits.values_view() {
-            let t = at.as_str() ?? ""
-            if t.is_empty() { unknown = true }
-            if t > latest { latest = t.clone() }
-        }
-        failure = with(failure, "resetAt", if unknown { null() } else { jstr(latest) })
+    // A usage-limited /compact reports success; failing it lets queued messages wait for the limit.
+    let compaction_limited = limited && success && text(result, "local_command") == "compact" && !a.turn.compaction_failure.is_null()
+    let failure = if a.turn.interrupted {
+        null()
+    } else if compaction_limited {
+        let why = text(a.turn.compaction_failure, "message")
+        with(provider_failure(if why.is_empty() { hint } else { why }, .Some("compaction_failed"), "usage_limit", .None), "resetAt", null())
+    } else {
+        result_failure(result, hint, limited, now)
     }
-    let status: str = if a.turn.interrupted { "interrupted" } else { result_status(result, hint) }
+    if text(failure, "class") == "usage_limit" { failure = with(failure, "resetAt", a.limit_reset(get(failure, "resetAt"))) }
+    let status: str = if a.turn.interrupted { "interrupted" } else if compaction_limited { "failed" } else { result_status(result, hint) }
     // Claude answers a steer it has not read yet as its next native turn, which echoes it.
     // A result without echoes cannot prove that turn will come.
     if status == "completed" && failure.is_null() && !a.turn.pending_steers.is_empty() && !echoed_uuids(result).is_empty() {
@@ -2258,6 +2424,26 @@ fn Adapter.result(mut a: Adapter, result: std.json.Value, now: str, mut out: Vec
         return
     }
     a.finalize(status, result, failure, now, mut out)
+}
+
+/// The latest reset among the limits that rejected the turn; null when one of them is unknown.
+/// `named` is the reset the result's own text gives, or null.
+fn Adapter.limit_reset(a: Adapter, named: std.json.Value) -> std.json.Value {
+    let times: Vec<std.json.Value> = []
+    for kind in a.turn.rejected_limits.keys() {
+        let at = a.turn.rejected_limits.lookup(kind.clone()) ?? .Null
+        // An untyped rejection without a reset is the gateway's own 429; its text names the reset.
+        if kind == "unknown" && at.is_null() && !named.is_null() { continue }
+        times.push(at)
+    }
+    if !a.turn.assistant_limit.is_null() && !a.turn.rejected_limits.contains(text(a.turn.assistant_limit, "type")) { times.push(get(a.turn.assistant_limit, "resetAt")) }
+    if !named.is_null() { times.push(named.clone()) }
+    let latest_ = ""
+    for t in times {
+        let at = t.as_str() ?? return .Null
+        if at > latest_ { latest_ = at.clone() }
+    }
+    if latest_.is_empty() { .Null } else { jstr(latest_) }
 }
 
 /// Records how far a result moved the CLI's model totals, before anything decides whose turn
@@ -2331,6 +2517,15 @@ fn Adapter.finalize(mut a: Adapter, requested: str, result: std.json.Value, repo
         if !a.turn.pending_steers.contains(text(steer, "uuid")) { continue }
         out.push(a.steer_event(text(steer, "messageId"), if status == "completed" { "completed" } else { "cancelled" }))
     }
+    if text(a.turn.compaction, "status") == "running" {
+        let failed = status == "completed" || status == "failed"
+        let item = with(a.turn.compaction, "status", jstr(if status == "completed" { "failed" } else { status }))
+        item = with(item, "title", jstr(if failed { "Context compaction failed" } else { "Context compaction stopped" }))
+        let why = if text(result, "subtype") == "success" { text(result, "result").trim() } else { "" }
+        if !why.is_empty() { item = with(item, "summary", jstr(why)) }
+        out.push(event("turn_item.updated", "turnItem", with(with(item, "completedAt", jstr(now)), "updatedAt", jstr(now))))
+    }
+    a.turn.compaction = .Null
     let unread: Vec<std.json.Value> = []
     for steer in a.turn.steers { if a.turn.pending_steers.contains(text(steer, "uuid")) { unread.push(steer.clone()) } }
     a.turn.pending_steers = Map.new()
