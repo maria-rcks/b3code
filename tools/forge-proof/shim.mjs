@@ -10,7 +10,8 @@ const stdin = process.stdin.isTTY ? "" : await new Promise((resolve) => {
   const chunks = [];
   const done = () => resolve(Buffer.concat(chunks).toString("utf8"));
   process.stdin.on("data", (c) => chunks.push(c)).on("end", done).on("error", done);
-  setTimeout(done, 2000).unref();
+  // The TypeScript server leaves an unused stdin open; glab says in its arguments when it reads it.
+  setTimeout(done, program !== "glab" || argv.some((a) => a === "-" || a.endsWith("@-")) ? 2000 : 100).unref();
 });
 const env = {};
 for (const [name, value] of Object.entries(process.env))
@@ -27,7 +28,7 @@ const req = http.request({ host: "127.0.0.1", port: process.env.FAKE_PORT, metho
   res.on("data", (c) => chunks.push(c)).on("end", () => {
     const out = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     process.stderr.write(out.stderr);
-    process.stdout.write(out.stdout, () => process.exit(out.code));
+    process.stdout.write(out.base64 ? Buffer.from(out.base64, "base64") : out.stdout, () => process.exit(out.code));
   });
 });
 req.end(call);

@@ -1,0 +1,433 @@
+/// GitLab's issue tracker (`GitLabIssueTracker.ts`). GitLab pages by offset, so every cursor is a page
+/// number. Notes, label events, linked merge requests and awards are separate endpoints, joined into the
+/// detail.
+namespace forge_gitlab
+
+/// How many pages of system notes the timeline reads before giving up on the rest.
+const MAX_ACTIVITY_PAGES: u64 = 20
+/// How many of a scope's templates are read in full; each one is a request of its own.
+const TEMPLATE_LIMIT: u64 = 20
+
+/// The tracker as a repository, which is how the rest of the package asks for one.
+priv fn repo_of(at: forge.IssueScope) -> forge.Repo { forge.Repo { kind: KIND, cwd: at.cwd.clone(), repository: at.scope.trim(), host: at.host.clone(), ctx: at.ctx.clone() } }
+
+priv fn tracker_failure(operation: str, reason: forge.Reason, detail: str) -> forge.HostError {
+    forge.HostError { provider: KIND, operation: operation.clone(), reason, detail: detail.clone() }
+}
+
+priv fn asked<T: std.Clone>(r: Result<T, GlError>, operation: str) -> T fails { forge.HostError } {
+    match r { .Ok(v) => v.clone(), .Err(e) => fail tracker_failure(operation, e.reason(), e.detail) }
+}
+
+priv fn cannot_read(operation: str) -> forge.HostError { tracker_failure(operation, .Failed, "GitLab returned an unreadable $operation response.") }
+
+/// A read whose answer must fit `shape`.
+priv fn read(repo: forge.Repo, operation: str, call: Api, shape: str) -> std.json.Value needs { Sys } fails { forge.HostError } {
+    let raw = asked(try api(repo, call), operation)?.stdout.trim()
+    if forge.parse_json(raw) is .Some(v) && fits(v, shape) { return v.clone() }
+    fail cannot_read(operation)
+}
+
+priv fn rows_of(repo: forge.Repo, operation: str, path: str) -> Vec<std.json.Value> needs { Sys } fails { forge.HostError } {
+    forge.jitems(read(repo, operation, Api { path: path.clone() }, "[u]")?)
+}
+
+priv fn write(repo: forge.Repo, operation: str, method: str, path: str, body: std.json.Value) needs { Sys } fails { forge.HostError } {
+    asked(try send(repo, method, path, body), operation)?
+}
+
+/// The signed-in account; an answer naming nobody is a failure, since every comparison needs a login.
+priv fn signed_in(repo: forge.Repo, operation: str) -> str needs { Sys } fails { forge.HostError } {
+    trimmed_at(read(repo, operation, Api { path: "user" }, "{username?:~s}")?, "username") ?? fail tracker_failure(operation, .Failed, "GitLab returned no username for the signed-in account.")
+}
+
+/// An issue key is its iid; anything else names no GitLab issue.
+priv fn issue_path(repo: forge.Repo, key: str, operation: str) -> str fails { forge.HostError } {
+    if positive(key).is_none() { fail tracker_failure(operation, .NotFound, "GitLab could not find the requested issue.") }
+    "${project_path(repo.repository)}/issues/$key"
+}
+
+priv fn paged(path: str, page: i64) -> str { "$path?per_page=100&page=$page" }
+
+/// A page number this tracker handed out: at most seven digits.
+priv fn page_number(text: str) -> Option<i64> { if text.len() <= 7 { positive(text) } else { .None } }
+
+/// GitLab writes assignees by numeric id, which is what the candidates carry. An issue names the people
+/// it already has by username, so a kept assignee is looked up.
+priv fn assignee_ids(repo: forge.Repo, operation: str, assignees: Vec<str>) -> std.json.Value needs { Sys } fails { forge.HostError } {
+    let ids: Vec<i64> = []
+    for a in assignees {
+        if positive(a) is .Some(id) { ids.push(id); continue }
+        let found: Option<i64> = .None
+        for row in rows_of(repo, operation, "users?username=${forge.encode_component(a)}")? { if found.is_none() && fits(row, USER_SHAPE) { found = int_at(row, "id") } }
+        ids.push(found ?? fail tracker_failure(operation, .Failed, "GitLab has no user named $a."))
+    }
+    forge.jarr([forge.jn(i) for i in ids])
+}
+
+struct PagedAnswer { body: str, next: Option<Option<i64>> }
+
+/// `glab api --include` output split into the body and GitLab's next page. GitLab can return a short page
+/// when it hides notes the viewer may not see, so only `X-Next-Page` says whether more exists.
+priv fn split_headers(raw: str) -> PagedAnswer {
+    if !raw.starts_with("HTTP/") { return PagedAnswer { body: raw.clone(), next: .None } }
+    let at: u64 = 0
+    let next: Option<Option<i64>> = .None
+    while at < raw.len() {
+        let (line, after) = forge.line_at(raw, at)
+        at = std.num.min<u64>(after, raw.len())
+        let text: str = line.trim()
+        if text.is_empty() { return PagedAnswer { body: raw[at..].clone(), next } }
+        if next.is_none() && forge.ascii_lower(text).starts_with("x-next-page:") {
+            let value = text[12..].trim()
+            if value.is_empty() { next = .Some(.None) } else if page_number(value) is .Some(n) { next = .Some(.Some(n)) }
+        }
+    }
+    PagedAnswer { body: "", next }
+}
+
+priv fn notes_page(repo: forge.Repo, operation: str, path: str, page: i64, only_activity: bool = false) -> IssueNotes needs { Sys } fails { forge.HostError } {
+    let filter: str = if only_activity { "&activity_filter=only_activity" } else { "" }
+    let raw = asked(try api(repo, Api { path: "$path/notes?per_page=100&page=$page&order_by=created_at&sort=asc$filter", include: true }), operation)?.stdout.trim()
+    let answer = split_headers(raw)
+    let v = forge.parse_json(answer.body) ?? fail cannot_read(operation)
+    if !(v is .List { .. }) { fail cannot_read(operation) }
+    let rows = forge.jitems(v)
+    let out = issue_notes(rows)
+    // Without the header a full page is taken as the sign of another.
+    out.next = answer.next ?? (if rows.len() < 100 { .None } else { .Some(page + 1) })
+    out
+}
+
+/// Every system note, wherever it falls among the comments, for the issue's timeline.
+priv fn timeline(repo: forge.Repo, path: str) -> Vec<contracts.IssueEvent> needs { Sys } fails { forge.HostError } {
+    let out: Vec<contracts.IssueEvent> = []
+    let page: i64 = 1
+    for _ in 0..MAX_ACTIVITY_PAGES {
+        let notes = notes_page(repo, "getIssue", path, page, true)?
+        out.append_move(notes.events.clone())
+        page = notes.next ?? break
+    }
+    out
+}
+
+/// One page of the awards on an issue's notes. GitLab before 16.1 has no `Note.awardEmoji`; comments then
+/// load without reactions.
+priv fn note_awards(repo: forge.Repo, operation: str, key: str, cursor: Option<str>) -> Awards needs { Sys } fails { forge.HostError } {
+    let vars = forge.jobj()
+    vars.s("fullPath", repo.repository)
+    vars.s("iid", key)
+    vars.v("cursor", if cursor is .Some(c) { forge.js(c) } else { .Null })
+    let out = no_awards()
+    match (try graphql(repo, operation, ISSUE_AWARDS_QUERY, vars.done(), awards_shape())) {
+        .Ok(v) => add_awards(mut out, v, true)
+        .Err(e) => if e.is_fatal() { fail tracker_failure(operation, e.reason(), e.detail) }
+    }
+    out
+}
+
+priv fn with_reactions(comments: Vec<contracts.IssueComment>, awards: Awards) -> Vec<contracts.IssueComment> {
+    let out: Vec<contracts.IssueComment> = []
+    for comment in comments {
+        let c = comment.clone()
+        c.reactions = .Some(awards.by_note.lookup(c.id) ?? [])
+        out.push(c)
+    }
+    out
+}
+
+/// The next page of notes and, after a colon, where GraphQL's awards for that page start. The two page
+/// alike, so a page of comments is joined with its own awards.
+priv fn comments_cursor(next: Option<i64>, awards: Option<str>) -> Option<str> {
+    let page = next ?? return .None
+    .Some(if awards is .Some(a) { "$page:$a" } else { "$page" })
+}
+
+priv fn list(at: forge.IssueScope, q: forge.IssueQuery) -> forge.IssuePage needs { Sys } fails { forge.HostError } {
+    let page = page_number(q.cursor ?? "1") ?? fail tracker_failure("listIssues", .Failed, "The cursor was not one GitLab handed out.")
+    let per_page = std.num.min<i64>(std.num.max<i64>(q.limit, 1), 100)
+    let params: Vec<(str, str)> = [("state", match q.state { .All => "all", .Open => "opened", .Closed => "closed" })]
+    let assigned = q.involvement is .Assigned
+    if q.involvement is .Authored { params.push(("author_username", q.viewer.clone())) }
+    // A named assignee takes the one assignee parameter GitLab reads; the viewer is then kept by dropping
+    // rows. Nothing narrows to mentions, so that listing stays as wide as `all`.
+    if assigned && q.assignee.is_none() { params.push(("assignee_username", q.viewer.clone())) }
+    params.append_move(search_params(q.query))
+    if !q.labels.is_empty() { params.push(("labels", std.text.join(q.labels, ","))) }
+    if q.assignee is .Some(a) { params.push(("assignee_username", a.clone())) }
+    params.append_move([("order_by", if q.sort is .Created { "created_at" } else { "updated_at" }), ("sort", "desc"), ("with_labels_details", "true"), ("per_page", "$per_page"), ("page", "$page")])
+    let repo = repo_of(at)
+    let rows = rows_of(repo, "listIssues", "${project_path(repo.repository)}/issues?${query_string(params)}")?
+    let shape = issue_shape()
+    let me = std.text.lower(q.viewer)
+    let items: Vec<contracts.IssueSummary> = []
+    for row in rows {
+        if !fits(row, shape) { continue }
+        let issue = issue_summary(at, row)
+        let kept = !assigned || q.assignee.is_none()
+        for a in issue.assignees { if std.text.lower(a.login) == me { kept = true } }
+        if kept { items.push(issue) }
+    }
+    forge.IssuePage { items, next_cursor: if rows.len().to_i64() < per_page { .None } else { .Some("${page + 1}") } }
+}
+
+/// GitLab's GET /issues/:iid ignores `with_labels_details`, so the detail is read as an `iids[]` list.
+priv fn issue_row(repo: forge.Repo, key: str) -> std.json.Value needs { Sys } fails { forge.HostError } {
+    let path = "${project_path(repo.repository)}/issues?iids[]=$key&with_labels_details=true&per_page=1"
+    let rows = forge.jitems(read(repo, "getIssue", Api { path }, "[${issue_shape()}]")?)
+    rows.get_cloned(0) ?? fail tracker_failure("getIssue", .NotFound, "GitLab could not find the requested issue.")
+}
+
+/// The answers of one part of the detail; each reads on its own.
+enum Part {
+    Row(std.json.Value)
+    Name(str)
+    Notes(IssueNotes)
+    Events(Vec<contracts.IssueEvent>)
+    Links(Vec<contracts.IssueLinkedPullRequest>)
+    Awards(Awards)
+    Rows(Vec<std.json.Value>)
+}
+
+priv fn part(repo: forge.Repo, key: str, path: str, i: u64) -> Part needs { Sys } fails { forge.HostError } {
+    match i {
+        0 => .Row(issue_row(repo, key)?)
+        1 => .Name(signed_in(repo, "getIssue")?)
+        2 => .Notes(notes_page(repo, "getIssue", path, 1)?)
+        3 => .Events(timeline(repo, path)?)
+        4 => .Events(label_events(rows_of(repo, "getIssue", paged("$path/resource_label_events", 1))?))
+        5 => .Links(linked_requests(rows_of(repo, "getIssue", paged("$path/closed_by", 1))?, true))
+        6 => .Links(linked_requests(rows_of(repo, "getIssue", paged("$path/related_merge_requests", 1))?, false))
+        7 => .Awards(note_awards(repo, "getIssue", key, .None)?)
+        _ => .Rows(award_rows(rows_of(repo, "getIssue", paged("$path/award_emoji", 1))?))
+    }
+}
+
+/// Everything granted. GitLab's REST API reports the viewer's role on the project but never whether they
+/// opened this issue, and an issue's author may close, reopen and edit it whatever their role. So the
+/// controls are offered and GitLab explains any refusal itself.
+priv fn everything_granted() -> contracts.IssueViewerPermissions { contracts.IssueViewerPermissions { set_state: true, comment: true, edit: true, labels: true, assignees: true } }
+
+priv fn detail(at: forge.IssueScope, key: str) -> forge.IssueDetail needs { Sys } fails { forge.HostError } {
+    let repo = repo_of(at)
+    let path = issue_path(repo, key, "getIssue")?
+    let answers = std.tasks.all_n<Part, forge.HostError>(9, 4) { i => try part(repo, key, path, i) }
+    let parts = match answers { .Ok(p) => p.clone(), .Err(e) => fail e.clone() }
+    let row: std.json.Value = .Null
+    let me: str = ""
+    let notes = IssueNotes {}
+    let events: Vec<contracts.IssueEvent> = []
+    let links: Vec<contracts.IssueLinkedPullRequest> = []
+    let awards = no_awards()
+    let own: Vec<std.json.Value> = []
+    for p in parts {
+        match p {
+            .Row(v) => { row = v.clone() }
+            .Name(n) => { me = n.clone() }
+            .Notes(n) => { notes = n.clone() }
+            .Events(e) => events.append_move(e.clone())
+            // A merge request that closes the issue comes first and outranks its sighting as a mention.
+            .Links(l) => for link in l { if !has_link(links, link) { links.push(link.clone()) } }
+            .Awards(a) => { awards = a.clone() }
+            .Rows(r) => { own = r.clone() }
+        }
+    }
+    let summary = issue_summary(at, row)
+    for e in mut events { if e.kind is .Referenced { e.reference = mention_reference(e.detail ?? "", summary.url, at.scope) } }
+    std.Vec.sort_by(mut events) { a, b => std.text.cmp(a.created_at, b.created_at) }
+    forge.IssueDetail {
+        summary,
+        body: text_at(row, "description") ?? "",
+        viewer: .Some(me.clone()),
+        viewer_permissions: everything_granted(),
+        states: issue_states(),
+        reactions: .Some(reactions_of(own, .Some(me))),
+        comments: with_reactions(notes.comments, awards),
+        comments_cursor: comments_cursor(notes.next, awards.next),
+        events,
+        linked_pull_requests: links,
+    }
+}
+
+priv fn has_link(links: Vec<contracts.IssueLinkedPullRequest>, link: contracts.IssueLinkedPullRequest) -> bool {
+    if link.closes_issue { return false }
+    for l in links { if l.closes_issue && l.repository == link.repository && l.number == link.number { return true } }
+    false
+}
+
+priv fn comments_page(at: forge.IssueScope, key: str, cursor: str) -> contracts.IssueCommentsPage needs { Sys } fails { forge.HostError } {
+    let colon: u64 = cursor.find(":") ?? cursor.len()
+    let after: str = if colon < cursor.len() { cursor[colon + 1..].clone() } else { "" }
+    let page = page_number(cursor[0..colon].clone()) ?? 0
+    if page == 0 || (colon < cursor.len() && (after.is_empty() || after.contains("\n") || forge.utf16_len(after) > 512)) { fail tracker_failure("getComments", .Failed, "The cursor was not one GitLab handed out.") }
+    let repo = repo_of(at)
+    let path = issue_path(repo, key, "getComments")?
+    let answers = std.tasks.all_n<Part, forge.HostError>(2, 2) { i => try comment_part(repo, key, path, page, after, i) }
+    let notes = IssueNotes {}
+    let awards = no_awards()
+    match answers {
+        .Ok(parts) => for p in parts {
+            if p is .Notes(n) { notes = n.clone() }
+            if p is .Awards(a) { awards = a.clone() }
+        }
+        .Err(e) => fail e.clone()
+    }
+    contracts.IssueCommentsPage { comments: with_reactions(notes.comments, awards), next_cursor: comments_cursor(notes.next, awards.next) }
+}
+
+priv fn comment_part(repo: forge.Repo, key: str, path: str, page: i64, after: str, i: u64) -> Part needs { Sys } fails { forge.HostError } {
+    if i == 0 { .Notes(notes_page(repo, "getComments", path, page)?) } else { .Awards(page_awards(repo, key, page, after)?) }
+}
+
+/// Without its awards cursor a later page's awards cannot be found.
+priv fn page_awards(repo: forge.Repo, key: str, page: i64, after: str) -> Awards needs { Sys } fails { forge.HostError } {
+    if after.is_empty() && page > 1 { return no_awards() }
+    note_awards(repo, "getComments", key, if after.is_empty() { .None } else { .Some(after.clone()) })?
+}
+
+/// GitLab deletes an award by its id and takes no emoji name there, so the reader's own award of that name
+/// is looked up first. Nothing to delete is success.
+priv fn react(at: forge.IssueScope, key: str, subject_id: Option<str>, content: contracts.IssueReactionContent, reacted: bool) needs { Sys } fails { forge.HostError } {
+    let op = "setReaction"
+    let repo = repo_of(at)
+    let subject = "${issue_path(repo, key, op)?}/award_emoji"
+    if subject_id is .Some(id) {
+        if positive(id).is_none() { fail tracker_failure(op, .Failed, "The comment id names no GitLab note.") }
+        subject = "${issue_path(repo, key, op)?}/notes/$id/award_emoji"
+    }
+    if reacted {
+        write(repo, op, "POST", "$subject?name=${award_name(content)}", .Null)?
+        return
+    }
+    let me = signed_in(repo, op)?
+    let page: i64 = 1
+    loop {
+        let own = own_award(rows_of(repo, op, paged(subject, page))?, content, me)
+        if own.id is .Some(id) {
+            write(repo, op, "DELETE", "$subject/$id", .Null)?
+            return
+        }
+        // An empty page establishes exhaustion even when the host caps page size.
+        if own.empty { return }
+        page += 1
+    }
+}
+
+priv fn create_issue(at: forge.IssueScope, issue: forge.NewIssue) -> contracts.IssueCreateResult needs { Sys } fails { forge.HostError } {
+    let repo = repo_of(at)
+    let ids = assignee_ids(repo, "create", issue.assignees)?
+    let body = forge.jobj()
+    body.s("title", issue.title)
+    body.s("description", issue.body)
+    body.s("labels", std.text.join(issue.labels, ","))
+    body.v("assignee_ids", ids)
+    let v = read(repo, "create", Api { path: "${project_path(repo.repository)}/issues", method: "POST", body: body.done().encode() }, issue_shape())?
+    let number = int_at(v, "iid") ?? 0
+    contracts.IssueCreateResult { key: "$number", display_key: "#$number", url: text_at(v, "web_url") ?? "" }
+}
+
+priv fn update_issue(at: forge.IssueScope, key: str, change: forge.IssueChange) needs { Sys } fails { forge.HostError } {
+    let repo = repo_of(at)
+    let path = issue_path(repo, key, "update")?
+    let body = forge.jobj()
+    let ids: Option<std.json.Value> = if change.assignees is .Some(a) { .Some(assignee_ids(repo, "update", a)?) } else { .None }
+    if change.title is .Some(t) { body.s("title", t) }
+    if change.body is .Some(b) { body.s("description", b) }
+    if change.labels is .Some(l) { body.s("labels", std.text.join(l, ",")) }
+    if ids is .Some(i) { body.v("assignee_ids", i) }
+    write(repo, "update", "PUT", path, body.done())?
+}
+
+priv fn change_state(at: forge.IssueScope, key: str, state: str) needs { Sys } fails { forge.HostError } {
+    if state != "Open" && state != "Closed" { fail tracker_failure("setState", .Failed, "A GitLab issue has no \"$state\" state.") }
+    let repo = repo_of(at)
+    let body = forge.jobj()
+    body.s("state_event", if state == "Closed" { "close" } else { "reopen" })
+    write(repo, "setState", "PUT", issue_path(repo, key, "setState")?, body.done())?
+}
+
+struct TemplateEntry { key: str, name: str }
+
+/// GitLab has no switch that forbids an issue filed from nothing.
+priv fn template_list(at: forge.IssueScope) -> contracts.IssueTemplateList needs { Sys } fails { forge.HostError } {
+    let repo = repo_of(at)
+    let entries: Vec<TemplateEntry> = []
+    for row in rows_of(repo, "listTemplates", "${project_path(repo.repository)}/templates/issues")? {
+        if !fits(row, "{key:s,name?:~s}") || entries.len() == TEMPLATE_LIMIT { continue }
+        let key = trimmed_at(row, "key") ?? continue
+        entries.push(TemplateEntry { name: trimmed_at(row, "name") ?? key, key })
+    }
+    let read = std.tasks.all_n<contracts.IssueTemplate, forge.HostError>(entries.len(), 4) { i => try template(repo, entries[i]) }
+    match read {
+        .Ok(templates) => contracts.IssueTemplateList { templates: templates.clone(), blank_issues_enabled: true }
+        .Err(e) => fail e.clone()
+    }
+}
+
+/// One template's answer is the Markdown a description starts out as; GitLab adds nothing else.
+priv fn template(repo: forge.Repo, entry: TemplateEntry) -> contracts.IssueTemplate needs { Sys } fails { forge.HostError } {
+    let v = read(repo, "listTemplates", Api { path: "${project_path(repo.repository)}/templates/issues/${forge.encode_component(entry.key)}" }, "{content?:~s}")?
+    contracts.IssueTemplate { key: entry.key.clone(), name: entry.name.clone(), about: "", title: "", body: text_at(v, "content") ?? "", labels: [], assignees: [] }
+}
+
+/// GitLab addresses an assignment by numeric id and by nothing else, so a member it named no id for is
+/// dropped rather than offered under a handle the write would discard.
+priv fn candidate_list(at: forge.IssueScope) -> contracts.IssueCandidates needs { Sys } fails { forge.HostError } {
+    let repo = repo_of(at)
+    let project = project_path(repo.repository)
+    let paths = ["$project/labels", "$project/members/all"]
+    let answers = std.tasks.all_n<Vec<std.json.Value>, forge.HostError>(2, 2) { i => try rows_of(repo, "listCandidates", paged(paths[i], 1)) }
+    let read = match answers { .Ok(r) => r.clone(), .Err(e) => fail e.clone() }
+    let labels: Vec<contracts.IssueLabelCandidate> = []
+    for row in read[0] {
+        if !fits(row, "{name:s,color?:~s,description?:~s}") { continue }
+        let name = trimmed_at(row, "name") ?? continue
+        labels.push(contracts.IssueLabelCandidate { name, color: trimmed_at(row, "color"), description: text_at(row, "description") })
+    }
+    let assignees: Vec<contracts.IssueAssigneeCandidate> = []
+    for row in read[1] {
+        if !fits(row, USER_SHAPE) { continue }
+        let id = int_at(row, "id") ?? continue
+        let a = actor(row) ?? continue
+        assignees.push(contracts.IssueAssigneeCandidate { login: a.login, name: a.name, avatar_url: a.avatar_url, id: "$id" })
+    }
+    let truncated = labels.len() >= 100 || assignees.len() >= 100
+    contracts.IssueCandidates { labels, assignees, truncated }
+}
+
+priv fn add_comment(at: forge.IssueScope, key: str, body: str) needs { Sys } fails { forge.HostError } {
+    let repo = repo_of(at)
+    write(repo, "comment", "POST", "${issue_path(repo, key, "comment")?}/notes", text_body(body))?
+}
+
+pub fn tracker() -> forge.Tracker {
+    forge.Tracker {
+        kind: KIND,
+        capabilities: contracts.IssueCapabilities { create: true, edit: true, comment: true, labels: true, assignees: true, reactions: true, templates: true, linked_pull_requests: true, events: true, search: true },
+        optional: ["create", "comment", "update", "setState", "setReaction", "listTemplates", "listCandidates"],
+    }
+}
+
+pub layer GitLab.Trackers: forge.Trackers needs { forge.Trackers, Sys } {
+    fn trackers(mut out: Vec<forge.Tracker>) {
+        out.push(tracker())
+        forge.Trackers.trackers(mut out)
+    }
+    fn viewer(at: forge.IssueScope) -> str fails { forge.HostError } { if at.kind == KIND { signed_in(repo_of(at), "getViewer")? } else { forge.Trackers.viewer(at)? } }
+    fn list_issues(at: forge.IssueScope, query: forge.IssueQuery) -> forge.IssuePage fails { forge.HostError } { if at.kind == KIND { list(at, query)? } else { forge.Trackers.list_issues(at, query)? } }
+    fn get_issue(at: forge.IssueScope, key: str) -> forge.IssueDetail fails { forge.HostError } { if at.kind == KIND { detail(at, key)? } else { forge.Trackers.get_issue(at, key)? } }
+    fn comments(at: forge.IssueScope, key: str, cursor: str) -> contracts.IssueCommentsPage fails { forge.HostError } { if at.kind == KIND { comments_page(at, key, cursor)? } else { forge.Trackers.comments(at, key, cursor)? } }
+    fn create(at: forge.IssueScope, issue: forge.NewIssue) -> contracts.IssueCreateResult fails { forge.HostError } { if at.kind == KIND { create_issue(at, issue)? } else { forge.Trackers.create(at, issue)? } }
+    fn comment(at: forge.IssueScope, key: str, body: str, audience: Option<contracts.IssueCommentAudience>) fails { forge.HostError } { if at.kind == KIND { add_comment(at, key, body)? } else { forge.Trackers.comment(at, key, body, audience)? } }
+    fn update(at: forge.IssueScope, key: str, change: forge.IssueChange) fails { forge.HostError } { if at.kind == KIND { update_issue(at, key, change)? } else { forge.Trackers.update(at, key, change)? } }
+    fn set_state(at: forge.IssueScope, key: str, state: str) fails { forge.HostError } { if at.kind == KIND { change_state(at, key, state)? } else { forge.Trackers.set_state(at, key, state)? } }
+    fn set_reaction(at: forge.IssueScope, key: str, subject_id: Option<str>, content: contracts.IssueReactionContent, reacted: bool) fails { forge.HostError } {
+        if at.kind == KIND { react(at, key, subject_id, content, reacted)? } else { forge.Trackers.set_reaction(at, key, subject_id, content, reacted)? }
+    }
+    fn templates(at: forge.IssueScope) -> contracts.IssueTemplateList fails { forge.HostError } { if at.kind == KIND { template_list(at)? } else { forge.Trackers.templates(at)? } }
+    fn candidates(at: forge.IssueScope, query: Option<str>) -> contracts.IssueCandidates fails { forge.HostError } { if at.kind == KIND { candidate_list(at)? } else { forge.Trackers.candidates(at, query)? } }
+    ..
+}
+
+/// What a server lists to include this package.
+pub bundle Live = { Reads.Live, GitLab.PullRequests, GitLab.Sources, GitLab.Drivers, GitLab.Trackers }

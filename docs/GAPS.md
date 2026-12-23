@@ -573,3 +573,11 @@ The native resource monitor is replaced by reading `/proc` in the server.
   no spans.
 - **OTLP process group gauges** (`ProcessGroupMetrics`) are not exported.
 - `server.retryResourceTelemetry` names `diagnostics:read` rather than `environment:maintain` to a session that has neither.
+
+## forge_gitlab
+
+- **CLI slots.** `VcsProcess` runs at most 8 processes at once, 4 of them not git, and gives background syncs
+  slots of their own. `forge.run_cli` starts every command it is asked for; one merge request page can run six
+  `glab` at once. It takes a shared semaphore in a `forge` service that every CLI host's layer needs.
+- **Refining a repository identity.** The TypeScript asks the server's registry, which asks every host's CLI and
+  caches the answer. `refine_repository_identity` asks `glab` directly, uncached, until the registry is ported.

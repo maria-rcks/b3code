@@ -72,10 +72,14 @@ export async function startFake(dir) {
     if (req.url !== "/__cli") return answer("http", req, res);
     const call = JSON.parse(await body(req));
     log.push({ kind: "cli", ...call });
-    const reply = take("cli", { text: [call.program, ...call.argv].join(" ") });
+    // `delay` lets requests sent beside this one arrive before its answer does.
+    const reply = take("cli", { text: [call.program, ...call.argv].join(" "), body: call.stdin });
+    if (reply?.delay) await new Promise((resolve) => setTimeout(resolve, reply.delay));
     for (const [file, content] of Object.entries(reply?.files ?? {})) fs.writeFileSync(path.resolve(call.cwd, file), content);
-    const stdout = typeof reply?.stdout === "object" ? JSON.stringify(reply.stdout) : (reply?.stdout ?? "");
-    res.end(JSON.stringify(reply ? { stdout, stderr: reply.stderr ?? "", code: reply.code ?? 0 } : { stdout: "", stderr: "no reply for this command", code: 99 }));
+    // `pad: [text, count]` grows the output past a size limit; `base64` is output that is not text.
+    const padding = reply?.pad ? reply.pad[0].repeat(reply.pad[1]) : "";
+    const stdout = (typeof reply?.stdout === "object" ? JSON.stringify(reply.stdout) : (reply?.stdout ?? "")) + padding;
+    res.end(JSON.stringify(reply ? { stdout, base64: reply.base64, stderr: reply.stderr ?? "", code: reply.code ?? 0 } : { stdout: "", stderr: "no reply for this command", code: 99 }));
   });
   server.on("connect", (req, socket, head) => {
     const host = req.url.split(":")[0];
