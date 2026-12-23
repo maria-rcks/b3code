@@ -27,6 +27,18 @@ priv fn stop_requested(r: str) -> str {
     "EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items stop_request INDEXED BY orchestration_v2_projection_turn_items_stop_request_idx WHERE stop_request.thread_id = t.thread_id AND stop_request.run_id = $r.run_id AND stop_request.type = 'run_interrupt_request' AND stop_request.status <> 'cancelled')"
 }
 
+/// `latestExecutedRun`: a column of the run that ended last.
+priv fn last_executed(column: str) -> str {
+    "(SELECT candidate.$column FROM orchestration_v2_projection_runs candidate WHERE candidate.thread_id = t.thread_id AND candidate.status <> 'queued' AND NOT (candidate.status = 'cancelled' AND json_extract(candidate.payload_json, '$.startedAt') IS NULL) ORDER BY candidate.completed_at IS NULL DESC, candidate.completed_at DESC, candidate.ordinal DESC, candidate.run_id DESC LIMIT 1)"
+}
+
+/// When the user last wrote in the thread, wakes and scheduled prompts aside.
+priv fn authored_at() -> str {
+    "(SELECT message.updated_at FROM orchestration_v2_projection_messages message WHERE message.thread_id = t.thread_id AND message.role = 'user' AND json_extract(message.payload_json, '$.createdBy') = 'user' AND json_extract(message.payload_json, '$.scheduledTaskId') IS NULL AND NOT ${idle_compaction("message")} ORDER BY message.updated_at DESC, message.message_id DESC LIMIT 1)"
+}
+
+priv fn has_plan() -> str { "EXISTS (SELECT 1 FROM orchestration_v2_projection_plans plan WHERE plan.thread_id = t.thread_id AND plan.kind = 'proposed_plan' AND plan.status = 'active')" }
+
 /// The columns of [[thread_rows_sql]], in order.
 priv const C_THREAD: u64 = 0
 priv const C_PAYLOAD: u64 = 1
@@ -68,15 +80,50 @@ priv fn thread_rows_sql(filter: str) -> str {
     sql.push_str("(SELECT request.payload_json FROM orchestration_v2_projection_runtime_requests request WHERE request.thread_id = t.thread_id AND request.status = 'pending' ORDER BY (request.kind = 'user_input') ASC, request.created_at DESC, request.runtime_request_id DESC LIMIT 1), ")
     sql.push_str("(SELECT secret.payload_json FROM $runs CROSS JOIN orchestration_v2_projection_turn_items secret INDEXED BY orchestration_v2_projection_turn_items_thread_run_idx WHERE $active AND secret.thread_id = t.thread_id AND secret.run_id = r.run_id AND secret.type = 'secret_request' AND secret.status = 'waiting' ORDER BY secret.updated_at DESC, secret.turn_item_id DESC LIMIT 1), ")
     sql.push_str("(SELECT link.payload_json FROM orchestration_v2_projection_turn_items link INDEXED BY orchestration_v2_projection_turn_items_waiting_link_idx WHERE link.thread_id = t.thread_id AND link.type = 'link_request' AND link.status = 'waiting' AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs later WHERE later.thread_id = t.thread_id AND later.status = 'completed' AND later.requested_at > COALESCE(json_extract(link.payload_json, '$.startedAt'), link.updated_at) AND NOT ${silent("later")}) ORDER BY link.updated_at DESC, link.turn_item_id DESC LIMIT 1), ")
-    let not_idle = idle_compaction("message")
-    sql.push_str("(SELECT message.updated_at FROM orchestration_v2_projection_messages message WHERE message.thread_id = t.thread_id AND message.role = 'user' AND NOT $not_idle ORDER BY message.updated_at DESC, message.message_id DESC LIMIT 1), ")
-    sql.push_str("(SELECT message.updated_at FROM orchestration_v2_projection_messages message WHERE message.thread_id = t.thread_id AND message.role = 'user' AND json_extract(message.payload_json, '$.createdBy') = 'user' AND json_extract(message.payload_json, '$.scheduledTaskId') IS NULL AND NOT $not_idle ORDER BY message.updated_at DESC, message.message_id DESC LIMIT 1), ")
-    sql.push_str("EXISTS (SELECT 1 FROM orchestration_v2_projection_plans plan WHERE plan.thread_id = t.thread_id AND plan.kind = 'proposed_plan' AND plan.status = 'active') ")
+    sql.push_str("(SELECT message.updated_at FROM orchestration_v2_projection_messages message WHERE message.thread_id = t.thread_id AND message.role = 'user' AND NOT ${idle_compaction("message")} ORDER BY message.updated_at DESC, message.message_id DESC LIMIT 1), ")
+    sql.push_str("${authored_at()}, ")
+    sql.push_str("${has_plan()} ")
     sql.push_str("FROM orchestration_v2_projection_threads t LEFT JOIN orchestration_v2_projection_runs active ON active.run_id = (SELECT r.run_id FROM $runs WHERE r.thread_id = t.thread_id AND r.status IN ('preparing', 'starting', 'running') AND NOT $quiet $newest) ")
     sql.push_str("LEFT JOIN orchestration_v2_projection_runs presented ON presented.run_id = ${presented_run()} ")
-    sql.push_str("LEFT JOIN orchestration_v2_projection_runs blocked ON blocked.run_id = (SELECT candidate.run_id FROM orchestration_v2_projection_runs candidate WHERE candidate.thread_id = t.thread_id AND candidate.status <> 'queued' AND NOT (candidate.status = 'cancelled' AND json_extract(candidate.payload_json, '$.startedAt') IS NULL) ORDER BY candidate.completed_at IS NULL DESC, candidate.completed_at DESC, candidate.ordinal DESC, candidate.run_id DESC LIMIT 1) AND blocked.status = 'failed' ")
+    sql.push_str("LEFT JOIN orchestration_v2_projection_runs blocked ON blocked.run_id = ${last_executed("run_id")} AND blocked.status = 'failed' ")
     sql.push_str("WHERE $filter ORDER BY t.updated_at ASC, t.thread_id ASC")
     sql.to_str() ?? ""
+}
+
+/// After the columns of [[thread_rows_sql]]: whether the row says all there is to say.
+priv const C_QUIET: u64 = 31
+
+/// The rows of [[thread_rows_sql]] for threads at rest, about four times as fast.
+///
+/// Most threads have a newest run that ended, nobody waiting, and a last message the user wrote. For
+/// those, one look at the newest run, its prompt and the newest message answers every column, where
+/// the full statement asks about thirty questions per thread. A thread with anything else (work under
+/// way, a failure, a request, text that may be `/compact`, a notification) is marked as not quiet and
+/// read with the full statement, so the rules live in one place. `lastError` comes from
+/// [[session_errors_sql]].
+priv fn quiet_rows_sql(filter: str) -> str {
+    let sql: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6_000)
+    sql.push_str("SELECT t.thread_id, t.payload_json, t.fork_run_ids_json, CASE WHEN instr(t.payload_json, '\"forkedFrom\":null') > 0 THEN NULL WHEN json_extract(t.payload_json, '$.forkedFrom.type') = 'run' AND json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1 THEN json_extract(t.payload_json, '$.forkedFrom.threadId') ELSE NULL END, NULL, ")
+    sql.push_str("newest.run_id, newest.status, newest.requested_at, json_extract(newest.payload_json, '$.startedAt'), newest.completed_at, ${stop_requested("newest")}, 0, ")
+    sql.push_str("NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, NULL, NULL, last.updated_at, ")
+    sql.push_str("CASE WHEN json_extract(last.payload_json, '$.createdBy') = 'user' AND json_extract(last.payload_json, '$.scheduledTaskId') IS NULL THEN last.updated_at ELSE ${authored_at()} END, ")
+    sql.push_str("${has_plan()}, ")
+    sql.push_str("CASE WHEN newest.status NOT IN ('completed', 'interrupted', 'cancelled', 'rolled_back') THEN 0 WHEN newest.status = 'cancelled' AND json_extract(newest.payload_json, '$.startedAt') IS NULL THEN 0 WHEN prompt.payload_json LIKE '%/compact%' OR instr(prompt.payload_json, '\"notification\"') > 0 OR last.payload_json LIKE '%/compact%' THEN 0 ")
+    sql.push_str("WHEN EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r INDEXED BY orchestration_v2_projection_runs_thread_status_idx WHERE r.thread_id = t.thread_id AND r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')) THEN 0 ")
+    sql.push_str("WHEN EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r INDEXED BY orchestration_v2_projection_runs_thread_status_idx WHERE r.thread_id = t.thread_id AND r.status = 'failed') AND ${last_executed("status")} = 'failed' THEN 0 ")
+    sql.push_str("WHEN EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests request WHERE request.thread_id = t.thread_id AND request.status = 'pending') THEN 0 ")
+    sql.push_str("WHEN EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items link INDEXED BY orchestration_v2_projection_turn_items_waiting_link_idx WHERE link.thread_id = t.thread_id AND link.type = 'link_request' AND link.status = 'waiting') THEN 0 ELSE 1 END ")
+    sql.push_str("FROM orchestration_v2_projection_threads t LEFT JOIN orchestration_v2_projection_runs newest ON newest.thread_id = t.thread_id AND newest.ordinal = (SELECT MAX(r.ordinal) FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id) ")
+    sql.push_str("LEFT JOIN orchestration_v2_projection_messages prompt ON prompt.message_id = json_extract(newest.payload_json, '$.userMessageId') ")
+    sql.push_str("LEFT JOIN orchestration_v2_projection_messages last ON last.message_id = (SELECT message.message_id FROM orchestration_v2_projection_messages message WHERE message.thread_id = t.thread_id AND message.role = 'user' ORDER BY message.updated_at DESC, message.message_id DESC LIMIT 1) ")
+    sql.push_str("WHERE $filter ORDER BY t.updated_at ASC, t.thread_id ASC")
+    sql.to_str() ?? ""
+}
+
+/// Sessions of the threads' own instances. The newest one's error is the thread's, so a newer session
+/// without an error still has to be seen. `lastError` is a key of the session alone.
+priv fn session_errors_sql(filter: str) -> str {
+    "SELECT t.thread_id, session.updated_at, session.provider_session_id, CASE WHEN instr(session.payload_json, '\"lastError\":null') > 0 THEN NULL ELSE json_extract(session.payload_json, '$.lastError') END FROM orchestration_v2_projection_threads t CROSS JOIN orchestration_v2_projection_provider_session_bindings binding ON binding.thread_id = t.thread_id CROSS JOIN orchestration_v2_projection_provider_sessions session ON session.provider_session_id = binding.provider_session_id WHERE $filter AND session.provider_instance_id = t.provider_instance_id"
 }
 
 /// The JSON array of ids a statement reads with `json_each`.

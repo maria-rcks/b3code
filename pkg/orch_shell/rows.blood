@@ -31,6 +31,8 @@ pub struct ShellRows {
     /// Set and row of each thread: the picked ones first, then the fork sources they inherit from.
     priv at: Vec<(u64, u64)>,
     priv picked: u64,
+    /// The provider's last error, for threads whose row does not carry it.
+    priv errors: Map<str, str>,
     /// Runs of fork sources, by thread and run.
     priv runs: Map<str, Map<str, Run>>,
     priv run_counts: Map<str, Vec<(str, i64)>>,
@@ -51,40 +53,104 @@ priv fn id_list(ids: [str]) -> db.Value {
 }
 
 priv const LIVING: str = "t.deleted_at IS NULL"
+priv const LISTED: str = "t.thread_id IN (SELECT value FROM json_each(?))"
 
-priv fn picked_rows(mut d: db.Db, pick: Pick) -> db.Rows needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+/// A `WHERE` over threads `t`, with what it binds.
+priv struct Filter { sql: str, args: Vec<db.Value> = [] }
+
+priv fn filter_of(pick: Pick) -> Filter {
     match pick {
-        .Active => db.query(mut d, thread_rows_sql("$LIVING AND t.archived_at IS NULL"), [])?
-        .Archived => db.query(mut d, thread_rows_sql("$LIVING AND t.archived_at IS NOT NULL"), [])?
-        .Family(id) => db.query(mut d, thread_rows_sql("$LIVING AND t.archived_at IS NULL AND ${field("$.lineage.rootThreadId")} = (SELECT json_extract(member.payload_json, '$.lineage.rootThreadId') FROM orchestration_v2_projection_threads member WHERE member.thread_id = ?)"), [db.text(id)])?
-        .Worktree(path) => db.query(mut d, thread_rows_sql("$LIVING AND CASE WHEN json_valid(t.payload_json) THEN lower(rtrim(replace(trim(json_extract(t.payload_json, '$.worktreePath')), '\\', '/'), '/')) END = lower(rtrim(replace(trim(?), '\\', '/'), '/'))"), [db.text(path)])?
-        .Ids(ids) => db.query(mut d, thread_rows_sql("$LIVING AND t.thread_id IN (SELECT value FROM json_each(?))"), [id_list(ids)])?
-        .ActiveIds(ids) => db.query(mut d, thread_rows_sql("$LIVING AND t.archived_at IS NULL AND t.thread_id IN (SELECT value FROM json_each(?))"), [id_list(ids)])?
+        .Active => Filter { sql: "$LIVING AND t.archived_at IS NULL" }
+        .Archived => Filter { sql: "$LIVING AND t.archived_at IS NOT NULL" }
+        .Family(id) => Filter { sql: "$LIVING AND t.archived_at IS NULL AND ${field("$.lineage.rootThreadId")} = (SELECT json_extract(member.payload_json, '$.lineage.rootThreadId') FROM orchestration_v2_projection_threads member WHERE member.thread_id = ?)", args: [db.text(id)] }
+        // SQLite folds only ASCII here, so Windows paths that differ in the case of another letter are
+        // not found, as in TypeScript.
+        .Worktree(path) => Filter { sql: "$LIVING AND CASE WHEN json_valid(t.payload_json) THEN lower(rtrim(replace(trim(json_extract(t.payload_json, '$.worktreePath')), '\\', '/'), '/')) END = lower(rtrim(replace(trim(?), '\\', '/'), '/'))", args: [db.text(path)] }
+        .Ids(ids) => Filter { sql: "$LIVING AND $LISTED", args: [id_list(ids)] }
+        .ActiveIds(ids) => Filter { sql: "$LIVING AND t.archived_at IS NULL AND $LISTED", args: [id_list(ids)] }
     }
 }
 
-pub fn read_shell_rows(mut d: db.Db, pick: Pick) -> ShellRows needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
-    let first = picked_rows(mut d, pick)?
-    let at: Vec<(u64, u64)> = []
-    let ids: Vec<str> = []
-    let known: Set<str> = Set.new()
-    // SQL compares the path without case; this is the exact comparison.
-    let want: str = if pick is .Worktree(p) { path_key(p) } else { "" }
-    for i in 0..first.len() {
-        if pick is .Worktree(_) && path_key(first.text(i, C_WORKTREE)) != want { continue }
+/// Below this many threads one full statement is as fast as sorting out the quiet ones.
+priv const FEW: u64 = 8
+
+priv fn few(pick: Pick) -> bool {
+    match pick {
+        .Worktree(_) => true
+        .Ids(ids) | .ActiveIds(ids) => ids.len() <= FEW
+        _ => false
+    }
+}
+
+/// Rows of the matching threads: one set when `full`, else the quiet ones and then the rest.
+priv struct Found { sets: Vec<db.Rows>, at: Vec<(u64, u64)>, errors: Map<str, str> }
+
+priv fn find_rows(mut d: db.Db, f: Filter, full: bool) -> Found needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    if full {
+        let rows = db.query(mut d, thread_rows_sql(f.sql), f.args)?
+        let all: Vec<(u64, u64)> = [(0, i) for i in 0..rows.len()]
+        return Found { sets: [move rows], at: move all, errors: Map.new() }
+    }
+    let rows = db.query(mut d, quiet_rows_sql(f.sql), f.args)?
+    let at: Vec<(u64, u64)> = Vec.with_capacity(rows.len())
+    let busy: Vec<str> = []
+    for i in 0..rows.len() {
         at.push((0, i))
-        let id = first.text(i, C_THREAD)
+        if rows.int(i, C_QUIET) == 0 { busy.push(rows.text(i, C_THREAD)) }
+    }
+    let errors = session_errors(db.query(mut d, session_errors_sql(f.sql), f.args)?)
+    let sets: Vec<db.Rows> = [move rows]
+    if !busy.is_empty() {
+        let rest = db.query(mut d, thread_rows_sql(LISTED), [id_list(busy)])?
+        // Both statements answer in shell order, so the busy rows arrive in the order they are missed.
+        let next: u64 = 0
+        for a in mut at {
+            if sets[0].int(a.1, C_QUIET) == 0 && next < rest.len() {
+                a = (1, next)
+                next += 1
+            }
+        }
+        sets.push(move rest)
+    }
+    Found { sets: move sets, at: move at, errors: move errors }
+}
+
+/// The newest session's error by thread, for threads whose newest session has one.
+priv fn session_errors(rows: db.Rows) -> Map<str, str> {
+    let newest: Map<str, u64> = Map.new()
+    for i in 0..rows.len() {
+        let slot = newest.ensure(rows.text(i, 0), i)
+        let was = newest.values_view()[slot]
+        let order = rows.text_view(i, 1).cmp(rows.text_view(was, 1))
+        if order is .Greater || (order is .Equal && rows.text_view(i, 2) > rows.text_view(was, 2)) { newest.insert(rows.text(i, 0), i) }
+    }
+    let out: Map<str, str> = Map.new()
+    newest.for_each { id, i => if rows.opt_text(i, 3) is .Some(e) { out.insert(id.clone(), e) } }
+    out
+}
+
+pub fn read_shell_rows(mut d: db.Db, pick: Pick) -> ShellRows needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let found = find_rows(mut d, filter_of(pick), few(pick))?
+    let Found { sets, at, errors } = move found
+    if pick is .Worktree(p) {
+        // SQL compares the path without case; this is the exact comparison.
+        let want = path_key(p)
+        at.retain { a => path_key(sets[a.0].text(a.1, C_WORKTREE)) == want }
+    }
+    let picked = at.len()
+    let ids: Vec<str> = Vec.with_capacity(picked)
+    let known: Set<str> = Set.new()
+    for a in at {
+        let id = sets[a.0].text(a.1, C_THREAD)
         let _ = known.insert(id.clone())
         ids.push(move id)
     }
-    let picked = at.len()
     let sources: Vec<str> = []
     let wave: Vec<str> = []
-    for a in at { note_source(first, a.1, mut sources, mut known, mut wave) }
-    let sets: Vec<db.Rows> = [move first]
+    for a in at { note_source(sets[a.0], a.1, mut sources, mut known, mut wave) }
     // A retained fork still shows the history of a deleted source.
     while !wave.is_empty() {
-        let more = db.query(mut d, thread_rows_sql("t.thread_id IN (SELECT value FROM json_each(?))"), [id_list(wave)])?
+        let more = db.query(mut d, thread_rows_sql(LISTED), [id_list(wave)])?
         wave.clear()
         for i in 0..more.len() {
             at.push((sets.len(), i))
@@ -111,7 +177,7 @@ pub fn read_shell_rows(mut d: db.Db, pick: Pick) -> ShellRows needs { std.sys.Fs
     }
     let counts: Map<str, Counts> = Map.new()
     if ids.is_empty() {
-        return ShellRows { sets: move sets, at: move at, picked, runs: move runs, run_counts: move run_counts, counts: move counts, provider_threads: db.query(mut d, "SELECT 1 WHERE 0", [])?, items: [] }
+        return ShellRows { sets: move sets, at: move at, picked, errors: move errors, runs: move runs, run_counts: move run_counts, counts: move counts, provider_threads: db.query(mut d, "SELECT 1 WHERE 0", [])?, items: [] }
     }
     let totals = db.query(mut d, ITEM_COUNTS_SQL, [id_list(ids)])?
     for i in 0..totals.len() { counts.insert(totals.text(i, 0), Counts { items: totals.int(i, 1), runless: totals.int(i, 2) }) }
@@ -120,7 +186,7 @@ pub fn read_shell_rows(mut d: db.Db, pick: Pick) -> ShellRows needs { std.sys.Fs
     let running: Vec<str> = []
     for a in at { if sets[a.0].text_view(a.1, C_ACTIVE_STATUS) == "running" { running.push(sets[a.0].text(a.1, C_ACTIVE)) } }
     if !running.is_empty() { items.push(db.query(mut d, ACTIVE_ITEMS_SQL, [id_list(running)])?) }
-    ShellRows { sets: move sets, at: move at, picked, runs: move runs, run_counts: move run_counts, counts: move counts, provider_threads: move provider_threads, items: move items }
+    ShellRows { sets: move sets, at: move at, picked, errors: move errors, runs: move runs, run_counts: move run_counts, counts: move counts, provider_threads: move provider_threads, items: move items }
 }
 
 /// Notes the thread a row's visible history starts in, and asks for its row when nobody has yet.
