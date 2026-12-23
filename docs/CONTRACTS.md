@@ -22,6 +22,17 @@ Fields are snake_case, with `_` appended to Blood keywords (`type_`). A field th
 `Option`, one that may also be `null` is `Option<Option<T>>` (`.None` absent, `.Some(.None)` null).
 A constant such as a `type` or `_tag` discriminator is not stored: the variant or struct implies it.
 
+A decoded value writes back the keys Effect would. Some members can be a key with nothing to show:
+an `optional` one read as `null`, or a `[]` or `null` default. A `held` bit records it, so the field
+types stay plain. A value you build leaves those keys out, as TypeScript's constructors do. Where
+TypeScript writes one anyway (`goal: null`, `pendingBackgroundTasks: []`), set its bit by name:
+
+```blood
+held: contracts.OrchestrationV2ThreadShell.HELD_PENDING_BACKGROUND_TASKS
+```
+
+`..old` carries the bits of the value you copy. Copying field by field drops them, so carry `held` too.
+
 ## Decode and encode
 
 ```blood

@@ -211,8 +211,7 @@ if (driver === "acpRegistry") {
     expect("subagent", rows("subagents", t).map((s) => s.status), ["completed"]);
     return "the background agent finished after the turn and its report got one";
   });
-  // Blood only: the TypeScript server answers this scripted agent's `mcp/message` with -32603.
-  if (!name.startsWith("ts-")) await step("mcp over acp", async () => {
+  await step("mcp over acp", async () => {
     const t = await thread("full-access", "mcp-acp");
     expect("run", (await ended(t, await send(t, "TOOLS"))).status, "completed");
     expect("replies", replies(t), ["tools listed: true"]);

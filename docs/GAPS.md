@@ -141,40 +141,39 @@ field, the shadow home's files and what the child receives.
 
 ## provider_cursor
 
-**Running a turn needs `@cursor/sdk`, a Node package this server does not contain.** Without a worker, opening an agent
-fails with the runner error `worker.launch` / `CursorSdkUnavailable` and the instance's status is `error`, not `ready`.
+**A turn runs `@cursor/sdk` 1.5.5 in a Node child, as TypeScript does.** The child is TypeScript's own
+`t3 __cursor-sdk-worker`, bundled into `worker_js.blood` by `tools/cursor-worker/build.py`; state, events, restarts and
+scopes are here, over newline-delimited JSON. The user needs Node 22.13 or newer and, once, npm: the first start runs
+`npm ci` with a lockfile whose sha512 of every package equals the one in T3 Code's `pnpm-lock.yaml`. Without them the
+status and the turn say so.
 
-- What: TypeScript also runs the SDK in a child, `t3 __cursor-sdk-worker`, over newline-delimited JSON. `worker.blood` speaks
-  that protocol completely. Name a command in `T3CODE_CURSOR_SDK_WORKER`, a JSON array such as
-  `["t3","__cursor-sdk-worker"]` from an installed T3 Code CLI, and everything below works.
-- Why the SDK's own protocol is not spoken from Blood. The transport could be: Connect with protobuf to
-  `api2.cursor.sh`, `agent.v1.AgentService/Run` (HTTP/2, both ways) or `RunSSE` plus `aiserver.v1.BidiService/BidiAppend`
-  (HTTP/1.1). But the client of that stream *is* the local agent. Cursor's server sends the model's work back as requests
-  the client must carry out: `ExecServerMessage` has 34 kinds (shell with streaming and background, read, write, delete,
-  grep, ls, diagnostics, MCP calls and resources, hooks, sub-agents, allowlist and Auto-review checks, computer use), and
-  `KvServerMessage` stores the conversation as blobs on this side. Each run also uploads a `RequestContext` of about 45
-  fields: rules, skills, hooks, plugins, repository and permission state, all collected by the SDK. The protocol has 419
-  message types in 52 modules with no published schema, in a 6.6 MB minified bundle that changes with each release, plus the
-  `cursorsandbox` and `rg` binaries and tree-sitter grammars for the shell allowlist.
-- What it would take: extract the schemas for a pinned SDK version and generate codecs; port the executors, the
-  Auto-review and allowlist checks, hooks, rules, plugins, the MCP client and the SQLite and blob store; then test against
-  Cursor's service with a paid account. Roughly a second agent CLI. A partial client is unsafe: skipping a permission
-  check would run commands the user's policy forbids.
+Why the SDK's own protocol is not spoken from Blood: the agent loop is inside the package. The transport is Connect
+with protobuf (`agent.v1.AgentService/RunSSE` plus `aiserver.v1.BidiService/BidiAppend`), but the client of that stream
+*is* the local agent. Cursor's server sends the model's work back as requests the client carries out
+(`ExecServerMessage` has 34 kinds: shell, files, grep, MCP, hooks, sub-agents, permission checks, computer use), keeps
+the conversation as blobs on this side (`KvServerMessage`), and the SDK collects rules, skills, hooks and plugins for
+every run. The schema is unpublished (hundreds of message types in a minified bundle that changes per release), and a
+partial client would skip permission checks.
 
-Also missing or different:
+Different from TypeScript:
 
-- Wakes for finished background commands are produced (`Out.Wake`) but dropped by `Cursor.Adapters`: `SessionHost` has no
-  way in for a continuation request.
-- User-configured MCP servers do not reach the turn: `mcp.Credentials` gives T3's own server only. The adapter passes on
-  `tools.servers` when a host fills it in.
-- The worker does not run in an agent scope (no memory cap) and is not recorded for a later server to stop, though the
-  `agentproc` watcher ends it with this one. Native protocol logs are not written.
-- `localeCompare` for skill names covers ASCII order only. `CursorSdk.ts`'s guards against the SDK's unhandled rejections
-  live in the worker, so they come with it.
+- **TypeScript installs the SDK with `patches/@cursor__sdk@1.5.5.patch`; this server installs what npm publishes.** So
+  with the default install a background command does not wake the agent (the unpatched SDK reports no shell to anyone),
+  the SDK names no startup step, rules in parent and home folders are not read, and the patch's resume and Windows
+  shell fixes are absent. `T3CODE_CURSOR_SDK_DIR` names a folder whose `node_modules` holds another copy, such as an
+  installed T3 Code CLI; with TypeScript's copy all of it works. Making that the default needs a decision: ship the
+  18 MB patch (mostly Cursor's minified code) or depend on an installed T3 Code CLI.
+- Native protocol logs are not written.
+- `localeCompare` for skill names covers ASCII order only.
 - Account usage is scheduled by `usage`. Its requests do not use a proxy, and a large account's pages were only tested
   against stubs.
-- Text generation returns the raw reply; decoding the JSON and asking once more is the caller's part.
-- Never run: anything against Cursor's real service. The browser sign-in's HTTP steps are tested one by one with stubs.
+- Cursor raises no approval requests (nor in TypeScript): approval-required turns rely on the SDK's sandbox and review.
+- Never run: anything against Cursor's real service, macOS, Windows, or a first install from a private npm registry.
+  The browser sign-in's HTTP steps are tested one by one with stubs.
+
+Proof: `blood test provider_cursor -k conforms` replays 35 recorded TypeScript sessions (all the Cursor replay
+fixtures and testkit transcripts among them); `harness/cursor/run.sh <server>` runs whole turns through either server
+with the real SDK against `harness/cursor/fake.mjs`, in a network with no way out.
 
 ## forge_gitcafe
 
@@ -302,8 +301,8 @@ contract round trip is `providerThread.contextUsage.updatedAt`: the TypeScript a
 Where `pkg/contracts` differs from the Effect schemas, or does not cover something:
 
 - Strings are UTF-8: a lone surrogate (which JavaScript keeps) decodes to U+FFFD.
-- `Schema.Struct({})` hands back whatever non-null value it was given; `contracts.Empty` and the empty structs write `{}`.
-- An `optional` key that arrived as `null` is left out when written again; TypeScript writes `null` if the object still holds the key.
+- `Schema.Struct({})` hands back whatever non-null value it was given, extra members and all; `contracts.Empty` writes `{}`.
+  Only 37 RPC payload and success wrappers use it, none of them stored, and clients send `{}`.
 - `DateTimeUtc` reads ISO-8601 forms only. JavaScript's `Date.parse` also takes forms such as `March 5, 2020`.
 - Speech dictionary uniqueness lowercases but does not apply Unicode NFC. It needs a normalizer in Blood.
 - The URL checks (`http_url`, base URL, https feed URL) split the string by hand instead of running a WHATWG URL parser.
@@ -312,8 +311,6 @@ Where `pkg/contracts` differs from the Effect schemas, or does not cover somethi
 - `contracts.RpcMethod.scope()` is the base scope. The payload-dependent rules of `requiredScopesForRpcCall` (settings patches, asset resources, sign-out prompts, secret references) belong to the server and are not generated.
 - Effect RPC's envelope (request, chunk, exit) is not a schema here. Provider adapter events are TypeScript-only types in `apps/server`, as are its persistence row schemas: neither is generated.
 - The notification and background-task kind lists in `rewrite.blood` are written by hand; a new kind upstream must be added there (the corpus catches it).
-- The corpus run of 2026-12-23 had 2 mismatches in 214,000: a `"NaN"` interval in `BackgroundActivityOverrides` is kept where TypeScript makes it 0,
-  and one sampled `ServerConfig` (with an issue index of 5.5e31) is accepted where TypeScript refuses it.
 - Decoding is slower than `@derive(std.Json)` on the same struct (see docs/CONTRACTS.md). One pass could go by making the readers check punctuation themselves instead of validating the text first.
 
 ## db (vendor/bsqlite/engine, pkg/db)
@@ -356,8 +353,7 @@ Not ported. Nothing below is blocked by a missing interface; it is unwritten. In
 
 Thread launch is in (`orch_threads.ThreadLaunch.Live`): `launch`, `retry_preparation`, `prepare_run`,
 `check_worktree_base`, `is_non_git`, `resolve_client_strategy`. `harness/parity/launch-rows.ts` compares the stored
-rows of both servers; the one known difference is `contracts` writing `null` for a provider thread's unset
-`contextUsage`, `nativeMetadata`, `goal` and an empty `pendingBackgroundTasks`.
+rows of both servers.
 
 Launch gaps:
 
@@ -383,9 +379,9 @@ Gaps there:
   session in the same agent process also goes on in its recorded turns instead of starting over.
 - After a turn's checkpoint Blood stores no `checkpoint.capture` command receipt; TypeScript does. Claude sessions also
   report `provider-session.updated` once less on a turn after a switch or fork.
-- `contracts` leaves out `opens` on a thread where TypeScript writes `null`.
-- `contracts` writes `null` for a provider thread's unset `contextUsage`, `nativeMetadata`, `goal` and an empty
-  `pendingBackgroundTasks`.
+- In a Replay (ACP) turn, `provider-thread.updated` events carry `pendingBackgroundTasks: []` and `goal: null` where
+  TypeScript leaves them out: the run engine hands the adapter a thread it read from the database, TypeScript the one it
+  just built. Both decode to the same thread.
 
 Pull request discovery, sync and watch, delegated task questions and stops, worktree branch sync and thread titles
 are in (`orch_threads.Background`); the notification mailbox's two rules live in `orch_core`. `harness/reactors/run.ts`
@@ -450,10 +446,6 @@ Pi, Muse and Replay. Not ported:
 - **Palette picks of a thread open** (`pickedQuery`) are folded exactly for Latin letters, case and quotes. Other
   scripts lose their case only: Greek or Vietnamese accents stay, where TypeScript strips them by Unicode
   decomposition, so such a pick does not match its query again. Needs decomposition tables.
-- **An imported thread's provider thread** is stored with `"pendingBackgroundTasks":[]`, which TypeScript leaves out. Both
-  decode to the same row; the contract types cannot tell the two apart.
-- **A new provider thread's row** also carries `contextUsage`, `goal` and `nativeMetadata` as null where TypeScript leaves them
-  out, for the same reason.
 - **A result's JSON Schema** (`outputSchema`) is refused for the keywords and references `SchemaRepresentation` cannot import.
   Overlapping unions inside an intersection, circular aliases and references below a nested `$id` are accepted here and
   refused there. Needs a port of that importer.

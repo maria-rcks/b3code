@@ -34,7 +34,7 @@ const projections: Record<string, any> = {
 const eventSchema = Schema.decodeUnknownSync(contracts.OrchestrationV2DomainEventJson);
 const projectEvent = Schema.decodeUnknownSync(contracts.ApplicationProjectEvent);
 
-const totals = { homes: 0, rows: 0, events: 0, effects: 0, threads: 0, refused: 0 };
+const totals = { homes: 0, rows: 0, events: 0, effects: 0, threads: 0, deletedThreads: 0, refused: 0 };
 const refused: string[] = [];
 const refuse = (home: string, what: string, error: unknown) => {
   totals.refused++;
@@ -103,18 +103,21 @@ for (const home of process.argv.slice(2)) {
       refuse(home, `effect ${row.p.slice(0, 160)}`, error);
     }
   }
-  const threads = rowsOf(db, "select thread_id id from orchestration_v2_projection_threads");
+  const threads = rowsOf(db, "select thread_id id, json_extract(payload_json, '$.deletedAt') deleted from orchestration_v2_projection_threads");
   db.close();
   try {
     const server = await start(target("ts-src"), api.port, { root: copy });
     try {
       const { rpc } = await session(server);
-      for (const { id } of threads) {
-        totals.threads++;
+      for (const { id, deleted } of threads) {
+        if (deleted) totals.deletedThreads++;
+        else totals.threads++;
         try {
           await rpc.call("orchestration.getThreadProjection", { threadId: id });
+          if (deleted) refuse(home, `thread ${id}`, "a deleted thread was still served");
         } catch (error) {
-          refuse(home, `thread ${id}`, error);
+          // A deleted thread is not found, and nothing else.
+          if (!deleted || !String((error as any).message).includes("ProjectionStoreThreadNotFoundError")) refuse(home, `thread ${id}`, error);
         }
       }
       (rpc as any).socket.close();
