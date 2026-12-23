@@ -3,8 +3,8 @@
 //
 //   node harness/cli/compare.mjs [--only <text>] [--verbose] [--jobs 12] [group...]
 //
-// Environment: T3_TS (a T3 Code checkout, default ~/t3code), T3_BLOOD (default t3-blood),
-// CLI_TMP (default a new folder under the system's). Groups: help, completions, usage, config,
+// Environment: T3_TS (a T3 Code checkout, default ~/t3code), T3_BLOOD (default t3-blood; `clionly`'s
+// binary is enough), T3_BLOOD_SERVER (the binary that serves, default T3_BLOOD), CLI_TMP (default a new folder under the system's). Groups: help, completions, usage, config,
 // offline, pair, live. Each side runs with its own copy of the same folders at the same paths, so
 // nothing about paths needs hiding; times, ids, fiber numbers and JavaScript stacks do.
 import { spawn } from "node:child_process";
@@ -24,6 +24,7 @@ const jobs = Number(take("--jobs", "12"));
 const verbose = args.includes("--verbose") && args.splice(args.indexOf("--verbose"), 1).length > 0;
 const checkout = process.env.T3_TS ?? path.join(os.homedir(), "t3code");
 const blood = process.env.T3_BLOOD ?? "t3-blood";
+const bloodServer = process.env.T3_BLOOD_SERVER ?? blood;
 const root = process.env.CLI_TMP ?? fs.mkdtempSync(path.join(os.tmpdir(), "t3cli-"));
 
 /** `t3` on PATH is the program itself, as an install leaves it. */
@@ -67,7 +68,7 @@ export async function serve(side, argv, options = {}) {
   const home = path.join(root, "home");
   fs.mkdirSync(home, { recursive: true });
   const env = { PATH: `${launchers[side]}:${process.env.PATH}`, HOME: home, SHELL: "/bin/bash", LANG: "C.UTF-8", TZ: "UTC", T3CODE_TELEMETRY_ENABLED: "false", OTEL_SDK_DISABLED: "true", T3CODE_DEV_SEED: "0", ...options.env };
-  const child = side === "ts" ? spawn("node", [`${checkout}/apps/server/src/bin.ts`, ...argv], { cwd: home, env }) : spawn(path.join(launchers.blood, "t3"), argv, { cwd: home, env });
+  const child = side === "ts" ? spawn("node", [`${checkout}/apps/server/src/bin.ts`, ...argv], { cwd: home, env }) : spawn(bloodServer, argv, { cwd: home, env });
   let output = "";
   child.stdout.on("data", (c) => (output += c));
   child.stderr.on("data", (c) => (output += c));
