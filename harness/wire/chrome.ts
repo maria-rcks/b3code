@@ -30,7 +30,7 @@ try {
   const thread = await launchThread(rpc, projectId, "Say hello. bench-run-0");
   const watch = await watchThread(rpc, thread.threadId);
   await watch.runDone(thread.messageId);
-  const link = await http(server.origin, "POST", "/api/auth/pairing-token", { token, body: {} });
+  const link = await http(server.origin, "POST", "/api/auth/pairing-token", { token, json: {} });
   const credential = link.body?.credential ?? server.credential;
   let page: any;
   for (let i = 0; i < 50 && !page; i++) {

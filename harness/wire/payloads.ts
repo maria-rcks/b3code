@@ -16,6 +16,7 @@ const { values: args } = parseArgs({
     server: { type: "string", default: "blood" },
     file: { type: "string", default: `${os.homedir()}/payloads.ndjson` },
     show: { type: "string", default: "40" },
+    from: { type: "string", default: "0" },
     only: { type: "string", default: "." },
   },
 });
@@ -85,7 +86,7 @@ const batch = async (list: Case[]) => {
     differing.set(kind, [...(differing.get(kind) ?? []), `${c.method} ${c.input.slice(0, 200)}`]);
   });
 };
-for (let i = 0; i < all.length; i += 40) {
+for (let i = Number(args.from); i < all.length; i += 40) {
   const list = all.slice(i, i + 40);
   try {
     await batch(list);
