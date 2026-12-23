@@ -85,7 +85,20 @@ const record = async (name: string) => {
   const api = await fakeApi();
   // github.com, so the new pull request's URL names a repository a thread can be linked to.
   const forge = await startForge("github.com");
-  const server = await start(target(name), api.port, { env: forge.env });
+  // Antigravity runs the stand-in `agy` of $AGY and the ACP agent is the scripted one.
+  const agent = path.join(import.meta.dirname, "../acp/agent.mjs");
+  fs.chmodSync(agent, 0o755);
+  const titled: Record<string, { driver: string; model: string; environment: object[]; config: object }> = {
+    acpRegistry: { driver: "acpRegistry", model: "default", environment: [], config: { source: "local", commandPath: agent } },
+    ...(process.env.AGY
+      ? { antigravity: { driver: "antigravity", model: "antigravity-default", environment: [{ name: "AGY_LOG", value: `/tmp/agy-${randomUUID()}.log`, sensitive: false }], config: { authMethod: "gemini-api-key", apiKey: "test-key", binaryPath: process.env.AGY } } }
+      : {}),
+  };
+  const providerInstances = Object.fromEntries(Object.entries(titled).map(([id, t]) => [id, { driver: t.driver, enabled: true, environment: t.environment, config: t.config }]));
+  const server = await start(target(name), api.port, {
+    env: forge.env,
+    settings: { textGenerationModelSelection: { instanceId: "claudeAgent", model: "claude-haiku-4-5" }, providerInstances },
+  });
   const outcome: Record<string, unknown> = {};
   try {
     const { rpc } = await session(server);
@@ -198,6 +211,23 @@ const record = async (name: string) => {
     const prepared = await rpc.call("git.preparePullRequestThread", { cwd: dir, reference: "1", mode: "worktree", threadId: asking }).catch((e: Error) => e);
     outcome.prepared = prepared instanceof Error ? prepared.message.replaceAll(server.root, "<root>").slice(0, 300) : { branch: prepared.branch, worktree: Boolean(prepared.worktreePath) };
     outcome.setupScript = await until("the setup script's file", () => (fs.existsSync(path.join(server.root, "setup-ran")) ? fs.readFileSync(path.join(server.root, "setup-ran"), "utf8").trim().replace(server.root, "<root>").replace(/-[0-9a-f]{16}$/, "-<id>") || undefined : undefined), 20_000).catch(() => "did not run");
+    for (const [instanceId, t] of Object.entries(titled)) {
+      await rpc.call("server.updateSettings", { patch: { textGenerationModelSelection: { instanceId, model: t.model } } });
+      const id = randomUUID();
+      await rpc.call("orchestration.dispatchCommand", {
+        type: "thread.create", commandId: randomUUID(), threadId: id, projectId, title: "New thread",
+        modelSelection: { instanceId: "claudeAgent", model: "claude-haiku-4-5" },
+        runtimeMode: "full-access", interactionMode: "default", branch: null, worktreePath: null, createdBy: "user", creationSource: "web",
+      });
+      await rpc.call("orchestration.dispatchCommand", {
+        type: "message.dispatch", commandId: randomUUID(), threadId: id, messageId: randomUUID(), text: "Please add a sign-in page", titleSeed: "Please add a sign-in page",
+        attachments: [], createdBy: "user", creationSource: "web", dispatchMode: { type: "start_immediately" },
+      });
+      outcome[`title by ${instanceId}`] = await until(`a title from ${instanceId}`, async () => {
+        const thread = await threadOf(id);
+        return thread.titleRegeneration ? undefined : thread.title;
+      }, 40_000).catch((e) => e.message);
+    }
   } catch (error) {
     outcome.error = String((error as Error).message ?? error).slice(0, 600);
     console.error(server.output().slice(-2000));

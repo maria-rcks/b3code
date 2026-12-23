@@ -28,7 +28,10 @@ const prompt = (id, { sessionId, prompt: blocks }) => {
   const s = state();
   const count = (s.sessions[sessionId] = (s.sessions[sessionId] ?? 0) + 1);
   save(s);
-  if (text.includes("CRASH")) {
+  if (all.includes("needsRefinement")) {
+    say(sessionId, JSON.stringify({ title: "Titled by the ACP agent", needsRefinement: false }));
+    send({ id, result: { stopReason: "end_turn" } });
+  } else if (text.includes("CRASH")) {
     say(sessionId, "about to crash");
     setTimeout(() => process.exit(3), 100);
   } else if (text.includes("HANG")) {
