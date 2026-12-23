@@ -9,8 +9,8 @@
   closes a session's sockets, but only re-pairing a browser uses it.
 - **Client address.** `pkg/http` does not tell a handler who connected, so `client_ip_address` is known only from
   `X-Forwarded-For`, and `--lan` (private networks only) cannot be enforced; the flag is refused as unknown.
-- **WebSocket compression** (`permessage-deflate`) is not negotiated and HTTP answers are not gzipped. Both cost
-  bandwidth on remote links, not correctness. `std.compress` has the codecs.
+- **HTTP answers are not compressed**, which costs bandwidth on remote links, not correctness. The RPC socket is
+  (`permessage-deflate`, `vendor/deflate`); the packages' own sockets (`web.Sockets`: device, preview, browser) do not offer it.
 - **IPv6.** `pkg/http` listens on IPv4 only; `--host ::1` is refused with a message.
 - **Defect texts** for undecodable payloads and invalid JSON are worded differently from Effect's.
 - **`serve` output.** `serve` prints the pairing URL but no QR code or app link. The flags are parsed into
