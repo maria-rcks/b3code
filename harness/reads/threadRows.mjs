@@ -36,7 +36,7 @@ export const randomThread = (r, id, o = {}) => {
     activeProviderThreadId: null, ...(o.imported ? { historyOrigin: "v1_import" } : {}),
     lineage: { parentThreadId: o.fork?.thread ?? null, relationshipToParent: o.fork ? "fork" : null, rootThreadId: o.fork?.thread ?? id, ...(o.sideChat ? { sideChat: true } : {}) },
     forkedFrom: o.fork ? { type: "run", threadId: o.fork.thread, runId: o.fork.run } : null,
-    createdAt: created, updatedAt: created, archivedAt: null, deletedAt: o.deleted ? created : null,
+    createdAt: created, updatedAt: created, archivedAt: null, autoSettleDisabledAt: created, deletedAt: o.deleted ? created : null,
   };
   let ordinal = 0;
   // Unique, and in no order that a server could lean on.
