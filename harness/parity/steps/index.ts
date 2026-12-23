@@ -6,6 +6,7 @@ import { connectGroups } from "./connect.ts";
 import { feedbackGroups } from "./feedback.ts";
 import { forgeGroups } from "./forge.ts";
 import { httpGroups } from "./http.ts";
+import { launchGroups } from "./launch.ts";
 import { projectGroups } from "./projects.ts";
 import { scheduledGroups } from "./scheduled.ts";
 import { serverGroups } from "./server.ts";
@@ -31,6 +32,7 @@ export const groups: Group[] = [
   ...forgeGroups,
   ...threadGroups,
   ...feedbackGroups,
+  ...launchGroups,
   ...scheduledGroups,
   ...connectGroups,
   ...httpGroups.filter((g) => g.name !== "auth"),
