@@ -204,6 +204,7 @@ The adapter reproduces the TypeScript events, call answers and outbound frames o
 clock compared as they are, and ran live against Muse Code 1.5.4 (`pkg/provider_muse/live/run.sh`). The one field left out of the
 contract round trip is `providerThread.contextUsage.updatedAt`: the TypeScript adapter sets it, the schema drops it. Missing:
 
+- The current server binary with Muse in it is unproven: the compiler runs out of memory on `server.main`, with or without Muse (docs/STATUS.md). An earlier build booted and reported Muse ready.
 - **A conversation through the whole server is not proven.** `Muse.Adapters` is in the `Sessions` chain (pkg/server/runs.blood) and
   the server builds and boots with it, and `orchestration.dispatchCommand` is in, but nobody has sent it a message that way yet. The live
   check drives `Adapters.run` through a `SessionHost` of its own.
