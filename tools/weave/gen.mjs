@@ -272,6 +272,53 @@ const camel = (s) => s.split(/[._]/).map((x) => x[0].toUpperCase() + x.slice(1))
 /** Stable from one registry to the next, so that adding a package leaves the other files alone. */
 function hash(s) { let h = 0x811c9dc5; for (const c of s) h = Math.imul(h ^ c.charCodeAt(0), 0x01000193) >>> 0; return h }
 
+// ---------------------------------------------------------------- trace names
+
+// A call through a gate is a service call, which the TypeScript server traces. These carry its span's
+// name; the rest are `Service.operation`, and waits, polls and accessors are not traced, as there.
+const SPAN_NAMES = {
+  "orch_model.EventSink.write": "orchestrationV2.EventSink.write",
+  "orch_model.EventSink.write_all": "orchestrationV2.EventSink.writeAll",
+  "orch_model.Orchestrator.dispatch": "orchestrationV2.dispatch.withReceipt",
+  "orch_model.Orchestrator.dispatch_within": "orchestrationV2.dispatch.withReceipt",
+  "orch_model.Records.thread": "ProjectionStore.readCanonicalProjection",
+  "orch_model.Records.find_thread": "ProjectionStore.getThread",
+  "orch_model.Records.run": "ProjectionStore.getRuntimeRecoveryProjection",
+  "orch_model.Records.project": "ProjectStoreV2.getById",
+  "orch_model.Records.projects": "ProjectStoreV2.listShells",
+  "orch_model.Effects.run": "OrchestrationEffectExecutorV2.execute",
+  "orch_core.EffectDesk.begin": "EffectOutbox.claim",
+  "orch_core.EffectDesk.finish": "EffectOutbox.succeed",
+  "orch_core.EffectDesk.cancel": "EffectOutbox.signalCancellations",
+  "orch_model.Instances.get": "ProviderInstanceRegistry.getInstance",
+  "orch_model.Adapters.capabilities": "ClaudeAdapterV2.getCapabilities",
+  "orch_model.Adapters.plan_selection": "RuntimePolicyV2.resolve",
+  "orch_threads.RunCheckpoints.baseline": "CheckpointService.captureBaseline",
+  "orch_threads.RunCheckpoints.capture": "CheckpointCaptureServiceV2.execute",
+  "orch_read.Transcripts.ensure": "orchestrationV2.threadManagement.ensureCommandTranscripts",
+  "settings.Settings.update": "serverSettings.updateSettings",
+}
+const UNTRACED = new Set(["core.Loops", "environment.Contrib", "rpc.Methods", "rpc.Observer", "rpc.Presence", "web.Routes", "web.Gate", "web.Sockets", "orch_model.Commits", "terminal.Mailbox", "terminal.Outputs", "codex_host.Children", "vcs.Lines", "git_actions.Progress", "telemetry.Providers", "telemetry.Wire"])
+const QUIET = /^(wait|await_|take|next|watch|tail|drain|stored|due|latest|current|version|is_|count|busy|touch|listen|unlisten|path|gauge|tick|ring|wake_fd|post|push|put_runs|stopping|peek|label|of$|continuation_key|has_background_work|applies_selection|workspace_held|cancelled|percent|step|mark_|info|ids|loaded|set_loaded)/
+
+// Polled about once a second here, where TypeScript waits on a queue.
+const POLLED = new Set(["orch_model.Records.events", "orch_model.Instances.list"])
+
+function traceNames() {
+  const rows = []
+  for (const s of [...carried].sort()) {
+    if (UNTRACED.has(s)) continue
+    ops(services.get(s).text).filter((o) => !o.priv).forEach((o, k) => {
+      const full = `${s}.${o.name}`
+      if (POLLED.has(full) || (!SPAN_NAMES[full] && QUIET.test(o.name))) return
+      const short = s.split(".").at(-1)
+      const camelOp = o.name.replace(/_(\w)/g, (_, c) => c.toUpperCase())
+      rows.push(`        (${hash(s) * 256 + k}, "${SPAN_NAMES[full] ?? `${short}.${camelOp}`}"),\n`)
+    })
+  }
+  return `${HEAD}\n/// The span of each traced call through a gate.\npriv fn trace_names() -> Vec<(u64, str)> {\n    [\n${rows.join("")}    ]\n}\n`
+}
+
 const HEAD = "/// Written by tools/weave/gen.mjs from registry.blood. Do not edit; run it again.\nnamespace server\n"
 const files = new Map()
 const carried = new Set(worlds.flatMap((w) => w.carries))
@@ -379,6 +426,8 @@ for (const w of worlds) {
   out += "}\n"
   files.set(`world_${w.id}.blood`, out)
 }
+files.set("trace_names.blood", traceNames())
+
 {
   let out = HEAD
   out += "\n/// Every world, in the order they open: one that calls another comes after it.\n"
