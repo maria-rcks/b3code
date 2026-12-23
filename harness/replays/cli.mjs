@@ -121,6 +121,8 @@ for (const signal of ["SIGTERM", "SIGINT"])
 
 const jsonRpc = ({ opens, handshake, stock, sessionIdOf, version }) => {
   let live = false;
+  /** What the client calls itself: T3's probes have names of their own. */
+  let client = "";
   const ids = new Map();
   const asked = new Map();
   const answered = new Set();
@@ -149,6 +151,8 @@ const jsonRpc = ({ opens, handshake, stock, sessionIdOf, version }) => {
   };
   const accept = (message, i) => {
     const frame = entries[i].frame;
+    // An id the server made names what follows, as the recorded one did.
+    if (frame.params?.commandId && message.params?.commandId) names.set(frame.params.commandId, message.params.commandId);
     if (message.id !== undefined && kindOf(frame) === "request") {
       const { key } = expects(frame, i);
       ids.set(key, [...(ids.get(key) ?? []), message.id]);
@@ -164,8 +168,9 @@ const jsonRpc = ({ opens, handshake, stock, sessionIdOf, version }) => {
       else log("unexpected answer", JSON.stringify(message).slice(0, 200));
       return;
     }
+    if (message.method === "initialize") client = (message.params?.info ?? message.params?.clientInfo)?.name ?? "";
     if (!live) {
-      if (opens(message)) {
+      if (opens(message, client)) {
         const i = awaited((frame) => frame.method === message.method);
         if (i >= 0) {
           live = true;
@@ -360,7 +365,7 @@ else if (protocol === "muse") {
 } else
   jsonRpc({
     version: true,
-    opens: (m) => ["session/new", "session/load", "session/resume"].includes(m.method) && m.params?.cwd === plan.workspace && !process.env.T3_ACP_PROBE,
+    opens: (m, client) => ["session/new", "session/load", "session/resume"].includes(m.method) && m.params?.cwd === plan.workspace && !/provider-(auth|test)|probe/.test(client),
     handshake: ["initialize", "authenticate"],
     stock: (m, recorded) => (m.method === "session/new" ? { ...recorded, sessionId: `probe-${process.pid}` } : recorded),
   });
