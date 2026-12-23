@@ -720,8 +720,9 @@ held long lines, settlement. Not ported:
 
 - **Windows.** No ConPTY behavior (initial-clear rewrite, PowerShell and cmd candidates, Windows environment rules).
 - **macOS is unverified.** A shell's exit is watched with `kqueue` (`EVFILT_PROC`); busy terminals are found with `ps`.
-  `blood check` cannot check for another target, and `blood build --target` was not run to the end, so nothing of
-  this has been compiled for macOS.
+  A throwaway entry over `terminal`, `processes` and `telemetry_host` compiles to `aarch64-apple-darwin` IR
+  (`blood build --target macos-arm64 --emit ir`, `blood check` has no `--target`); it was never linked or run. The
+  whole `server.main` is refused for that target in `pkg/server/weave/world_workspace.blood`.
 - **Workspace lease:** an open waits for the worktree's lease, not for a restore of an overlapping folder.
 - **Canonical-mode watch:** `tcgetattr` on the PTY replaces `stty`.
 
@@ -737,7 +738,7 @@ held long lines, settlement. Not ported:
 
 The native resource monitor is replaced by reading `/proc` in the server.
 
-- **macOS is unverified** (never compiled for it): `ps` for the process table, memory and start times, `top` and
+- **macOS is unverified** (compiled to IR only, never run): `ps` for the process table, memory and start times, `top` and
   `sysctl` for CPU and load, `vm_stat` for memory. No storage counters without `proc_pid_rusage`.
 - **Desktop telemetry** (the Electron app's descriptor: power, idle, thermal, speed limit, Electron processes and roots) is
   not read, so `power` is unknown, `speedLimitPercent` is none, there is no battery-aware sample interval, and macOS memory
