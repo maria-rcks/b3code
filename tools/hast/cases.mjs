@@ -65,6 +65,7 @@ export function write(node, sorted = false) {
 
 /** What the JavaScript throws, with one document each. The port has to come through, and no more. */
 export const throws = new Map();
+export const counts = { thrown: 0 };
 /** One case for a tree straight from remark-rehype. The plugins change `tree`. */
 export function caseOf(tree) {
   const input = write(tree);
@@ -76,6 +77,7 @@ export function caseOf(tree) {
     clean = write(last.runSync(parsed));
   } catch (error) {
     const reason = String(error.message).slice(0, 80);
+    counts.thrown++;
     throws.set(reason, input.slice(0, 300));
     return text(input) + text("!") + text("!");
   }

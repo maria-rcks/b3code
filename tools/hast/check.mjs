@@ -6,7 +6,7 @@ import { fork, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { throws } from "./cases.mjs";
+import { counts, throws } from "./cases.mjs";
 import { encode, htmlSeeds, markdownFiles, markdownSeeds, random, randomDocument } from "./corpus.mjs";
 
 const [, , proof, what, count = "0", seed = "1", part] = process.argv;
@@ -90,20 +90,20 @@ if (what === "seeds") {
     total += bad.length;
     report(group, bad);
   }
-  console.log(`${documents.length} documents, ${total} mismatches`);
+  console.log(`${documents.length} documents, ${total} mismatches, ${counts.thrown} the JavaScript throws on`);
   for (const [reason, tree] of throws) console.log(`threw: ${reason} ${JSON.stringify(tree.slice(0, 120))}`);
 } else if (what === "random" && part === undefined) {
   const each = Math.ceil(Number(count) / WORKERS);
   const results = await Promise.all(
     Array.from({ length: WORKERS }, (_, i) => new Promise((resolve) => {
-      let result = { documents: 0, bad: 0 };
+      let result = { documents: 0, bad: 0, thrown: 0 };
       fork(import.meta.filename, [proof, "random", String(each), String(Number(seed) * 1000 + i), "part"])
         .on("message", (message) => (result = message))
         .on("exit", () => resolve(result));
     })),
   );
   const sum = (key) => results.reduce((n, result) => n + result[key], 0);
-  console.log(`${sum("documents")} random documents, ${sum("bad")} mismatches`);
+  console.log(`${sum("documents")} random documents, ${sum("bad")} mismatches, ${sum("thrown")} the JavaScript throws on`);
 } else {
   const r = random(Number(seed));
   const md = markdownSeeds();
@@ -118,5 +118,5 @@ if (what === "seeds") {
     report(documents, wrong);
   }
   for (const [reason, tree] of throws) console.log(`threw: ${reason} ${JSON.stringify(tree.slice(0, 120))}`);
-  process.send({ documents: done, bad });
+  process.send({ documents: done, bad, thrown: counts.thrown });
 }
