@@ -2,6 +2,8 @@
 // server gives its session: open a page in the server's browser, act on it, look at it, publish a
 // page, ask for devices. Prints the results the timeline stored on each server.
 //   node runs/tools.ts [ts-src] [blood]     T3CODE_PREVIEW_BROWSER picks Blood's Chrome
+import * as fs from "node:fs";
+import { fakeMachine } from "../parity/device/fixtures.ts";
 import * as http from "node:http";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -19,7 +21,13 @@ const site = http.createServer((_, res) => {
 }).listen(5178, "127.0.0.1");
 const page = "http://127.0.0.1:5178/";
 /** A string stands for an input only the run knows. */
-const steps: Array<[string, object | string]> = [
+const deviceSteps: Array<[string, object | string]> = [
+  ["device_list", {}],
+  ["device_open", { deviceId: "Pixel_9", platform: "android" }],
+  ["device_screenshot", {}],
+  ["device_close", {}],
+];
+const browserSteps: Array<[string, object | string]> = [
   ["preview_status", {}],
   ["preview_open", { url: page }],
   ["preview_act", { action: "click", selector: "button" }],
@@ -47,9 +55,13 @@ const steps: Array<[string, object | string]> = [
   ["t3_worktree_handoff", { branch: "moved", baseRef: "main" }],
 ];
 
+const steps = process.env.DEVICE ? deviceSteps : browserSteps;
+
 /** What differs from run to run, and what only one browser says. */
 const settle = (text: string) => text
-  .replace(/\/tmp\/t3h-[A-Za-z0-9]+/g, "<root>")
+  .replace(/(\/tmp\/|-tmp-)t3h-(device-)?[A-Za-z0-9]+/g, "<root>")
+  .replace(/t3-[0-9a-f]{24}/g, "t3-<session>")
+  .replace(/blob-\d+-\w+/g, "blob")
   .replace(/[0-9a-f]{64}/g, "<hash>")
   .replace(/sizeBytes(\\?"):\d+/g, "sizeBytes$1:<size>")
   .replace(/(data\\*":\\*")[A-Za-z0-9+/=]{100,}/g, "$1<image>")
@@ -64,10 +76,22 @@ const observe = async (name: string) => {
   let tab = "";
   const api = await startFakeApi();
   const browser = process.env.T3CODE_PREVIEW_BROWSER;
-  const server = await start(target(name), api.port, { env: browser ? { T3CODE_PREVIEW_BROWSER: browser } : {} });
+  // DEVICE=1: the device tools alone, over the stand-in tools of the device parity group.
+  const machine = process.env.DEVICE ? await fakeMachine() : undefined;
+  if (machine) fs.mkdirSync(path.join(machine.root, "home"), { recursive: true });
+  const claude = process.env.PATH!.split(":").find((d) => fs.existsSync(path.join(d, "claude")));
+  const server = await start(target(name), api.port, machine
+    ? { root: machine.root, env: { ...machine.env, PATH: `${machine.env.PATH}:${claude}` } }
+    : { env: browser ? { T3CODE_PREVIEW_BROWSER: browser } : {} });
   try {
     const { rpc } = await session(server);
     await reportActivity(rpc, server.project);
+    if (machine) {
+      await rpc.call("device.configure", { onboardingCompleted: true });
+      await rpc.call("device.configure", { enabled: true });
+      await rpc.call("server.updateSettings", { patch: { enableAgentDeviceAccess: true } });
+      await sleep(1500);
+    }
     const projectId = await createProject(rpc, server.project);
     const rows = (sql: string, ...args: string[]) => {
       const db = new DatabaseSync(path.join(server.baseDir, "userdata/statev2.sqlite"), { readOnly: true });
@@ -105,7 +129,10 @@ const observe = async (name: string) => {
   } finally {
     await server.stop();
     api.stop();
-    removeRoot(server);
+    if (machine) {
+      machine.stop();
+      fs.rmSync(machine.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } else removeRoot(server);
   }
   return seen;
 };
