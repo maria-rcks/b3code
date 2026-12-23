@@ -1,0 +1,802 @@
+/// Making a launched thread's workspace in the background: fetch, checkout, branch name, setup script,
+/// then `prepared-run.release` (`prepareInBackground`).
+///
+/// Covers [[LaunchNaming]], [[LaunchNaming.Unavailable]], [[LaunchBook]], [[LaunchJobs.Loops]].
+namespace orch_threads
+
+/// Names a new worktree's branch after its first message. Text generation implements it.
+pub shareable service LaunchNaming {
+    fn branch_name(project_id: str, cwd: str, message: str, attachments: Vec<contracts.ChatAttachment>) -> BranchName fails { NamingFault }
+}
+
+pub struct BranchName {
+    pub branch: str,
+    /// The custom naming mode takes the generated name as it is.
+    pub exact: bool = false,
+}
+
+pub struct NamingFault { pub message: str }
+
+pub layer LaunchNaming.Unavailable: LaunchNaming {
+    fn branch_name(_project_id: str, _cwd: str, _message: str, _attachments: Vec<contracts.ChatAttachment>) -> BranchName fails { NamingFault } {
+        fail NamingFault { message: "Text generation is not available on this server yet." }
+    }
+}
+
+priv const PREPARE_LOOP: str = "orch_threads.prepare"
+
+pub struct LaunchJob {
+    pub command_id: str,
+    pub project_id: str,
+    pub thread_id: str,
+    pub run_id: Option<str>,
+    pub strategy: contracts.OrchestrationV2ThreadLaunchWorkspaceStrategy,
+    pub message: Option<LaunchMessage> = .None,
+    pub link_origin: Option<contracts.OrchestrationV2LinkOrigin> = .None,
+    /// The worktree of an earlier preparation is reused; only its setup runs.
+    pub reused_base_ref: Option<str> = .None,
+    pub asked_by_agent: bool = false,
+    pub asker_thread_id: Option<str> = .None,
+}
+
+priv struct Watch { priv thread_id: str, priv run_id: str }
+
+priv struct Book {
+    /// Command id to the thread it prepares.
+    priv scheduled: Map<str, str>,
+    priv jobs: Map<str, LaunchJob>,
+    priv watches: Map<u64, Watch>,
+}
+
+/// The preparations this process has going.
+pub shareable service LaunchBook {
+    /// `false` when the command's preparation is already scheduled.
+    fn reserve(command_id: str, thread_id: str) -> bool
+    fn release(command_id: str)
+    fn post(job: LaunchJob)
+    fn take(command_id: str) -> Option<LaunchJob>
+    fn preparing(thread_id: str) -> bool
+    fn watch(feed_id: u64, thread_id: str, run_id: str)
+    fn watched(feed_id: u64) -> Option<(str, str)>
+    fn unwatch(feed_id: u64)
+}
+
+priv fn book_reserve(mut b: Book, command_id: str, thread_id: str) -> bool {
+    if b.scheduled.contains(command_id) { return false }
+    b.scheduled.insert(command_id.clone(), thread_id.clone())
+    true
+}
+
+priv fn book_preparing(mut b: Book, thread_id: str) -> bool {
+    for k in b.scheduled.keys() { if b.scheduled.lookup(k) == .Some(thread_id.clone()) { return true } }
+    false
+}
+
+priv fn book_take(mut b: Book, command_id: str) -> Option<LaunchJob> { b.jobs.remove(command_id) }
+
+priv fn book_watched(mut b: Book, feed_id: u64) -> Option<(str, str)> {
+    let .Some(w) = b.watches.remove(feed_id) else { return .None }
+    let out = (w.thread_id.clone(), w.run_id.clone())
+    b.watches.insert(feed_id, w)
+    .Some(out)
+}
+
+pub layer LaunchBook.Live: LaunchBook {
+    let book: std.sync.Shared<std.sync.Mutex<Book>> = std.sync.Shared.new_mutex<Book>(Book { scheduled: Map.new(), jobs: Map.new(), watches: Map.new() })
+
+    fn reserve(command_id: str, thread_id: str) -> bool { std.sync.Shared.with_mutex(book, { mut b => book_reserve(mut b, command_id, thread_id) }) }
+    fn release(command_id: str) { std.sync.Shared.with_mutex(book, { mut b => { let _ = b.scheduled.remove(command_id) } }) }
+    fn post(job: LaunchJob) { std.sync.Shared.with_mutex(book, { mut b => b.jobs.insert(job.command_id.clone(), job.clone()) }) }
+    fn take(command_id: str) -> Option<LaunchJob> { std.sync.Shared.with_mutex(book, { mut b => book_take(mut b, command_id) }) }
+    fn preparing(thread_id: str) -> bool { std.sync.Shared.with_mutex(book, { mut b => book_preparing(mut b, thread_id) }) }
+    fn watch(feed_id: u64, thread_id: str, run_id: str) {
+        std.sync.Shared.with_mutex(book, { mut b => b.watches.insert(feed_id, Watch { thread_id: thread_id.clone(), run_id: run_id.clone() }) })
+    }
+    fn watched(feed_id: u64) -> Option<(str, str)> { std.sync.Shared.with_mutex(book, { mut b => book_watched(mut b, feed_id) }) }
+    fn unwatch(feed_id: u64) { std.sync.Shared.with_mutex(book, { mut b => { let _ = b.watches.remove(feed_id) } }) }
+}
+
+pub layer LaunchJobs.Loops: core.Loops needs { core.Loops, ThreadLaunch } {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: PREPARE_LOOP, on_demand: true })
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) {
+        if name == PREPARE_LOOP { ThreadLaunch.run_job(arg) } else { core.Loops.run(name, arg) }
+    }
+}
+
+// ---- scheduling --------------------------------------------------------------------------------
+
+/// Who sent a run's message asked for the run.
+priv fn launch_asked(thread: contracts.OrchestrationV2AppThread, message: Option<contracts.OrchestrationV2ConversationMessage>) -> (bool, Option<str>) {
+    let by: contracts.OrchestrationV2Actor = match message { .Some(m) => m.created_by, .None => thread.created_by }
+    if !(by is .Agent) { return (false, .None) }
+    let from: Option<str> = match message { .Some(m) => match m.sender_thread_id { .Some(s) => .Some(s.value.clone()), .None => .None }, .None => .None }
+    (true, from)
+}
+
+/// The accepted run decides what a repeat of its launch prepares. `false`: nothing to prepare.
+pub fn launch_schedule(request: LaunchInput, cmd: str, thread_id: str, run_id: Option<str>, strategy: contracts.OrchestrationV2ThreadLaunchWorkspaceStrategy, resumed: bool, link_origin: Option<contracts.OrchestrationV2LinkOrigin>) -> bool needs { LaunchNeeds } {
+    let prepared: contracts.OrchestrationV2ThreadLaunchWorkspaceStrategy = strategy.clone()
+    let asked_by_agent = request.created_by is .Agent
+    let asker: Option<str> = match request.initial_message { .Some(m) => m.sender_thread_id.clone(), .None => .None }
+    if run_id is .Some(id) {
+        let .Some(current) = launch_records(thread_id, [.Runs], orch_model.Filter { run_ids: .Some([id.clone()]) }) else { return false }
+        let found: Option<contracts.OrchestrationV2Run> = .None
+        for r in current.runs { if r.id.value == id { found = .Some(r.clone()) } }
+        let .Some(run) = found else { return false }
+        if !(run.status is .Preparing) { return false }
+        // A retry prepares the workspace the accepted launch asked for, not the retry's own.
+        if resumed {
+            let accepted: contracts.OrchestrationV2ThreadLaunchWorkspaceStrategy = run.workspace_preparation.clone() ?? strategy.clone()
+            prepared = match accepted {
+                .Root(r) => match current.thread.worktree_path {
+                    .Some(path) => .ExistingWorktree(contracts.OrchestrationV2ThreadLaunchWorkspaceStrategyExistingWorktree { worktree_path: path.clone(), branch: r.branch.clone() })
+                    .None => accepted.clone()
+                }
+                _ => accepted.clone()
+            }
+        }
+        let message_id: str = run.user_message_id.value.clone()
+        if launch_records(thread_id, [.Messages], orch_model.Filter { message_ids: .Some([message_id.clone()]) }) is .Some(p) {
+            let found_message: Option<contracts.OrchestrationV2ConversationMessage> = .None
+            for m in p.messages { if m.id.value == message_id { found_message = .Some(m.clone()) } }
+            let by = launch_asked(current.thread, found_message)
+            asked_by_agent = by.0
+            asker = by.1.clone()
+        }
+    }
+    launch_hand_off(LaunchJob {
+        command_id: cmd.clone(), project_id: request.project_id.clone(), thread_id: thread_id.clone(), run_id: run_id.clone(),
+        strategy: prepared, message: request.initial_message.clone(), link_origin: link_origin.clone(), asked_by_agent, asker_thread_id: asker,
+    })
+    true
+}
+
+priv fn launch_hand_off(job: LaunchJob) needs { LaunchBook, core.Spawner } {
+    let id: str = job.command_id.clone()
+    LaunchBook.post(job)
+    core.Spawner.start(PREPARE_LOOP, id)
+}
+
+/// `scheduleRunPreparation`: from the stored run alone.
+pub fn launch_prepare_run(command_id: str, thread_id: str, run_id: str) needs { LaunchNeeds } {
+    let .Some(p) = launch_records(thread_id, [.Runs], orch_model.Filter { run_ids: .Some([run_id.clone()]) }) else { return }
+    let found: Option<contracts.OrchestrationV2Run> = .None
+    for r in p.runs { if r.id.value == run_id { found = .Some(r.clone()) } }
+    let .Some(run) = found else { return }
+    if !(run.status is .Preparing) { return }
+    let .Some(accepted) = run.workspace_preparation else { return }
+    if !LaunchBook.reserve(command_id, thread_id) { return }
+    let thread = p.thread
+    let message: Option<contracts.OrchestrationV2ConversationMessage> = .None
+    let message_id: str = run.user_message_id.value.clone()
+    if launch_records(thread_id, [.Messages], orch_model.Filter { message_ids: .Some([message_id.clone()]) }) is .Some(q) {
+        for m in q.messages { if m.id.value == message_id { message = .Some(m.clone()) } }
+    }
+    let by = launch_asked(thread, message)
+    let strategy: contracts.OrchestrationV2ThreadLaunchWorkspaceStrategy = accepted.clone()
+    let reused: Option<str> = .None
+    if accepted is .Worktree(w) && thread.worktree_path is .Some(path) && thread.branch is .Some(branch) {
+        strategy = .ExistingWorktree(contracts.OrchestrationV2ThreadLaunchWorkspaceStrategyExistingWorktree { worktree_path: path.clone(), branch: .Some(branch.clone()) })
+        reused = .Some(w.base_ref.clone())
+    }
+    launch_hand_off(LaunchJob {
+        command_id: command_id.clone(), project_id: thread.project_id.value.clone(), thread_id: thread_id.clone(), run_id: .Some(run_id.clone()),
+        strategy, link_origin: thread.link_origin.clone(), reused_base_ref: reused, asked_by_agent: by.0, asker_thread_id: by.1.clone(),
+        message: match message {
+            .Some(m) => .Some(LaunchMessage { text: m.text.clone(), attachments: m.attachments.clone(), context: m.context.clone() })
+            .None => .None
+        },
+    })
+}
+
+pub fn launch_retry(command_id: str, thread_id: str, run_id: str) -> orch_model.Dispatched needs { LaunchNeeds } fails { orch_model.DispatchError } {
+    // The interrupted preparation can still be removing its checkout.
+    if launch_run(thread_id, run_id) is .Some(r) && r.status is .Interrupted {
+        for _i in 0..2400 {
+            if !LaunchBook.preparing(thread_id) { break }
+            if (try std.tasks.sleep(std.time.millis(50))) is .Err(_) { break }
+        }
+    }
+    let command: contracts.OrchestrationV2ServerCommand = .PreparedRunRetry(contracts.OrchestrationV2CommandPreparedRunRetry {
+        command_id: contracts.CommandId { value: command_id.clone() }, thread_id: contracts.ThreadId { value: thread_id.clone() }, run_id: contracts.RunId { value: run_id.clone() },
+    })
+    if (try launch_target_enabled(command_id, thread_id, run_id)) is .Err(e) { fail e.clone() }
+    let out = orch_model.Orchestrator.dispatch(command)?
+    launch_prepare_run(command_id, thread_id, run_id)
+    out
+}
+
+priv fn launch_target_enabled(command_id: str, thread_id: str, run_id: str) needs { settings.Settings, store.Store, std.sys.Fs, std.sys.Clock } fails { orch_model.DispatchError } {
+    let .Some(p) = launch_records(thread_id, [.Runs], orch_model.Filter { run_ids: .Some([run_id.clone()]) }) else { return }
+    for r in p.runs {
+        if r.id.value != run_id { continue }
+        if assert_instance_enabled(command_id, p.thread.project_id.value, r.provider_instance_id.value) is .Some(why) {
+            fail orch_model.DispatchError { tag: .Dispatch, command_id: command_id.clone(), command_type: "prepared-run.retry", message: why.clone(), detail: why.clone(), cause_tag: "ThreadManagementProviderInstanceDisabledError" }
+        }
+    }
+}
+
+// ---- preparing ---------------------------------------------------------------------------------
+
+/// What a preparation has made so far, which its failure has to take back.
+priv struct Made {
+    priv worktree: str = "",
+    priv branch: str = "",
+    priv task_folder: str = "",
+    priv terminal: str = "",
+    priv recorded: bool = false,
+    priv released: bool = false,
+    priv renamed: str = "",
+}
+
+priv fn launch_stopped(job: LaunchJob) -> bool needs { vcs.Setups, store.Store, std.sys.Fs, std.sys.Clock } {
+    if vcs.Setups.cancelled(job.thread_id) { return true }
+    let .Some(run_id) = job.run_id else { return false }
+    match launch_run(job.thread_id, run_id) { .Some(r) => r.status is .Interrupted | .Cancelled, .None => false }
+}
+
+/// Cancels `feed` when the setup is cancelled or the run stopped, so blocking git and scripts end.
+priv fn launch_watch(feed_id: u64) needs { LaunchBook, vcs.Setups, store.Store, core.Bus, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let .Some(w) = LaunchBook.watched(feed_id) else { break }
+        if vcs.Setups.cancelled(w.0) || (!w.1.is_empty() && launch_run(w.0, w.1) is .Some(r) && r.status is .Interrupted | .Cancelled) {
+            core.Bus.cancel(core.Feed { id: feed_id })
+            break
+        }
+        if (try std.tasks.sleep(std.time.millis(100))) is .Err(_) { break }
+    }
+}
+
+pub fn launch_run_job(command_id: str) needs { LaunchNeeds } {
+    let .Some(job) = LaunchBook.take(command_id) else { return }
+    let tracked = job.strategy is .Worktree(_) || job.reused_base_ref.is_some()
+    if job.run_id is .Some(id) && tracked {
+        match launch_run(job.thread_id, id) {
+            .Some(r) => if !(r.status is .Preparing) { LaunchBook.release(command_id); return }
+            .None => { LaunchBook.release(command_id); return }
+        }
+    }
+    let feed = core.Bus.feed()
+    let feed_id: u64 = feed.id
+    LaunchBook.watch(feed_id, job.thread_id, if tracked { job.run_id.clone() ?? "" } else { "" })
+    scope {
+        let watcher = fork { launch_watch(feed_id) }
+        launch_attempt(job, tracked, feed)
+        LaunchBook.unwatch(feed_id)
+        watcher.join_ok()
+    }
+    core.Bus.close(feed)
+    LaunchBook.release(command_id)
+}
+
+priv fn launch_attempt(job: LaunchJob, tracked: bool, feed: core.Feed) needs { LaunchNeeds } {
+    let made = Made {}
+    let outcome = try launch_steps(job, tracked, feed, mut made)
+    let .Err(fault) = outcome else { return }
+    let cancelled = launch_stopped(job)
+    let detail: str = launch_failure_detail(fault)
+    if tracked {
+        vcs.Setups.finish(job.thread_id, if cancelled { contracts.WorktreeSetupPhase.Cancelled } else { contracts.WorktreeSetupPhase.Failed }, if cancelled { "" } else { detail })
+    }
+    if cancelled && !made.terminal.is_empty() { let _ = projects.ScriptTerminal.close(job.thread_id, made.terminal) }
+    if tracked && !made.worktree.is_empty() && ((cancelled && !made.released) || !made.recorded) { launch_clean_up(job, made) }
+    let why: str = if cancelled { "Worktree setup cancelled." } else { detail }
+    launch_fail_run(job, why)
+}
+
+/// Nothing else moves the run out of `preparing`, so a failed write is tried again while it is.
+priv fn launch_fail_run(job: LaunchJob, message: str) needs { LaunchNeeds } {
+    let .Some(run_id) = job.run_id else {
+        std.Log.warn("Thread workspace preparation failed", [std.log.Field.Str("threadId", job.thread_id), std.log.Field.Str("error", message)])
+        return
+    }
+    let delay: i64 = 1_000
+    loop {
+        let command: contracts.OrchestrationV2ServerCommand = .PreparedRunFail(contracts.OrchestrationV2CommandPreparedRunFail {
+            command_id: contracts.CommandId { value: "${job.command_id}:fail" }, thread_id: contracts.ThreadId { value: job.thread_id.clone() }, run_id: contracts.RunId { value: run_id.clone() },
+            failure: contracts.OrchestrationV2ProviderFailure { class: .ValidationError, message: message.clone(), code: .None, retryable: .Some(false) },
+        })
+        let .Err(e) = try orch_model.Orchestrator.dispatch(command) else { return }
+        std.Log.warn("Failed to persist thread workspace preparation failure", [std.log.Field.Str("threadId", job.thread_id), std.log.Field.Str("error", e.message)])
+        if launch_run(job.thread_id, run_id) is .Some(r) && !(r.status is .Preparing) { return }
+        // A refusal is stored under the command id, so trying it again answers the same.
+        if e.tag is .CommandRejected | .CommandPreviouslyRejected { return }
+        if (try std.tasks.sleep(std.time.millis(delay))) is .Err(_) { return }
+        delay = std.num.min(delay * 2, 30_000)
+    }
+}
+
+priv fn launch_send(job: LaunchJob, step: str, command: contracts.OrchestrationV2ServerCommand) needs { orch_model.Orchestrator } fails { LaunchFault } {
+    if (try orch_model.Orchestrator.dispatch(command)) is .Err(e) { fail launch_refused(job.command_id, step, e) }
+}
+
+priv fn launch_progress(job: LaunchJob, label: str, phase: contracts.OrchestrationV2CommandPreparedRunProgressPhase) needs { orch_model.Orchestrator } fails { LaunchFault } {
+    let .Some(run_id) = job.run_id else { return }
+    launch_send(job, "update-thread", .PreparedRunProgress(contracts.OrchestrationV2CommandPreparedRunProgress {
+        command_id: contracts.CommandId { value: "${job.command_id}:progress:$label" }, thread_id: contracts.ThreadId { value: job.thread_id.clone() },
+        run_id: contracts.RunId { value: run_id.clone() }, phase,
+    }))?
+}
+
+priv fn launch_check_stop(job: LaunchJob) needs { vcs.Setups, store.Store, std.sys.Fs, std.sys.Clock } fails { LaunchFault } {
+    if launch_stopped(job) { fail LaunchFault { message: "Worktree setup cancelled.", tag: "Cancelled" } }
+}
+
+/// Whether the project's own code may run for this preparation. Asked before each piece of it, since
+/// fetching and checking out in between can take minutes.
+priv fn launch_commands(job: LaunchJob) -> folders.ProjectCommands needs { policy.Policy, store.Store, std.sys.Fs, std.sys.Clock } {
+    let fenced = match job.link_origin { .Some(o) => !(o.access is .Some(.FullAccess)) && !o.adopted, .None => false }
+    if !job.asked_by_agent { return folders.commands_for_link(fenced) }
+    let id: str = job.asker_thread_id.clone() ?? job.thread_id.clone()
+    let asker = launch_thread_row(id)
+    // A thread that cannot be read might be below Full access, the one that asked included.
+    let mode: str = "approval-required"
+    let interaction: str = "default"
+    if asker is .Some(t) && t.deleted_at.is_none() {
+        mode = launch_unquoted(contracts.encode(t.runtime_mode))
+        interaction = launch_unquoted(contracts.encode(t.interaction_mode))
+    }
+    folders.commands_for_agent(fenced, mode, interaction)
+}
+
+priv fn launch_unquoted(json: str) -> str { if json.len() >= 2 { json[1..json.len() - 1].clone() } else { json.clone() } }
+
+/// The project's settings, with its overrides over the environment's.
+priv fn launch_setting(project_id: str, key: str) -> str needs { settings.Settings } {
+    let all: std.json.Value = match (try settings.Settings.current()) { .Ok(v) => v.clone(), .Err(_) => return "" }
+    let own = settings.get(settings.get(settings.get(all, "projectSettingsOverrides"), project_id), key)
+    if own.as_str() is .Some(s) { return s.clone() }
+    settings.str_at(all, key)
+}
+
+/// `buildTemporaryWorktreeBranchName`, under the static prefix when the project names branches so.
+priv fn launch_temporary_branch(project_id: str) -> str needs { settings.Settings, std.sys.Random } {
+    let token: str = core.random_hex(4)
+    let mode: str = launch_setting(project_id, "branchNamingMode")
+    if mode != "static" && !mode.is_empty() { return "t3/$token" }
+    let prefix: str = launch_setting(project_id, "branchNamePrefix")
+    if mode.is_empty() && prefix.is_empty() { return "t3/$token" }
+    let parts: Vec<str> = []
+    for part in prefix.split("/") {
+        let clean = launch_prefix_part(part)
+        if !clean.is_empty() { parts.push(clean) }
+    }
+    if parts.is_empty() { token } else { "${std.text.join(parts, "/")}/$token" }
+}
+
+priv fn launch_prefix_part(part: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let dash = false
+    for i in 0..part.len() {
+        let c = part.byte(i)
+        let keep = std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        if keep {
+            if dash && out.len() > 0 { out.push_byte('-') }
+            dash = false
+            out.push_byte(c)
+        } else {
+            dash = true
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn launch_stage(job: LaunchJob, stage: str, status: str, detail: str = "") needs { vcs.Setups } {
+    vcs.Setups.stage(job.thread_id, stage, status, detail)
+}
+
+priv fn launch_git_fault(job: LaunchJob, e: vcs.GitError) -> LaunchFault { launch_fault(job.command_id, "provision-worktree", e.detail) }
+
+priv fn launch_folder_fault(job: LaunchJob, e: folders.FolderError) -> LaunchFault { launch_fault(job.command_id, "provision-worktree", e.detail) }
+
+priv fn launch_base_ref_error(project: contracts.Project, base_ref: str) -> str {
+    "Base ref \"$base_ref\" does not resolve to a commit in project \"${project.title}\" (${project.workspace_root})."
+}
+
+/// Creates the thread's checkout and answers its path and branch.
+priv fn launch_checkout(job: LaunchJob, project: contracts.Project, w: contracts.OrchestrationV2ThreadLaunchWorkspaceStrategyWorktree, wanted: str, temporary: bool, feed: core.Feed, mut made: Made) -> (str, str) needs { LaunchNeeds } fails { LaunchFault } {
+    let root: str = project.workspace_root.clone()
+    let repositories: Option<Vec<str>> = match w.repositories { .Some(list) => .Some([r.path.clone() for r in list]), .None => .None }
+    let planned = match (try folders.plan(project.id.value, repositories)) { .Ok(p) => p.clone(), .Err(e) => fail launch_folder_fault(job, e) }
+    // A plain project folder has no branch of its own to fetch or start from.
+    let is_repository = match planned { .Some(p) => p.project_is_repository, .None => true }
+    launch_progress(job, "worktree", .Worktree)?
+    let requested: str = w.base_ref.clone()
+    let start: str = requested.clone()
+    let base: str = requested.clone()
+    let remote: Option<BaseRemote> = .None
+    if w.start_from_origin == .Some(true) && is_repository {
+        remote = match (try launch_base_remote(root, requested)) { .Ok(r) => r.clone(), .Err(e) => fail launch_git_fault(job, e) }
+    }
+    launch_stage(job, "fetch", if remote.is_some() { "running" } else { "skipped" })
+    let fetched = false
+    if remote is .Some(from) {
+        match (try launch_fetch_base(root, from)) {
+            .Ok(.Some(found)) => {
+                start = found.commit_sha.clone()
+                base = "refs/remotes/${found.remote_ref}"
+                fetched = true
+            }
+            .Ok(.None) => {}
+            .Err(e) => fail launch_git_fault(job, e)
+        }
+        launch_stage(job, "fetch", "done")
+    }
+    launch_check_stop(job)?
+    let resolves = !is_repository || fetched || start.starts_with(":")
+    if !resolves {
+        // `git worktree add` reads `-` as the previous checkout.
+        resolves = match (try launch_has_commit(root, if start == "-" { "@{-1}" } else { start })) { .Ok(yes) => yes, .Err(e) => fail launch_git_fault(job, e) }
+    }
+    if !resolves {
+        let name: Option<str> = match remote { .Some(r) => .Some(r.remote.clone()), .None => vcs.primary_remote(vcs.remote_names(root)) }
+        if launch_fallback_base(root, name) is .Some(f) {
+            start = f.ref_name.clone()
+            base = f.base_ref_name.clone()
+            vcs.Setups.describe(job.thread_id, "", "", f.base_ref_name, .None)
+        }
+    }
+    let branch: str = wanted.clone()
+    // An existing `t3` branch blocks every name nested under it.
+    if is_repository && (temporary || folders.is_temporary_branch(branch)) {
+        for i in 0..branch.len() {
+            if branch.byte(i) != '/' { continue }
+            let taken = match (try launch_has_commit(root, "refs/heads/${branch[0..i]}")) { .Ok(yes) => yes, .Err(e) => fail launch_git_fault(job, e) }
+            if taken {
+                branch = if temporary { branch.replace("/", "-") } else { folders.flat_temporary_branch(branch) }
+                break
+            }
+        }
+    }
+    launch_check_stop(job)?
+    launch_stage(job, "checkout", "running")
+    let prefs = vcs.Preferences.read(root)
+    let out_path: str = ""
+    let out_branch: str = ""
+    match planned {
+        .None => {
+            let ask = vcs.NewWorktree {
+                cwd: root.clone(), ref_name: start.clone(), new_ref_name: branch.clone(), base_ref_name: base.clone(),
+                cancel: .Some(feed), default_parent: core.Config.paths().worktrees_dir.clone(), home: core.Config.env("HOME") ?? "",
+            }
+            match (try vcs.create_worktree(ask, prefs)) {
+                .Ok(tree) => {
+                    out_path = tree.path.clone()
+                    out_branch = tree.branch.clone()
+                    if !tree.submodule_error.is_empty() { launch_stage(job, "submodules", "warning", tree.submodule_error) }
+                    core.Spawner.start("vcs.refresh-index", tree.path)
+                }
+                .Err(e) => {
+                    if e.reason == "ref_not_found" { fail launch_fault(job.command_id, "provision-worktree", launch_base_ref_error(project, requested)) }
+                    fail launch_git_fault(job, e)
+                }
+            }
+        }
+        .Some(p) => {
+            let commands = launch_commands(job)
+            let claimed: Vec<str> = []
+            let made_folder = try folders.create(folders.CreateAsk {
+                plan: p.clone(), branch: branch.clone(), project_start: folders.Start { ref_name: start.clone(), base_ref_name: base.clone() },
+                base_branch: .Some(requested.clone()), start_from_origin: w.start_from_origin == .Some(true), cancel: .Some(feed),
+            }, { => commands }, { folder, name =>
+                claimed.push(folder.root.clone())
+                claimed.push(folder.project_path.clone())
+                claimed.push(name.clone())
+            }, { name, done, total => launch_stage(job, "checkout", "running", "$name ($done of $total)") })
+            if claimed.len() == 3 {
+                made.task_folder = claimed[0].clone()
+                made.worktree = claimed[1].clone()
+                made.branch = claimed[2].clone()
+            }
+            match made_folder {
+                .Ok(c) => {
+                    out_path = c.folder.project_path.clone()
+                    out_branch = c.branch.clone()
+                }
+                .Err(e) => fail launch_folder_fault(job, e)
+            }
+        }
+    }
+    made.worktree = out_path.clone()
+    made.branch = out_branch.clone()
+    vcs.Setups.describe(job.thread_id, out_path, out_branch, "", .None)
+    launch_stage(job, "checkout", "done")
+    // Submodules are initialized inside the checkout; a warning above stays.
+    launch_stage_if_pending(job, "submodules", "none")
+    (out_path, out_branch)
+}
+
+priv fn launch_stage_if_pending(job: LaunchJob, stage: str, detail: str) needs { vcs.Setups } {
+    let shot = contracts.decode<contracts.WorktreeSetupSnapshot>(vcs.Setups.current(job.thread_id)) catch { contracts.DecodeError { .. } => return }
+    for s in shot.stages {
+        if s.status is .Pending && contracts.encode(s.id) == "\"$stage\"" { launch_stage(job, stage, "skipped", detail) }
+    }
+}
+
+/// The agent starts on the branch name the thread shows, so the rename happens before it.
+priv fn launch_name_branch(job: LaunchJob, cwd: str, old: str, mut made: Made) needs { LaunchNeeds } {
+    let .Some(message) = job.message else { return }
+    let named = try {
+        let name = LaunchNaming.branch_name(job.project_id, cwd, message.text, message.attachments)?
+        let renamed: str = ""
+        if !made.task_folder.is_empty() {
+            renamed = folders.rename_branch(made.task_folder, old, name.branch, name.exact)?
+        } else {
+            renamed = launch_rename_branch(cwd, old, name.branch, name.exact)?
+        }
+        renamed
+    } catch {
+        NamingFault { message } => { launch_rename_failed(job, old, message); return }
+        vcs.GitError { detail, .. } => { launch_rename_failed(job, old, detail); return }
+        folders.FolderError { detail, .. } => { launch_rename_failed(job, old, detail); return }
+    }
+    made.branch = named.clone()
+    launch_record_branch(job.thread_id, "${job.command_id}:branch-rename", named, .Some(cwd.clone()), old, cwd)
+    // Parents first so children inherit names; each pass rereads for newly updated descendants.
+    let visited: Set<str> = Set.new()
+    let _ = visited.insert(job.thread_id.clone())
+    loop {
+        let more = false
+        let sharing: Vec<contracts.OrchestrationV2ThreadShell> = match (try projects.Threads.in_folder(cwd)) { .Ok(l) => l.clone(), .Err(_) => [] }
+        for t in sharing {
+            if visited.contains(t.id.value) || t.branch != .Some(old.clone()) { continue }
+            let _ = visited.insert(t.id.value.clone())
+            more = true
+            launch_record_branch(t.id.value, "${job.command_id}:branch-rename:${t.id.value}", named, .None, old, cwd)
+        }
+        if !more { break }
+    }
+}
+
+priv fn launch_record_branch(thread_id: str, command_id: str, branch: str, worktree: Option<str>, old: str, cwd: str) needs { orch_model.Orchestrator, std.Log } {
+    let command: contracts.OrchestrationV2ServerCommand = .ThreadMetadataUpdate(contracts.OrchestrationV2CommandThreadMetadataUpdate {
+        command_id: contracts.CommandId { value: command_id.clone() }, thread_id: contracts.ThreadId { value: thread_id.clone() },
+        branch: .Some(.Some(branch.clone())), worktree_path: match worktree { .Some(w) => .Some(.Some(w.clone())), .None => .None },
+        expected_branch: .Some(.Some(old.clone())), expected_worktree_path: .Some(.Some(cwd.clone())),
+    })
+    if (try orch_model.Orchestrator.dispatch(command)) is .Err(e) {
+        std.Log.warn("Thread worktree branch update failed", [std.log.Field.Str("threadId", thread_id), std.log.Field.Str("error", e.message)])
+    }
+}
+
+priv fn launch_rename_failed(job: LaunchJob, branch: str, why: str) needs { orch_model.EventSink, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    std.Log.warn("Thread worktree branch rename failed", [std.log.Field.Str("threadId", job.thread_id), std.log.Field.Str("error", why)])
+    let .Some(run_id) = job.run_id else { return }
+    let now = contracts.DateTime { epoch_ms: core.now_ms() }
+    let notice: contracts.OrchestrationV2TurnItem = .SystemNotice(contracts.OrchestrationV2TurnItemSystemNotice {
+        id: contracts.TurnItemId { value: orch_model.run_signal_turn_item_id(run_id, "branch-rename") },
+        thread_id: contracts.ThreadId { value: job.thread_id.clone() }, run_id: .Some(contracts.RunId { value: run_id.clone() }),
+        node_id: .None, provider_thread_id: .None, provider_turn_id: .None, native_item_ref: .None, parent_item_id: .None,
+        // The sink gives it its real place, after the run's items.
+        ordinal: 0, status: .Completed, title: .Some("Branch not renamed"), started_at: .Some(now), completed_at: .Some(now), updated_at: now,
+        message: "Could not rename the worktree branch, so it stays $branch. $why",
+    })
+    let event: contracts.OrchestrationV2DomainEvent = .TurnItemUpdated(contracts.OrchestrationV2DomainEventTurnItemUpdated {
+        id: contracts.EventId { value: orch_model.new_event_id(job.thread_id, .None) }, thread_id: contracts.ThreadId { value: job.thread_id.clone() },
+        run_id: .Some(contracts.RunId { value: run_id.clone() }), occurred_at: now, payload: notice,
+    })
+    if (try orch_model.EventSink.write(orch_model.Write { events: [event] })) is .Err(e) {
+        std.Log.warn("Could not record the branch rename failure", [std.log.Field.Str("error", e.message)])
+    }
+}
+
+priv fn launch_steps(job: LaunchJob, tracked: bool, feed: core.Feed, mut made: Made) needs { LaunchNeeds } fails { LaunchFault } {
+    let project: contracts.Project = match (try projects.Projects.get(job.project_id, false)) {
+        .Ok(.Some(p)) => p.clone()
+        .Ok(.None) => fail launch_fault(job.command_id, "resolve-project", "Project no longer exists.")
+        .Err(e) => fail launch_fault(job.command_id, "resolve-project", e.message())
+    }
+    let requested: Option<str> = match job.strategy { .Root(r) => r.branch.clone(), .ExistingWorktree(e) => e.branch.clone(), .Worktree(w) => w.branch.clone() }
+    if job.strategy is .Worktree(w) {
+        vcs.Setups.begin(job.thread_id, requested.clone() ?? "", w.base_ref, [.Fetch, .Checkout, .Submodules, .SetupScript, .Agent])
+    } else if job.reused_base_ref is .Some(base) {
+        vcs.Setups.begin(job.thread_id, requested.clone() ?? "", base, [.SetupScript, .Agent])
+    }
+    let temporary = job.strategy is .Worktree(_) && requested.is_none()
+    let branch: Option<str> = requested.clone()
+    if temporary {
+        branch = .Some(launch_temporary_branch(job.project_id))
+    } else if job.strategy is .Root(_) && requested.is_none() {
+        branch = vcs.current_branch(project.workspace_root)
+    }
+    let worktree: Option<str> = match job.strategy { .ExistingWorktree(e) => .Some(e.worktree_path.clone()), _ => .None }
+    if job.strategy is .Worktree(w) {
+        let done = launch_checkout(job, project, w, branch.clone() ?? "", temporary, feed, mut made)?
+        worktree = .Some(done.0.clone())
+        branch = .Some(done.1.clone())
+    }
+    launch_check_stop(job)?
+    // Reused worktrees are left alone; rewriting them could undo the branch's rename.
+    if job.reused_base_ref.is_none() {
+        let recorded: Option<str> = branch.clone()
+        if recorded.is_none() && worktree is .Some(w) { recorded = vcs.current_branch(w) }
+        launch_send(job, "update-thread", .ThreadMetadataUpdate(contracts.OrchestrationV2CommandThreadMetadataUpdate {
+            command_id: contracts.CommandId { value: "${job.command_id}:workspace" }, thread_id: contracts.ThreadId { value: job.thread_id.clone() },
+            branch: .Some(recorded), worktree_path: .Some(worktree.clone()),
+        }))?
+    }
+    made.recorded = true
+    if job.reused_base_ref.is_none() && job.message.is_some() && worktree is .Some(cwd) && branch is .Some(old) && (temporary || folders.is_temporary_branch(old)) {
+        launch_name_branch(job, cwd, old, mut made)
+    }
+    if job.run_id.is_some() && worktree.is_some() { launch_progress(job, "setup", .Setup)? }
+    launch_stage(job, "setup-script", "running")
+    let started: Option<projects.StartedScript> = .None
+    if worktree is .Some(cwd) && launch_commands(job) is .Permitted {
+        let run = projects.ScriptRun { thread_id: job.thread_id.clone(), project_id: job.project_id.clone(), project_cwd: project.workspace_root.clone(), worktree_path: cwd.clone() }
+        match (try projects.begin_script(run)) {
+            .Ok(.Started(s)) => started = .Some(s.clone())
+            .Ok(_) => {}
+            .Err(e) => fail launch_fault(job.command_id, "run-setup-script", e.message)
+        }
+    }
+    if started is .Some(s) {
+        made.terminal = s.terminal_id.clone()
+        vcs.Setups.describe(job.thread_id, "", "", "", .Some(contracts.WorktreeSetupSnapshotSetupScript { name: s.script.name.clone(), command: s.script.command.clone(), terminal_id: s.terminal_id.clone() }))
+    } else {
+        launch_stage(job, "setup-script", "skipped")
+    }
+    // A script that is not `async` finishes before the agent starts; the others run beside it.
+    let beside = match started { .Some(s) => s.script.async_ != .Some(false), .None => false }
+    if started is .Some(s) && !beside {
+        let code = launch_finish_script(job, tracked, s, feed)
+        launch_check_stop(job)?
+        if code is .Some(failed) { fail launch_fault(job.command_id, "run-setup-script", "Setup script exited with $failed.") }
+    }
+    launch_check_stop(job)?
+    vcs.Setups.seal(job.thread_id)
+    launch_stage(job, "agent", "running")
+    if job.run_id is .Some(run_id) {
+        launch_send(job, "release-run", .PreparedRunRelease(contracts.OrchestrationV2CommandPreparedRunRelease {
+            command_id: contracts.CommandId { value: "${job.command_id}:release" }, thread_id: contracts.ThreadId { value: job.thread_id.clone() }, run_id: contracts.RunId { value: run_id.clone() },
+        }))?
+    }
+    made.released = true
+    launch_stage(job, "agent", "done")
+    if started is .Some(s) && beside { let _ = launch_finish_script(job, tracked, s, feed) }
+    if tracked { vcs.Setups.finish(job.thread_id, .Done, "") }
+}
+
+/// Waits for the script and records how it ended. `.Some` is a failing exit.
+priv fn launch_finish_script(job: LaunchJob, tracked: bool, s: projects.StartedScript, feed: core.Feed) -> Option<str> needs { LaunchNeeds } {
+    let terminal: str = s.terminal_id.clone()
+    let done = provide { LaunchScript(job.thread_id.clone(), job.link_origin.clone(), job.asked_by_agent, job.asker_thread_id.clone(), tracked) } {
+        projects.finish_script(projects.StartedScript {
+            thread_id: s.thread_id.clone(), script: s.script.clone(), terminal_id: terminal.clone(), trigger: s.trigger, feed: s.feed, shell: s.shell, pid: s.pid,
+        }, .Some(feed))
+    }
+    if done.skipped {
+        launch_stage(job, "setup-script", "skipped")
+        return .None
+    }
+    let code: str = match done.exit_code { .Some(c) => "$c", .None => "no exit code" }
+    let ok = done.exit_code == .Some(0)
+    launch_stage(job, "setup-script", if ok { "done" } else { "failed" }, "exited with $code")
+    if ok { .None } else { .Some(code) }
+}
+
+priv layer LaunchScript(move thread_id: str, move link_origin: Option<contracts.OrchestrationV2LinkOrigin>, asked_by_agent: bool, move asker_thread_id: Option<str>, tracked: bool): projects.ScriptWatch needs { vcs.Setups, policy.Policy, store.Store, std.sys.Fs, std.sys.Clock } {
+    fn line(_terminal_id: str, line: str) {
+        if tracked { vcs.Setups.tail(thread_id, "setup-script", line) }
+    }
+    fn may_write(_thread_id: str) -> bool {
+        let job = LaunchJob {
+            command_id: "", project_id: "", thread_id: thread_id.clone(), run_id: .None,
+            strategy: .Root(contracts.OrchestrationV2ThreadLaunchWorkspaceStrategyRoot {}),
+            link_origin: link_origin.clone(), asked_by_agent: asked_by_agent, asker_thread_id: asker_thread_id.clone(),
+        }
+        launch_commands(job) is .Permitted
+    }
+}
+
+/// Removes a worktree nobody will use: a cancelled launch's, or one the thread never recorded.
+priv fn launch_clean_up(job: LaunchJob, made: Made) needs { LaunchNeeds } {
+    let project: contracts.Project = match (try projects.Projects.get(job.project_id, false)) { .Ok(.Some(p)) => p.clone(), _ => return }
+    let removed: str = if made.task_folder.is_empty() { made.worktree.clone() } else { made.task_folder.clone() }
+    // An explicit launch can bind a repository inside a task folder during setup.
+    if launch_shared(removed, job.thread_id) { return }
+    if made.task_folder.is_empty() {
+        if (try vcs.remove_worktree(project.workspace_root, made.worktree, true)) is .Err(e) {
+            std.Log.warn("Failed to remove an abandoned thread worktree", [std.log.Field.Str("path", made.worktree), std.log.Field.Str("error", e.detail)])
+            return
+        }
+        if !made.branch.is_empty() { let _ = try vcs.git(vcs.Git { cwd: project.workspace_root.clone(), args: ["branch", "-D", "--", made.branch.clone()], allow_fail: true }) }
+    } else {
+        let commands = launch_commands(job)
+        let done = try folders.remove(made.task_folder, folders.RemoveAsk { force: true, forget: true, delete_branch: if made.branch.is_empty() { .None } else { .Some(made.branch.clone()) } }, { => commands }, { _ => folders.Verdict {} })
+        match done {
+            .Ok(r) => if !r.kept.is_empty() { return }
+            .Err(e) => {
+                std.Log.warn("Failed to remove an abandoned thread worktree", [std.log.Field.Str("path", made.task_folder), std.log.Field.Str("error", e.detail)])
+                return
+            }
+        }
+    }
+    // Keep the binding if removal failed above, so a retry can find the checkout.
+    let command: contracts.OrchestrationV2ServerCommand = .ThreadMetadataUpdate(contracts.OrchestrationV2CommandThreadMetadataUpdate {
+        command_id: contracts.CommandId { value: "${job.command_id}:cancel-workspace" }, thread_id: contracts.ThreadId { value: job.thread_id.clone() },
+        expected_worktree_path: .Some(if made.recorded { .Some(made.worktree.clone()) } else { .None }), worktree_path: .Some(.None), branch: .Some(.None),
+    })
+    let _ = try orch_model.Orchestrator.dispatch(command)
+}
+
+/// Whether another thread uses the checkout or a folder inside it.
+priv fn launch_shared(root: str, owner: str) -> bool needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    let found = try store.read { mut d => db.query(mut d, "SELECT thread_id, json_extract(payload_json, '$$.worktreePath') FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND json_extract(payload_json, '$$.worktreePath') IS NOT NULL", [])? }
+    let .Ok(rows) = found else { return true }
+    let checkout: str = folders.real(root)
+    let inside: str = "$checkout/"
+    for i in 0..rows.len() {
+        if rows.text(i, 0) == owner { continue }
+        let other: str = folders.real(rows.text(i, 1))
+        if other == checkout || other.starts_with(inside) { return true }
+    }
+    false
+}
+
+// ---- checks before a launch --------------------------------------------------------------------
+
+priv fn launch_base_fault(tag: str, message: str) -> LaunchFault { LaunchFault { message: message.clone(), detail: message.clone(), tag: tag.clone() } }
+
+pub fn launch_check_base(project_id: str, strategy: contracts.OrchestrationV2ThreadLaunchWorkspaceStrategy, command_id: str) needs { LaunchNeeds } fails { LaunchFault } {
+    let .Worktree(w) = strategy else { return }
+    // `launch` turns a Scratch worktree request into a root launch.
+    if projects.Managed.is_scratch(project_id) { return }
+    if !command_id.is_empty() && (try launch_receipt(command_id)) is .Ok(.Some(r)) && r.accepted { return }
+    let project: contracts.Project = match (try projects.Projects.get(project_id, false)) { .Ok(.Some(p)) => p.clone(), _ => return }
+    let cwd: str = project.workspace_root.clone()
+    let repositories: Option<Vec<str>> = match w.repositories { .Some(list) => .Some([r.path.clone() for r in list]), .None => .None }
+    match (try folders.plan(project.id.value, repositories)) {
+        // Each repository of a plain project folder starts from its own default branch.
+        .Ok(.Some(p)) => if !p.project_is_repository { return }
+        .Ok(.None) => {}
+        .Err(e) => fail launch_base_fault("TaskFolderError", e.detail)
+    }
+    if launch_repository_root(cwd) is .None {
+        if launch_is_repository(cwd) is .None {
+            fail launch_base_fault("ThreadLaunchRepositoryUnusableError", "Git cannot use the repository of project \"${project.title}\" ($cwd), so it cannot get a worktree. Check the repository's Git configuration, such as a core.worktree that points outside the project folder.")
+        }
+        fail launch_base_fault("ThreadLaunchNotRepositoryError", "Project \"${project.title}\" ($cwd) is not a Git repository.")
+    }
+    let base: str = w.base_ref.clone()
+    // `:/text` is a commit search, which cannot be asked for a commit type.
+    let resolves = base.starts_with(":") || ((try launch_has_commit(cwd, if base == "-" { "@{-1}" } else { base })).ok() ?? true)
+    if !resolves { resolves = (try launch_base_exists(cwd, base, w.start_from_origin == .Some(true))).ok() ?? true }
+    if !resolves { fail launch_base_fault("ThreadLaunchBaseRefError", launch_base_ref_error(project, base)) }
+    let .Some(branch) = w.branch else { return }
+    let locals = launch_local_branches(cwd)
+    if locals.contains(branch) { fail launch_base_fault("ThreadLaunchBranchExistsError", "Branch \"$branch\" already exists in project \"${project.title}\".") }
+    // Provisioning flattens temporary names that collide, so only explicit names are refused.
+    if folders.is_temporary_branch(branch) { return }
+    for existing in locals {
+        if existing.starts_with("$branch/") || branch.starts_with("$existing/") {
+            fail launch_base_fault("ThreadLaunchBranchConflictError", "Branch \"$branch\" cannot be created in project \"${project.title}\": branch \"$existing\" exists.")
+        }
+    }
+}
+
+priv fn launch_base_exists(cwd: str, base: str, from_origin: bool) -> bool needs { LaunchGit } fails { vcs.GitError } {
+    // The remote may have deleted the branch; ask it rather than trusting the name.
+    if from_origin && launch_base_remote(cwd, base)? is .Some(remote) && launch_fetch_base(cwd, remote)?.is_some() { return true }
+    // git accepts remote-tracking branches; let it decide when any matching ref exists.
+    if launch_has_ref_named(cwd, base)? { return true }
+    !launch_has_commit(cwd, "HEAD")?
+}
+
+pub fn launch_non_git(project_id: str) -> bool needs { projects.Projects, LaunchGit } {
+    let project: contracts.Project = match (try projects.Projects.get(project_id, false)) { .Ok(.Some(p)) => p.clone(), _ => return false }
+    launch_is_repository(project.workspace_root) == .Some(false)
+}
+
+pub fn launch_client_strategy(project_id: str, strategy: contracts.OrchestrationV2ThreadLaunchWorkspaceStrategy) -> contracts.OrchestrationV2ThreadLaunchWorkspaceStrategy needs { LaunchNeeds } {
+    let .Worktree(w) = strategy else { return strategy.clone() }
+    if match w.repositories { .Some(r) => !r.is_empty(), .None => false } { return strategy.clone() }
+    if !launch_non_git(project_id) { return strategy.clone() }
+    match (try folders.plan(project_id, .None)) {
+        .Ok(.None) => .Root(contracts.OrchestrationV2ThreadLaunchWorkspaceStrategyRoot {})
+        _ => strategy.clone()
+    }
+}
