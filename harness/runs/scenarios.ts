@@ -373,6 +373,28 @@ const slowScenarios: typeof scenarios = {
   },
 };
 
+/** DUMP=<dir>: every projection row and event, with ids, times and this run's paths replaced, to diff two servers. */
+const dumpRows = (w: World, file: string) => {
+  const db = new DatabaseSync(path.join(w.server.baseDir, "userdata/statev2.sqlite"), { readOnly: true });
+  const tables = (db.prepare("select name from sqlite_master where type = 'table' and name like 'orchestration_v2_projection_%' order by name").all() as any[]).map((r) => r.name);
+  const seen = new Map<string, string>();
+  const plain = (text: string) =>
+    text
+      .replaceAll(w.server.root, "<root>")
+      .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\b[0-9a-f]{40}\b/g, (id) => seen.get(id) ?? (seen.set(id, `<id${seen.size}>`), seen.get(id)!))
+      .replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "<time>");
+  const sorted = (v: any): any => (Array.isArray(v) ? v.map(sorted) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
+  const out: Record<string, unknown[]> = {};
+  for (const table of tables) {
+    const columns = (db.prepare(`pragma table_info(${table})`).all() as any[]).map((c) => c.name);
+    if (!columns.includes("payload_json")) continue;
+    out[table] = (db.prepare(`select payload_json p from ${table} order by rowid`).all() as any[]).map((r) => JSON.parse(plain(JSON.stringify(sorted(JSON.parse(r.p))))));
+  }
+  out.events = (db.prepare("select event_type t, payload_json p from orchestration_events order by sequence").all() as any[]).map((r) => ({ type: r.t, ...JSON.parse(plain(r.p)) }));
+  db.close();
+  fs.writeFileSync(file, JSON.stringify(out, null, 1));
+};
+
 const api = await startFakeApi();
 let bad = 0;
 for (const [title, body] of [...Object.entries(scenarios), ...Object.entries(slowScenarios).filter(([title]) => only.includes(title))]) {
@@ -393,6 +415,7 @@ for (const [title, body] of [...Object.entries(scenarios), ...Object.entries(slo
     db.close();
   }
   await world.server.stop();
+  if (process.env.DUMP) dumpRows(world, path.join(process.env.DUMP, `${title}.${name}.json`));
   removeRoot(world.server);
 }
 api.stop();
