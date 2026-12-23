@@ -1,0 +1,170 @@
+/// Short texts such as titles and commit messages. OpenCode's generate endpoints refuse the free
+/// tier, so a temporary session answers one prompt and is removed.
+namespace provider_opencode2;
+
+pub struct TextRequest {
+    /// Names the session, as in `T3 Code generateThreadTitle`.
+    operation: str
+    prompt: str
+    cwd: str
+    /// `{instanceId, model, options?}`.
+    model_selection: std.json.Value
+    attachments: Vec<std.json.Value> = []
+}
+
+pub struct TextError {
+    /// What a user may see; the provider's own text stays out.
+    detail: str
+}
+
+const GENERATION_MS: u64 = 180_000
+
+/// How a generation ended, once it has.
+enum Outcome {
+    Text(str)
+    Failed(str)
+}
+
+/// What an event of the session means for the generation.
+fn outcome_from(e: Event, mut texts: Map<str, str>) -> Option<Outcome> {
+    match e.kind {
+        "session.text.ended" => {
+            texts.insert("${text(e.data, "assistantMessageID")}:${number_at(e.data, "ordinal") ?? 0}", text(e.data, "text"))
+            .None
+        }
+        "session.execution.succeeded" => .Some(.Text(std.text.join(texts.values(), "\n").trim()))
+        "session.execution.failed" => .Some(.Failed("OpenCode could not generate the text."))
+        "session.execution.interrupted" => .Some(.Failed("OpenCode stopped the generation."))
+        UNREADABLE_END => .Some(if e.ended_as == "session.execution.succeeded" { .Text(std.text.join(texts.values(), "\n").trim()) } else { .Failed("OpenCode ended the generation in a way this version cannot read.") })
+        _ => .None
+    }
+}
+
+/// Runs one prompt on a borrowed server and returns the reply's text. Blocks up to three minutes.
+pub fn generate_text(lease: Lease, r: TextRequest) -> str needs { Sockets, Host, std.sys.Clock } fails { TextError } {
+    let .Some(parts) = model_parts(text(r.model_selection, "model")) else { fail TextError { detail: "OpenCode model selection must use the 'provider/model' format." } }
+    let model = obj()
+    model.s("providerID", parts.0)
+    model.s("id", parts.1)
+    if variant_of(r.model_selection) is .Some(v) { model.s("variant", v) }
+    let deadline = now_ms() + GENERATION_MS
+    // Subscribed first: the stream is volatile, and the reply arrives on it.
+    let events = Conn { fd: dial(lease.endpoint, 10_000) }
+    events.begin(lease.endpoint, request("event.subscribe", "GET", "/api/event", 0), "text/event-stream")
+    let subscribed = accept_stream(mut events, now_ms() + 10_000)
+    let session: str = ""
+    let ended: Outcome = if !subscribed { .Failed("The OpenCode event stream was lost.") } else {
+        // Free models refuse denied read and shell permissions; ask, and reject as requests arrive.
+        let created = exchange(lease.endpoint, session_create(r.cwd, model.done(), list([rule("*", "*", "ask")]), "T3 Code ${r.operation}"), GENERATION_MS)
+        session = text(created.data(), "id")
+        if session.is_empty() { .Failed("OpenCode text generation failed.") } else { answer(lease, r, session, mut events, deadline) }
+    }
+    events.close()
+    if !session.is_empty() { let _ = exchange(lease.endpoint, session_remove(session), 5_000) }
+    match ended {
+        .Text(said) => if said.is_empty() { fail TextError { detail: "OpenCode returned empty output." } } else { said.clone() }
+        .Failed(why) => fail TextError { detail: why.clone() }
+    }
+}
+
+fn accept_stream(mut c: Conn, deadline: u64) -> bool needs { std.os.Libc, std.sys.Clock } {
+    loop {
+        let now = now_ms()
+        c.pump(now)
+        if c.head is .Some(h) { return h.status >= 200 && h.status < 300 && !c.broken }
+        if c.fd < 0 || c.broken || now >= deadline { return false }
+        wait_for([(c.fd, c.wants())], -1, deadline - now)
+    }
+}
+
+fn answer(lease: Lease, r: TextRequest, session: str, mut events: Conn, deadline: u64) -> Outcome needs { Sockets, Host, std.sys.Clock } {
+    let files: Vec<std.json.Value> = []
+    // An external server may not share T3's attachments, and one missing file fails the prompt.
+    if !lease.external {
+        for a in r.attachments {
+            if !supported_image(a) { continue }
+            let .Some(path) = Host.attachment_path(a) else { continue }
+            if !Host.file_exists(path) { continue }
+            let o = obj()
+            o.s("uri", file_uri(path))
+            o.v("name", get(a, "name"))
+            files.push(o.done())
+        }
+    }
+    let now = now_ms()
+    let sent = exchange(lease.endpoint, session_prompt(session, Prompt { text: r.prompt, files }), if deadline > now { deadline - now } else { 1 })
+    if !sent.ok() && sent.lost != "timeout" { return .Failed("OpenCode text generation failed.") }
+    let frames = Frames {}
+    let texts: Map<str, str> = Map.new()
+    loop {
+        let now = now_ms()
+        if now >= deadline {
+            let _ = exchange(lease.endpoint, session_interrupt(session, 5_000), 5_000)
+            return .Failed("OpenCode did not finish generating in time.")
+        }
+        events.pump(now)
+        let bytes = std.mem.take(mut events.body)
+        let found: Vec<str> = []
+        frames.feed(bytes.view_of(), mut found)
+        for frame in found {
+            let value = std.json.Value.parse(frame) ?? continue
+            let .Some(e) = decode_event(value) else { continue }
+            if e.session != session { continue }
+            if e.kind == "permission.asked" { let _ = exchange(lease.endpoint, permission_reply(session, text(e.data, "id"), "reject", "Tools are not available while generating text."), 5_000) }
+            if outcome_from(e, mut texts) is .Some(done) { return done.clone() }
+        }
+        // The reply only arrives on this stream, so a lost stream ends the wait.
+        if events.broken || events.done || now > events.heard_ms + SILENT_MS { return .Failed("The OpenCode event stream was lost.") }
+        wait_for([(events.fd, events.wants())], -1, std.num.min<u64>(deadline - now, 1_000))
+    }
+}
+
+/// The first JSON object in a reply, without the prose or fence around it.
+pub fn json_object_in(raw: str) -> str {
+    let t = raw.trim()
+    let .Some(from) = index_of(t, "{", 0) else { return t }
+    let depth: u64 = 0
+    let quoted = false
+    let escaped = false
+    for i in from..t.len() {
+        let c = t.byte(i)
+        if quoted {
+            if escaped { escaped = false } else if c == '\\' { escaped = true } else if c == '"' { quoted = false }
+            continue
+        }
+        if c == '"' { quoted = true }
+        if c == '{' { depth += 1 }
+        if c == '}' {
+            depth -= 1
+            if depth == 0 { return t[from..i + 1].clone() }
+        }
+    }
+    t[from..t.len()].clone()
+}
+
+/// `generate_text` for a prompt that asks for JSON.
+pub fn generate_json(lease: Lease, r: TextRequest) -> std.json.Value needs { Sockets, Host, std.sys.Clock } fails { TextError } {
+    let raw = generate_text(lease, r)?
+    let value = std.json.Value.parse(json_object_in(raw)) ?? null()
+    if value.is_null() { fail TextError { detail: "OpenCode returned invalid structured output." } }
+    value
+}
+
+test "JSON is found in a chatty reply" {
+    assert json_object_in("Here:\n```json\n{\"a\":\"}\\\"\",\"b\":{}}\n``` done") == "{\"a\":\"}\\\"\",\"b\":{}}"
+    assert json_object_in("none") == "none"
+    assert json_object_in("{\"a\":1") == "{\"a\":1"
+}
+
+test "a generation ends with its texts in order" {
+    let texts: Map<str, str> = Map.new()
+    for i in 0..2 {
+        let d = obj()
+        d.s("assistantMessageID", "msg_1")
+        d.n("ordinal", i)
+        d.s("text", "t$i")
+        assert outcome_from(Event { kind: "session.text.ended", data: d.done() }, mut texts).is_none()
+    }
+    let done = outcome_from(Event { kind: "session.execution.succeeded" }, mut texts) ?? Outcome.Failed("")
+    assert done is .Text(said) && said == "t0\nt1"
+}
