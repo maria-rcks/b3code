@@ -106,7 +106,23 @@ Rules that follow:
 - If a layer in a bundle uses a service that a later line of the registry wraps, the generator refuses: split the bundle.
 - `node tools/weave/gen.mjs --list` prints every world with what it carries and where its needs come from.
 
+`node tools/weave/gen.mjs --unused` lists the layers no world has, and the stand-ins (`None`, `Unavailable`) still
+registered.
+
 Tests are not affected: they `provide` layers directly, as before.
+
+### The budget
+
+`tools/weave/budget.sh <vm>` builds a commit cold under a memory limit, prints peak memory, time, binary size and the
+largest function against their limits, and checks that a server with an open socket, a running turn and an open terminal
+stops within five seconds of SIGTERM and leaves no child. An empty store is not a cold build: compiled objects are also
+kept in `~/.cache/blood`, and `BLOOD_OBJ_CACHE=0` turns that off.
+
+The goal was 6 GB and 60 s. With every package registered it is 9.7 GB and 85 to 115 s, and wiring no longer explains it: the largest
+functions are the contract's codecs, LLVM alone needs 57 s of all 16 cores, and the cost now grows with the amount of
+code (96,000 functions), not with the depth of the registry. Fewer workers, checking in a process of its own, `--opt 1` and the
+allocator's settings change neither number much. What would: less generated contract code, or fewer copies of the generic
+containers (a third of all IR is a function compiled again for other types).
 
 ## Commands
 
@@ -284,7 +300,7 @@ On the 8-core VM, Blood 0.0.19:
 |---|---|
 | `blood check`, nothing cached | 13 to 16 s |
 | `blood check` after an edit in `core` / in a leaf | 1.4 s / 0.1 s |
-| `blood build server.main`, nothing cached, 16 cores | 138 s, 8.2 GB |
+| `blood build server.main`, nothing cached, 16 cores | 85 to 115 s, 9.6 GB |
 | `blood build server.main` after an edit in `core` / in a leaf | 3.9 s / 4.5 s |
 | the same with `--dev`, after an edit in a leaf | 3.0 s (7 s cold) |
 
