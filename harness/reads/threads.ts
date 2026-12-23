@@ -60,6 +60,7 @@ if (args.time) {
   add({ runs: 12, items: 30 });
   add({ runs: 60, items: 60 });
   add({ runs: 20, items: 40, work: 300 });
+  add({ runs: 300, items: 80 });
 } else {
   for (let i = 0; i < Number(args.threads); i++) {
     const source = threads.length > 0 && r.chance(0.3) ? r.pick(threads) : undefined;
@@ -176,12 +177,14 @@ if (args.time) {
     }
     return times;
   };
-  for (const { id } of threads)
+  for (const { id } of threads) {
+    const opened: any = (await get(`${id}/bounded?deferWork=1`)(clients[0]!)).value.value;
     for (const [name, run] of [
       ["getThreadProjection", call("orchestration.getThreadProjection", { threadId: id })],
       ["subscribeThread bounded", stream({ threadId: id, ...everything })],
       ["GET bounded", get(`${id}/bounded?deferWork=1&compactTurnItems=1&dedupeBodies=1&compactIds=1`)],
       ["GET whole", get(id)],
+      ["GET history", get(`${id}/history?cursor=${opened.historyCursor}&deferWork=1&compactIds=1`)],
     ] as const) {
       const row = [];
       for (const client of clients) {
@@ -190,6 +193,7 @@ if (args.time) {
       }
       console.log(`${id} ${name}: ${row.join(", ")} ms, ${round((await run(clients[1]!)).bytes / 1024, 1)} kB`);
     }
+  }
 } else {
   for (const thread of threads) {
     const id: string = thread.id;
