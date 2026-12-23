@@ -21,7 +21,7 @@ const biggest = (end: string) =>
 const asks: Array<[string, string, Record<string, string>]> = [];
 for (const accept of ["gzip, deflate, br, zstd", "gzip", "deflate", "identity", "br;q=0, *;q=0.5", "gzip;q=9", ""])
   asks.push(["GET", `/assets/${biggest(".css")}`, { "accept-encoding": accept }]);
-for (const file of ["/", "/some/page", `/assets/${biggest(".js")}`, `/assets/${biggest(".wasm")}`, "/icon-512x512.png", "/manifest.webmanifest", "/third-party-licenses.json", "/.well-known/t3/environment", "/api/auth/session", "/api/nope", "/../x"])
+for (const file of ["/", "/some/page", `/assets/${biggest(".js")}`, `/assets/${biggest(".wasm")}`, "/icon-512x512.png", "/manifest.webmanifest", "/third-party-licenses.json", "/.well-known/t3/environment", "/api/auth/session", "/api/nope", "/../x", "/%zz", "/a%00b.js", "/a%2fb.js", "/..%2fx.js", "/a//b.js", "/%2e%2e/x.js", "/a%5cb.js", "/.env", "/assets/", "/index.html", "/nope.js", "/a b", "/?q=%zz", "//x", "/api/%zz", "/api/assets/%zz/x", "/oauth/nope", "/.well-known/nope"])
   asks.push(["GET", file, { "accept-encoding": "gzip, deflate, br" }]);
 asks.push(["HEAD", `/assets/${biggest(".js")}`, { "accept-encoding": "br" }]);
 asks.push(["GET", `/assets/${biggest(".css")}`, { "if-none-match": "*", "accept-encoding": "br" }]);
