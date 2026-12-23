@@ -172,8 +172,9 @@ The adapter reproduces the TypeScript events, call answers and outbound frames o
 clock compared as they are, and ran live against Muse Code 1.5.4 (`pkg/provider_muse/live/run.sh`). The one field left out of the
 contract round trip is `providerThread.contextUsage.updatedAt`: the TypeScript adapter sets it, the schema drops it. Missing:
 
-- **Sessions are not in the server registry.** `provider_muse.Sessions` needs an implementation of `orch_model.SessionHost`
-  (orch_run). List it there once one exists.
+- **A conversation through the whole server is not proven.** `Muse.Adapters` is in the `Sessions` chain (pkg/server/runs.blood) and
+  the server builds and boots with it, but `orchestration.dispatchCommand` is not ported yet, so no message can reach it. The live
+  check drives `Adapters.run` through a `SessionHost` of its own.
 - **T3's MCP tools.** The adapter passes `{ endpoint, authorizationHeader }` on to Muse, but `Host.Server.mcp_session` answers null:
   `orch_model.OpenSession` does not carry the credentials orch_run will issue.
 - **Continuation runs.** When Muse starts a turn itself to report background work, `Host.Server.offer_continuation` only logs it. The
