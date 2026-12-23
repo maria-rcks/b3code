@@ -1,6 +1,7 @@
 // Turns of a real OpenCode 1.x through a running T3 server, over the client protocol: the provider
 // card, a launched thread, a command, a subagent, a stop. No account: the model is fake_api.mjs.
-//   T3_BLOOD=/path/t3-blood node pkg/provider_opencode/live/server_turn.ts OPENCODE_BINARY [blood|ts-src]
+//   T3_BLOOD=/path/t3-blood node pkg/provider_opencode/live/server_turn.ts OPENCODE_BINARY [blood|ts-src] [card]
+// `card` stops after the provider card, for a server built without orchestration.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
@@ -11,7 +12,7 @@ import { sleep } from "../../../harness/lib/clock.ts";
 import { exchange, Rpc } from "../../../harness/lib/rpc.ts";
 import { freePort, removeRoot, start, target } from "../../../harness/lib/server.ts";
 
-const [binaryPath, name = "blood"] = process.argv.slice(2);
+const [binaryPath, name = "blood", only] = process.argv.slice(2);
 if (!binaryPath) throw new Error("pass the path of an opencode 1.x binary");
 const modelSelection = { instanceId: "opencode", model: "fake/fake-1" };
 const apiPort = await freePort();
@@ -43,14 +44,7 @@ const check = (ok: boolean, what: string) => {
   if (!ok) failed = true;
   console.log(`${ok ? "ok" : "MISSING"} ${what}`);
 };
-try {
-  const rpc = await Rpc.connect(server.origin, await exchange(server.origin, server.credential));
-  const { providers } = await rpc.call("server.refreshProviders", { instanceId: "opencode" });
-  const card = providers.find((entry: any) => entry.instanceId === "opencode");
-  check(
-    card?.status === "ready" && card.models.some((model: any) => model.slug === "fake/fake-1"),
-    `card ${card?.status}, version ${card?.version}, ${card?.models.length} models: ${card?.message}`,
-  );
+async function turns(rpc: Rpc) {
   const projectId = randomUUID();
   await rpc.call("projects.mutate", {
     type: "project.create", commandId: randomUUID(), projectId, title: "live", workspaceRoot: server.project, defaultModelSelection: modelSelection,
@@ -79,22 +73,39 @@ try {
   );
   const all = frames.join("");
   for (const want of ["Hello from the fake model", "from-the-shell", "The tool said: ", "CHILD_OK"]) check(all.includes(want), `thread shows ${JSON.stringify(want)}`);
+}
+
+try {
+  const rpc = await Rpc.connect(server.origin, await exchange(server.origin, server.credential));
+  const { providers } = await rpc.call("server.refreshProviders", { instanceId: "opencode" });
+  const card = providers.find((entry: any) => entry.instanceId === "opencode");
+  check(
+    card?.status === "ready" && card.models.some((model: any) => model.slug === "fake/fake-1"),
+    `card ${card?.status}, version ${card?.version}, ${card?.models.length} models: ${card?.message}`,
+  );
+  if (only !== "card") await turns(rpc);
 } catch (error) {
   failed = true;
   console.log(`FAILED ${error instanceof Error ? error.message : String(error)}`);
 }
 if (failed) console.log(server.output().slice(-4000));
+const running = () =>
+  fs.readdirSync("/proc").filter((pid) => {
+    try {
+      return /^\d+$/.test(pid) && Number(pid) !== server.pid && fs.readFileSync(`/proc/${pid}/environ`, "utf8").includes(server.home);
+    } catch {
+      return false;
+    }
+  }).length;
+// Counted before `server.stop`, which would kill what the server forgot.
+const before = running();
+check(before > 0, `${before} OpenCode processes while T3 runs`);
+process.kill(server.pid, "SIGTERM");
+for (let i = 0; i < 100 && fs.existsSync(`/proc/${server.pid}`); i++) await sleep(100);
+check(!fs.existsSync(`/proc/${server.pid}`), "T3 stopped");
+const after = running();
+check(after === 0, `${after} OpenCode processes after it stopped`);
 await server.stop();
-// The adapter's and the health check's servers must be gone with it.
-await sleep(500);
-const left = fs.readdirSync("/proc").filter((pid) => {
-  try {
-    return /^\d+$/.test(pid) && fs.readFileSync(`/proc/${pid}/environ`, "utf8").includes(server.home);
-  } catch {
-    return false;
-  }
-});
-check(left.length === 0, `no process left (${left.length})`);
 api.kill();
 removeRoot(server);
 console.log(failed ? "SERVER FAILED" : "SERVER OK");

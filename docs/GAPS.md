@@ -176,6 +176,10 @@ The OpenCode 1.x adapter reproduces the TypeScript events, call answers, outboun
 transcripts (only random ids are mapped, one to one), and ran live against OpenCode 1.19.5 (`pkg/provider_opencode/live/run.sh`).
 OpenCode 2 instances are passed down the chain; `provider_opencode2` answers for them. Missing:
 
+- **A turn through the whole server is not proven.** A server trimmed to accounts, settings and providers shows the OpenCode card and
+  stops its processes on SIGTERM (`live/server_turn.ts OPENCODE blood card`). With orchestration, `blood build server.main` runs out
+  of memory at a 16 GB limit even with OpenCode and Replay as the only providers. Turns are proven one level down, through
+  `orch_model.Adapters.run` (`live_host`). Once main builds, run `live/server_turn.ts` without `card`.
 - **`https://` servers.** `Link` speaks plain HTTP on a nonblocking socket; a configured `https` address fails with a message that
   says so. It takes TLS under `pkg/provider_opencode/link.blood` (`vendor/http/tls` has the streaming side).
 - **Continuation runs.** When OpenCode starts a turn by itself to report background work, the adapter offers it through
