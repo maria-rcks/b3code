@@ -17,8 +17,6 @@
   `core.ServerInfo`; what each one does is the server's part.
 - **Startup.** No older-service check, legacy-owner check, expired-upload sweep, no-copy-on-write
   mark, tracing, OTLP export, analytics or `anonymous-id`. The lock file is not watched for being replaced.
-- **Server config** has empty `providers`, `keybindings` and `availableEditors` and default settings until the
-  packages that own them add a `Contrib` layer.
 - **Machine kind and label** are detected on Linux only.
 
 ## t3cli (the command line)
@@ -167,6 +165,7 @@ method is registered for any of it, so clients get the "not available" defect:
 - Diff file order follows the root collation for ASCII only; other letters sort by code point.
 - Turn diff parity is blocked until `projects.mutate` and thread creation exist; it is covered by
   `pkg/orch_threads/diff_query_tests.blood` against the real schema.
+
 ## assets
 
 - **Bodies over 32 MiB are chunked.** `pkg/http` buffers a `Response` or streams it with `Transfer-Encoding: chunked` and
@@ -288,6 +287,7 @@ method is registered for any of it, so clients get the "not available" defect:
 - **Windows and macOS** path rules (drive letters beyond WSL's `wslpath`, UNC, `/dev/fd`) are untested here.
 - **Writes** refuse anything that is not a regular file; the TypeScript server would block on a FIFO.
 - **Passive refresh** after a turn: `workspace.refresh(cwd, true)` is exported; orch-run has to call it.
+
 ## providers (settings, secrets, providers, provider_replay)
 
 - **Provider drivers.** The registry only lists what a `providers.Drivers` layer answers; any other instance shows as
@@ -316,6 +316,7 @@ method is registered for any of it, so clients get the "not available" defect:
 - **Editors.** `availableEditors` is the Linux `PATH` check; the file manager needs `xdg-open` and a display, without
   TypeScript's directory-handler probe.
 - **Schema messages.** Invalid keybinding entries and undecodable patches report shorter texts than Effect's.
+
 ## policy
 - **Windows registry.** Group Policy values are read by ported code, but `Machine.Live` has no Win32 reader, so a Windows
   server refuses to start with "cannot load its registry reader". Needs `RegOpenKeyExW`, `RegEnumValueW` and
@@ -337,3 +338,22 @@ Everything `packages/source-control-bitbucket` does is ported. What differs:
 - A request cancelled while it waits for one of the four shared slots notices once it has the slot.
 - `sanitize_branch_fragment` (a fork's local branch name) folds accented Latin letters only. Full-width and other
   compatibility letters become `-`, where TypeScript's NFKD makes them ASCII. It needs a Unicode table Blood's `std` lacks.
+
+## projects
+
+- **Repository lookup by name.** `projectClone.start` with `provider` and `repository` answers `SourceControlRepositoryError`
+  ("Looking up repositories is not available on this server yet."); a clone URL works. `projects.Lookup` is the one
+  function to implement over `forge.Sources.repository_clone_urls`, with `lookupRepository` in the sourceControl port.
+- **Moving threads.** `threads.moveWorkspace` and `projects.createFromThread` are complete up to
+  `Orchestrator.dispatch`, which cannot run `thread.workspace.move`, `thread.project.adopt-folder` or `thread.delete` yet.
+  `threadWorkspaceMoves` and `threadProjectFromScratch` are not advertised until it can. Deleting a project that has
+  threads fails for the same reason; one without threads is deleted.
+- **V1 transcripts.** Deleting a project does not first copy its threads' V1 transcripts (`ensureTranscript`).
+- **Setup and settle scripts.** `ProjectSetupScriptRunner` is not ported: it needs to subscribe to a terminal's output and
+  write to it.
+- **Late editor discovery.** The first config waits up to 5 s for the scan and later ones answer from it, refreshed once a
+  minute. TypeScript also pushes a new snapshot when the refresh found something else; here the next config has it.
+- **Windows.** The launcher, folder rules and WSL share check are for Linux, WSL and macOS. macOS paths were only tested on
+  Linux with a described desktop.
+- **Remote identity refinement.** `RepositoryIdentityResolver`'s `refine`, which asks a host's CLI about a remote nobody
+  recognizes, is not wired to `forge.Drivers.refine_unknown_remote`.
