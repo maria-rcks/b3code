@@ -1,0 +1,356 @@
+/// Secrets an agent asks the user for (`SecretRequests.ts`): the answer to a request card is kept in
+/// the secret store under a reference only this thread's card yields, for a day, and is spent once.
+///
+/// Covers [[Requests]], [[Requests.Live]], [[Requests.Rpc]], [[Requests.Loops]], [[Requests.Contrib]], [[Failure]], [[Live]].
+namespace secret_requests
+
+priv const PREFIX: str = "secret-ref:"
+priv const TTL_MS: i64 = 86_400_000
+
+/// `SecretRequestError`'s reason, with the provider for an unreadable reference.
+@derive(Eq, Show)
+pub struct Failure { pub reason: str, pub provider: Option<str> = .None }
+
+priv fn because(reason: str) -> Failure { Failure { reason: reason.clone() } }
+
+/// What the `request_secret` tool and scheduled tasks use.
+pub shareable service Requests {
+    fn answer(input: contracts.SecretRequestAnswerInput) fails { Failure }
+    /// The reference of a saved answer.
+    fn saved_ref(thread_id: str, turn_item_id: str) -> Option<str>
+    /// The secret of a reference, once, for the project it was given in.
+    fn consume(reference: str, project_id: str) -> str fails { Failure }
+    /// Writes a saved file request's values to owner-only files and answers the JSON naming them:
+    /// `{"file":path}` or `{"files":{field:path}}`.
+    fn save_to_file(thread_id: str, turn_item_id: str) -> str fails { Failure }
+    /// Removes answers older than a day.
+    fn sweep()
+}
+
+pub layer Requests.Live: Requests needs { orch_model.Records, orch_model.Orchestrator, secrets.Resolver, core.Secrets, core.Config, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    /// One answer at a time, and one spender.
+    let gate: std.sync.Shared<std.sync.Mutex<u64>> = fresh_gate()
+
+    fn answer(input: contracts.SecretRequestAnswerInput) fails { Failure } {
+        match std.sync.Shared.with_mutex(gate, { mut n => answer_locked(input) }) { .Ok(_) => {}, .Err(e) => fail e.clone() }
+    }
+    fn saved_ref(thread_id: str, turn_item_id: str) -> Option<str> {
+        let reference = ref_for(thread_id, turn_item_id, .None)
+        if stored(reference) is .Some(_) { .Some(reference) } else { .None }
+    }
+    fn consume(reference: str, project_id: str) -> str fails { Failure } {
+        match std.sync.Shared.with_mutex(gate, { mut n => consume_locked(reference, project_id) }) { .Ok(v) => v.clone(), .Err(e) => fail e.clone() }
+    }
+    fn save_to_file(thread_id: str, turn_item_id: str) -> str fails { Failure } {
+        match std.sync.Shared.with_mutex(gate, { mut n => files_locked(thread_id, turn_item_id) }) { .Ok(v) => v.clone(), .Err(e) => fail e.clone() }
+    }
+    fn sweep() {
+        std.sync.Shared.with_mutex(gate, { mut n => sweep_locked() })
+    }
+}
+
+priv fn fresh_gate() -> std.sync.Shared<std.sync.Mutex<u64>> { std.sync.Shared.new_mutex<u64>(0) }
+
+priv fn hex(bytes: [u8], count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(count * 2)
+    for i in 0..count {
+        out.push_byte(std.enc.hex_digit_lower(bytes[i].to_u64() / 16))
+        out.push_byte(std.enc.hex_digit_lower(bytes[i].to_u64() % 16))
+    }
+    out.to_str() ?? ""
+}
+
+/// An HMAC over the card (and field), keyed by the server's salt, so a reference cannot be guessed.
+priv fn ref_for(thread_id: str, turn_item_id: str, field: Option<str>) -> str needs { core.Secrets } {
+    let salt = match (try core.Secrets.get_or_create("secret-request-salt", 32)) { .Ok(v) => v.clone(), .Err(_) => [] }
+    let key = hex(salt.view_of(), salt.len())
+    let message: str = match field {
+        .Some(f) => "$thread_id\u{0}$turn_item_id\u{0}$f"
+        .None => "$thread_id\u{0}$turn_item_id"
+    }
+    let tag = std.crypto.hmac_sha256(std.bytes.of_str(key).view_of(), message)
+    "$PREFIX${hex(tag, 16)}"
+}
+
+priv fn store_name(reference: str) -> str { "secret-request-${reference[PREFIX.len()..reference.len()]}" }
+
+priv fn valid_ref(reference: str) -> bool {
+    if reference.len() != PREFIX.len() + 32 || !reference.starts_with(PREFIX) { return false }
+    for i in PREFIX.len()..reference.len() {
+        let c = reference.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+priv struct Kept { project: str, value: str, saved_at: i64 }
+
+priv fn parsed(bytes: Vec<u8>) -> Option<Kept> {
+    let text = (try std.text.from_utf8(bytes)).ok() ?? return .None
+    let v = settings.parse(text) ?? return .None
+    let saved = settings.get(v, "savedAt").as_i64() ?? return .None
+    .Some(Kept { project: settings.str_at(v, "projectId"), value: settings.str_at(v, "value"), saved_at: saved })
+}
+
+priv fn stored(reference: str) -> Option<Kept> needs { core.Secrets } {
+    match (try core.Secrets.get(store_name(reference))) {
+        .Ok(found) => match move found { .Some(bytes) => parsed(bytes), .None => .None },
+        .Err(_) => .None,
+    }
+}
+
+priv fn remove(name: str) -> bool needs { core.Secrets, std.Log } {
+    let done = try core.Secrets.remove(name)
+    if done is .Err(_) { std.Log.warn("Could not delete a secret request value", [std.log.Field.Str("name", name)]) }
+    done.is_ok()
+}
+
+/// The card as JSON, when it is a secret request.
+priv fn card(thread_id: str, turn_item_id: str) -> Result<std.json.Value, Failure> needs { orch_model.Records } {
+    let found = try orch_model.Records.turn_item(thread_id, turn_item_id)
+    let .Ok(item) = move found else { return .Err(because("load_failed")) }
+    let .Some(it) = item else { return .Err(because("not_found")) }
+    let v = settings.parse(contracts.encode(it)) ?? settings.obj()
+    if settings.str_at(v, "type") != "secret_request" { return .Err(because("not_found")) }
+    .Ok(v)
+}
+
+priv fn field_names(item: std.json.Value) -> Vec<str> {
+    [settings.str_at(f, "name") for f in settings.items(settings.get(item, "fields"))]
+}
+
+priv fn project_of(thread_id: str) -> Option<str> needs { orch_model.Records } {
+    let found = try orch_model.Records.find_thread(thread_id)
+    let .Ok(thread) = move found else { return .None }
+    let .Some(t) = thread else { return .None }
+    .Some(settings.str_at(settings.parse(contracts.encode(t)) ?? settings.obj(), "projectId"))
+}
+
+priv fn run_over(thread_id: str, run_id: str) -> bool needs { orch_model.Records } {
+    let found = try orch_model.Records.run(thread_id, run_id)
+    let .Ok(run) = move found else { return true }
+    let .Some(r) = run else { return true }
+    let status = settings.str_at(settings.parse(contracts.encode(r)) ?? settings.obj(), "status")
+    status == "completed" || status == "interrupted" || status == "failed" || status == "cancelled" || status == "rolled_back"
+}
+
+/// The values an answer gives, as (field or "", value).
+priv fn values_of(item: std.json.Value, answer: std.json.Value) -> Result<Vec<(str, str)>, Failure> needs { secrets.Resolver } {
+    let fields = field_names(item)
+    let single = !settings.has(item, "fields")
+    if settings.str_at(answer, "type") == "reference" && single {
+        let source = settings.get(answer, "reference")
+        let r = secrets.Ref { provider: settings.str_at(source, "provider"), reference: settings.str_at(source, "reference") }
+        let found = secrets.Resolver.read([r.clone()], true)
+        let value: str = if found.is_empty() { "" } else { found[0].clone() ?? "" }
+        if value.trim().is_empty() { return .Err(Failure { reason: "reference_unreadable", provider: .Some(secrets.Resolver.label(r.provider)) }) }
+        return .Ok([("", value)])
+    }
+    if single {
+        if !settings.has(answer, "secret") { return .Err(because("fields_mismatch")) }
+        return .Ok([("", settings.str_at(answer, "secret"))])
+    }
+    let values = settings.get(answer, "values")
+    if !settings.is_obj(values) || settings.keys(values).len() != fields.len() { return .Err(because("fields_mismatch")) }
+    let out: Vec<(str, str)> = []
+    for name in fields {
+        if !settings.has(values, name) { return .Err(because("fields_mismatch")) }
+        out.push((name.clone(), settings.str_at(values, name)))
+    }
+    .Ok(out)
+}
+
+priv fn remove_answered(thread_id: str, item: std.json.Value) needs { core.Secrets, std.Log } {
+    let id = settings.str_at(item, "id")
+    let names = field_names(item)
+    if !settings.has(item, "fields") { let _ = remove(store_name(ref_for(thread_id, id, .None))) }
+    for name in names { let _ = remove(store_name(ref_for(thread_id, id, .Some(name.clone())))) }
+}
+
+priv fn record(thread_id: str, item: std.json.Value, status: str) -> bool needs { orch_model.Orchestrator } {
+    let id = settings.str_at(item, "id")
+    let command = settings.with(settings.obj(), "type", settings.text("secret_request.record"))
+    command = settings.with(command, "commandId", settings.text("secret-request:$id:$status"))
+    command = settings.with(command, "threadId", settings.text(thread_id))
+    command = settings.with(command, "turnItemId", settings.text(id))
+    for k in ["runId", "nodeId", "label", "reason", "url", "placeholder", "delivery", "fields"] {
+        command = settings.with_opt(command, k.clone(), settings.find(item, k))
+    }
+    command = settings.with(command, "secretStatus", settings.text(status))
+    let made = try contracts.decode<contracts.OrchestrationV2ServerCommand>(settings.enc(command))
+    let .Ok(typed) = move made else { return false }
+    (try orch_model.Orchestrator.dispatch(typed)).is_ok()
+}
+
+priv fn answer_locked(input: contracts.SecretRequestAnswerInput) -> Result<(), Failure> needs { orch_model.Records, orch_model.Orchestrator, secrets.Resolver, core.Secrets, std.sys.Clock, std.Log } {
+    let body = settings.parse(contracts.encode(input)) ?? settings.obj()
+    let thread_id = settings.str_at(body, "threadId")
+    let item = match card(thread_id, settings.str_at(body, "turnItemId")) { .Ok(v) => v.clone(), .Err(e) => return .Err(e.clone()) }
+    let run_id = settings.str_at(item, "runId")
+    if run_id.is_empty() || settings.str_at(item, "nodeId").is_empty() { return .Err(because("not_found")) }
+    if settings.str_at(item, "secretStatus") != "pending" { return .Err(because("already_answered")) }
+    if run_over(thread_id, run_id) { return .Err(because("agent_stopped")) }
+    let answer = settings.get(body, "answer")
+    let declined = settings.str_at(answer, "type") == "decline"
+    if !declined {
+        let values = match values_of(item, answer) { .Ok(v) => v.clone(), .Err(e) => return .Err(e.clone()) }
+        let project = project_of(thread_id) ?? return .Err(because("load_failed"))
+        let id = settings.str_at(item, "id")
+        for pair in values {
+            let field: Option<str> = if settings.has(item, "fields") { .Some(pair.0.clone()) } else { .None }
+            let kept = settings.with(settings.with(settings.with(settings.obj(), "projectId", settings.text(project)), "value", settings.text(pair.1)), "savedAt", std.json.Value.from_i64(core.now_ms()))
+            // The first answer stands.
+            let written = try core.Secrets.create(store_name(ref_for(thread_id, id, field)), std.bytes.of_str(settings.enc(kept)).view_of())
+            if written is .Err(_) {
+                remove_answered(thread_id, item)
+                return .Err(because("store_failed"))
+            }
+        }
+    }
+    let status: str = if declined { "declined" } else { "saved" }
+    if !record(thread_id, item, status) {
+        if !declined { remove_answered(thread_id, item) }
+        return .Err(because("record_failed"))
+    }
+    if declined { return .Ok(()) }
+    // The run may have ended meanwhile, in which case the card did not take the answer.
+    let after = match card(thread_id, settings.str_at(item, "id")) { .Ok(v) => v.clone(), .Err(_) => return .Err(because("record_failed")) }
+    if settings.str_at(after, "secretStatus") != "saved" {
+        remove_answered(thread_id, item)
+        return .Err(because("agent_stopped"))
+    }
+    .Ok(())
+}
+
+priv fn read_ref(reference: str, project_id: str) -> Result<str, Failure> needs { core.Secrets, std.sys.Clock, std.Log } {
+    if !valid_ref(reference) { return .Err(because("invalid_ref")) }
+    let kept = stored(reference) ?? return .Err(because("ref_unavailable"))
+    if kept.project != project_id { return .Err(because("ref_unavailable")) }
+    if core.now_ms() - kept.saved_at > TTL_MS {
+        let _ = remove(store_name(reference))
+        return .Err(because("ref_expired"))
+    }
+    .Ok(kept.value.clone())
+}
+
+priv fn consume_locked(reference: str, project_id: str) -> Result<str, Failure> needs { core.Secrets, std.sys.Clock, std.Log } {
+    let value = match read_ref(reference, project_id) { .Ok(v) => v.clone(), .Err(e) => return .Err(e.clone()) }
+    if !remove(store_name(reference)) { return .Err(because("consume_failed")) }
+    .Ok(value)
+}
+
+priv fn write_owner_only(dir: str, file: str, value: str) -> bool needs { std.sys.Fs } {
+    let partial = "$file.partial"
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { return false }
+    let _ = try std.sys.Fs.remove(partial)
+    if (try core.secret_write(partial, std.bytes.of_str(value).view_of())) is .Err(_) { return false }
+    (try std.sys.Fs.rename(partial, file)).is_ok()
+}
+
+priv fn files_locked(thread_id: str, turn_item_id: str) -> Result<str, Failure> needs { orch_model.Records, core.Secrets, core.Config, std.sys.Fs, std.sys.Clock, std.Log } {
+    let item = match card(thread_id, turn_item_id) { .Ok(v) => v.clone(), .Err(e) => return .Err(e.clone()) }
+    if settings.str_at(item, "secretStatus") != "saved" || !settings.has(item, "delivery") || settings.str_at(item, "delivery") != "file" {
+        return .Err(because("not_a_file_request"))
+    }
+    let project = project_of(thread_id) ?? return .Err(because("load_failed"))
+    let dir = std.path.join(core.Config.paths().secrets_dir, "files")
+    let single = !settings.has(item, "fields")
+    let names: Vec<str> = if single { [""] } else { field_names(item) }
+    let files = settings.obj()
+    let last: str = ""
+    for name in names {
+        let field: Option<str> = if single { .None } else { .Some(name.clone()) }
+        let reference = ref_for(thread_id, turn_item_id, field)
+        let file = std.path.join(dir, reference[PREFIX.len()..reference.len()].clone())
+        if (try std.sys.Fs.exists(file)).ok() != .Some(true) {
+            let value = match read_ref(reference, project) { .Ok(v) => v.clone(), .Err(e) => return .Err(e.clone()) }
+            if !write_owner_only(dir, file, value) { return .Err(because("store_failed")) }
+        }
+        if !remove(store_name(reference)) { return .Err(because("consume_failed")) }
+        files = settings.with(files, name.clone(), settings.text(file))
+        last = file
+    }
+    .Ok(settings.enc(if single { settings.with(settings.obj(), "file", settings.text(last)) } else { settings.with(settings.obj(), "files", files) }))
+}
+
+priv fn sweep_locked() needs { core.Secrets, core.Config, std.sys.Fs, std.sys.Clock, std.Log } {
+    let dir = core.Config.paths().secrets_dir
+    let now = core.now_ms()
+    if (try std.sys.Fs.list(dir)) is .Ok(entries) {
+        for e in entries {
+            if !e.name.starts_with("secret-request-") || !e.name.ends_with(".bin") { continue }
+            let name = e.name[0..e.name.len() - 4].clone()
+            if name == "secret-request-salt" { continue }
+            let kept = stored("$PREFIX${name[15..name.len()]}")
+            if kept is .Some(k) && now - k.saved_at <= TTL_MS { continue }
+            let _ = remove(name)
+        }
+    }
+    let files = std.path.join(dir, "files")
+    if (try std.sys.Fs.list(files)) is .Ok(entries) {
+        for e in entries {
+            let path = std.path.join(files, e.name)
+            let found = try std.sys.Fs.stat(path)
+            if found is .Ok(s) && now - s.modified.ns / 1_000_000 > TTL_MS { let _ = try std.sys.Fs.remove(path) }
+        }
+    }
+}
+
+priv fn failed(f: Failure) -> rpc.Exit {
+    let reason = (try contracts.decode<contracts.SecretRequestFailureReason>(std.json.encode<str>(f.reason))).ok()
+    let .Some(code) = move reason else { return .Die { message: "Could not answer the secret request." } }
+    rpc.Exit.fail(contracts.SecretsAnswerRequestError.SecretRequestError(contracts.SecretRequestError { reason: code, provider: f.provider.clone() }))
+}
+
+priv fn answer_call(c: rpc.Call) -> rpc.Exit needs { Requests } {
+    let decoded = try c.input<contracts.SecretRequestAnswerInput>()
+    let input = match decoded { .Ok(i) => i, .Err(bad) => return bad.exit() }
+    // A reference answer has the server read a secret the caller names, as a saved reference does.
+    let body = settings.parse(contracts.encode(input)) ?? settings.obj()
+    if settings.str_at(settings.get(body, "answer"), "type") == "reference" {
+        if (try c.require("providers:manage")) is .Err(missing) { return missing.exit() }
+    }
+    match (try Requests.answer(input)) {
+        .Ok(_) => rpc.Exit.void(),
+        .Err(f) => failed(f),
+    }
+}
+
+pub layer Requests.Rpc: rpc.Methods needs { rpc.Methods, Requests } {
+    fn list(mut out: rpc.Table) {
+        out.add(.SecretsAnswerRequest, .Slow)
+        rpc.Methods.list(mut out)
+    }
+    fn call(c: rpc.Call) -> rpc.Exit {
+        match c.method {
+            .SecretsAnswerRequest => answer_call(c)
+            _ => rpc.Methods.call(c)
+        }
+    }
+    fn open(c: rpc.Call) -> rpc.Exit { rpc.Methods.open(c) }
+    fn pull(c: rpc.Call) -> rpc.Exit { rpc.Methods.pull(c) }
+}
+
+pub layer Requests.Loops: core.Loops needs { core.Loops, Requests } {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: "secret_requests.sweep", every_ms: 3_600_000 })
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) {
+        match name {
+            "secret_requests.sweep" => Requests.sweep()
+            _ => core.Loops.run(name, arg)
+        }
+    }
+}
+
+pub layer Requests.Contrib: environment.Contrib needs { environment.Contrib } {
+    fn config(ask: environment.ConfigAsk, mut out: contracts.ServerConfig) {
+        environment.Contrib.config(ask, mut out)
+        out.secret_request_references = .Some(true)
+    }
+    fn topics(ask: environment.ConfigAsk, mut out: Vec<str>) { environment.Contrib.topics(ask, mut out) }
+    fn capabilities(mut out: contracts.ExecutionEnvironmentCapabilities) { environment.Contrib.capabilities(mut out) }
+}
+
+pub bundle Live = { Requests.Live, Requests.Rpc, Requests.Loops, Requests.Contrib }

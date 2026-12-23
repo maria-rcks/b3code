@@ -441,8 +441,9 @@ Gaps in what is ported:
   models. Process probe helpers, maintenance and turn-usage helpers are left to the drivers.
 - **Providers stream.** Clients that ask for `providerStatusDeltas` get full `providerStatuses`, which they accept.
 - **Managed policy** (locked and defaulted settings, allowed providers) is not applied.
-- **Secret requests** (`secrets.answerRequest`, agent-requested secrets) are not ported; `secretRequestReferences` is
-  not advertised. Saving a secret reference does not rebuild instances until the next probe.
+- **Secret requests.** `secrets.answerRequest` and the reference store are in `pkg/secret_requests`. The MCP
+  `request_secret` tool (mcp) and `scheduled.Launcher.consume_secret` do not call it yet; pasted secrets have no
+  caller. Saving a secret reference does not rebuild instances until the next probe.
 - **Scopes of `server.updateSettings`.** The reactor requires `settings:write` before the payload rules run, so a
   session holding only `providers:manage` or `access:write` is refused where TypeScript accepts it.
 - **File watching** is a 250 ms read of both files, not inotify.
