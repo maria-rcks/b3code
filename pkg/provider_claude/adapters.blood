@@ -1,0 +1,1024 @@
+/// Claude in the chain of drivers: one session per call of `run`, on a thread that owns the
+/// session's `claude` process, between `orch_model.SessionHost` and the [[Adapter]].
+///
+/// Covers [[SessionWorld]], [[Claude.Adapters]].
+namespace provider_claude;
+
+/// How long Claude has to confirm a stop before the turn is left open for Force stop.
+const STOP_CONFIRM_MS: u64 = 10_000
+/// How often streamed text is published.
+const FLUSH_MS: u64 = 50
+const IDLE_WAIT_MS: u64 = 1_000
+/// How long a stopped process gets before it is killed.
+const CLOSE_LIMIT_MS: u64 = 15_000
+
+/// What a session needs from the server around it.
+pub shareable service SessionWorld {
+    /// Endpoint and `Authorization` header of T3's MCP server for this thread, or two empty strings.
+    fn mcp_access(thread_id: str, instance_id: str) -> (str, str)
+    /// Where a `ChatAttachment` (as wire JSON) is saved.
+    fn attachment_path(attachment: std.json.Value) -> Option<str>
+    /// Asks for a turn that reports work Claude finished by itself; `false` when the server cannot
+    /// give one.
+    fn offer_wake(provider_session_id: str, app_thread_id: str, provider_thread_id: str, detail: str) -> bool
+    fn warn(thread_id: str, message: str)
+}
+
+/// Continuation turns have no way into the orchestrator yet, so `offer_wake` declines (docs/GAPS.md).
+pub layer SessionWorld.Live: SessionWorld needs { mcp.Credentials, core.Config, std.sys.Stdio } {
+    fn mcp_access(thread_id: str, instance_id: str) -> (str, str) {
+        let issued = mcp.Credentials.issue(mcp.Issue { thread_id: thread_id.clone(), provider_instance_id: instance_id.clone() })
+        (issued.endpoint, issued.authorization_header)
+    }
+    fn attachment_path(attachment: std.json.Value) -> Option<str> {
+        let decoded = try from_wire<contracts.ChatAttachment>(attachment)
+        match decoded {
+            .Ok(a) => assets.attachment_path(core.Config.paths().attachments_dir, a),
+            .Err(_) => .None,
+        }
+    }
+    fn offer_wake(_provider_session_id: str, _app_thread_id: str, _provider_thread_id: str, _detail: str) -> bool { false }
+    fn warn(thread_id: str, message: str) { std.sys.Stdio.eprintln("claude [$thread_id]: $message") }
+}
+
+/// Skills the running turn may invoke, by provider thread id.
+struct SharedSkills {
+    by_thread: Map<str, Map<str, SkillTarget>> = Map.new()
+}
+
+fn no_skills() -> std.sync.Shared<std.sync.Mutex<SharedSkills>> { std.sync.Shared.new_mutex(SharedSkills {}) }
+
+pub layer Claude.Adapters: orch_model.Adapters needs {
+    orch_model.Adapters, orch_model.SessionHost, SessionWorld, Accounts, core.Config, agentproc.Os, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    let skills: std.sync.Shared<std.sync.Mutex<SharedSkills>> = no_skills()
+
+    fn list(mut out: Vec<orch_model.DriverInfo>) {
+        out.push(orch_model.DriverInfo { driver: DRIVER.clone() })
+        orch_model.Adapters.list(mut out)
+    }
+    fn capabilities(at: orch_model.Instance) -> contracts.OrchestrationV2ProviderCapabilities fails { orch_model.AdapterError } {
+        if at.driver != DRIVER { return orch_model.Adapters.capabilities(at)? }
+        try { from_wire<contracts.OrchestrationV2ProviderCapabilities>(capabilities())? } catch { contracts.DecodeError { at: byte, expected } => fail misfit("Claude's capability record", byte, expected) }
+    }
+    /// Claude takes a model change with the next turn (`turnScopedSelectionTransition`).
+    fn plan_selection(at: orch_model.Instance, current: contracts.ModelSelection, target: contracts.ModelSelection, caps: contracts.OrchestrationV2ProviderCapabilities) -> orch_model.SelectionPlan fails { orch_model.AdapterError } {
+        if at.driver != DRIVER { return orch_model.Adapters.plan_selection(at, current, target, caps)? }
+        .ApplyOnNextTurn
+    }
+    /// A skill expands only from a `/name` block, which Claude Code holds for a turn of its own,
+    /// so a steer naming one would sit unread until the running turn ends.
+    fn needs_own_turn(at: orch_model.Instance, words: str, provider_thread_id: str) -> bool {
+        if at.driver != DRIVER { return orch_model.Adapters.needs_own_turn(at, words, provider_thread_id) }
+        let known = std.sync.Shared.with_mutex(skills, { mut s => s.by_thread.lookup(provider_thread_id.clone()) })
+        if known is .Some(found) { return plan_skill_dispatch(words, found).is_some() }
+        false
+    }
+    fn context_window(at: orch_model.Instance, selection: contracts.ModelSelection, cwd: Option<str>) -> Option<i64> {
+        if at.driver != DRIVER { return orch_model.Adapters.context_window(at, selection, cwd) }
+        let settings = instance_settings(at)
+        let catalog = scope_catalog(bundled_catalog(core.now_ms()), settings.custom_models)
+        if context_window_tokens(catalog, selection) is .Some(size) { return .Some(size.to_i64()) }
+        .None
+    }
+    fn run(input: orch_model.OpenSession) fails { orch_model.AdapterError } {
+        if input.instance.driver != DRIVER { return orch_model.Adapters.run(input)? }
+        run_session(input, skills)?
+    }
+}
+
+fn instance_settings(at: orch_model.Instance) -> contracts.ClaudeSettings {
+    let decoded: Result<contracts.ClaudeSettings, contracts.DecodeError> = try contracts.decode<contracts.ClaudeSettings>(at.config_json)
+    match decoded {
+        .Ok(c) => c.clone(),
+        .Err(_) => contracts.ClaudeSettings { enabled: true, binary_path: "claude", home_path: "", custom_models: [], launch_args: "", auto_compact_window: "", idle_compaction: .Default },
+    }
+}
+
+fn wire<T: contracts.Codec>(x: T) -> std.json.Value { parse_json(contracts.encode(x)) ?? .Null }
+
+fn from_wire<T: contracts.Codec>(v: std.json.Value) -> T fails { contracts.DecodeError } {
+    let words = encode(v)
+    contracts.decode<T>(words)?
+}
+
+fn misfit(what: str, at: u64, expected: str) -> orch_model.AdapterError {
+    orch_model.AdapterError.of(.Protocol, DRIVER, "$what does not fit the contract", "expected $expected at byte $at")
+}
+
+struct Failure {
+    tag: orch_model.AdapterErrorTag
+    subject: str
+    cause: str
+    reason: str = ""
+}
+
+fn Failure.reply(f: Failure) -> orch_model.SessionReply {
+    let error = orch_model.AdapterError.of(f.tag, DRIVER, if f.tag == .Protocol { f.cause } else { f.subject }, f.cause)
+    if !f.reason.is_empty() { error.reason = .Some(f.reason.clone()) }
+    .Failed(error)
+}
+
+/// The running process and what it was started with.
+struct Live {
+    cli: Session
+    native: str
+    /// Changes when a process has to be replaced.
+    key: str
+    selection: Selection
+    /// The mode it was opened in and the one it is in now.
+    opened_mode: str
+    mode: str
+    title: str
+    cwd: str
+    launch_args: str
+    program: Option<str>
+    init_seen: bool = false
+    /// Assistant and user message uuids it emitted, to spot messages a terminal appended.
+    emitted: Set<str>
+    /// A model change waiting for the running turn to settle.
+    pending_model: Option<Selection> = .None
+}
+
+struct Stopping {
+    ticket: u64
+    turn_id: str
+    deadline_ms: u64
+    /// The interrupt control request, until it is answered.
+    control: str
+}
+
+struct Runtime {
+    session_id: str
+    thread_id: str
+    instance: orch_model.Instance
+    settings: contracts.ClaudeSettings
+    machine: Machine
+    env: agentproc.Env
+    catalog: ClaudeCatalog
+    adapter: Adapter
+    /// The folder the session opened in.
+    cwd: str
+    mcp_endpoint: str
+    mcp_authorization: str
+    prompt_suggestions: bool
+    live: Option<Live> = .None
+    /// Native sessions a process here has opened, so they are resumed.
+    opened: Set<str> = Set.new()
+    /// Native sessions Claude said it does not have.
+    missing: Set<str> = Set.new()
+    budgets: Map<str, Budget> = Map.new()
+    /// Digests of app notes a completed turn delivered, by native session, and the running turn's.
+    delivered: Map<str, Map<str, str>> = Map.new()
+    offered_context: Option<Map<str, str>> = .None
+    events: Vec<std.json.Value> = []
+    app_thread_id: str = ""
+    provider_thread_id: str = ""
+    native_id: str = ""
+    stopping: Option<Stopping> = .None
+    closing: Option<u64> = .None
+    wake_offered: bool = false
+    flushed_ms: u64 = 0
+    unwanted: bool = false
+    /// The starting turn's skills, for `needs_own_turn`, until the session hands them over.
+    pending_skills: Option<(str, Map<str, SkillTarget>)> = .None
+}
+
+fn mono_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+fn now_iso() -> str needs { std.sys.Clock } { iso_from_millis(std.sys.Clock.wall().ns.to_u64() / 1_000_000) }
+
+fn server_env() -> agentproc.Env needs { core.Config } {
+    let env = agentproc.Env.empty()
+    for line in core.Config.environ() {
+        let at = std.text.find(line, "=") ?? continue
+        env.set(line[0..at].clone(), line[at + 1..].clone())
+    }
+    env
+}
+
+fn open_runtime(input: orch_model.OpenSession) -> Runtime needs { SessionWorld, core.Config, std.sys.Fs, std.sys.Clock } {
+    let settings = instance_settings(input.instance)
+    let env = server_env()
+    let home: str = env.get("HOME") ?? "/"
+    let machine = Machine { platform: host_platform(), home, cwd: core.Config.info().cwd.clone(), env }
+    let variables: Vec<contracts.ProviderInstanceEnvironmentVariable> = []
+    for v in input.instance.environment { variables.push(contracts.ProviderInstanceEnvironmentVariable { name: v.0.clone(), value: .Str(v.1.clone()), sensitive: true }) }
+    let process_env = home_environment(machine, settings.home_path, process_environment(machine, settings, variables))
+    let catalog = scope_catalog(bundled_catalog(core.now_ms()), settings.custom_models)
+    let (endpoint, authorization) = SessionWorld.mcp_access(input.thread_id, input.instance.instance_id)
+
+    let open = obj()
+    open.s("providerSessionId", input.provider_session_id)
+    open.v("modelSelection", wire(input.model_selection))
+    open.v("runtimePolicy", wire(input.runtime_policy))
+    let aliases: Map<str, str> = Map.new()
+    for m in catalog.models { for alias in (m.model.aliases ?? []) { aliases.insert(alias.clone(), m.model.slug.clone()) } }
+    let config = Config {
+        instance_id: input.instance.instance_id.clone()
+        context_window: context_window_tokens(catalog, input.model_selection) ?? 200_000
+        config_dir: if settings.home_path.is_empty() { "" } else { resolve_home(machine, settings.home_path, process_env) }
+        model_aliases: aliases
+        idle_compaction_off: settings.idle_compaction is .Off
+    }
+    let adapter = Adapter.open(open.done(), move config, now_iso())
+    Runtime {
+        session_id: input.provider_session_id.clone()
+        thread_id: input.thread_id.clone()
+        instance: input.instance.clone()
+        settings
+        machine
+        env: process_env
+        catalog
+        adapter
+        cwd: text(wire(input.runtime_policy), "cwd")
+        mcp_endpoint: endpoint
+        mcp_authorization: authorization
+        prompt_suggestions: input.prompt_suggestions
+    }
+}
+
+/// Hands buffered events over, in order.
+fn Runtime.publish(mut r: Runtime) needs { orch_model.SessionHost, SessionWorld } {
+    if r.events.is_empty() { return }
+    let typed: Vec<contracts.ProviderAdapterV2Event> = []
+    for event_ in std.mem.take(mut r.events) {
+        let decoded = try from_wire<contracts.ProviderAdapterV2Event>(event_)
+        match move decoded {
+            .Ok(value) => typed.push(value.clone()),
+            .Err(bad) => SessionWorld.warn(r.thread_id, "event ${text(event_, "type")} does not fit the contract: expected ${bad.expected} at byte ${bad.at}"),
+        }
+    }
+    if !orch_model.SessionHost.emit(r.session_id, typed) { r.unwanted = true }
+}
+
+fn Runtime.projects(r: Runtime, cwd: str) -> str { projects_dir(r.env, cwd, r.machine.home) }
+
+fn Runtime.native_of(_r: Runtime, thread: contracts.OrchestrationV2ProviderThread) -> str {
+    let record = wire(thread)
+    text(get(record, "nativeThreadRef"), "nativeId")
+}
+
+fn new_provider_thread(r: Runtime, app_thread_id: str, native: str, title: str, owner_node: str, forked_from: std.json.Value, now: str) -> std.json.Value {
+    let o = obj()
+    o.s("id", orch_model.provider_thread_id(DRIVER, .None, native))
+    o.s("driver", "claudeAgent")
+    o.s("providerInstanceId", r.instance.instance_id)
+    o.s("providerSessionId", r.session_id)
+    o.s("appThreadId", app_thread_id)
+    if owner_node.is_empty() { o.null("ownerNodeId") } else { o.s("ownerNodeId", owner_node) }
+    o.v("nativeThreadRef", native_ref(native, "strong"))
+    o.null("nativeConversationHeadRef")
+    o.s("status", "idle")
+    o.null("firstRunOrdinal")
+    o.null("lastRunOrdinal")
+    o.v("handoffIds", list([]))
+    o.v("forkedFrom", forked_from)
+    let trimmed = contracts.trim_js(title).to_owned()
+    if !trimmed.is_empty() {
+        let metadata = obj()
+        metadata.s("title", trimmed)
+        o.v("nativeMetadata", metadata.done())
+    }
+    o.s("createdAt", now)
+    o.s("updatedAt", now)
+    o.done()
+}
+
+fn thread_reply(record: std.json.Value) -> orch_model.SessionReply {
+    let decoded = try from_wire<contracts.OrchestrationV2ProviderThread>(record)
+    match move decoded {
+        .Ok(t) => .Thread(t.clone()),
+        .Err(bad) => .Failed(misfit("The provider thread record", bad.at, bad.expected)),
+    }
+}
+
+// The process.
+
+/// Stops the process and waits for it, finishing whatever turn it was running.
+fn Runtime.close_live(mut r: Runtime) needs { SessionWorld, orch_model.SessionHost, agentproc.Os, std.sys.Clock, std.sys.Random } {
+    let .Some(live) = std.mem.take(mut r.live) else { return }
+    live.cli.stop(mono_ms())
+    let started = mono_ms()
+    while live.cli.finished().is_none() && mono_ms() - started < CLOSE_LIMIT_MS {
+        live.cli.wait(20)
+        let _ = try live.cli.pump(mut r.adapter, { => core.uuid() }, now_iso(), mut r.events)
+        let _ = live.cli.tick(mono_ms())
+    }
+    if live.cli.finished().is_none() {
+        SessionWorld.warn(r.thread_id, "the claude process did not exit")
+        r.adapter.query_exited(now_iso(), mut r.events)
+    }
+    r.publish()
+}
+
+fn user_invocable_skills(r: Runtime, cwd: str) -> Map<str, SkillTarget> needs { std.sys.Fs } {
+    let out: Map<str, SkillTarget> = Map.new()
+    for s in discover_skills(r.machine, r.settings.home_path, r.settings.launch_args, cwd, r.env) {
+        if !s.enabled || !(s.user_invocable ?? true) { continue }
+        out.insert(s.name.clone(), SkillTarget { path: s.path.clone(), user_invocation_only: s.user_invocation_only ?? false })
+    }
+    out
+}
+
+/// Applies a model change to the running process.
+fn Runtime.apply_live(mut r: Runtime, next: Selection) needs { agentproc.Os } fails { agentproc.SendError } {
+    let .Some(live) = std.mem.take(mut r.live) else { return }
+    let flags = obj()
+    if !next.effort.is_empty() { flags.s("effortLevel", next.effort) }
+    if next.fast_mode is .Some(v) { flags.b("fastMode", v) } else { flags.null("fastMode") }
+    if next.ultracode is .Some(v) { flags.b("ultracode", v) } else { flags.null("ultracode") }
+    let changes_model = live.selection.api_model != next.api_model
+    let sent = try live.cli.apply_flag_settings(flags.done())
+    let model = if changes_model { try live.cli.set_model(next.api_model) } else { sent.clone() }
+    let ok = sent.is_ok() && model.is_ok()
+    live.selection = next.clone()
+    r.live = .Some(live)
+    if !ok { fail .Closed }
+}
+
+/// Makes sure a process that fits this turn is running.
+fn Runtime.ensure_cli(mut r: Runtime, turn: orch_model.TurnInput, native: str, continuation: bool) needs {
+    SessionWorld, orch_model.SessionHost, Accounts, core.Config, agentproc.Os, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} fails { Failure } {
+    let subject: str = turn.run_id.clone()
+    let policy = wire(turn.runtime_policy)
+    let cwd: str = text(policy, "cwd")
+    if continuation {
+        if r.live is .Some(found) && found.native == native && found.cli.finished().is_none() { return }
+        fail Failure { tag: .TurnStart, subject, cause: "The Claude process that did the background work has exited." }
+    }
+    let args = parse_launch_args(r.settings.launch_args)
+    let launch_settings: std.json.Value = .Null
+    if args.settings is .Some(v) && v.trim().starts_with("{") { launch_settings = parse_lenient_json(v) ?? .Null }
+    let instance = ClaudeInstance { instance_id: r.instance.instance_id.clone(), settings: r.settings.clone(), variables: [], usage_access: false }
+    let catalog = Accounts.turn_catalog(instance, r.catalog, cwd, launch_settings)
+    let selection = compile_selection(catalog, turn.model_selection)
+    let thread = wire(turn.provider_thread)
+    let head = try { head_cursor(thread)? } catch { ForkError { message } => fail Failure { tag: .TurnStart, subject, cause: message } }
+    let projects = r.projects(cwd)
+    let persisted = turn.native_thread_has_turns ?? turn.provider_turn_ordinal > 1
+    let resume = !head.is_empty() || r.opened.contains(native) || persisted || transcript_state(projects, native) == .Conversation
+    let binary: str = program_path(expand_home(r.settings.binary_path, r.machine.home), r.env, cwd) ?? r.settings.binary_path
+    let title: str = turn.app_thread.title.clone()
+    let tool_search: Option<str> = .None
+    if user_settings(r.machine, r.settings.home_path, cwd, r.env) is .Some(v) { tool_search = string_at(get(v, "env"), "ENABLE_TOOL_SEARCH") }
+    let request = LaunchInput {
+        binary: binary.clone()
+        cwd: cwd.clone()
+        native_thread_id: native.clone()
+        title: title.clone()
+        resume
+        resume_at: head.clone()
+        policy
+        feedback: match turn.agent_feedback { .Some(m) => text(obj_of("m", wire(m)), "m"), .None => "off" }
+        attachments_dir: core.Config.paths().attachments_dir.clone()
+        launch_args: r.settings.launch_args.clone()
+        auto_compact_window: r.settings.auto_compact_window.clone()
+        mcp_endpoint: r.mcp_endpoint.clone()
+        mcp_authorization: r.mcp_authorization.clone()
+        prompt_suggestions: r.prompt_suggestions && turn.app_thread.delegated_from.is_none()
+        tool_search: if tool_search.is_some() { tool_search } else { r.env.get("ENABLE_TOOL_SEARCH") }
+        home: r.machine.home.clone()
+    }
+    let built = try { build_launch(request, selection)? } catch { LaunchError { message } => fail Failure { tag: .TurnStart, subject, cause: message } }
+    let (launch, key) = built
+
+    if std.mem.take(mut r.live) is .Some(live) {
+        let usable = live.native == native && live.cli.finished().is_none()
+        if usable && !turn.resume && live.key == key {
+            let stale = head.is_empty() && !r.adapter.has_background_work(true)
+                && missed_messages(locate_transcript(projects, native) ?? "", live.emitted)
+            if !stale {
+                let changed = live.selection.identity() != selection.identity()
+                let can = Selection.applies_live(live.selection, selection) && (live.selection.api_model == selection.api_model || live.opened_mode == launch.permission_mode)
+                if !changed || can {
+                    // A denied ExitPlanMode leaves Claude in plan mode.
+                    if live.mode == "plan" && live.opened_mode != "plan" {
+                        let _ = try live.cli.set_permission_mode(live.opened_mode)
+                        live.mode = live.opened_mode.clone()
+                    }
+                    r.live = .Some(live)
+                    if changed {
+                        let applied = try r.apply_live(selection)
+                        if applied is .Err(_) { fail Failure { tag: .TurnStart, subject, cause: "Claude did not take the model change." } }
+                    }
+                    return
+                }
+            }
+        }
+        r.live = .Some(live)
+    }
+    if r.live is .Some(found) && found.cli.finished().is_none() && r.adapter.has_background_work(true) {
+        fail Failure { tag: .TurnStart, subject, cause: "Background work is still running in the current Claude process; wait for it or stop it before changing the session's settings." }
+    }
+    if r.live.is_some() {
+        r.close_live()
+        r.adapter.process_replaced()
+    }
+    let env = claude_environment(r.env.clone(), r.env.get("CLAUDE_CONFIG_DIR") ?? "", resume)
+    let cli = try { Session.start(launch, env, core.Config.paths().state_dir)? } catch {
+        agentproc.SpawnError { .. } => fail Failure { tag: .TurnStart, subject, cause: "Could not start Claude Code ($binary)." }
+        agentproc.SendError.Full | agentproc.SendError.Closed => fail Failure { tag: .TurnStart, subject, cause: "Claude Code ($binary) exited as it started." }
+    }
+    r.live = .Some(Live {
+        cli
+        native: native.clone()
+        key
+        selection
+        opened_mode: launch.permission_mode.clone()
+        mode: launch.permission_mode.clone()
+        title: if resume { "" } else { title }
+        cwd
+        launch_args: r.settings.launch_args.clone()
+        program: program_path(binary, r.env, cwd)
+        emitted: Set.new()
+    })
+    r.adapter.set_opened_mode(launch.permission_mode)
+}
+
+fn obj_of(key: str, value: std.json.Value) -> std.json.Value {
+    let o = obj()
+    o.v(key, value)
+    o.done()
+}
+
+// Operations.
+
+fn turn_record(t: orch_model.TurnInput) -> std.json.Value {
+    let o = obj()
+    o.v("appThread", wire(t.app_thread))
+    o.s("threadId", t.thread_id)
+    o.s("runId", t.run_id)
+    o.v("runOrdinal", std.json.Value.from_i64(t.run_ordinal))
+    o.v("providerTurnOrdinal", std.json.Value.from_i64(t.provider_turn_ordinal))
+    if t.native_thread_has_turns is .Some(v) { o.b("nativeThreadHasTurns", v) }
+    o.s("attemptId", t.attempt_id)
+    o.s("rootNodeId", t.root_node_id)
+    o.v("providerThread", wire(t.provider_thread))
+    o.v("message", wire(t.message))
+    o.v("modelSelection", wire(t.model_selection))
+    o.v("runtimePolicy", wire(t.runtime_policy))
+    o.done()
+}
+
+fn note_records(notes: Option<Vec<orch_model.AppContext>>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if notes is .Some(found) {
+        for n in found {
+            let o = obj()
+            o.s("key", n.key)
+            o.s("text", n.text)
+            if n.updated_at is .Some(at) { o.s("updatedAt", at) }
+            out.push(o.done())
+        }
+    }
+    out
+}
+
+fn digests(notes: Vec<std.json.Value>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for n in notes { out.insert(text(n, "key"), context_digest(text(n, "text"))) }
+    out
+}
+
+fn Runtime.budget(r: Runtime, native: str, thread: std.json.Value) -> Budget {
+    if r.budgets.lookup(native.clone()) is .Some(found) { return found }
+    let used = get(get(thread, "nativeMetadata"), "claudeAttachmentBudget")
+    Budget { bytes: number_at(used, "bytesUsed") ?? 0, pages: number_at(used, "pagesUsed") ?? 0 }
+}
+
+fn budget_record(b: Budget) -> std.json.Value {
+    let o = obj()
+    o.n("bytesUsed", b.bytes)
+    o.n("pagesUsed", b.pages)
+    o.done()
+}
+
+fn attachment_records(attachments: Vec<contracts.ChatAttachment>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for a in attachments { out.push(wire(a)) }
+    out
+}
+
+fn Runtime.start_turn(mut r: Runtime, turn: orch_model.TurnInput, words: str) needs {
+    SessionWorld, orch_model.SessionHost, Accounts, core.Config, agentproc.Os, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} fails { Failure } {
+    let subject: str = turn.run_id.clone()
+    if r.adapter.is_turn_active() {
+        fail Failure { tag: .Protocol, subject, cause: "Claude provider turn ${r.adapter.active_turn_id()} is still active.", reason: "previous_turn_active" }
+    }
+    let native = r.native_of(turn.provider_thread)
+    if native.is_empty() { fail Failure { tag: .TurnStart, subject, cause: "The provider thread has no native Claude session id." } }
+    let record = turn_record(turn)
+    let source = get(record, "message")
+    let continuation = text(source, "createdBy") == "agent" && text(source, "creationSource") == "provider"
+    r.ensure_cli(turn, native, continuation)?
+    r.app_thread_id = turn.thread_id.clone()
+    r.provider_thread_id = text(get(record, "providerThread"), "id")
+    r.native_id = native.clone()
+    r.wake_offered = false
+    r.offered_context = .None
+
+    let message: std.json.Value = .Null
+    if !continuation {
+        let prompt_uuid = core.uuid()
+        let cwd: str = text(get(record, "runtimePolicy"), "cwd")
+        let skills = user_invocable_skills(r, cwd)
+        let budget = r.budget(native, get(record, "providerThread"))
+        if turn.resume {
+            let body = obj()
+            body.s("role", "user")
+            body.v("content", list([]))
+            let m = obj()
+            m.s("type", "user")
+            m.v("message", body.done())
+            m.null("parent_tool_use_id")
+            m.s("uuid", prompt_uuid)
+            message = m.done()
+        } else {
+            let selection = if r.live is .Some(live) { live.selection.clone() } else { compile_selection(r.catalog, turn.model_selection) }
+            let shown = with_prompt_effort(words, selection.prompt_effort)
+            let mentions_from: u64 = 0
+            if turn.inline_context_length is .Some(n) && n > 0 {
+                let rest: str = contracts.trim_js(utf16_suffix(words, n)).to_owned()
+                if shown.len() > rest.len() { mentions_from = shown.len() - rest.len() }
+            }
+            let request = PromptInput { words: shown, attachments: attachment_records(turn.message.attachments), uuid: prompt_uuid.clone(), skills: skills.clone(), mentions_from }
+            let built = try { user_message(request, mut budget, { a => SessionWorld.attachment_path(a) })? } catch { PromptError { message: why, reason } => fail Failure { tag: .Protocol, subject, cause: why, reason } }
+            message = built
+            let notes = note_records(turn.app_context)
+            let seen = r.delivered.lookup(native.clone()) ?? Map.new()
+            if with_app_context(mut message, notes, seen, mut budget) { r.offered_context = .Some(digests(notes)) }
+        }
+        r.budgets.insert(native.clone(), budget)
+        record = with(record, "attachmentBudget", budget_record(budget))
+        r.pending_skills = .Some((r.provider_thread_id.clone(), skills))
+        let started = try r.adapter.start_turn(record, prompt_uuid, now_iso(), mut r.events)
+        if started is .Err(_) { fail Failure { tag: .Protocol, subject, cause: "A turn is still active.", reason: "previous_turn_active" } }
+    } else {
+        let started = try r.adapter.start_turn(record, "", now_iso(), mut r.events)
+        if started is .Err(_) { fail Failure { tag: .Protocol, subject, cause: "A turn is still active.", reason: "previous_turn_active" } }
+    }
+    r.publish()
+    if message.is_null() { return }
+    let .Some(live) = std.mem.take(mut r.live) else { fail Failure { tag: .TurnStart, subject, cause: "Claude Code is not running." } }
+    let title: str = turn.app_thread.title.clone()
+    if live.title != title && !live.title.is_empty() { let _ = try live.cli.rename(native, title) }
+    live.title = title
+    let sent = try live.cli.send_message(message)
+    r.live = .Some(live)
+    if sent is .Err(_) { fail Failure { tag: .TurnStart, subject, cause: "Claude Code stopped reading." } }
+}
+
+/// The text after the first `units` UTF-16 code units.
+fn utf16_suffix(words: str, units: u64) -> str {
+    let seen: u64 = 0
+    let at: u64 = 0
+    for c in words.chars() {
+        if seen >= units { break }
+        seen += if c >= 0x10000 { 2 } else { 1 }
+        at += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    words[at..].clone()
+}
+
+fn Runtime.steer(mut r: Runtime, input: orch_model.SteerInput) -> orch_model.SessionReply needs {
+    SessionWorld, orch_model.SessionHost, agentproc.Os, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} fails { Failure } {
+    let subject: str = input.run_id.clone()
+    let turn_id: str = input.provider_turn_id.clone()
+    if r.live.is_none() { fail Failure { tag: .SteerRun, subject, cause: "The Claude provider thread has no live query." } }
+    if r.adapter.active_turn_id() != turn_id { fail Failure { tag: .SteerRun, subject, cause: "Claude provider turn $turn_id is not the active turn." } }
+    let message = wire(input.message)
+    let cwd: str = if r.live is .Some(live) { live.cwd.clone() } else { "" }
+    if plan_skill_dispatch(text(message, "text"), user_invocable_skills(r, cwd)).is_some() {
+        return .Failed(orch_model.AdapterError.of(.SteerDeclined, DRIVER, subject, ""))
+    }
+    let uuid = core.uuid()
+    let record = obj()
+    record.v("message", message.clone())
+    let native: str = r.native_id.clone()
+    let budget = r.budgets.lookup(native.clone()) ?? Budget {}
+    let effort: str = if r.live is .Some(live) { live.selection.prompt_effort.clone() } else { "" }
+    let request = PromptInput { words: with_prompt_effort(text(message, "text"), effort), attachments: items(get(message, "attachments")), uuid: uuid.clone(), priority: "next", skills: Map.new() }
+    let built = try { user_message(request, mut budget, { a => SessionWorld.attachment_path(a) })? } catch { PromptError { message: why, reason } => fail Failure { tag: .SteerRun, subject, cause: why, reason } }
+    let frame = built
+    let notes = note_records(input.app_context)
+    let seen = match r.offered_context { .Some(m) => m.clone(), .None => r.delivered.lookup(native.clone()) ?? Map.new() }
+    if with_app_context(mut frame, notes, seen, mut budget) { r.offered_context = .Some(digests(notes)) }
+    r.budgets.insert(native, budget)
+    record.v("attachmentBudget", budget_record(budget))
+
+    // Foreground sub-agents go to the background so the steer does not wait for them.
+    let waiting = r.adapter.foreground_subagents()
+    if !waiting.is_empty() && std.mem.take(mut r.live) is .Some(live) {
+        for tool_use in waiting { let _ = try live.cli.background_tasks(tool_use) }
+        r.live = .Some(live)
+    }
+    let _ = r.adapter.steer(record.done(), uuid, now_iso(), mut r.events)
+    r.publish()
+    let .Some(live) = std.mem.take(mut r.live) else { fail Failure { tag: .SteerRun, subject, cause: "Claude Code is not running." } }
+    let sent = try live.cli.send_message(frame)
+    r.live = .Some(live)
+    if sent is .Err(_) { fail Failure { tag: .SteerRun, subject, cause: "Claude Code stopped reading." } }
+    .Done
+}
+
+/// `.None` when the reply comes later.
+fn Runtime.interrupt(mut r: Runtime, ticket: u64, turn_id: str, restart: bool) -> Option<orch_model.SessionReply> needs {
+    SessionWorld, orch_model.SessionHost, agentproc.Os, std.sys.Clock, std.sys.Random,
+} fails { Failure } {
+    if !r.adapter.is_turn_active() && restart {
+        r.close_live()
+        r.adapter.process_replaced()
+        return .Some(.Done)
+    }
+    if r.live.is_none() { fail Failure { tag: .Interrupt, subject: turn_id.clone(), cause: "The Claude provider thread has no live query." } }
+    if r.adapter.active_turn_id() != turn_id { fail Failure { tag: .Interrupt, subject: turn_id.clone(), cause: "Claude provider turn $turn_id is not the active turn." } }
+    r.adapter.interrupt()
+    let control = ""
+    if std.mem.take(mut r.live) is .Some(live) {
+        let sent = try live.cli.interrupt()
+        if sent is .Ok(id) { control = id.clone() }
+        r.live = .Some(live)
+    }
+    r.stopping = .Some(Stopping { ticket, turn_id: turn_id.clone(), deadline_ms: mono_ms() + STOP_CONFIRM_MS, control })
+    .None
+}
+
+/// Claude answers an interrupt and then the process is closed, so nothing it started keeps running.
+fn Runtime.watch_stop(mut r: Runtime) needs { SessionWorld, orch_model.SessionHost, agentproc.Os, std.sys.Clock, std.sys.Random } {
+    let .Some(stop) = std.mem.take(mut r.stopping) else { return }
+    let answered = stop.control.is_empty()
+    if !answered && std.mem.take(mut r.live) is .Some(live) {
+        answered = live.cli.take_reply(stop.control).is_some()
+        r.live = .Some(live)
+    }
+    if answered || r.live.is_none() || !r.adapter.is_turn_active() {
+        r.close_live()
+        r.adapter.process_replaced()
+        r.publish()
+        orch_model.SessionHost.reply(stop.ticket, .Done)
+        return
+    }
+    if mono_ms() >= stop.deadline_ms {
+        // The turn stays open: the CLI may still be working, and the user decides about Force stop.
+        orch_model.SessionHost.reply(stop.ticket, .Failed(orch_model.AdapterError.of(.InterruptTimeout, DRIVER, stop.turn_id, "no answer in ${STOP_CONFIRM_MS}ms")))
+        return
+    }
+    r.stopping = .Some(stop)
+}
+
+fn Runtime.resume_thread(mut r: Runtime, thread: contracts.OrchestrationV2ProviderThread, imported: bool, cwd: str) -> orch_model.SessionReply needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let record = wire(thread)
+    let subject: str = text(record, "id")
+    let native = text(get(record, "nativeThreadRef"), "nativeId")
+    let live_holds = if r.live is .Some(live) { live.native == native } else { false }
+    if !native.is_empty() && !live_holds {
+        if r.missing.contains(native.clone()) { fail Failure { tag: .ResumeThread, subject, cause: "Claude Code has no conversation $native to resume." } }
+        let state = transcript_state(r.projects(cwd), native)
+        // Opening a missing imported session would start an empty one under its id.
+        if state == .Empty || (state == .Missing && imported) {
+            fail Failure { tag: .ResumeThread, subject, cause: "Claude session $native has no conversation to resume." }
+        }
+        // A session imported from the terminal has history but no T3 turns.
+        if state == .Conversation { r.opened.insert(native.clone()) }
+    }
+    let next = with(with(with(record, "providerSessionId", jstr(r.session_id)), "status", jstr("idle")), "updatedAt", jstr(now_iso()))
+    thread_reply(next)
+}
+
+/// The process of `native` is closed before its history is copied or cut.
+fn Runtime.release_native(mut r: Runtime, native: str) needs { SessionWorld, orch_model.SessionHost, agentproc.Os, std.sys.Clock, std.sys.Random } {
+    let holds = if r.live is .Some(live) { live.native == native } else { false }
+    if holds {
+        r.close_live()
+        r.adapter.process_replaced()
+    }
+}
+
+fn turn_records(turns: Vec<contracts.OrchestrationV2ProviderTurn>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for t in turns { out.push(wire(t)) }
+    out
+}
+
+fn Runtime.rollback(mut r: Runtime, thread: contracts.OrchestrationV2ProviderThread, target: orch_model.RollbackTarget, turns: Vec<contracts.OrchestrationV2ProviderTurn>) -> orch_model.SessionReply needs {
+    SessionWorld, orch_model.SessionHost, agentproc.Os, std.sys.Clock, std.sys.Random,
+} fails { Failure } {
+    let record = wire(thread)
+    let subject: str = text(record, "id")
+    if r.adapter.is_turn_active() { fail Failure { tag: .RollbackThread, subject, cause: "Cannot roll back while provider turn ${r.adapter.active_turn_id()} is active." } }
+    let native: str = text(get(record, "nativeThreadRef"), "nativeId")
+    if native.is_empty() { fail Failure { tag: .RollbackThread, subject, cause: "The provider thread has no native Claude session id." } }
+    r.release_native(native)
+    // The rewound history may no longer hold the turns that carried app notes.
+    let _ = r.delivered.shift_remove(native.clone())
+    let now = now_iso()
+    let at = ""
+    let ordinal: i64 = 0
+    let from_start = false
+    match target {
+        .ThreadStart { .. } => {
+            from_start = true
+            at = text(get(record, "nativeMetadata"), "forkHeadMessageId")
+        }
+        .ProviderTurn { app_run_ordinal, provider_turn, message, .. } => {
+            ordinal = app_run_ordinal
+            let words: std.json.Value = .Null
+            if message is .Some(m) { words = wire(m) }
+            at = try { rollback_cursor(record, wire(provider_turn), turn_records(turns), words)? } catch { ForkError { message: why } => fail Failure { tag: .RollbackThread, subject, cause: why } }
+        }
+    }
+    let next: std.json.Value = .Null
+    if from_start && at.is_empty() {
+        let app: str = text(record, "appThreadId")
+        next = new_provider_thread(r, app, core.uuid(), "", text(record, "ownerNodeId"), get(record, "forkedFrom"), now)
+        next = with(next, "handoffIds", get(record, "handoffIds"))
+    } else {
+        next = record.clone()
+        let metadata = get(next, "nativeMetadata")
+        if !metadata.is_null() { next = with(next, "nativeMetadata", without(metadata, "claudeDeliveredAppContext")) }
+        next = with(next, "providerSessionId", jstr(r.session_id))
+        next = with(next, "nativeConversationHeadRef", if at.is_empty() { null() } else { native_ref(at, "weak") })
+        next = with(next, "status", jstr("idle"))
+        next = with(next, "lastRunOrdinal", std.json.Value.from_i64(ordinal))
+        next = with(next, "updatedAt", jstr(now))
+    }
+    let decoded = try from_wire<contracts.OrchestrationV2ProviderThread>(next)
+    match move decoded {
+        .Ok(t) => .Snapshot(orch_model.ThreadSnapshot { provider_thread: t.clone() }),
+        .Err(bad) => .Failed(misfit("The rolled back thread", bad.at, bad.expected)),
+    }
+}
+
+fn Runtime.fork_thread(mut r: Runtime, f: orch_model.ForkInput) -> orch_model.SessionReply needs {
+    SessionWorld, orch_model.SessionHost, agentproc.Os, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} fails { Failure } {
+    let source = wire(f.source_provider_thread)
+    let subject: str = text(source, "id")
+    if r.adapter.is_turn_active() { fail Failure { tag: .ForkThread, subject, cause: "Cannot fork while provider turn ${r.adapter.active_turn_id()} is active." } }
+    let native: str = text(get(source, "nativeThreadRef"), "nativeId")
+    if native.is_empty() { fail Failure { tag: .ForkThread, subject, cause: "The provider thread has no native Claude session id." } }
+    r.release_native(native)
+    let words: std.json.Value = .Null
+    if f.message is .Some(m) { words = wire(m) }
+    let turn_id: str = f.provider_turn_id ?? ""
+    let up_to = try { fork_cursor(source, turn_records(f.source_provider_turns ?? []), turn_id, words)? } catch { ForkError { message } => fail Failure { tag: .ForkThread, subject, cause: message } }
+    let now = now_iso()
+    let fork_id = core.uuid()
+    let cwd: str = if f.runtime_policy is .Some(p) { text(wire(p), "cwd") } else { "" }
+    let forked = try { fork_session(r.projects(cwd), native, up_to, now, fork_id, { => core.uuid() })? } catch { ForkError { message } => fail Failure { tag: .ForkThread, subject, cause: message } }
+    r.opened.insert(forked.session_id.clone())
+    let from = obj()
+    from.s("providerThreadId", subject)
+    if !turn_id.is_empty() { from.s("providerTurnId", turn_id) }
+    let owner: str = f.owner_node_id ?? ""
+    let record = new_provider_thread(r, f.target_thread_id, forked.session_id, "", owner, from.done(), now)
+    let metadata = obj()
+    let kept = false
+    if forked.head_message_id is .Some(head) {
+        metadata.s("forkHeadMessageId", head)
+        kept = true
+    }
+    let used = get(get(source, "nativeMetadata"), "claudeAttachmentBudget")
+    if !used.is_null() {
+        metadata.v("claudeAttachmentBudget", used)
+        kept = true
+    }
+    if kept { record = with(record, "nativeMetadata", metadata.done()) }
+    thread_reply(record)
+}
+
+fn Runtime.respond(mut r: Runtime, request_id: str, decision: Option<contracts.ProviderApprovalDecision>, feedback: Option<str>, answers_json: Option<str>) -> orch_model.SessionReply needs { agentproc.Os } fails { Failure } {
+    let o = obj()
+    o.s("requestId", request_id)
+    if decision is .Some(d) { o.v("decision", wire(d)) }
+    if feedback is .Some(f) { o.s("feedback", f) }
+    if answers_json is .Some(a) { o.v("answers", parse_json(a) ?? .Null) }
+    let .Some(live) = std.mem.take(mut r.live) else { fail Failure { tag: .RuntimeRequestResponse, subject: request_id.clone(), cause: "No pending Claude runtime request $request_id." } }
+    let sent = try {
+        live.cli.respond(mut r.adapter, o.done())?
+        true
+    } catch {
+        agentproc.SendError.Full | agentproc.SendError.Closed => false
+        NoSuchRequest { .. } => false
+    }
+    r.live = .Some(live)
+    if !sent { fail Failure { tag: .RuntimeRequestResponse, subject: request_id.clone(), cause: "No pending Claude runtime request $request_id." } }
+    .Done
+}
+
+fn Runtime.handle(mut r: Runtime, ticket: orch_model.Ticket) needs {
+    SessionWorld, orch_model.SessionHost, Accounts, core.Config, agentproc.Os, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    if ticket.op is .Close {
+        r.closing = .Some(ticket.id)
+        return
+    }
+    let answered = try r.run_op(ticket)
+    // Events that led to an answer go first.
+    r.publish()
+    match move answered {
+        .Ok(reply) => if reply is .Some(found) { orch_model.SessionHost.reply(ticket.id, found.clone()) },
+        .Err(f) => orch_model.SessionHost.reply(ticket.id, f.reply()),
+    }
+}
+
+fn unsupported(what: str) -> orch_model.SessionReply { .Failed(orch_model.AdapterError.of(.Unsupported, DRIVER, what, "")) }
+
+fn Runtime.run_op(mut r: Runtime, ticket: orch_model.Ticket) -> Option<orch_model.SessionReply> needs {
+    SessionWorld, orch_model.SessionHost, Accounts, core.Config, agentproc.Os, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} fails { Failure } {
+    let reply: orch_model.SessionReply = match ticket.op {
+        .EnsureThread { thread_id, title, existing, force_new_native_thread, .. } => {
+            if existing is .Some(found) && !force_new_native_thread {
+                .Thread(found.clone())
+            } else {
+                thread_reply(new_provider_thread(r, thread_id, core.uuid(), title ?? "", "", .Null, now_iso()))
+            }
+        }
+        .ResumeThread { provider_thread, imported_native_session, runtime_policy, .. } => {
+            let cwd: str = if runtime_policy is .Some(p) { text(wire(p), "cwd") } else { r.cwd.clone() }
+            r.resume_thread(provider_thread, imported_native_session, cwd)?
+        }
+        .InjectHistory { .. } => .Flag(false),
+        .StartTurn(t) => {
+            r.start_turn(t, t.message.text)?
+            .Done
+        }
+        .ResumeTurn(t) => {
+            r.start_turn(t, t.message.text)?
+            .Done
+        }
+        .CompactThread(t) => {
+            r.start_turn(t, "/compact")?
+            .Done
+        }
+        .SteerTurn(s) => r.steer(s)?,
+        .InterruptTurn { provider_turn_id, request_runtime_restart, .. } => return r.interrupt(ticket.id, provider_turn_id, request_runtime_restart)?,
+        .ApplyModelSelection { provider_thread, model_selection } => {
+            let native = r.native_of(provider_thread)
+            let next = compile_selection(r.catalog, model_selection)
+            let active = r.adapter.is_turn_active()
+            if std.mem.take(mut r.live) is .Some(live) {
+                let applies = live.native == native && live.selection.identity() != next.identity() && Selection.applies_live(live.selection, next)
+                // A model change waits for the running turn, so its run keeps one model.
+                let waits = applies && live.selection.api_model != next.api_model && active
+                if waits { live.pending_model = .Some(next.clone()) }
+                r.live = .Some(live)
+                if applies && !waits { let _ = try r.apply_live(next) }
+            }
+            .Done
+        }
+        .ApplyThreadTitle { provider_thread, title } => {
+            let native = r.native_of(provider_thread)
+            if std.mem.take(mut r.live) is .Some(live) {
+                if live.native == native && live.title != title {
+                    let _ = try live.cli.rename(native, title)
+                    live.title = title.clone()
+                }
+                r.live = .Some(live)
+            }
+            .Done
+        }
+        .StopTask { task_id, .. } | .StopSubagent { native_task_id: task_id, .. } => {
+            if r.adapter.running_subagent(task_id).is_none() || r.live.is_none() {
+                if ticket.op is .StopSubagent { return .Some(.Done) }
+                fail Failure { tag: .Protocol, subject: task_id.clone(), cause: "No running workflow task belongs to this provider thread" }
+            }
+            if std.mem.take(mut r.live) is .Some(live) {
+                let _ = try live.cli.stop_task(task_id)
+                r.live = .Some(live)
+            }
+            .Done
+        }
+        .AwaitBackgroundTasks { task_ids, awaited, .. } => {
+            let matched = r.adapter.running_tasks(task_ids)
+            r.adapter.set_awaited(matched, awaited, now_iso(), mut r.events)
+            .Ids(matched)
+        }
+        .UnloadThread { provider_thread, .. } => {
+            r.release_native(r.native_of(provider_thread))
+            .Done
+        }
+        .RespondToRuntimeRequest { request_id, decision, feedback, answers_json } => r.respond(request_id, decision, feedback, answers_json)?,
+        .ReadThreadSnapshot { provider_thread } => fail Failure { tag: .ReadThreadSnapshot, subject: provider_thread.id.value.clone(), cause: "Claude V2 adapter does not implement snapshots." },
+        .RollbackThread { provider_thread, target, provider_thread_turns } => r.rollback(provider_thread, target, provider_thread_turns)?,
+        .ForkThread(f) => r.fork_thread(f)?,
+        .HasBackgroundWork { include_subagents, .. } => .Flag(r.live.is_some() && r.adapter.has_background_work(include_subagents)),
+        .UploadFeedback { .. } => unsupported("feedback upload"),
+        .NativeTurnKept { .. } => .Flag(true),
+        .McpListTools { .. } | .McpCallTool { .. } | .McpReadResource { .. } => unsupported("MCP apps"),
+        .McpSignInStart { .. } | .McpSignInComplete { .. } | .McpReconnect { .. } => unsupported("MCP sign-in"),
+        .Close => .Done,
+    }
+    .Some(reply)
+}
+
+/// Waits for the process or a new operation.
+fn Runtime.wait(r: Runtime, wake: i32, limit_ms: u64) needs { agentproc.Os } {
+    let watches: Vec<agentproc.Watch> = []
+    if r.live is .Some(live) { watches = live.cli.watches() }
+    let first = std.os.poll_batch(wake, std.os.POLLIN)
+    for i in 0..watches.len() {
+        first.items[i + 1] = std.os.PollFd { fd: watches[i].fd, events: if watches[i].write { std.os.POLLOUT } else { std.os.POLLIN }, revents: 0i16 }
+    }
+    // An interrupted or failed poll only means an early read.
+    let _ = try std.os.Libc.poll(mut first, std.ffi.CNfds.from_u64(watches.len() + 1), limit_ms.to_i32())
+}
+
+/// Reads the process and notes what it says about the session.
+fn Runtime.pump(mut r: Runtime) needs { SessionWorld, agentproc.Os, std.sys.Clock, std.sys.Random } {
+    let .Some(live) = std.mem.take(mut r.live) else { return }
+    let from = r.events.len()
+    let sent = try live.cli.pump(mut r.adapter, { => core.uuid() }, now_iso(), mut r.events)
+    if sent is .Err(_) { SessionWorld.warn(r.thread_id, "claude stopped reading its input") }
+    let _ = live.cli.tick(mono_ms())
+    for i in from..r.events.len() {
+        let event_ = r.events[i].clone()
+        if text(event_, "type") != "turn.terminal" { continue }
+        // App notes count as delivered once their turn completes.
+        if text(event_, "status") == "completed" && std.mem.take(mut r.offered_context) is .Some(notes) { r.delivered.insert(live.native.clone(), notes.clone()) }
+    }
+    if r.adapter.saw_init() && !live.init_seen {
+        live.init_seen = true
+        r.opened.insert(live.native.clone())
+    }
+    for uuid in r.adapter.take_message_uuids() { live.emitted.insert(uuid.clone()) }
+    if r.adapter.take_conversation_not_found() {
+        r.missing.insert(live.native.clone())
+        let _ = r.opened.remove(live.native.clone())
+    }
+    if live.cli.finished().is_some() {
+        if live.cli.stderr_tail().contains("No conversation found with session ID:") {
+            r.missing.insert(live.native.clone())
+            let _ = r.opened.remove(live.native.clone())
+        }
+        return
+    }
+    let pending = std.mem.take(mut live.pending_model)
+    r.live = .Some(live)
+    if pending is .Some(next) {
+        if r.adapter.is_turn_active() {
+            if std.mem.take(mut r.live) is .Some(back) {
+                back.pending_model = .Some(next.clone())
+                r.live = .Some(back)
+            }
+        } else {
+            let _ = try r.apply_live(next.clone())
+        }
+    }
+}
+
+fn Runtime.interval(mut r: Runtime) needs { SessionWorld, orch_model.SessionHost, agentproc.Os, std.sys.Clock, std.sys.Random } {
+    let now = mono_ms()
+    if r.adapter.is_turn_active() && now - r.flushed_ms >= FLUSH_MS {
+        r.flushed_ms = now
+        r.adapter.flush(now_iso(), mut r.events)
+    }
+    r.watch_stop()
+    if !r.wake_offered && r.adapter.wants_continuation() is .Some(detail) {
+        r.wake_offered = true
+        let offered = SessionWorld.offer_wake(r.session_id, r.app_thread_id, r.provider_thread_id, detail)
+        if !offered { SessionWorld.warn(r.thread_id, "background work finished, but no continuation turn can be started yet") }
+    }
+}
+
+const TRAITS: orch_model.SessionTraits = orch_model.SessionTraits {
+    background_tasks_end_with_process: true, resume_turn: true, compact_thread: true, apply_model_selection: true,
+    apply_thread_title: true, stop_task: true, await_background_tasks: true, stop_subagent: true, unload_thread: true,
+}
+
+fn run_session(input: orch_model.OpenSession, skills: view std.sync.Shared<std.sync.Mutex<SharedSkills>>) needs {
+    orch_model.SessionHost, SessionWorld, Accounts, core.Config, agentproc.Os, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} fails { orch_model.AdapterError } {
+    let r = open_runtime(input)
+    let decoded = try from_wire<contracts.OrchestrationV2ProviderSession>(r.adapter.session_record())
+    match move decoded {
+        .Ok(s) => orch_model.SessionHost.opened(input.provider_session_id, orch_model.OpenedSession { session: s.clone(), traits: TRAITS }),
+        .Err(bad) => fail orch_model.AdapterError.of(.OpenSession, DRIVER, input.provider_session_id, "the session record does not fit the contract: expected ${bad.expected} at byte ${bad.at}"),
+    }
+    let wake = orch_model.SessionHost.wake_fd(input.provider_session_id)
+    while r.closing.is_none() && !r.unwanted {
+        let busy = r.adapter.is_turn_active() || r.stopping.is_some()
+        r.wait(wake, if busy { FLUSH_MS } else if wake < 0 { 20 } else { IDLE_WAIT_MS })
+        while orch_model.SessionHost.next(input.provider_session_id) is .Some(ticket) {
+            r.handle(ticket)
+            if r.pending_skills is .Some(found) {
+                let (thread, names) = (found.0.clone(), found.1.clone())
+                std.sync.Shared.with_mutex(skills, { mut s => s.by_thread.insert(thread.clone(), names.clone()) })
+                r.pending_skills = .None
+            }
+            if r.closing.is_some() { break }
+        }
+        r.pump()
+        r.interval()
+        r.publish()
+    }
+    r.close_live()
+    r.publish()
+    if r.stopping is .Some(stop) { orch_model.SessionHost.reply(stop.ticket, .Done) }
+    if r.closing is .Some(ticket) { orch_model.SessionHost.reply(ticket, .Done) }
+}
