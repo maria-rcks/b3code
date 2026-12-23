@@ -1,0 +1,555 @@
+/// The SSH device hosts themselves (`SshDeviceHost.make`): one port forward per host, held while its
+/// hub answers and opened again when it is lost.
+///
+/// Every call blocks its thread for as long as ssh takes. One lock per host orders starts, stops and
+/// reconnects. A connected host has one loop watching it, which ends with the connection.
+///
+/// Covers [[SshHosts.Live]], [[SshReady]], [[SshReady.None]], [[SshWatch]], [[SshHost.Loops]].
+namespace device
+
+/// Told when a host connects with an agent daemon although nobody is waiting for
+/// [[SshHosts.ensure_agent_ready]]: its port and token are new, so agents need their files written
+/// again. The host's lock is held, so an implementation must not call [[SshHosts]]. A failure drops
+/// the connection, which is then tried again.
+pub shareable service SshReady { fn reconnected(host_id: str, agent: AgentDevice) fails { HostFault } }
+
+pub layer SshReady.None: SshReady { fn reconnected(_host_id: str, _agent: AgentDevice) fails { HostFault } {} }
+
+/// Watches one connection until it is lost for good or replaced; [[SshHost.Loops]] runs it.
+pub shareable service SshWatch { fn watch(arg: str) }
+
+const SSH_WATCH_LOOP: str = "device.ssh.watch"
+const SSH_HELD_TIMEOUT_MS: u64 = 15_000
+const SSH_READY_TIMEOUT_MS: u64 = 15_000
+const SSH_HEALTH_EVERY_MS: u64 = 10_000
+const SSH_HEALTH_TIMEOUT_MS: u64 = 5_000
+/// A loaded host misses a probe or two while it still works, and reconnecting drops the forward in use.
+const SSH_UNHEALTHY_LIMIT: u64 = 3
+const SSH_LONGEST_DELAY_MS: u64 = 30_000
+/// How soon a lost ssh, a replaced connection or a shutdown is noticed.
+const SSH_TICK_MS: u64 = 500
+
+/// One configured host. A host that changes gets a new one, so work still waiting on the old one
+/// cannot touch it.
+priv struct SshHost {
+    id: u64,
+    config: contracts.SshDeviceHostConfig,
+    owner: str,
+    summary: contracts.DeviceHostSummaryLocal,
+    /// The user stopped it: nothing reconnects.
+    stopped: bool = false,
+    /// Helpers may run over there.
+    activated: bool = false,
+    wants_agent: bool = false,
+    ready: Option<Ready> = .None,
+    /// The connection that counts, `0` for none. It outlives its ssh while the watcher reconnects.
+    conn: u64 = 0,
+    /// Its ssh, `0` once ended.
+    child: u64 = 0,
+    busy: bool = false,
+}
+
+priv struct SshBook { next: u64, hosts: Vec<SshHost>, names: Map<str, u64> }
+
+priv fn no_ssh_hosts() -> Shared<Mutex<SshBook>> { std.sync.Shared.new_mutex<SshBook>(SshBook { next: 1, hosts: [], names: Map.new() }) }
+
+pub layer SshHosts.Live: SshHosts, SshWatch needs { ssh.Runner, ssh.Askpass, ssh.Link, LocalNet, SshReady, DeviceState, core.Config, core.Spawner, std.Log, std.sys.Fs, std.sys.Clock } {
+    let book: Shared<Mutex<SshBook>> = no_ssh_hosts()
+    defer ssh_stop_all(book)
+
+    fn start(config: contracts.SshDeviceHostConfig) { ssh_add_host(book, config) }
+    fn remove(host_id: str) { ssh_remove_host(book, host_id) }
+    fn summary(host_id: str) -> contracts.DeviceHostSummary { .Local(ssh_summary_for(book, host_id)) }
+    fn inspect(host_id: str) -> contracts.DeviceHostSummary fails { HostFault } { .Local(ssh_inspect_host(book, host_id)?) }
+    fn platform_availability(host_id: str, platform: contracts.DevicePlatform) -> contracts.DevicePlatformAvailability { ssh_platform_of(book, host_id, platform) }
+    fn ensure_ready(host_id: str) -> Ready fails { HostFault } { ssh_get_ready(book, ssh_named(book, host_id)?)? }
+    fn ensure_agent_ready(host_id: str) -> Ready fails { HostFault } { ssh_get_agent_ready(book, ssh_named(book, host_id)?)? }
+    fn current(host_id: str) -> Option<Ready> { ssh_current_ready(book, host_id) }
+    fn stop_agent(host_id: str) { if (try ssh_named(book, host_id)) is .Ok(id) { ssh_disable_agent(book, id) } }
+    fn stop(host_id: str) { if (try ssh_named(book, host_id)) is .Ok(id) { ssh_stop_host(book, id) } }
+    fn run(host_id: str, args: RunArgs) -> RunOut { ssh_run_on(book, host_id, args) }
+    fn probe(config: contracts.SshDeviceHostConfig) -> contracts.DeviceHostSummary fails { contracts.DeviceError } {
+        match (try ssh_probe_host(config, ssh_owner_for(config.id))) { .Ok(s) => .Local(s.clone()), .Err(f) => fail ssh_probe_device_error(f, config) }
+    }
+    fn is_local(config: contracts.SshDeviceHostConfig) -> bool { ssh_is_this_machine(config) }
+
+    fn watch(arg: str) { ssh_watch_connection(book, arg) }
+}
+
+pub layer SshHost.Loops: core.Loops needs { core.Loops, SshWatch } {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: SSH_WATCH_LOOP, on_demand: true })
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) {
+        match name {
+            "device.ssh.watch" => SshWatch.watch(arg)
+            _ => core.Loops.run(name, arg)
+        }
+    }
+}
+
+// The book. Each of these holds the mutex for a moment only.
+
+priv fn ssh_changed_host() -> HostFault { .Unavailable { reason: "Host configuration changed. Retry the operation." } }
+
+priv fn ssh_named(book: Shared<Mutex<SshBook>>, host_id: str) -> u64 fails { HostFault } {
+    let found: Option<u64> = std.sync.Shared.with_mutex(book, { mut b => b.names.lookup(host_id) })
+    found ?? fail ssh_changed_host()
+}
+
+priv fn SshBook.at(b: SshBook, id: u64) -> Option<u64> { b.hosts.find_index({ h => h.id == id }) }
+
+priv fn ssh_host_of(book: Shared<Mutex<SshBook>>, id: u64) -> Option<SshHost> {
+    std.sync.Shared.with_mutex(book, { mut b => match b.at(id) { .Some(i) => .Some(b.hosts[i].clone()), .None => .None } })
+}
+
+/// Changes a host if it is still there.
+priv enum SshEdit {
+    Stopped(bool)
+    Activated(bool)
+    WantsAgent(bool)
+    Summary(contracts.DeviceHostSummaryLocal)
+    Platforms(Vec<contracts.DevicePlatformAvailability>)
+    Opened { conn: u64, child: u64 }
+    Ready(Ready)
+    /// The watcher takes the connection back after a failed try.
+    Watched(u64)
+}
+
+priv fn SshHost.apply(mut h: SshHost, e: SshEdit) {
+    match e {
+        .Stopped(v) => h.stopped = v
+        .Activated(v) => h.activated = v
+        .WantsAgent(v) => h.wants_agent = v
+        .Summary(s) => h.summary = s.clone()
+        .Platforms(p) => h.summary.platforms = p.clone()
+        .Opened { conn, child } => { h.conn = conn; h.child = child }
+        .Ready(r) => h.ready = .Some(r.clone())
+        .Watched(conn) => h.conn = conn
+    }
+}
+
+priv fn ssh_edit(book: Shared<Mutex<SshBook>>, id: u64, e: SshEdit) {
+    std.sync.Shared.with_mutex(book, { mut b => if b.at(id) is .Some(i) { b.hosts[i].apply(e) } })
+}
+
+priv fn ssh_new_connection(book: Shared<Mutex<SshBook>>) -> u64 { std.sync.Shared.with_mutex(book, { mut b => { b.next += 1; b.next } }) }
+
+/// Takes the ssh to end, `0` when it has ended. The watcher passes the `conn` it watches and gets
+/// `.None` once that is not the connection that counts; it keeps it, to reconnect.
+priv fn ssh_take_child(mut b: SshBook, id: u64, conn: u64) -> Option<u64> {
+    let i = b.at(id)?
+    if conn != 0 && (b.hosts[i].conn != conn || b.hosts[i].stopped) { return .None }
+    if conn == 0 { b.hosts[i].conn = 0 }
+    b.hosts[i].ready = .None
+    .Some(std.mem.replace(mut b.hosts[i].child, 0))
+}
+
+/// Forgets the connection, then ends its ssh and with it the forwards.
+priv fn ssh_close_connection(book: Shared<Mutex<SshBook>>, id: u64) needs { ssh.Runner } {
+    let child = std.sync.Shared.with_mutex(book, { mut b => ssh_take_child(mut b, id, 0) }) ?? 0
+    if child != 0 { ssh.Runner.stop(child) }
+}
+
+priv fn ssh_try_lock(mut b: SshBook, id: u64) -> Option<bool> {
+    let .Some(i) = b.at(id) else { return .None }
+    .Some(!std.mem.replace(mut b.hosts[i].busy, true))
+}
+
+/// Waits for the host's lock. `false` when the host is gone or the server stops.
+priv fn ssh_lock_host(book: Shared<Mutex<SshBook>>, id: u64) -> bool needs { std.sys.Clock } {
+    loop {
+        match std.sync.Shared.with_mutex(book, { mut b => ssh_try_lock(mut b, id) }) {
+            .None => return false
+            .Some(true) => return true
+            .Some(false) => {}
+        }
+        if std.tasks.scope_cancelled() { return false }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn ssh_unlock_host(book: Shared<Mutex<SshBook>>, id: u64) {
+    std.sync.Shared.with_mutex(book, { mut b => if b.at(id) is .Some(i) { b.hosts[i].busy = false } })
+}
+
+// What the service asks.
+
+priv fn ssh_add_host(book: Shared<Mutex<SshBook>>, config: contracts.SshDeviceHostConfig) needs { core.Config, std.sys.Fs } {
+    let owner = ssh_owner_for(config.id)
+    std.sync.Shared.with_mutex(book, { mut b =>
+        b.next += 1
+        let id = b.next
+        let summary = ssh_summary(config, SshProbed { platforms: [], tools: .None })
+        b.hosts.push(SshHost { id, config: config.clone(), owner: owner.clone(), summary })
+        b.names.insert(config.id.clone(), id)
+    })
+}
+
+priv fn ssh_remove_host(book: Shared<Mutex<SshBook>>, host_id: str) needs { ssh.Runner, ssh.Askpass, std.Log, std.sys.Clock } {
+    let .Some(id) = std.sync.Shared.with_mutex(book, { mut b => b.names.remove(host_id) }) else { return }
+    ssh_stop_host(book, id)
+    std.sync.Shared.with_mutex(book, { mut b => b.hosts.retain { h => h.id != id } })
+}
+
+priv fn ssh_stop_all(book: Shared<Mutex<SshBook>>) needs { ssh.Runner, ssh.Askpass, std.Log, std.sys.Clock } {
+    let ids: Vec<u64> = std.sync.Shared.with_mutex(book, { mut b => [h.id for h in b.hosts] })
+    for id in ids { ssh_stop_host(book, id) }
+}
+
+priv fn ssh_named_host(book: Shared<Mutex<SshBook>>, host_id: str) -> Option<SshHost> {
+    let .Ok(id) = try ssh_named(book, host_id) else { return .None }
+    ssh_host_of(book, id)
+}
+
+priv fn ssh_summary_for(book: Shared<Mutex<SshBook>>, host_id: str) -> contracts.DeviceHostSummaryLocal {
+    if ssh_named_host(book, host_id) is .Some(h) { return h.summary.clone() }
+    contracts.DeviceHostSummaryLocal { id: host_id.clone(), label: host_id.clone(), platforms: [], hub_installed: false, agent_device_installed: false, kind: .Ssh }
+}
+
+priv fn ssh_current_ready(book: Shared<Mutex<SshBook>>, host_id: str) -> Option<Ready> {
+    match ssh_named_host(book, host_id) { .Some(h) => h.ready.clone(), .None => .None }
+}
+
+priv fn ssh_probed_summary(h: SshHost) -> contracts.DeviceHostSummaryLocal needs { ssh.Runner, ssh.Askpass, std.Log } fails { HostFault } {
+    match (try ssh_probe_host(h.config, h.owner)) { .Ok(s) => s.clone(), .Err(f) => fail ssh_probe_host_fault(f, h.config.target) }
+}
+
+priv fn ssh_inspect_host(book: Shared<Mutex<SshBook>>, host_id: str) -> contracts.DeviceHostSummaryLocal needs { ssh.Runner, ssh.Askpass, std.Log } fails { HostFault } {
+    let h = ssh_named_host(book, host_id) ?? fail ssh_changed_host()
+    let found = ssh_probed_summary(h)?
+    ssh_edit(book, h.id, .Summary(found.clone()))
+    found
+}
+
+priv fn ssh_platform_of(book: Shared<Mutex<SshBook>>, host_id: str, platform: contracts.DevicePlatform) -> contracts.DevicePlatformAvailability needs { ssh.Runner, ssh.Askpass, std.Log } {
+    let away = contracts.DevicePlatformAvailability { platform, available: false, reason: .Some("Cannot reach device host. Test its SSH connection in Settings.") }
+    let .Some(h) = ssh_named_host(book, host_id) else { return away }
+    let .Ok(found) = try ssh_probed_summary(h) else { return away }
+    ssh_edit(book, h.id, .Platforms(found.platforms.clone()))
+    for p in found.platforms { if p.platform == platform { return p.clone() } }
+    away
+}
+
+/// Runs from the hub's own folder, so relative programs and `PATH` entries mean the same.
+priv fn ssh_run_on(book: Shared<Mutex<SshBook>>, host_id: str, args: RunArgs) -> RunOut needs { ssh.Runner, ssh.Askpass, std.Log } {
+    let .Some(h) = ssh_named_host(book, host_id) else { return RunOut { code: 127, stderr: "Host configuration changed. Retry the operation." } }
+    let words: Vec<str> = [ssh_quote_remote(args.command)]
+    for a in args.args { words.push(ssh_quote_remote(a)) }
+    let ran = try ssh.run_command(ssh_target(h.config), ssh.RunOptions {
+        pre_host_args: ssh_identity_args(h.config),
+        remote_command: ssh_remote_command("cd \"$$HOME/.t3/device/hosts/${h.owner}\" && exec ${std.text.join(words, " ")}"),
+        stdin: args.stdin.clone(),
+        timeout_ms: args.timeout_ms ?? 60_000,
+        keep_error_tail: true,
+    })
+    match ran {
+        .Ok(o) => RunOut { code: 0, stdout: o.stdout.clone(), stderr: o.stderr.clone() }
+        .Err(e) => match e {
+            .Command { exit_code, stdout, .. } => RunOut { code: (exit_code ?? 127).to_i64(), stdout: stdout.clone() ?? "", stderr: e.message() }
+            _ => RunOut { code: 127, stderr: e.message() }
+        }
+    }
+}
+
+priv fn ssh_get_ready(book: Shared<Mutex<SshBook>>, id: u64) -> Ready needs { ssh.Runner, ssh.Askpass, ssh.Link, SshReady, DeviceState, core.Spawner, std.Log, std.sys.Clock } fails { HostFault } {
+    if !ssh_lock_host(book, id) { fail ssh_changed_host() }
+    defer ssh_unlock_host(book, id)
+    ssh_edit(book, id, .Stopped(false))
+    let h = ssh_host_of(book, id) ?? fail ssh_changed_host()
+    if h.ready is .Some(r) { return r.clone() }
+    let found = ssh_probed_summary(h)?
+    ssh_edit(book, id, .Summary(found.clone()))
+    if found.hub_installed { DeviceState.set_status(h.config.id, .Starting, .None) } else {
+        DeviceState.set_status(h.config.id, .Installing, .Some(tool_install_message("device hub", match found.tools { .Some(t) => .Some(t.hub.clone()), .None => .None })))
+    }
+    ssh_connect(book, id, true)?
+}
+
+priv fn ssh_get_agent_ready(book: Shared<Mutex<SshBook>>, id: u64) -> Ready needs { ssh.Runner, ssh.Askpass, ssh.Link, SshReady, DeviceState, core.Spawner, std.Log, std.sys.Clock } fails { HostFault } {
+    let _ = ssh_get_ready(book, id)?
+    let h = ssh_host_of(book, id) ?? fail ssh_changed_host()
+    if h.summary.agent_device_installed { DeviceState.set_status(h.config.id, .Starting, .None) } else {
+        DeviceState.set_status(h.config.id, .Installing, .Some(tool_install_message("agent tools", match h.summary.tools { .Some(t) => .Some(t.agent.clone()), .None => .None })))
+    }
+    let r = ssh_enable_agent(book, id)?
+    if r.agent.is_none() { fail .Failed { step: "starting agent tools", actionable: .None } }
+    r
+}
+
+priv fn ssh_enable_agent(book: Shared<Mutex<SshBook>>, id: u64) -> Ready needs { ssh.Runner, ssh.Askpass, ssh.Link, SshReady, DeviceState, core.Spawner, std.Log, std.sys.Clock } fails { HostFault } {
+    if !ssh_lock_host(book, id) { fail ssh_changed_host() }
+    defer ssh_unlock_host(book, id)
+    ssh_edit(book, id, .WantsAgent(true))
+    let h = ssh_host_of(book, id) ?? fail ssh_changed_host()
+    if h.ready is .Some(r) && r.agent.is_some() { return r.clone() }
+    ssh_close_connection(book, id)
+    match (try ssh_connect(book, id, false)) {
+        .Ok(r) => r.clone()
+        .Err(f) => {
+            let _ = try ssh_bootstrap(h.config, h.owner, .StopAgent)
+            fail f.clone()
+        }
+    }
+}
+
+priv fn ssh_disable_agent(book: Shared<Mutex<SshBook>>, id: u64) needs { ssh.Runner, ssh.Askpass, ssh.Link, SshReady, DeviceState, core.Spawner, std.Log, std.sys.Clock } {
+    if !ssh_lock_host(book, id) { return }
+    defer ssh_unlock_host(book, id)
+    ssh_edit(book, id, .WantsAgent(false))
+    let .Some(h) = ssh_host_of(book, id) else { return }
+    let runs = match h.ready { .Some(r) => r.agent.is_some(), .None => false }
+    if !runs { return }
+    ssh_close_connection(book, id)
+    if (try ssh_bootstrap(h.config, h.owner, .StopAgent)) is .Err(_) { return }
+    let _ = try ssh_connect(book, id, true)
+}
+
+priv fn ssh_stop_host(book: Shared<Mutex<SshBook>>, id: u64) needs { ssh.Runner, ssh.Askpass, std.Log, std.sys.Clock } {
+    if !ssh_lock_host(book, id) { return }
+    defer ssh_unlock_host(book, id)
+    ssh_edit(book, id, .Stopped(true))
+    ssh_close_connection(book, id)
+    let .Some(h) = ssh_host_of(book, id) else { return }
+    if h.activated { let _ = try ssh_bootstrap(h.config, h.owner, .Stop) }
+    ssh_edit(book, id, .Activated(false))
+    ssh_edit(book, id, .WantsAgent(false))
+}
+
+// The connection. The host's lock is held.
+
+/// ssh binds after the port reservation is given up, so a bind that lost the race gets fresh ports.
+/// `announce` tells [[SshReady]] about an agent daemon nobody asked for just now.
+priv fn ssh_connect(book: Shared<Mutex<SshBook>>, id: u64, announce: bool) -> Ready needs { ssh.Runner, ssh.Askpass, ssh.Link, SshReady, DeviceState, core.Spawner, std.Log, std.sys.Clock } fails { HostFault } {
+    let tries: u64 = 0
+    loop {
+        match (try ssh_connect_once(book, id, announce)) {
+            .Ok(r) => return r.clone()
+            .Err(f) => {
+                ssh_close_connection(book, id)
+                let again = f is .Failed { step, .. } && (step == "forwarding ports" || step == "waiting for SSH forward")
+                if tries >= 2 || !again || std.tasks.scope_cancelled() { fail f.clone() }
+            }
+        }
+        tries += 1
+    }
+}
+
+priv fn ssh_failed(step: str) -> HostFault { .Failed { step: step.clone(), actionable: .None } }
+
+priv fn ssh_forward_args(c: contracts.SshDeviceHostConfig, forwards: Vec<(u16, u64)>) -> Vec<str> {
+    let args = ssh.base_args(ssh_target(c), true)
+    for a in ssh_identity_args(c) { args.push(a.clone()) }
+    for o in [
+        "ExitOnForwardFailure=yes",
+        // A user's config could clear the forwards, which ssh would then never bind while it still
+        // runs the command that prints the marker.
+        "ClearAllForwardings=no",
+        // Multiplexed clients exit once the master has their forwards; this connection is ours.
+        "ControlMaster=no", "ControlPath=none", "ControlPersist=no",
+        "ServerAliveInterval=10", "ServerAliveCountMax=3",
+    ] {
+        args.push("-o")
+        args.push(o.clone())
+    }
+    args.push("-T")
+    for f in forwards {
+        args.push("-L")
+        args.push("127.0.0.1:${f.0}:127.0.0.1:${f.1}")
+    }
+    // The server holds the only write end of ssh's input, so when it goes for any reason the remote
+    // `cat` ends, and ssh with it.
+    for a in [c.target.clone(), "sh", "-c", ssh_quote_remote("echo $SSH_FORWARDS_HELD; exec cat >/dev/null")] { args.push(a.clone()) }
+    args
+}
+
+/// Two different free ports.
+priv fn ssh_reserve_ports() -> (u16, u16) needs { ssh.Link } fails { HostFault } {
+    let hub: u16 = ssh.Link.reserve_port() catch { _ => fail ssh_failed("reserving hub port") }
+    let daemon: u16 = hub
+    let tries: u64 = 0
+    while daemon == hub && tries < 5 {
+        daemon = ssh.Link.reserve_port() catch { _ => fail ssh_failed("reserving daemon port") }
+        tries += 1
+    }
+    (hub, daemon)
+}
+
+priv fn ssh_connect_once(book: Shared<Mutex<SshBook>>, id: u64, announce: bool) -> Ready needs { ssh.Runner, ssh.Askpass, ssh.Link, SshReady, DeviceState, core.Spawner, std.Log, std.sys.Clock } fails { HostFault } {
+    ssh_edit(book, id, .Activated(true))
+    let h = ssh_host_of(book, id) ?? fail ssh_changed_host()
+    let host_id = h.config.id.clone()
+    let mode: SshMode = if h.wants_agent { .AgentStart } else { .Start }
+    let printed: str = match (try ssh_bootstrap(h.config, h.owner, mode)) { .Ok(s) => s.clone(), .Err(_) => fail ssh_failed(ssh_mode_text(mode)) }
+    DeviceState.set_status(host_id, .Starting, .None)
+    let .Ok(remote) = try ssh_parse_started(printed) else { fail ssh_failed("reading host endpoints") }
+    ssh_edit(book, id, .Summary(contracts.DeviceHostSummaryLocal {
+        platforms: remote.probed.platforms.clone(),
+        tools: remote.probed.tools.clone(),
+        hub_installed: true,
+        agent_device_installed: h.wants_agent || h.summary.agent_device_installed,
+        ..h.summary.clone()
+    }))
+    let (hub_port, daemon_port) = ssh_reserve_ports()?
+    let forwards: Vec<(u16, u64)> = [(hub_port, remote.hub_port)]
+    if remote.daemon is .Some(d) { forwards.push((daemon_port, d.0)) }
+    let child: u64 = ssh.Runner.open(ssh_forward_args(h.config, forwards), [], true) catch {
+        core.SpawnFailed { message, .. } => {
+            ssh_forward_failed(h.config, "forwarding ports", message)
+            fail ssh_failed("forwarding ports")
+        }
+    }
+    let conn = ssh_new_connection(book)
+    ssh_edit(book, id, .Opened { conn, child })
+    // The ports were free only for a moment, and another account may listen on one by now. OpenSSH
+    // binds every forward before it starts the remote command and exits when one cannot bind, so
+    // nothing, not even a probe, goes to the ports until that command reports in.
+    if !ssh_forwards_held(child) {
+        ssh_forward_failed(h.config, "forwarding ports", ssh_said_by(child, "SSH did not confirm its forwarded ports."))
+        fail ssh_failed("forwarding ports")
+    }
+    let hub_origin = "http://127.0.0.1:$hub_port"
+    let agent: Option<AgentDevice> = match remote.daemon { .Some(d) => .Some(AgentDevice { base_url: "http://127.0.0.1:$daemon_port", token: d.1.clone(), entry_path: d.2.clone() }), .None => .None }
+    let ready = Ready {
+        host_id: host_id.clone(), kind: .Ssh, node_path: remote.node_path.clone(), hub_origin, hub_token: remote.hub_token.clone(),
+        agent: agent.clone(), serve_sim_ax: remote.serve_sim_ax.clone(), serve_sim_cli: remote.serve_sim_cli.clone(),
+    }
+    for url in ssh_health_urls(ready) {
+        if ssh_answers(child, url) { continue }
+        ssh_forward_failed(h.config, "waiting for SSH forward", ssh_said_by(child, "Forwarded endpoint did not answer."))
+        fail ssh_failed("waiting for SSH forward")
+    }
+    // The marker vouches for the ports only while ssh holds them: whoever binds them next would get
+    // the tokens.
+    if !ssh_runs(child) {
+        ssh_forward_failed(h.config, "waiting for SSH forward", ssh_said_by(child, "SSH exited and released its forwarded ports."))
+        fail ssh_failed("waiting for SSH forward")
+    }
+    if announce && agent is .Some(a) { SshReady.reconnected(host_id, a)? }
+    ssh_edit(book, id, .Ready(ready.clone()))
+    DeviceState.set_status(host_id, .Ready, .None)
+    core.Spawner.start(SSH_WATCH_LOOP, "$id $conn")
+    ready
+}
+
+priv fn ssh_forward_failed(c: contracts.SshDeviceHostConfig, step: str, why: str) needs { std.Log } {
+    std.Log.warn("device.ssh.forward.failed", [std.log.Field.Str("hostId", c.id), std.log.Field.Str("step", step), std.log.Field.Str("cause", why)])
+}
+
+priv fn ssh_said_by(child: u64, fallback: str) -> str needs { ssh.Runner } {
+    match ssh.Runner.child(child) { .Some(c) if !c.stderr.is_empty() => c.stderr.clone(), _ => fallback.clone() }
+}
+
+priv fn ssh_runs(child: u64) -> bool needs { ssh.Runner } { match ssh.Runner.child(child) { .Some(c) => c.ended.is_none(), .None => false } }
+
+priv fn ssh_forwards_held(child: u64) -> bool needs { ssh.Runner, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + SSH_HELD_TIMEOUT_MS * 1_000_000
+    loop {
+        let .Some(c) = ssh.Runner.child(child) else { return false }
+        for line in c.stdout.split("\n") { if line.trim() == SSH_FORWARDS_HELD { return true } }
+        if c.ended.is_some() || std.sys.Clock.now() >= deadline || std.tasks.scope_cancelled() { return false }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+priv fn ssh_health_urls(r: Ready) -> Vec<str> {
+    let urls = ["${r.hub_origin}/readyz"]
+    if r.agent is .Some(a) { urls.push("${a.base_url}/health") }
+    urls
+}
+
+/// Asks until the far end answers with a 2xx; stops as soon as ssh ends.
+priv fn ssh_answers(child: u64, url: str) -> bool needs { ssh.Runner, ssh.Link, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + SSH_READY_TIMEOUT_MS * 1_000_000
+    while ssh_runs(child) && std.sys.Clock.now() < deadline && !std.tasks.scope_cancelled() {
+        if ssh.Link.get(url, 1_000) is .Status(s) && s >= 200 && s < 300 { return true }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    false
+}
+
+// The watcher.
+
+/// Sleeps in short steps. `false` when the server stops.
+priv fn ssh_pause(ms: u64) -> bool needs { std.sys.Clock } {
+    let left = ms
+    while left > 0 && !std.tasks.scope_cancelled() {
+        let step = std.num.min(left, SSH_TICK_MS)
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        left -= step
+    }
+    !std.tasks.scope_cancelled()
+}
+
+/// The host while `conn` is the connection that counts.
+priv fn ssh_watched(book: Shared<Mutex<SshBook>>, id: u64, conn: u64) -> Option<SshHost> {
+    let .Some(h) = ssh_host_of(book, id) else { return .None }
+    if h.stopped || h.conn != conn { .None } else { .Some(h) }
+}
+
+/// Returns once ssh ends or the far end missed enough probes: `true` when the connection is lost,
+/// `false` when nobody needs it watched any more. Reconnecting also repairs helpers that died while
+/// ssh stayed up.
+priv fn ssh_lost(book: Shared<Mutex<SshBook>>, id: u64, conn: u64) -> bool needs { ssh.Runner, ssh.Link, std.sys.Clock } {
+    let misses: u64 = 0
+    let waited: u64 = 0
+    loop {
+        if !ssh_pause(SSH_TICK_MS) { return false }
+        waited += SSH_TICK_MS
+        let .Some(h) = ssh_watched(book, id, conn) else { return false }
+        if !ssh_runs(h.child) { return ssh_watched(book, id, conn).is_some() }
+        if waited < SSH_HEALTH_EVERY_MS { continue }
+        waited = 0
+        let .Some(r) = h.ready else { return false }
+        let healthy = true
+        for url in ssh_health_urls(r) { if ssh.Link.get(url, SSH_HEALTH_TIMEOUT_MS) != .Status(200) { healthy = false } }
+        misses = if healthy { 0 } else { misses + 1 }
+        if misses >= SSH_UNHEALTHY_LIMIT { return ssh_watched(book, id, conn).is_some() }
+    }
+}
+
+priv fn ssh_watch_connection(book: Shared<Mutex<SshBook>>, arg: str) needs { ssh.Runner, ssh.Askpass, ssh.Link, SshReady, DeviceState, core.Spawner, std.Log, std.sys.Clock } {
+    let parts = arg.split(" ")
+    if parts.len() != 2 { return }
+    let id: u64 = std.num.parse_u64(parts[0]) ?? 0
+    let conn: u64 = std.num.parse_u64(parts[1]) ?? 0
+    if conn == 0 || !ssh_lost(book, id, conn) { return }
+    let .Some(h) = ssh_host_of(book, id) else { return }
+    let .Some(child) = std.sync.Shared.with_mutex(book, { mut b => ssh_take_child(mut b, id, conn) }) else { return }
+    DeviceState.set_status(h.config.id, .Starting, .Some("Reconnecting to device host…"))
+    if child != 0 { ssh.Runner.stop(child) }
+    let delay: u64 = 1_000
+    loop {
+        if ssh_watched(book, id, conn).is_none() || !ssh_pause(delay) { return }
+        let .Some(f) = ssh_reconnect(book, id, conn) else { return }
+        DeviceState.set_status(h.config.id, .Failed, .Some(ssh_fault_text(h.config.id, f)))
+        delay = std.num.min(delay * 2, SSH_LONGEST_DELAY_MS)
+    }
+}
+
+/// One try. `.None` ends the watch: it is connected (a new watcher runs), stopped or gone.
+priv fn ssh_reconnect(book: Shared<Mutex<SshBook>>, id: u64, conn: u64) -> Option<HostFault> needs { ssh.Runner, ssh.Askpass, ssh.Link, SshReady, DeviceState, core.Spawner, std.Log, std.sys.Clock } {
+    if !ssh_lock_host(book, id) { return .None }
+    defer ssh_unlock_host(book, id)
+    let .Some(h) = ssh_host_of(book, id) else { return .None }
+    if h.stopped || h.ready.is_some() { return .None }
+    match (try ssh_connect(book, id, true)) {
+        .Ok(_) => .None
+        .Err(f) => {
+            ssh_edit(book, id, .Watched(conn))
+            .Some(f.clone())
+        }
+    }
+}
+
+/// `DeviceHostError`'s message.
+priv fn ssh_fault_text(host_id: str, f: HostFault) -> str {
+    match f {
+        .Failed { step, .. } => "Device host $host_id failed while $step."
+        .Timeout { timeout_ms } => "Device host $host_id did not start agent tools within $timeout_ms ms."
+        .AgentStart { message } => message.clone()
+        .NodeMissing { feature } => "$feature needs Node."
+        .Unavailable { reason } => reason.clone()
+    }
+}
