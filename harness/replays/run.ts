@@ -115,7 +115,7 @@ const runServer = async (server: string, c: Case, scenario: any, input: any) => 
     if (existing) await rpc.call("projects.mutate", { type: "project.delete", commandId: "drop-project", projectId: existing }).catch(() => {});
     await rpc.call("projects.mutate", { type: "project.create", commandId: "make-project", projectId: scenario.commands[0].projectId, title: "replay", workspaceRoot: project, defaultModelSelection: variant.modelSelection });
     // A run's own policy cannot be asked for over RPC; the mode that means the same can.
-    if (variant.runtimePolicyOverride?.approvalPolicy === "on-request") scenario.commands[0].runtimeMode = "approval-required";
+    if (variant.runtimePolicyOverride && variant.runtimePolicyOverride.approvalPolicy !== "never") scenario.commands[0].runtimeMode = "approval-required";
     for (const step of scenario.steps) {
       at = `${step.type} ${step.command?.type ?? step.label ?? step.status ?? ""}`;
       switch (step.type) {

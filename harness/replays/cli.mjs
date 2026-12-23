@@ -18,12 +18,8 @@ if (args.some((a) => ["--version", "-V", "-v", "version"].includes(a))) {
   process.exit(0);
 }
 
-if (protocol === "acp" && args.includes("--json")) {
-  // What fx says about its account and models.
-  const told = { status: { kind: "status", model: "default", auth: "chatgpt subscription", auth_refreshable: false } };
-  console.log(JSON.stringify(told[args.find((a) => a in told)] ?? {}));
-  process.exit(0);
-}
+// fx is asked about its account and models beside the session: it says nothing, as when it cannot tell.
+if (protocol === "acp" && args.includes("--json")) process.exit(1);
 
 // ---- the recording ------------------------------------------------------------------------------
 

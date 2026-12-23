@@ -285,6 +285,8 @@ interface Ctx {
   rpc: any;
   api: FakeApi;
   dispatch: (type: string, fields: object) => Promise<string>;
+  /** Stops the server and starts it again on what it left. */
+  restart: () => Promise<void>;
 }
 
 const checkpointOf = (threadId: string, ordinal: number) => {
@@ -563,6 +565,29 @@ const scenarios: Scenario[] = [
     },
   },
   {
+    name: "a turn hears what a restart ended",
+    run: async (c) => {
+      const threadId = c.state.threads.shared!;
+      const input = Buffer.from(JSON.stringify({ command: "sleep 300", description: "wait a while", run_in_background: true })).toString("base64url");
+      await say(c, threadId, `[[tool:Bash:${input}]] bench-run-7`);
+      await c.restart();
+      await say(c, threadId, "did it finish? bench-run-8");
+      return "told";
+    },
+  },
+  {
+    name: "a running turn goes on after a restart",
+    run: async (c) => {
+      const threadId = c.state.threads.shared!;
+      const running = turn(c.rpc, threadId, "count [[slow:200:100]] bench-run-7").catch(() => {});
+      for (let i = 0; i < 300 && !(await c.api.log()).some((e: any) => e.words?.length > 2); i++) await sleep(50);
+      await c.restart();
+      void running;
+      await idle();
+      return "went on";
+    },
+  },
+  {
     name: "delete a worktree thread",
     restart: true,
     run: (c) => c.dispatch("thread.delete", { threadId: c.state.threads.own }),
@@ -688,11 +713,11 @@ const runWith = async (name: string, scenario: Scenario, state: State, api: Fake
   const apiPort = api.port;
   restore();
   scenario.before?.(state);
-  const server: Server = await start(target(name), apiPort, { root: ROOT });
+  let server: Server = await start(target(name), apiPort, { root: ROOT });
   let answer: unknown = "ok";
   let dumped: Record<string, string[]> = {};
   try {
-    const { rpc } = await session(server);
+    let { rpc } = await session(server);
     const dispatch = async (type: string, fields: object) => {
       try {
         await rpc.call("orchestration.dispatchCommand", { type, commandId: `cmd-${type}`, ...fields });
@@ -703,7 +728,17 @@ const runWith = async (name: string, scenario: Scenario, state: State, api: Fake
       }
     };
     await idle(1);
-    answer = await scenario.run({ state, rpc, api, dispatch });
+    const context: Ctx = {
+      state, rpc, api, dispatch,
+      restart: async () => {
+        (rpc as any).socket.close();
+        await server.stop();
+        server = await start(target(name), apiPort, { root: ROOT });
+        context.rpc = rpc = (await session(server)).rpc;
+        await idle(1);
+      },
+    };
+    answer = await scenario.run(context);
     await idle();
     // Read while the server runs: what each does to live sessions at shutdown is not the command's.
     dumped = rows();
