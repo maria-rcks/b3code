@@ -209,8 +209,8 @@ const jsonRpc = ({ opens, handshake, stock, sessionIdOf, version }) => {
 // ---- Claude Code ---------------------------------------------------------------------------------
 
 const claude = () => {
-  const value = (flag) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined);
-  if (!args.includes("--input-format")) {
+  const value = (flag) => args.find((a) => a.startsWith(`${flag}=`))?.slice(flag.length + 1) ?? (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined);
+  if (value("--input-format") === undefined) {
     console.log(args.includes("status") ? JSON.stringify({ loggedIn: true, authMethod: "api_key", apiProvider: "firstParty" }) : "");
     process.exit(0);
   }
