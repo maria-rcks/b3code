@@ -76,7 +76,6 @@ A native binary is not an npm package, so what "a release" is differs:
 ## agentproc
 
 - Linux only: exit readiness uses `pidfd_open` and the fcntl constants are Linux's. macOS needs `EVFILT_PROC` and its own values.
-- No agent scopes (`process/agentScope.ts`, a systemd scope per CLI with memory limits and OOM reports). Without them, as in the TS server on a host with no systemd user manager: after a server crash only the CLI and its group are stopped, not jobs that called `setsid`; and a job whose parent exits within a second, before the tree is read, is missed. Needs `systemd-run` around the launch and `systemctl stop` for the scope.
 - Descendants are found through `/proc/PID/task/TID/children`; a kernel built without `CONFIG_PROC_CHILDREN` has no such file, and only the process group is stopped there.
 - `provider_claude` does not yet pass `Spec.state_dir` or call `work`/`settle`, and no server calls `agentproc.claim` at startup, so records are written and reaped only once those callers are wired.
 
@@ -292,7 +291,6 @@ contract round trip is `providerThread.contextUsage.updatedAt`: the TypeScript a
 - **Updates.** `update_plan` says how the official launcher updates itself, but `server.updateProvider` has no runner. Installs
   owned by mise are not recognized: they get Meta's release channel instead of mise's answer, and no update command.
 - **A text generation request** (`generate_json`) cannot be cancelled before its 3 minutes.
-- **systemd scopes** (`AgentScope`): not used. `agentproc` stops the process group and the jobs it saw leave it.
 - **AppImage variables** (`stripAppImageRuntimeEnv`) are passed on to Muse.
 - **The provider event log** is off: `Config.log_native` emits the records, nobody writes them.
 - **Windows**: launcher shims under `cmd.exe` and verbatim workspace roots. `agentproc` is Linux only.
@@ -428,6 +426,24 @@ Gaps in what is ported:
   It needs `fetchMedia` from the forge packages.
 - **Native app icons** (macOS) resolve to 404.
 - **Project favicons** are looked up each time (no cache), and only the common HTML character references are decoded.
+
+## orch_run (sessions, turns, recovery)
+
+The turn scenarios of `harness/runs/scenarios.ts` store the same items as the TypeScript server for Claude, Codex, OpenCode, OpenCode 2,
+Pi, Muse and Replay. Not ported:
+
+- **`/logout`** as a message starts an ordinary turn; TypeScript signs the provider out and records a command. Needs the accounts of `providers`.
+- **A worktree that was deleted** is not checked out again when the next turn starts: the run fails with the missing folder's message
+  (`restoreMissingWorktree`). `pkg/folders/restore.blood` has the pieces.
+- **Composer context and citations** (`composerContextReferences.ts`, `assistantCitations.ts`): the prompt is the message's text, without the
+  records quotes and element picks refer to.
+- **Extra folders of a project** are not in the runtime policy, so agents hear of the main folder only.
+- **Retry stall**: a provider that keeps announcing a retry for 15 minutes is not ended; Claude's own watchdog covers Claude.
+- **Reset time from a usage hub** when a proxied CLI drops it (`usageLimitResets.resetAt`): such a run is not armed to go on.
+- **Images inside tool output** are stored as they come; TypeScript moves their bytes out (`toolOutputImageBytes.ts`).
+- **Unloading one idle thread** of a session several threads share: the session ends as a whole after two idle minutes.
+- **Run metrics** (`RunMetrics.ts`): no counters or queue-wait times.
+- After a crash of OpenCode's server the next message fails once, in TypeScript too; after a Codex crash both leave the cut reply `running`.
 
 ## orch_core
 
@@ -593,17 +609,26 @@ Expo account or Simlock gateway.
 
 ## provider_acp, provider_kiro, provider_fx
 
-Proved by the recorded replay scenarios (17 Kiro, 11 fx, 12 registry) giving the TypeScript adapter's events, and by
-`harness/runs/acp.ts` through `server.main` with a scripted agent (status, skills, reply, approval, stop, resume after a
-restart, crash). No real Kiro, fx or registry agent was run. Missing from the shared adapter:
+Proved by the recorded replay scenarios (17 Kiro, 11 fx, 12 registry), by `provider_acp/after_tests.blood` (the end of
+a prompt, frame by frame) and by `harness/runs/acp.ts` through `server.main` with scripted agents, which the
+TypeScript server passes too except where the script says. No real Kiro, fx or registry agent was run.
+`pkg/provider_acp/testdata/adapter_cases.tsv` lists every case of the TypeScript adapter tests with its proof or why
+there is none; most ported behavior has no case of its own yet. Missing:
 
-- **Work after the prompt ends**: background work, the deferred finalize and post-settle hold, continuation and wake
-  turns (`HasBackgroundWork` always answers no), and agents that report their own working state (claude-acp).
-- **Per-agent extensions**: Mistral Vibe's `_session/retrying` rows, Copilot's subagent finishing and foreground work,
-  Kimi's prompt outcome, subagents that outlive their parent, and `promptInactivityTimeout`.
-- **MCP over ACP** (`mcpOverAcpBridge`) and recovering MCP tool results from T3's own server.
-- **Steering a prompt** (fx) emits no `steer.updated` events.
-- **Attachments** have no extracted text path, and a session adopted late by `session/load` is not handled.
+- **Claude over ACP** (`followAgentWorkState`): native child sessions, their state reports and the runs that follow them.
+- **Work carried between runs**: subagents of a finished turn are not handed to the next one, a steering interrupt does
+  not keep them, and parked Antigravity swarm workers are not adopted (`detached_children_at_work` is not called).
+- **Grok's background task ids and monitors**: no flavor here has them.
+- **Hard teardown failures** (`durably poisons start and resume` and its siblings).
+- **Stop** does not end an MCP-over-ACP call in flight, and one that arrives while Antigravity waits for its MCP
+  servers still sends the prompt.
+- **Recovered tool results** cover `send_to_user` and `html_render`, the two the MCP server keeps.
+- **MCP over ACP** goes through one `acp-mcp-bridge` process per connection. The TypeScript server answers the scripted
+  agent's `mcp/message` with -32603; why was not found, so that step runs on this server only.
+- **Updates that cannot be read** are not tracked for the edit policy, a `session/load` that answers after the open is
+  not adopted, and a native steer carries no `appContext`.
+- **A turn the agent starts** carries no background-work notification saying what woke it.
+- **Attachments** have no extracted text path.
 - **Native protocol logs** and usage history are not written. Windows launchers are not ported.
 - **fx status** probes its backends one after another, and its update ownership does not know macOS older than 24,
   where TypeScript offers no update.
@@ -809,8 +834,7 @@ held long lines, settlement. Not ported:
 ## processes
 
 - **Agent scopes** run for terminals, OpenCode and Pi, and are tested against a real systemd user manager
-  (`scope_tests.blood`). Claude and Codex do not start in one, and nothing calls `AgentScope.oom_killed`, `kill` or
-  `clear` yet (TypeScript: `ProviderEventIngestor`, `ThreadManagementService`, `ProviderSessionManager`).
+  (`scope_tests.blood`). Every provider with a process starts in one but Cursor, which has no worker yet.
 - **Orphan reaping** is Linux only, as in TypeScript. Proven through the server: a CLI that survived `SIGKILL` of the
   server was stopped by the next start.
 
@@ -1071,11 +1095,8 @@ and a whole setup compared with the running TypeScript server (`testdata/walk.ts
 account were never used: `testdata/bin/agy` stands in for them. There are no Antigravity replay fixtures in the
 TypeScript testkit to run. What is missing:
 
-- **Turns** run on `provider_acp` (`acp.blood`). `AntigravityAdapterV2.test.ts` has not been ported scenario for scenario.
-  What its turns still lack: work that goes on after the prompt ends (background commands, daemons, swarm workers, the
-  post-settle hold, `t3_background_wait`), live subagent transcripts, recovering T3 tool results agy omits (and with it
-  `html_render` pages from a summary), steering a running prompt at a safe boundary (`SteerBoundary` is ported but not
-  called), goals, embedded-resource attachments, and the instance's default model.
+- **Turns** run on `provider_acp` (`acp.blood`). Its cases are in `pkg/provider_acp/testdata/adapter_cases.tsv`. Still
+  missing: parked swarm workers in a later turn, and the instance's default model.
 - **Usage history** (`Drivers/antigravityUsageReader.ts`) is not read for the usage page.
 - **Refreshing models by hand** (`server.refreshProviders` with `refreshModels`) checks the status only. Models are read
   after sign-in and after an installation.
