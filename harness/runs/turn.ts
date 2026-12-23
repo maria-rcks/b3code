@@ -1,0 +1,80 @@
+// First complete turns through a server: launch a thread, let Claude answer from the fake API, send a
+// second message, and print what the server stored. Reads the database, so it needs no thread stream.
+//   [LAUNCH=1] node runs/turn.ts <server> [text] [text...]
+// Creates the thread with `thread.create`; LAUNCH=1 goes through `orchestration.launchThread`.
+import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+import { createProject, dispatch, launchThread, modelSelection, reportActivity, session, TERMINAL_RUN } from "../lib/client.ts";
+import { sleep } from "../lib/clock.ts";
+import { startFakeApi } from "../lib/fakeApi.ts";
+import { removeRoot, start, target } from "../lib/server.ts";
+import { randomUUID } from "node:crypto";
+
+const [name = "blood", ...texts] = process.argv.slice(2);
+const messages = texts.length > 0 ? texts : ["hello", "and again"];
+const api = await startFakeApi();
+const server = await start(target(name), api.port);
+let failed = false;
+try {
+  const { rpc } = await session(server);
+  await reportActivity(rpc, server.project);
+  const projectId = await createProject(rpc, server.project);
+  const file = path.join(server.baseDir, "userdata/statev2.sqlite");
+  const rows = (sql: string, ...args: string[]) => {
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      return db.prepare(sql).all(...args) as any[];
+    } finally {
+      db.close();
+    }
+  };
+  let threadId = "";
+  if (!process.env.LAUNCH) {
+    threadId = randomUUID();
+    await rpc.call("orchestration.dispatchCommand", {
+      type: "thread.create",
+      commandId: randomUUID(),
+      threadId,
+      projectId,
+      title: "bench",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+  }
+  for (const [i, text] of messages.entries()) {
+    let messageId: string;
+    if (i === 0 && process.env.LAUNCH) ({ threadId, messageId } = await launchThread(rpc, projectId, text));
+    else await dispatch(rpc, threadId, (messageId = randomUUID()), text);
+    const until = Date.now() + 30_000;
+    let run: any;
+    while (Date.now() < until) {
+      run = rows("select payload_json p from orchestration_v2_projection_runs where thread_id = ?", threadId)
+        .map((r) => JSON.parse(r.p))
+        .find((r) => r.userMessageId === messageId);
+      if (run && TERMINAL_RUN.has(run.status)) break;
+      await sleep(50);
+    }
+    console.log(`message ${i + 1}: run ${run?.status ?? "missing"}`);
+    if (run?.status !== "completed") failed = true;
+  }
+  for (const r of rows("select payload_json p from orchestration_v2_projection_turn_items where thread_id = ? order by ordinal", threadId)) {
+    const item = JSON.parse(r.p);
+    console.log(`  ${item.type} ${item.status} ${JSON.stringify(item.text ?? item.title ?? item.message ?? "").slice(0, 200)}`);
+  }
+  console.log("fake API", JSON.stringify(await api.stats()));
+} catch (error) {
+  failed = true;
+  console.log("FAILED", String(error));
+} finally {
+  if (failed) console.log("--- server output\n" + server.output().slice(-5000));
+  await server.stop();
+  api.stop();
+  removeRoot(server);
+}
+process.exit(failed ? 1 : 0);
