@@ -1,0 +1,307 @@
+/// Taking reports and answering their cards (`FeedbackService.ts`, `FeedbackStore.ts`). An unprompted
+/// report is stored and sent at once. A requested one is shown to the user in a card, and stored and sent
+/// only if they choose Send. A card is answered from what it recorded, so it stays answerable after its turn
+/// ends and after a restart.
+///
+/// Covers [[Caller]], [[Submitted]], [[Feedback]], [[Feedback.Live]].
+namespace feedback
+
+const CARD_PREFIX: str = "turn-item:feedback-request:"
+
+pub struct Caller { pub source: Source, pub thread_id: Option<str> = .None }
+
+pub enum Submitted { Stored(Report), Awaiting }
+
+/// What `t3_feedback` answers.
+pub fn Submitted.json(s: Submitted) -> str {
+    match s { .Stored(r) => r.json(false), .Awaiting => "{\"status\":\"awaiting_approval\",\"note\":${text(AWAITING_NOTE)}}" }
+}
+
+pub shareable service Feedback {
+    /// `tools` are the names the MCP server lists now.
+    fn submit(input: Input, caller: Caller, tools: Vec<str>) -> Submitted fails { Fault }
+    /// Send stores and sends what the card shows; either answer closes it, once.
+    fn answer(input: contracts.AgentFeedbackAnswerInput) fails { contracts.AgentFeedbackRequestError }
+    fn list() -> Vec<Report> fails { Fault }
+}
+
+pub layer Feedback.Live: Feedback needs { Delivery, Failures, Threads, settings.Settings, core.Config, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    /// Serializes counting a turn's cards with showing one.
+    let showing: std.sync.Shared<std.sync.Mutex<bool>> = gate()
+    /// One answer at a time, from its claim through settling its card, so no other answer can settle it
+    /// differently in between.
+    let answering: std.sync.Shared<std.sync.Mutex<bool>> = gate()
+
+    fn submit(input: Input, caller: Caller, tools: Vec<str>) -> Submitted fails { Fault } { take(showing, input, caller, tools)? }
+    fn answer(input: contracts.AgentFeedbackAnswerInput) fails { contracts.AgentFeedbackRequestError } { reply(answering, input)? }
+    fn list() -> Vec<Report> fails { Fault } {
+        if mode()? is .Off { fail .Off }
+        store.read { mut d => read_reports(mut d)? } catch {
+            db.SqlError { message, .. } => fail .Storage { why: message.clone() },
+            contracts.DecodeError { expected, .. } => fail .Storage { why: "a stored report is not $expected" },
+        }
+    }
+}
+
+priv fn gate() -> std.sync.Shared<std.sync.Mutex<bool>> { std.sync.Shared.new_mutex<bool>(false) }
+
+priv fn mode() -> contracts.AgentFeedbackMode needs { settings.Settings } fails { Fault } {
+    let now = settings.Settings.current() catch { e => fail .Storage { why: "settings: ${e.operation}" } }
+    contracts.decode<contracts.AgentFeedbackMode>(text(settings.str_at(settings.get(now, "agentFeedback"), "mode"))) catch { _ => fail .Storage { why: "settings: agentFeedback.mode" } }
+}
+
+/// Nothing while Off, and only approved reports while When I ask.
+priv fn allowed_by(m: contracts.AgentFeedbackMode, user_requested: bool, source: Source) fails { Fault } {
+    if m is .Off { fail .Off }
+    if m is .OnRequest && !user_requested { fail .NotRequested { source } }
+}
+
+/// The name of the user this server runs as, from the account database as Node's `userInfo` reads it.
+priv fn user_name() -> str needs { core.Config, std.sys.Fs } {
+    let status: Option<str> = try std.sys.Fs.read_text("/proc/self/status")
+    let accounts: Option<str> = try std.sys.Fs.read_text("/etc/passwd")
+    let uid = ""
+    for line in (status ?? "").split("\n") { if line.starts_with("Uid:") { uid = line.split("\t").get_cloned(1) ?? "" } }
+    for line in (accounts ?? "").split("\n") {
+        let parts = line.split(":")
+        if parts.len() > 2 && parts[2] == uid && !uid.is_empty() { return parts[0].clone() }
+    }
+    core.Config.env("USER") ?? ""
+}
+
+/// What the server knows is private to this caller.
+priv fn private_values(caller: Caller, shell: Option<contracts.OrchestrationV2ThreadShell>) -> Vec<str> needs { Threads, core.Config, std.sys.Fs } fails { Fault } {
+    let out: Vec<str> = [caller.thread_id.clone() ?? "", core.Config.env("HOME") ?? "", user_name(), environment.hostname()]
+    let .Some(s) = shell else { return out }
+    for v in [s.project_id.value.clone(), s.worktree_path.clone() ?? "", s.branch.clone() ?? ""] { out.push(v.clone()) }
+    let project = Threads.project(s.project_id.value) catch { e => fail .Storage { why: e.why.clone() } }
+    let .Some(p) = project else { return out }
+    out.push(p.workspace_root.clone())
+    out.push(p.title.clone())
+    let .Some(.Some(r)) = p.repository_identity else { return out }
+    out.push(r.locator.remote_url.clone())
+    if r.origin is .Some(o) { out.push(o.remote_url.clone() ?? "") }
+    out.push(r.web_url.clone() ?? "")
+    out.push(r.canonical_key.clone())
+    if r.owner is .Some(owner) && r.name is .Some(name) { out.push("$owner/$name") }
+    out
+}
+
+priv fn new_id() -> str needs { std.sys.Random, std.sys.Clock } fails { Fault } {
+    let made = std.Uuid.v7() catch { _ => fail .Storage { why: "no randomness" } }
+    made.text()
+}
+
+priv fn take(showing: std.sync.Shared<std.sync.Mutex<bool>>, input: Input, caller: Caller, tools: Vec<str>) -> Submitted needs { Delivery, Failures, Threads, settings.Settings, core.Config, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { Fault } {
+    // Early, so a refused report shows no card; storing applies the rule again.
+    allowed_by(mode()?, input.user_requested, caller.source)?
+    let subject = subject_of(input.subject, tools)
+    if input.user_requested && caller.thread_id.is_none() { fail .Approval }
+    let shell: Option<contracts.OrchestrationV2ThreadShell> = match caller.thread_id {
+        .Some(id) => Threads.shell(id) catch { e => fail .Storage { why: e.why.clone() } },
+        .None => .None,
+    }
+    let sensitive = private_values(caller, shell)?
+    let preview = contracts.AgentFeedbackPreview {
+        kind: input.kind,
+        subject: subject.clone(),
+        expected: scrub(input.expected, sensitive),
+        actual: scrub(input.actual, sensitive),
+        workaround: scrub(input.workaround, sensitive),
+        trace: .None,
+    }
+    let id = new_id()?
+    let run_id: Option<str> = match shell { .Some(s) => match s.active_run_id { .Some(r) => .Some(r.value.clone()), .None => .None }, .None => .None }
+    if !input.user_requested {
+        let code: Option<str> = match caller.thread_id { .Some(thread) => Failures.latest(thread, subject, core.now_ms()), .None => .None }
+        let selection: Option<contracts.ModelSelection> = match shell { .Some(s) => if caller.source is .Mcp { .Some(s.model_selection.clone()) } else { .None }, .None => .None }
+        let report = Report { id, thread_id: caller.thread_id.clone(), created_at: core.now_iso(), preview, user_requested: false, source: caller.source }
+        report.sent = keep(report, run_id, code)? && deliver(report, selection, code)?
+        return .Stored(report)
+    }
+    let thread_id = caller.thread_id.clone() ?? ""
+    let run = asking_run(thread_id, run_id ?? fail .Approval)?
+    let node = run.root_node_id.clone() ?? fail .Approval
+    // Both traces are built now, so the card shows exactly what each choice sends.
+    let t = trace_input(thread_id, input.turns, sensitive, tools, run.id.value)?
+    let conversation = build_trace(t, true)
+    preview.trace = .Some(build_trace(t, false))
+    let card = contracts.OrchestrationV2InternalCommandFeedbackRequestRecord {
+        command_id: contracts.CommandId { value: "feedback-request:$id:pending" },
+        thread_id: contracts.ThreadId { value: thread_id.clone() },
+        run_id: run.id.clone(),
+        node_id: node,
+        turn_item_id: contracts.TurnItemId { value: "$CARD_PREFIX$id" },
+        preview,
+        conversation_trace: if conversation.text_turns > 0 { .Some(conversation) } else { .None },
+        feedback_status: .Pending,
+    }
+    match std.sync.Shared.with_mutex(showing, { mut _held => try show_card(card) }) { .Ok(_) => .Awaiting, .Err(e) => fail e.clone() }
+}
+
+/// The run the report is asked for in; it needs a root for the card to hang from.
+priv fn asking_run(thread_id: str, run_id: str) -> contracts.OrchestrationV2Run needs { Threads } fails { Fault } {
+    let runs = Threads.runs(thread_id, orch_model.Filter { run_ids: .Some([run_id.clone()]) }) catch { e => fail .Storage { why: e.why.clone() } }
+    for r in runs { if r.id.value == run_id && r.root_node_id.is_some() { return r.clone() } }
+    fail .Approval
+}
+
+priv fn trace_input(thread_id: str, turns: i64, sensitive: Vec<str>, tools: Vec<str>, submitting_run: str) -> TraceInput needs { Threads, settings.Settings } fails { Fault } {
+    // Records cannot filter on started, so widen past the unstarted (queued) runs the last read found,
+    // until it holds enough started runs or the whole thread.
+    let window = trace_window(turns)
+    let limit = window
+    let runs = latest_runs(thread_id, limit)?
+    while runs.len().to_i64() == limit {
+        let waiting: i64 = runs.filter({ r => r.started_at.is_none() }).len().to_i64()
+        if limit - waiting >= window { break }
+        limit = window + waiting
+        runs = latest_runs(thread_id, limit)?
+    }
+    let ids: Vec<Option<str>> = [.Some(r.id.value.clone()) for r in runs]
+    let items = Threads.items(thread_id, orch_model.Filter { turn_item_run_ids: .Some(ids), turn_item_types: .Some(trace_item_types()) }) catch { e => fail .Storage { why: e.why.clone() } }
+    TraceInput { runs, items, turns, sensitive: sensitive.clone(), t3_tools: tools.clone(), drivers: configured_drivers(), submitting_run: submitting_run.clone() }
+}
+
+priv fn latest_runs(thread_id: str, limit: i64) -> Vec<contracts.OrchestrationV2Run> needs { Threads } fails { Fault } {
+    Threads.runs(thread_id, orch_model.Filter { latest_run_limit: .Some(limit) }) catch { e => fail .Storage { why: e.why.clone() } }
+}
+
+/// Provider instances by driver; a default instance has its driver's name.
+priv fn configured_drivers() -> Vec<(str, str)> needs { settings.Settings } {
+    let out: Vec<(str, str)> = [("codex", "codex"), ("claudeAgent", "claudeAgent")]
+    let .Ok(now) = try settings.Settings.current() else { return out }
+    let instances = settings.get(now, "providerInstances")
+    for id in settings.keys(instances) {
+        out.retain { d => d.0 != id }
+        out.push((id.clone(), settings.str_at(settings.get(instances, id), "driver")))
+    }
+    out
+}
+
+/// Nothing is stored or sent until the user answers the card.
+priv fn show_card(card: contracts.OrchestrationV2InternalCommandFeedbackRequestRecord) needs { Threads, store.Store, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let shown = store.read { mut d =>
+        db.query(mut d, "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items WHERE thread_id = ? AND run_id = ? AND type = 'feedback_request'", [db.text(card.thread_id.value), db.text(card.run_id.value)])?.int(0, 0)
+    } catch { e => fail .Storage { why: e.message.clone() } }
+    if shown >= MAX_PER_TURN { fail .Limit { scope: .Cards } }
+    Threads.record(card) catch { e => fail .Storage { why: e.why.clone() } }
+}
+
+/// Stores a report and answers whether to send it. The mode is read again once it is in: a switch to Off
+/// that landed meanwhile takes the report back, so Off is wholly before or after it.
+priv fn keep(r: Report, run_id: Option<str>, code: Option<str>) -> bool needs { settings.Settings, store.Store, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let before = mode()?
+    let kept = store.write { mut d => insert_allowed(mut d, before, r, run_id, code)? } catch { e => fail .Storage { why: e.message.clone() } }
+    let send: bool = match kept { .Ok(s) => s, .Err(f) => fail f.clone() }
+    if (try allowed_by(mode()?, r.user_requested, r.source)) is .Err(f) {
+        let _ = store.write { mut d => db.run(mut d, "DELETE FROM agent_feedback WHERE id = ?", [db.text(r.id)])? } catch { e => fail .Storage { why: e.message.clone() } }
+        fail f
+    }
+    send
+}
+
+/// The limit first, then the mode, as TypeScript answers.
+priv fn insert_allowed(mut d: db.Db, m: contracts.AgentFeedbackMode, r: Report, run_id: Option<str>, code: Option<str>) -> Result<bool, Fault> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let now = core.now_ms()
+    if (try allowed_by(m, r.user_requested, r.source)) is .Err(f) {
+        if !r.user_requested && over_limit(mut d, run_id, now)? is .Some(scope) { return .Err(.Limit { scope }) }
+        return .Err(f.clone())
+    }
+    match insert(mut d, r, run_id, code, now)? { .Ok(send) => .Ok(send), .Err(scope) => .Err(.Limit { scope }) }
+}
+
+/// Sends a stored report as the `agent.feedback` event; false when telemetry refuses it. One that left
+/// without the user seeing it carries only its categories and the failed call's code; the agent's text
+/// stays in the local copy.
+priv fn deliver(r: Report, selection: Option<contracts.ModelSelection>, code: Option<str>) -> bool needs { Delivery, store.Store, std.sys.Fs, std.sys.Clock, std.Log } fails { Fault } {
+    let p = r.preview.clone()
+    let said = if r.user_requested { ",\"expected\":${text(p.expected)},\"actual\":${text(p.actual)},\"workaround\":${text(p.workaround)}" } else { "" }
+    let failed: str = match code { .Some(c) => ",\"errorCode\":${text(c)}", .None => "" }
+    let trace: str = match p.trace { .Some(t) => contracts.encode(t), .None => "null" }
+    if Delivery.send("{\"kind\":${contracts.encode(p.kind)},\"subject\":${text(p.subject)}$said$failed,\"trace\":$trace,\"userRequested\":${r.user_requested},\"source\":\"${r.source.wire()}\"}", selection) { return true }
+    // A failed clear leaves the report reading as sent, on purpose: uncertain reads as sent.
+    let _ = store.write { mut d => db.run(mut d, "UPDATE agent_feedback SET sent = 0 WHERE id = ?", [db.text(r.id)])? } catch { e => fail .Storage { why: e.message.clone() } }
+    false
+}
+
+// ---- answers -----------------------------------------------------------------------------------
+
+priv fn refused(reason: contracts.AgentFeedbackRequestErrorReason, cause: Option<str> = .None) -> contracts.AgentFeedbackRequestError {
+    contracts.AgentFeedbackRequestError { reason, cause: match cause { .Some(c) => .Some(contracts.Json { text: c.clone() }), .None => .None } }
+}
+
+/// The error of a failed step after the claim; a failed record leaves the card open, and the next answer
+/// settles it from the report.
+priv fn unrecorded(why: str) -> contracts.AgentFeedbackRequestError {
+    refused(.RecordFailed, .Some("{\"name\":\"FeedbackStorageError\",\"message\":\"Could not save agent feedback.\",\"cause\":${text(why)}}"))
+}
+
+priv fn reply(answering: std.sync.Shared<std.sync.Mutex<bool>>, input: contracts.AgentFeedbackAnswerInput) needs { Delivery, Threads, settings.Settings, store.Store, std.sys.Fs, std.sys.Clock, std.Log } fails { contracts.AgentFeedbackRequestError } {
+    let thread_id = input.thread_id.value.clone()
+    let items = Threads.items(thread_id, orch_model.Filter { turn_item_types: .Some(["feedback_request"]), message_roles: .Some([]) }) catch { e => fail refused(.LoadFailed, .Some(e.cause)) }
+    let card: Option<contracts.OrchestrationV2TurnItemFeedbackRequest> = .None
+    for i in items { if i is .FeedbackRequest(c) && c.id.value == input.turn_item_id.value { card = .Some(c.clone()) } }
+    let .Some(c) = card else { fail refused(.NotFound) }
+    // A fork lists the cards it inherited; only the thread that asked answers one.
+    if c.thread_id.value != thread_id || c.run_id.is_none() || c.node_id.is_none() || !c.id.value.starts_with(CARD_PREFIX) { fail refused(.NotFound) }
+    if !(c.feedback_status is .Pending) { fail refused(.AlreadyAnswered) }
+    let run_id: str = match c.run_id { .Some(r) => r.value.clone(), .None => "" }
+    let runs = Threads.runs(thread_id, orch_model.Filter { run_ids: .Some([run_id.clone()]) }) catch { e => fail refused(.LoadFailed, .Some(e.cause)) }
+    let selection: Option<contracts.ModelSelection> = .None
+    for r in runs { if r.id.value == run_id { selection = .Some(r.model_selection.clone()) } }
+    match std.sync.Shared.with_mutex(answering, { mut _held => try settle_card(c, input, selection) }) { .Ok(_) => {}, .Err(e) => fail e.clone() }
+}
+
+/// Records how the card ended, with the trace it sent. Without one, it keeps only the outline.
+priv fn settle(c: contracts.OrchestrationV2TurnItemFeedbackRequest, status: contracts.AgentFeedbackRequestStatus, trace: Option<contracts.AgentFeedbackTrace>) needs { Threads } fails { contracts.AgentFeedbackRequestError } {
+    let .Some(run) = c.run_id else { fail refused(.NotFound) }
+    let .Some(node) = c.node_id else { fail refused(.NotFound) }
+    let preview = c.preview.clone()
+    preview.trace = trace.clone()
+    let word: str = match status { .Sent => "sent", .Declined => "declined", .Cancelled => "cancelled", .Pending => "pending" }
+    Threads.record(contracts.OrchestrationV2InternalCommandFeedbackRequestRecord {
+        command_id: contracts.CommandId { value: "feedback-request:${c.id.value[CARD_PREFIX.len()..c.id.value.len()]}:$word" },
+        thread_id: c.thread_id.clone(),
+        run_id: run.clone(),
+        node_id: node.clone(),
+        turn_item_id: c.id.clone(),
+        preview,
+        feedback_status: status,
+    }) catch { e => fail unrecorded(e.why) }
+}
+
+/// Whether the card still waits, and what an earlier answer stored before it could settle it.
+priv fn standing(mut d: db.Db, item_id: str, report_id: str) -> (bool, Option<(bool, Option<str>)>) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let waiting = db.query(mut d, "SELECT 1 FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ? AND status = 'waiting'", [db.text(item_id)])?.len() > 0
+    let kept = db.query(mut d, "SELECT sent, trace FROM agent_feedback WHERE id = ?", [db.text(report_id)])?
+    (waiting, if kept.len() > 0 { .Some((kept.int(0, 0) == 1, kept.opt_text(0, 1))) } else { .None })
+}
+
+priv fn settle_card(c: contracts.OrchestrationV2TurnItemFeedbackRequest, input: contracts.AgentFeedbackAnswerInput, selection: Option<contracts.ModelSelection>) needs { Delivery, Threads, settings.Settings, store.Store, std.sys.Fs, std.sys.Clock, std.Log } fails { contracts.AgentFeedbackRequestError } {
+    let report_id: str = c.id.value[CARD_PREFIX.len()..c.id.value.len()].clone()
+    let (waiting, kept) = store.read { mut d => standing(mut d, c.id.value, report_id)? } catch { e => fail unrecorded(e.message) }
+    if !waiting { fail refused(.AlreadyAnswered) }
+    // Stored before its card was settled, by a crash or a failed record: settle it now. A report not known
+    // to be refused reads as sent.
+    if kept is .Some(k) {
+        if !k.0 { return settle(c, .Cancelled, c.preview.trace)? }
+        let trace: Option<contracts.AgentFeedbackTrace> = match k.1 { .Some(json) => .Some(contracts.decode<contracts.AgentFeedbackTrace>(json) catch { _ => fail unrecorded("the stored trace does not decode") }), .None => .None }
+        return settle(c, .Sent, trace)?
+    }
+    if input.answer is .Decline { return settle(c, .Declined, c.preview.trace)? }
+    let trace = if input.include_conversation == .Some(true) && c.conversation_trace.is_some() { c.conversation_trace.clone() } else { c.preview.trace.clone() }
+    let preview = c.preview.clone()
+    preview.trace = trace.clone()
+    let report = Report { id: report_id, thread_id: .Some(c.thread_id.value.clone()), created_at: core.now_iso(), preview, user_requested: true, source: .Mcp }
+    let run_id: Option<str> = match c.run_id { .Some(r) => .Some(r.value.clone()), .None => .None }
+    let stored = try keep(report, run_id, .None)
+    if stored is .Err(f) {
+        if !(f is .Off) { fail unrecorded(if f is .Storage { why } { why.clone() } else { f.message() }) }
+        settle(c, .Cancelled, c.preview.trace)?
+        fail refused(.FeedbackOff)
+    }
+    let sent = deliver(report, selection, .None) catch { f => fail unrecorded(if f is .Storage { why } { why.clone() } else { f.message() }) }
+    // Telemetry off keeps the report on this machine, so the card says not sent.
+    if sent { settle(c, .Sent, trace)? } else { settle(c, .Cancelled, c.preview.trace)? }
+}

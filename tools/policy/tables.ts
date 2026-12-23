@@ -34,8 +34,18 @@ if (process.argv[2] === "feedback") {
   const source = NodeFS.readFileSync(new URL(import.meta.resolve("@t3tools/shared/t3McpToolPresentation")), "utf8");
   const names = [...source.matchAll(/^ {2}([a-z][a-z0-9_]*):/gmu)].map((match) => match[1]!);
   const tools = [...new Set(names)].filter((name) => resolveT3McpToolId(name) === name);
-  console.log(`/// Written by tools/policy/gen.sh from packages/shared/src/t3McpToolPresentation.ts. Do not edit.
+  const report = NodeFS.readFileSync(new URL("../feedback/FeedbackReport.ts", import.meta.url), "utf8");
+  const block = report.slice(report.indexOf("T3_CLI_COMMANDS"), report.indexOf("];", report.indexOf("T3_CLI_COMMANDS")));
+  const commands = [...block.matchAll(/^ {2}"([^"]+)",$/gmu)].map((match) => match[1]!);
+  console.log(`/// Written by tools/policy/gen.sh from t3McpToolPresentation.ts and FeedbackReport.ts. Do not edit.
 namespace feedback
+
+/// \`T3_CLI_COMMANDS\`: the \`t3\` commands a report may name.
+pub fn cli_commands() -> Vec<str> {
+    [
+${commands.map((name) => `        ${text(name)},`).join("\n")}
+    ]
+}
 
 /// Every tool \`resolveT3McpToolId\` knows.
 pub fn known_tools() -> Vec<str> {
