@@ -1,0 +1,223 @@
+/// `checkpointing/CheckpointDiffQuery.ts`: the diff of a turn, or of a whole thread, from the
+/// checkpoints the projections record.
+namespace orch_threads
+
+const TRUNCATED_MARKER: str = "\n\n[truncated]"
+const MAX_PATHSPEC_CHARS: u64 = 24_000
+const MAX_PATCH_BYTES: u64 = 10_000_000
+
+priv struct Scope { id: str, cwd: str, kind: str, repository_path: str, label: str }
+
+priv struct Mark { scope_id: str, run_id: str, ordinal: i64, turn: i64, status: str, ref: str }
+
+priv struct Context { found: bool, scopes: Vec<Scope>, marks: Vec<Mark>, turn_runs: Set<str> }
+
+/// Why a diff could not be built. The client sees one message; this is for the log.
+@derive(Eq, Show)
+pub struct DiffError { pub reason: str }
+
+priv fn read_context(mut d: db.Db, thread_id: str) -> Context needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let thread = db.query(mut d, "SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ?", [db.text(thread_id)])?
+    let rows = db.query(mut d, "SELECT scope_id, json_extract(payload_json, '$$.cwd'), kind, json_extract(payload_json, '$$.repositoryPath'), json_extract(payload_json, '$$.label') FROM orchestration_v2_projection_checkpoint_scopes WHERE thread_id = ? ORDER BY created_at, scope_id", [db.text(thread_id)])?
+    let scopes = [Scope { id: rows.text(i, 0), cwd: rows.text(i, 1), kind: rows.text(i, 2), repository_path: rows.text(i, 3), label: rows.text(i, 4) } for i in 0..rows.len()]
+    let found = db.query(mut d, "SELECT scope_id, run_id, ordinal_within_scope, app_run_ordinal, status, json_extract(payload_json, '$$.ref') FROM orchestration_v2_projection_checkpoints WHERE thread_id = ? ORDER BY ordinal_within_scope, checkpoint_id", [db.text(thread_id)])?
+    let marks = [Mark { scope_id: found.text(i, 0), run_id: found.text(i, 1), ordinal: found.int(i, 2), turn: found.opt_int(i, 3) ?? -1, status: found.text(i, 4), ref: found.text(i, 5) } for i in 0..found.len()]
+    // Stopped runs capture a checkpoint too, so they are turns with a diff.
+    let runs = db.query(mut d, "SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ? AND status IN ('completed', 'interrupted', 'cancelled')", [db.text(thread_id)])?
+    let turn_runs: Set<str> = []
+    for i in 0..runs.len() { let _ = turn_runs.insert(runs.text(i, 0)) }
+    Context { found: thread.len() > 0, scopes, marks, turn_runs }
+}
+
+priv struct Comparison { cwd: str, from: str, to: str, ignore_whitespace: bool, exclude: Vec<str> }
+
+priv fn compared(c: Comparison, numstat: bool, max_bytes: u64, files: Option<Vec<str>>) -> str needs { core.Bus, std.sys.Process, std.sys.Clock } fails { GitError } {
+    diff(Diff { cwd: c.cwd.clone(), from_ref: c.from.clone(), to_ref: c.to.clone(), ignore_whitespace: c.ignore_whitespace, numstat, max_bytes, files: files.clone(), exclude: c.exclude.clone() })?
+}
+
+/// What a pull or rebase brought in is not the turn's work. `.None` keeps every changed file.
+priv fn retained(c: Comparison) -> Option<Vec<DiffFile>> needs { core.Bus, std.sys.Process, std.sys.Clock } {
+    let found = try authored_paths(c.cwd, c.from, c.to, .None)
+    let .Ok(.Some(authored)) = found else { return .None }
+    let numstat = try compared(c, true, MAX_PATCH_BYTES, .None)
+    let .Ok(out) = numstat else { return .None }
+    let files = parse_numstat(out)
+    let kept: Vec<DiffFile> = []
+    for f in files { if !is_git_import(f, authored) { kept.push(f.clone()) } }
+    if kept.len() == files.len() { .None } else { .Some(kept) }
+}
+
+/// Retained paths in command-line sized groups.
+priv fn batches(files: Vec<DiffFile>) -> Vec<Vec<str>> {
+    let all: Vec<Vec<str>> = []
+    let batch: Vec<str> = []
+    let length: u64 = 0
+    for f in files {
+        let size = f.path.len() + 16 + (if f.previous_path.is_empty() { 0 } else { f.previous_path.len() + 16 })
+        if !batch.is_empty() && length + size > MAX_PATHSPEC_CHARS {
+            all.push(batch.clone())
+            batch.clear()
+            length = 0
+        }
+        if !f.previous_path.is_empty() { batch.push(f.previous_path.clone()) }
+        batch.push(f.path.clone())
+        length += size
+    }
+    if !batch.is_empty() { all.push(batch.clone()) }
+    all
+}
+
+/// Selects retained paths before generating a patch, so imported bulk cannot exhaust the limit.
+priv fn patch_between(c: Comparison, max_bytes: u64) -> str needs { core.Bus, std.sys.Process, std.sys.Clock } fails { GitError } {
+    let groups: Vec<Option<Vec<str>>> = []
+    let kept = retained(c)
+    if kept is .Some(files) {
+        for b in batches(files) { groups.push(.Some(b.clone())) }
+    } else {
+        groups.push(.None)
+    }
+    let out: str = ""
+    for files in groups {
+        let left = max_bytes - out.len()
+        // One extra byte distinguishes an exact fit from a truncated patch.
+        let patch = compared(c, false, left + 1, files.clone())?
+        out.push(patch)
+        if patch.len() > left { return truncated(out, max_bytes) }
+    }
+    out
+}
+
+priv fn truncated(patch: str, max_bytes: u64) -> str {
+    let room = if max_bytes > TRUNCATED_MARKER.len() { max_bytes - TRUNCATED_MARKER.len() } else { 0 }
+    let out: str = patch[0..patch.floor_char_boundary(std.num.min(room, patch.len()))].clone()
+    out.push(TRUNCATED_MARKER)
+    out
+}
+
+/// The first snapshot of a repository within the turns and the last one a run took.
+priv fn repository_range(marks: Vec<Mark>, scope_id: str, from_turn: i64, to_turn: i64) -> Option<(str, str)> {
+    let from: str = ""
+    let to: str = ""
+    // `marks` are ordered by ordinal.
+    for m in marks {
+        if m.scope_id != scope_id || m.status != "ready" || m.ordinal < from_turn || m.ordinal > to_turn { continue }
+        if from.is_empty() { from = m.ref.clone() }
+        if !m.run_id.is_empty() { to = m.ref.clone() }
+    }
+    if from.is_empty() || to.is_empty() || from == to { .None } else { .Some((from, to)) }
+}
+
+pub struct TurnDiff {
+    pub patch: str,
+    pub repositories: Option<Vec<contracts.ThreadTurnRepositoryDiff>> = .None,
+}
+
+priv fn unavailable(reason: str) -> DiffError { DiffError { reason: reason.clone() } }
+
+/// The patch between two turn counts of a thread; `from_turn == 0` is the thread's start.
+pub fn turn_diff(thread_id: str, from_turn: i64, to_turn: i64, ignore_whitespace: bool) -> TurnDiff needs { store.Store, core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { DiffError } {
+    if from_turn == to_turn { return TurnDiff { patch: "" } }
+    let loaded = try store.read { mut d => read_context(mut d, thread_id)? }
+    let context = match loaded {
+        .Ok(c) => c.clone(),
+        .Err(e) => fail unavailable("database error ${e.code}"),
+    }
+    if !context.found { fail unavailable("thread not found") }
+    let turns = [m.clone() for m in context.marks if (m.status == "ready" || m.status == "missing") && m.turn >= 0 && context.turn_runs.contains(m.run_id)]
+    let max_turn: i64 = 0
+    for m in turns { if m.turn > max_turn { max_turn = m.turn } }
+    if to_turn > max_turn { fail unavailable("turn range unavailable") }
+    let target: str = ""
+    let target_scope: str = ""
+    let target_status: str = ""
+    let target_ordinal: i64 = 0
+    let found: bool = false
+    for m in turns {
+        if m.turn == to_turn && !found {
+            found = true
+            target = m.ref.clone()
+            target_scope = m.scope_id.clone()
+            target_status = m.status.clone()
+            target_ordinal = m.ordinal
+        }
+    }
+    if !found { fail unavailable("checkpoint ref unavailable (to)") }
+    let cwd: str = ""
+    for s in context.scopes { if s.id == target_scope { cwd = s.cwd.clone() } }
+    if cwd.is_empty() { fail unavailable("workspace path missing") }
+
+    let has_repositories: bool = false
+    for s in context.scopes { if !s.repository_path.is_empty() { has_repositories = true } }
+    let excludes: Map<str, Vec<str>> = Map.new()
+    if has_repositories { excludes = excludes_by_scope(diffed_scopes(context, target_scope, cwd, to_turn)) }
+
+    let patch: str = ""
+    if target_status != "missing" {
+        // Capture compares against the preceding scope ordinal, even when that checkpoint belongs
+        // to a stopped run or has no run.
+        let from: str = ""
+        if from_turn == 0 {
+            for s in context.scopes { if s.kind == "root_run" && from.is_empty() { from = checkpoint_ref(s.id, 0) } }
+        } else {
+            if from_turn == to_turn - 1 {
+                for m in context.marks { if m.status == "ready" && m.scope_id == target_scope && m.ordinal == target_ordinal - 1 && from.is_empty() { from = m.ref.clone() } }
+            }
+            if from.is_empty() {
+                for m in turns { if m.status == "ready" && m.turn == from_turn && from.is_empty() { from = m.ref.clone() } }
+            }
+        }
+        if from.is_empty() { fail unavailable("checkpoint ref unavailable (from)") }
+        let exclude: Vec<str> = excludes.lookup(target_scope) ?? Vec.new<str>()
+        let built = try patch_between(Comparison { cwd: cwd.clone(), from, to: target, ignore_whitespace, exclude }, MAX_PATCH_BYTES)
+        match built {
+            .Ok(text) => patch = text.clone(),
+            .Err(e) => fail unavailable(e.detail),
+        }
+    }
+    if !has_repositories { return TurnDiff { patch } }
+    let room = if MAX_PATCH_BYTES > patch.len() { MAX_PATCH_BYTES - patch.len() } else { 0 }
+    let repositories = repository_diffs(context, cwd, from_turn, to_turn, ignore_whitespace, excludes, room)
+    TurnDiff { patch, repositories: .Some(repositories) }
+}
+
+/// The thread's folder, plus the repositories that have a snapshot within the range.
+priv fn diffed_scopes(context: Context, target_scope: str, cwd: str, to_turn: i64) -> Vec<ScopeFolder> {
+    let folders: Vec<ScopeFolder> = [ScopeFolder { scope_id: target_scope.clone(), cwd: cwd.clone() }]
+    for s in context.scopes {
+        if s.repository_path.is_empty() { continue }
+        let snapshotted = loop (i: u64 = 0) {
+            if i >= context.marks.len() { break false }
+            if context.marks[i].scope_id == s.id && !context.marks[i].run_id.is_empty() && context.marks[i].ordinal <= to_turn { break true }
+            continue(i + 1)
+        }
+        if snapshotted { folders.push(ScopeFolder { scope_id: s.id.clone(), cwd: s.cwd.clone() }) }
+    }
+    folders
+}
+
+priv fn repository_diffs(context: Context, thread_cwd: str, from_turn: i64, to_turn: i64, ignore_whitespace: bool, excludes: Map<str, Vec<str>>, max_bytes: u64) -> Vec<contracts.ThreadTurnRepositoryDiff> needs { core.Bus, std.sys.Process, std.sys.Clock } {
+    let out: Vec<contracts.ThreadTurnRepositoryDiff> = []
+    let left = max_bytes
+    for s in context.scopes {
+        if s.repository_path.is_empty() { continue }
+        let .Some(range) = repository_range(context.marks, s.id, from_turn, to_turn) else { continue }
+        let exclude: Vec<str> = excludes.lookup(s.id) ?? Vec.new<str>()
+        let c = Comparison { cwd: s.cwd.clone(), from: range.0.clone(), to: range.1.clone(), ignore_whitespace, exclude }
+        // A numstat finds the few that changed before any patch is built.
+        let changed = try compared(c, true, MAX_PATCH_BYTES, .None)
+        if !(changed is .Ok(n) && !n.is_empty()) { continue }
+        let built = try patch_between(c, left)
+        let .Ok(patch) = built else { continue }
+        if patch.is_empty() { continue }
+        left = if left > patch.len() { left - patch.len() } else { 0 }
+        let name: str = if s.label.is_empty() { leaf(s.cwd) } else { s.label.clone() }
+        out.push(contracts.ThreadTurnRepositoryDiff { name, repository_path: s.repository_path.clone(), relative_path: std.path.relative(thread_cwd, s.cwd), diff: patch.clone() })
+    }
+    out
+}
+
+priv fn leaf(path: str) -> str {
+    let last: str = ""
+    for p in path.split("/") { if !p.is_empty() { last = p.clone() } }
+    last
+}

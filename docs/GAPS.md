@@ -89,3 +89,32 @@ does not use is refused with SQLite error 1 and a message, never ignored, except
 - **Durability** was tested by killing the process, not by cutting power.
 - **Fairness.** A Blood writer that never pauses can starve a waiting `node:sqlite` writer past its 5 s timeout, because SQLite's
   own retry sleeps up to 100 ms between tries. With 5 ms between transactions both made progress.
+
+## orch_threads
+
+Ported: checkpoint capture, restore, diff, authored paths, ref bookkeeping and the all-or-nothing rewind of
+several folders (`tools/checkpointproof/compare.ts` compares them with the TypeScript driver), the
+`orchestration.getTurnDiff` and `getFullThreadDiff` RPCs, and the title failure text. Not ported; no RPC
+method is registered for any of it, so clients get the "not available" defect:
+
+- **Everything that writes orchestration events**, which needs `orch_core`'s dispatch and effect registration:
+  thread management and launch (worktree launches included), fork, import, deletion and resource cleanup,
+  settlement, context handoff and provider switching, the checkpoint capture and rollback effects (so nothing
+  calls `capture` or `rewind` in the server yet, and no checkpoint is recorded), rollback isolation rules,
+  pull request sync and watch reactors, the notification mailbox, delegated task questions, title generation,
+  the legacy V1 thread importer.
+- **Agent session scan and import** (`agentSessions.scan`, `agentSessions.import`; about 3,100 lines of
+  TypeScript). Needs no other package.
+- **Kept capture index** (`vcs/checkpointCaptureIndex.ts`). Each capture starts from the user's index, so it
+  rehashes every untracked and modified file again. Trees are the same; large dirty workspaces are slower.
+  Without it `copyCheckpointRefIfUnchanged` has no counterpart either.
+- **Capture budgets**: the 5 s baseline budget, the skip after repeated timeouts, per-folder locks and the
+  5 s limit on embedded-repository recovery. They belong to the service that will call `capture`.
+- **Publishing objects** renames them into the store (TypeScript hard-links first) and does not copy the
+  mode of a new fanout folder, so `core.sharedRepository` can end up with a narrower folder mode. Needs
+  hard links and chmod without FFI.
+- **git 2.31** or newer is required (`rev-parse --path-format`); TypeScript falls back for older ones.
+- Git LFS publication is ported but has no test: the proof machine has no `git-lfs`.
+- Diff file order follows the root collation for ASCII only; other letters sort by code point.
+- Turn diff parity is blocked until `projects.mutate` and thread creation exist; it is covered by
+  `pkg/orch_threads/diff_query_tests.blood` against the real schema.
