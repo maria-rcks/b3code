@@ -125,9 +125,11 @@ export const workspaceGroups: Group[] = [
       await t.call("vcs.refreshStatus", { cwd }, { label: "dirty", ignore: ["refsDigest"] });
       await t.call("review.getDiffPreview", { cwd }, { ignore: ["generatedAt"] });
       await t.call("review.getDiffFileContents", { cwd, sourceKind: "working-tree", changeType: "change", baseRef: "HEAD", headRef: null, oldPath: "a.txt", newPath: "a.txt" });
-      await t.stream("git.runStackedAction", { actionId: "a1", cwd, action: "commit", commitMessage: "harness commit", featureBranch: false }, { ignore: ["timestamp", "durationMs", "elapsedMs"] });
+      // A commit can take seconds between two events, so wait for the end rather than for quiet.
+      const acted = (item: any) => item.kind === "action_finished" || item.kind === "action_failed";
+      await t.stream("git.runStackedAction", { actionId: "a1", cwd, action: "commit", commitMessage: "harness commit", featureBranch: false }, { until: acted, ignore: ["timestamp", "durationMs", "elapsedMs"] });
       await t.call("review.getBranchCommits", { cwd, baseRef: "origin/main" }, { ignore: ["authoredAt", "committedAt", "relativeDate"] });
-      await t.stream("git.runStackedAction", { actionId: "a2", cwd, action: "push" }, { ignore: ["timestamp", "durationMs", "elapsedMs"], label: "push" });
+      await t.stream("git.runStackedAction", { actionId: "a2", cwd, action: "push" }, { until: acted, ignore: ["timestamp", "durationMs", "elapsedMs"], label: "push" });
     },
   },
   {

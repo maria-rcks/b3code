@@ -55,8 +55,9 @@ const followed = async (t: Side, body: () => Promise<void>) => {
   return states;
 };
 
+// The device list is patched host by host as each answers, on both servers, so its order is a race.
 const call = (t: Side, method: string, payload: unknown, label = "", extra: object = {}) =>
-  t.call(method, payload, { label, ignore, timeoutMs: 60_000, ...extra });
+  t.call(method, payload, { label, ignore, timeoutMs: 60_000, sort: method.startsWith("device."), ...extra });
 
 /** What a session without the hub's scopes, or none, is told. */
 const refusals = async (t: Side) => {

@@ -19,6 +19,9 @@ export interface Target {
   cwd: string;
 }
 
+const WEB_CLIENT = path.join(CHECKOUT, "apps/web/dist");
+const kind = (t: Target) => (t.name.startsWith("blood") ? "blood" : "ts");
+
 export const target = (name: string): Target => {
   const kind = name.replace(/#.*$/, "");
   if (kind === "ts-src")
@@ -153,6 +156,8 @@ export const start = async (t: Target, apiPort: number, options: StartOptions = 
     T3CODE_DEV_SEED: "0",
     // A source checkout has no prebuilt resource monitor; TypeScript needs one for telemetry.
     ...(process.env.T3CODE_RESOURCE_MONITOR_PATH ? { T3CODE_RESOURCE_MONITOR_PATH: process.env.T3CODE_RESOURCE_MONITOR_PATH } : {}),
+    // Both serve the web client built in the checkout; a native binary looks beside itself.
+    ...(kind(t) === "blood" && fs.existsSync(WEB_CLIENT) ? { T3CODE_STATIC_DIR: WEB_CLIENT } : {}),
     ...options.env,
   };
   const startedAt = now();

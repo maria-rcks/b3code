@@ -312,8 +312,10 @@ export class Side {
       return `<${tag}:${map.get(key)}>`;
     };
     const port = this.server.port;
+    // A native server names itself by its own path where the reference says `t3`.
+    const own = this.target.name.startsWith("blood") ? this.target.argv[0]! : "";
     const text = (s: string) =>
-      s
+      (own.startsWith("/") ? s.replaceAll(`${own} doctor`, "t3 doctor") : s)
         .replaceAll(fs.realpathSync(this.root), "<root>")
         .replaceAll(this.root, "<root>")
         .replaceAll(path.basename(this.root), "<run>")

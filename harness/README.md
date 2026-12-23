@@ -18,6 +18,14 @@ harness/parity.sh <vm> --only 'vcs.*'          # about 15 s
 harness/parity.sh <vm>                         # all 274 RPC methods and the HTTP routes, about 40 s
 ```
 
+The resource and process rows need the TypeScript server's native monitor, which a source checkout does
+not ship. Build it once on the VM and name it, or those rows differ for want of it on the reference side:
+
+```sh
+(cd ~/t3code/native/resource-monitor && CARGO_TARGET_DIR=~/monitor-target cargo build --release)
+T3CODE_RESOURCE_MONITOR_PATH=~/monitor-target/release/t3-resource-monitor harness/run.sh <vm> ...
+```
+
 Set `T3_BLOOD=/path/in/vm/t3-blood` if the binary is not on the VM's PATH. The VM needs `~/t3code`
 at the pinned commit with dependencies installed. `--verbose` prints every differing step,
 `--out <file>` writes the JSON, `--help` lists the groups.
