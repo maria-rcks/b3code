@@ -47,3 +47,14 @@ Add the layer to your bundle and list your package **before `providers.Live`** i
 `settings.Settings.current()` is the effective settings as JSON with secrets filled in;
 `settings.Settings.version()` moves on every change, including edits to the file. Merge and read
 with the helpers in [`pkg/settings/json.blood`](../pkg/settings/json.blood).
+
+## Sign-in
+
+`providers.AuthFlows` is `providerAuthFlow.ts`: `describe` the instance's methods, `start` a flow, run the sign-in on
+your own loop, show it with `interaction`, read the reply with `answer`, end with `finish`. Pass `provider.auth.respond`,
+`complete`, `cancel` and `subscribe` to `providers.auth_call`. `providers.credential_name(driver, binding)` is the
+`core.Secrets` name the TypeScript server uses.
+
+## Catalog
+
+`ask.catalog` is `providers.<driver>` of the current model manifest.

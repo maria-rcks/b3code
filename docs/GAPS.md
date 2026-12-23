@@ -426,10 +426,13 @@ Gaps in what is ported:
   managed Codex and Antigravity updates, the winget and Chocolatey rules (Windows), fx/muse advisories, one shared
   `npm outdated` run for several packages, live progress lines and draining running turns before an update
   (`ProviderInstallationGate`, needs orch-run).
-- **Sign-in and installs.** `provider.auth.*`, `provider.install.*`, `provider.chatgpt.*` and reset credits are refused
-  unless a driver implements them in `Drivers.handle`. `provider.chatgpt.handoff.subscribe` fails where TypeScript starts
-  a flow. The provider credential store is not ported.
-- **Usage limits.** Usage limit sources are not ported; `limitsOnly` refreshes answer `[]`.
+- **Sign-in.** `providers.AuthFlows` is the state machine drivers build on; only Cursor signs in today (its own).
+  ChatGPT (`CodexChatGptAuth`, codex), Antigravity and ACP registry sign-in belong to their packages. Stopping
+  live sessions when credentials change and signing out from a chat prompt need orch-run.
+- **Managed installs.** `provider.install.*` is refused: `provider_antigravity.Runtime` exists but has no
+  `providers.Drivers` layer to answer it, and T3's managed Codex install is not ported.
+- **Usage limits.** A `limitsOnly` refresh runs the whole status check. The `/usage-limits` slash command
+  (`withUsageLimitsCommands`), reset-time fallbacks from hubs and live updates from running turns are not ported.
 - **Model manifest.** Claude's adapter block is checked by its driver only, which falls back to the bundled copy.
 - **Workspace snapshots** (`refreshProviders` with a `cwd`, per-project skills and commands) and
   `getProviderRuntimeModeLimits` (always empty) need driver support in the interface.
