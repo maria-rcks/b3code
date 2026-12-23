@@ -44,6 +44,12 @@ for union, fn, field, type_ in [("OrchestrationV2TurnItem", "item_with_ordinal",
     for v, s in variants(union):
         out.append(f"        .{v}(v) => .{v}(contracts.{s} {{ {field}: {field}{'.clone()' if type_ != 'i64' else ''}, ..v.clone() }})")
     out.append("    }\n}\n")
+union, vs = "OrchestrationV2TurnItem", variants("OrchestrationV2TurnItem")
+out.append("/// The item as it ends: a new status and end, updated at `at`.")
+out.append(f"pub fn item_ended(x: contracts.{union}, status: contracts.{union}Status, completed_at: Option<contracts.DateTime>, at: contracts.DateTime) -> contracts.{union} {{\n    match x {{")
+for v, s in vs:
+    out.append(f"        .{v}(v) => .{v}(contracts.{s} {{ status, completed_at, updated_at: at, ..v.clone() }})")
+out.append("    }\n}\n")
 # Which thread a command is dispatched on: `commandThreadId` in Orchestrator.ts.
 union = "OrchestrationV2ServerCommand"
 names = {v: n for n, v in re.findall(r'contracts\.tok\(tag, "([^"]+)"\) \{ return \.(\w+)\(', re.search(r"^impl contracts\.Codec for contracts\.%s \{\n(.*?)^\}" % union, text, re.S | re.M).group(1))}

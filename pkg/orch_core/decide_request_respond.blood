@@ -1,0 +1,275 @@
+/// `runtime-request.respond`: the user's answer to an approval or a question. A live request goes back
+/// to the session that asked; a question asked by message becomes a message of its own.
+///
+/// Covers [[respond_to_request]], [[response_context]], [[question_replies]], [[provider_enabled]].
+namespace orch_core
+
+/// `getRuntimeResponseContext`
+priv struct ResponseContext {
+    request: Option<contracts.OrchestrationV2RuntimeRequest> = .None,
+    node: Option<contracts.OrchestrationV2ExecutionNode> = .None,
+    item: Option<contracts.OrchestrationV2TurnItem> = .None,
+    session: Option<contracts.OrchestrationV2ProviderSession> = .None,
+}
+
+priv fn stored_request(mut d: db.Db, thread_id: str, request_id: str) -> Option<contracts.OrchestrationV2RuntimeRequest> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    one_payload(mut d, "SELECT payload_json FROM orchestration_v2_projection_runtime_requests WHERE thread_id = ? AND runtime_request_id = ?", [db.text(thread_id), db.text(request_id)], "runtime request")?
+}
+
+priv fn response_context(mut d: db.Db, thread_id: str, request_id: str) -> ResponseContext needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let found = stored_request(mut d, thread_id, request_id)?
+    let .Some(r) = found else { return ResponseContext {} }
+    let out = ResponseContext { request: .Some(r.clone()) }
+    out.node = one_payload(mut d, "SELECT payload_json FROM orchestration_v2_projection_nodes WHERE thread_id = ? AND node_id = ?", [db.text(thread_id), db.text(r.node_id.value)], "node")?
+    out.item = one_payload(mut d, "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ? AND node_id = ? AND type IN ('approval_request', 'user_input_request') AND json_extract(payload_json, '$$.requestId') = ? ORDER BY ordinal ASC LIMIT 1", [db.text(thread_id), db.text(r.node_id.value), db.text(request_id)], "turn item")?
+    if r.response_capability is .Live(live) { out.session = bound_session(mut d, thread_id, live.provider_session_id.value)? }
+    out
+}
+
+priv fn bound_session(mut d: db.Db, thread_id: str, session_id: str) -> Option<contracts.OrchestrationV2ProviderSession> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    one_payload(mut d, "SELECT session.payload_json FROM orchestration_v2_projection_provider_sessions AS session JOIN orchestration_v2_projection_provider_session_bindings AS binding ON binding.provider_session_id = session.provider_session_id WHERE binding.thread_id = ? AND session.provider_session_id = ?", [db.text(thread_id), db.text(session_id)], "provider session")?
+}
+
+/// `dispatchRuntimeRequestRespond`. Settling and stopping a thread answer its open requests with it.
+priv fn respond_to_request(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandRuntimeRequestRespond) needs { Decides } fails { Refusal, db.SqlError } {
+    let thread = thread_row(mut d, p, c.thread_id.value)?
+    let x = response_context(mut d, c.thread_id.value, c.request_id.value)?
+    let .Some(request) = x.request else { fail p.refuse("Runtime request ${c.request_id.value} was not found.") }
+    if !(request.status is .Pending) { fail p.refuse("Runtime request ${c.request_id.value} is ${wire_name(request.status)}.") }
+    if request.response_capability is .NotResumable(n) { fail p.refuse(n.reason) }
+    check_feedback(p, c, request)?
+    let live: Option<str> = match request.response_capability { .Live(l) => .Some(l.provider_session_id.value.clone()), _ => .None }
+    if live is .Some(session_id) {
+        // The answer goes into the turn that asked, which keeps the modes it started with.
+        if p.limit is .Some(limit) {
+            let run_id: Option<contracts.RunId> = match x.node { .Some(n) => n.run_id.clone(), .None => .None }
+            let modes = started_modes(mut d, c.thread_id.value, run_id)?
+            if above_limit(p, limit, c.thread_id.value, modes.runtime_mode, modes.interaction_mode) is .Some(r) { fail r.clone() }
+        }
+        if x.session.is_none() { fail p.refuse("Provider session $session_id was not found.") }
+    }
+    let answers: Option<Map<str, contracts.Json>> = match c.answers {
+        .Some(given) => .Some(if request.kind is .UserInput { plain_answers(p, given)? } else { given.clone() })
+        .None => .None
+    }
+    let declined = c.decision is .Some(.Decline) | .Some(.Cancel)
+    let by_message = request.response_capability is .Message(_)
+    let replies: Vec<str> = []
+    if by_message && !declined {
+        let .Some(.UserInputRequest(asked)) = x.item else { fail p.refuse("The question for this request was not found.") }
+        refuse_moved(p, thread)?
+        if !provider_enabled(thread.project_id.value, thread.provider_instance_id.value) { fail p.refuse("The provider for this project is disabled.") }
+        replies = question_replies(p, asked.questions, answers ?? Map.new(), c.attachments_by_question_id ?? Map.new())?
+    }
+
+    record_response(mut d, mut p, c, x, answers, declined)?
+    if by_message {
+        if !declined { send_answer(mut d, mut p, c, replies)? }
+        return
+    }
+    let .Some(session_id) = live else { return }
+    if request.kind is .UserInput && !declined { unsnooze(mut p, thread) }
+    p.effect("effect:${p.command_id}:runtime-request.respond:${c.request_id.value}", c.thread_id.value, .RuntimeRequestRespond(contracts.OrchestrationEffectRequestV2RuntimeRequestRespond {
+        provider_session_id: contracts.ProviderSessionId { value: session_id }, request_id: c.request_id.clone(), decision: c.decision, feedback: c.feedback.clone(), answers: answers.clone(),
+    }))
+}
+
+priv fn check_feedback(p: Plan, c: contracts.OrchestrationV2CommandRuntimeRequestRespond, r: contracts.OrchestrationV2RuntimeRequest) fails { Refusal } {
+    let .Some(text) = c.feedback else { return }
+    let supported = r.response_capability is .Live(l) && l.supports_feedback == .Some(true)
+    if !supported || r.kind is .UserInput || !(c.decision is .Some(.Decline)) || contracts.trim_js(text).is_empty() {
+        fail p.refuse("Feedback requires a live approval that supports it and a decline decision.")
+    }
+}
+
+/// `turnStartedModes`: a turn keeps the modes it started with. One that recorded none counts as unrestricted.
+priv fn started_modes(mut d: db.Db, thread_id: str, run_id: Option<contracts.RunId>) -> contracts.OrchestrationV2RunAttemptStartedModes needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let open = contracts.OrchestrationV2RunAttemptStartedModes { runtime_mode: .FullAccess, interaction_mode: .Default }
+    let .Some(id) = run_id else { return open }
+    let stored = stored_run(mut d, thread_id, id.value)?
+    let .Some(run) = stored else { return open }
+    let .Some(attempt_id) = run.active_attempt_id else { return open }
+    let attempt: Option<contracts.OrchestrationV2RunAttempt> = one_payload(mut d, "SELECT payload_json FROM orchestration_v2_projection_run_attempts WHERE thread_id = ? AND attempt_id = ?", [db.text(thread_id), db.text(attempt_id.value)], "run attempt")?
+    match attempt { .Some(a) => a.started_modes ?? open, .None => open }
+}
+
+/// The request, its node and its card as answered, and an approval's feedback as a message of its own.
+priv fn record_response(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandRuntimeRequestRespond, x: ResponseContext, answers: Option<Map<str, contracts.Json>>, declined: bool) needs { Decides } fails { Refusal, db.SqlError } {
+    let .Some(request) = x.request else { return }
+    let at = p.now
+    let run_id: Option<contracts.RunId> = match x.node { .Some(n) => n.run_id.clone(), .None => .None }
+    let base = Scope { thread_id: c.thread_id.clone(), run_id: run_id.clone(), node_id: .Some(request.node_id.clone()), occurred_at: at }
+    // Recorded for every client without sending the parent agent a prompt.
+    if c.feedback is .Some(text) { record_feedback(mut d, mut p, c, x, base, text)? }
+    let scoped = base.clone()
+    if x.session is .Some(s) {
+        scoped.driver = .Some(s.driver.clone())
+        scoped.provider_instance_id = .Some(s.provider_instance_id.clone())
+    }
+    let resolved = request.clone()
+    resolved.status = .Resolved
+    resolved.resolved_at = .Some(at)
+    if c.decision.is_some() { resolved.decision = c.decision }
+    if c.feedback.is_some() { resolved.feedback = c.feedback.clone() }
+    if answers.is_some() { resolved.answers = answers.clone() }
+    p.runtime_request_updated(scoped, resolved)
+    if x.node is .Some(n) {
+        p.node_updated(Scope { node_id: .Some(n.id.clone()), ..scoped.clone() }, contracts.OrchestrationV2ExecutionNode { status: if declined { .Cancelled } else { .Completed }, completed_at: .Some(at), ..n.clone() })
+    }
+    let .Some(item) = x.item else { return }
+    let card = orch_model.item_ended(item, if declined { .Cancelled } else { .Completed }, .Some(at), at)
+    if card is .UserInputRequest(q) && answers is .Some(given) {
+        let texts: Map<str, str> = Map.new()
+        for question in q.questions { texts.insert(question.id.clone(), question.question.clone()) }
+        card = .UserInputRequest(contracts.OrchestrationV2TurnItemUserInputRequest {
+            question_answer: .Some(contracts.UserInputAttachmentAnswerPayload {
+                request_id: c.request_id.value.clone(), answers: given.clone(), attachments_by_question_id: (c.attachments_by_question_id ?? Map.new()).clone(), question_text_by_id: .Some(texts),
+            }),
+            ..q.clone()
+        })
+    }
+    p.turn_item_updated(Scope { run_id: id_of_run(orch_model.item_run_id(item)), node_id: id_of_node(orch_model.item_node_id(item)), ..scoped.clone() }, card)
+}
+
+priv fn id_of_run(id: Option<str>) -> Option<contracts.RunId> { match id { .Some(v) => .Some(contracts.RunId { value: v.clone() }), .None => .None } }
+priv fn id_of_node(id: Option<str>) -> Option<contracts.NodeId> { match id { .Some(v) => .Some(contracts.NodeId { value: v.clone() }), .None => .None } }
+priv fn id_of_provider_thread(id: Option<str>) -> Option<contracts.ProviderThreadId> { match id { .Some(v) => .Some(contracts.ProviderThreadId { value: v.clone() }), .None => .None } }
+
+priv fn record_feedback(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandRuntimeRequestRespond, x: ResponseContext, scope: Scope, text: str) needs { Decides } fails { Refusal, db.SqlError } {
+    let at = p.now
+    let .Some(request) = x.request else { return }
+    let message_id = contracts.MessageId { value: "approval-feedback:${c.request_id.value}" }
+    p.message_updated(scope, contracts.OrchestrationV2ConversationMessage {
+        id: message_id.clone(), thread_id: c.thread_id.clone(), run_id: scope.run_id.clone(), node_id: .Some(request.node_id.clone()), role: .User, text: text.clone(), attachments: [],
+        streaming: false, created_by: .User, creation_source: .Server, created_at: at, updated_at: at,
+    })
+    let provider_thread: Option<contracts.ProviderThreadId> = match x.item { .Some(i) => id_of_provider_thread(orch_model.item_provider_thread_id(i)), .None => .None }
+    if provider_thread.is_none() && x.node is .Some(n) { provider_thread = n.provider_thread_id.clone() }
+    let ordinal = next_turn_item_ordinal(mut d, c.thread_id.value)?
+    p.turn_item_updated(scope, .UserMessage(contracts.OrchestrationV2TurnItemUserMessage {
+        id: contracts.TurnItemId { value: orch_model.user_turn_item_id(message_id.value) }, thread_id: c.thread_id.clone(), run_id: scope.run_id.clone(), node_id: .Some(request.node_id.clone()),
+        provider_thread_id: provider_thread, provider_turn_id: request.provider_turn_id.clone(), native_item_ref: .None, parent_item_id: .None, ordinal, status: .Completed, title: .None,
+        started_at: .Some(at), completed_at: .Some(at), updated_at: at, message_id: message_id.clone(), input_intent: .Steer, text: text.clone(), attachments: [], created_by: .User, creation_source: .Server,
+    }))
+}
+
+/// Sends the answers as the user's message: into the running turn where its provider takes steering.
+priv fn send_answer(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandRuntimeRequestRespond, replies: Vec<str>) needs { Decides } fails { Refusal, db.SqlError } {
+    let mode: contracts.OrchestrationV2CommandMessageDispatchDispatchMode = .QueueAfterActive(contracts.OrchestrationV2CommandMessageDispatchDispatchModeQueueAfterActive {})
+    if steerable_run(mut d, p, c.thread_id.value)? is .Some(id) { mode = .SteerActive(contracts.OrchestrationV2CommandMessageDispatchDispatchModeSteerActive { target_run_id: id.clone() }) }
+    let attachments: Vec<contracts.ChatAttachment> = []
+    if c.attachments_by_question_id is .Some(all) {
+        for list in all.values_view() { for a in list { attachments.push(match a { .Image(i) => .Image(i.clone()), .File(f) => .File(f.clone()) }) } }
+    }
+    let message = contracts.OrchestrationV2CommandMessageDispatch {
+        command_id: c.command_id.clone(), thread_id: c.thread_id.clone(), message_id: contracts.MessageId { value: "async-answer:${c.request_id.value}" },
+        text: std.text.join(replies, "\n\n"), attachments, created_by: .User, creation_source: .Server, dispatch_mode: mode,
+    }
+    // What the message would cancel is not this command's to cancel.
+    let cancel = p.cancel.clone()
+    dispatch_message(mut d, mut p, message)?
+    record_subagent_followup(mut d, mut p, message)?
+    p.cancel = cancel
+}
+
+/// `getRunningTurnContext`, when the live session behind the turn takes steering.
+priv fn steerable_run(mut d: db.Db, p: Plan, thread_id: str) -> Option<contracts.RunId> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let running: Option<contracts.OrchestrationV2Run> = one_payload(mut d, "SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ? AND status = 'running' ORDER BY ordinal ASC LIMIT 1", [db.text(thread_id)], "run")?
+    let .Some(run) = running else { return .None }
+    let .Some(owner_id) = run.provider_thread_id else { return .None }
+    let .Some(attempt) = run.active_attempt_id else { return .None }
+    let .Some(root) = run.root_node_id else { return .None }
+    let turns = db.query(mut d, "SELECT 1 FROM orchestration_v2_projection_provider_turns WHERE provider_thread_id = ? AND run_attempt_id = ? AND node_id = ? AND status = 'running' LIMIT 1", [db.text(owner_id.value), db.text(attempt.value), db.text(root.value)])?
+    if turns.is_empty() { return .None }
+    let owner: Option<contracts.OrchestrationV2ProviderThread> = one_payload(mut d, "SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id = ?", [db.text(owner_id.value)], "provider thread")?
+    let .Some(o) = owner else { return .None }
+    let .Some(session_id) = o.provider_session_id else { return .None }
+    if !p.probes.live_sessions.contains(session_id.value) { return .None }
+    let session: Option<contracts.OrchestrationV2ProviderSession> = one_payload(mut d, "SELECT payload_json FROM orchestration_v2_projection_provider_sessions WHERE provider_session_id = ?", [db.text(session_id.value)], "provider session")?
+    if session is .Some(s) && s.capabilities.turns.supports_active_steering { .Some(run.id.clone()) } else { .None }
+}
+
+// ---- answers -----------------------------------------------------------------------------------
+
+priv enum Answer { Text(str), Many(Vec<str>), Neither }
+
+priv fn read_answer(j: contracts.Json) -> Answer {
+    let text: Result<str, contracts.DecodeError> = try contracts.decode(j.text)
+    if text is .Ok(s) { return .Text(s.clone()) }
+    let many: Result<Vec<str>, contracts.DecodeError> = try contracts.decode(j.text)
+    if many is .Ok(v) { return .Many(v.clone()) }
+    .Neither
+}
+
+/// Validated before the request resolves: adapters may otherwise coerce unusable answers. An
+/// `{ answers }` object becomes its list.
+priv fn plain_answers(p: Plan, given: Map<str, contracts.Json>) -> Map<str, contracts.Json> fails { Refusal } {
+    let out: Map<str, contracts.Json> = Map.new()
+    for key in given.keys_view() {
+        let .Some(value) = given.get_view(key) else { continue }
+        let fields: Result<Map<str, contracts.Json>, contracts.DecodeError> = try contracts.decode(value.text)
+        let inner: Option<contracts.Json> = match fields { .Ok(m) => m.get_cloned("answers"), .Err(_) => .None }
+        let plain: contracts.Json = match inner { .Some(list) => if read_answer(list) is .Many(_) { list.clone() } else { contracts.Json.null_() }, .None => contracts.Json { text: value.text.clone() } }
+        if read_answer(plain) is .Neither { fail p.refuse("Expected string | array | object, got ${value.text}\n  at [\"$key\"]") }
+        out.insert(key.clone(), plain)
+    }
+    out
+}
+
+/// `isMessageQuestionAnswer`: a trimmed text, or at least one of them.
+priv fn is_answer(a: Answer) -> bool {
+    match a {
+        .Text(s) => is_trimmed_text(s)
+        .Many(v) => !v.is_empty() && !v.any({ s => !is_trimmed_text(s) })
+        .Neither => false
+    }
+}
+priv fn is_trimmed_text(s: str) -> bool { !s.is_empty() && contracts.trim_js(s) == s }
+
+/// One block of text per answered question, in the order they were asked.
+priv fn question_replies(p: Plan, questions: Vec<contracts.OrchestrationV2UserInputQuestion>, answers: Map<str, contracts.Json>, attachments: Map<str, Vec<contracts.UserInputAttachmentAnswerPayloadAttachmentsByQuestionIdValueItem>>) -> Vec<str> fails { Refusal } {
+    for key in answers.keys_view() {
+        if questions.any({ q => q.id == key }) { continue }
+        if !is_answer(answer_of(answers, key)) { fail p.refuse("Answer each question before sending.") }
+    }
+    let out: Vec<str> = []
+    for q in questions {
+        let answer = answer_of(answers, q.id)
+        if q.multi_select == .Some(true) && q.required != .Some(true) && answer is .Many(v) && v.is_empty() {
+            out.push("${q.question}\nNone selected")
+            continue
+        }
+        if !is_answer(answer) {
+            // Clients send "" for a skipped optional question or an attachment-only answer.
+            let attached = attachments.get_view(q.id) is .Some(list) && !list.is_empty()
+            if attached { out.push(q.question.clone()) } else if q.required != .Some(false) { fail p.refuse("Answer each question before sending.") }
+            continue
+        }
+        let text: str = match answer { .Text(s) => s.clone(), .Many(v) => std.text.join(v, ", "), .Neither => "" }
+        out.push("${q.question}\n${contracts.trim_js(text)}")
+    }
+    if out.is_empty() { fail p.refuse("Enter an answer before sending.") }
+    out
+}
+
+priv fn answer_of(answers: Map<str, contracts.Json>, id: str) -> Answer { match answers.get_cloned(id) { .Some(j) => read_answer(j), .None => .Neither } }
+
+// ---- settings ----------------------------------------------------------------------------------
+
+/// `resolveProjectProviderInstanceEnabled`: a project may turn an instance on or off for itself.
+pub fn provider_enabled(project_id: str, instance_id: str) -> bool needs { orch_model.Instances, orch_model.DecisionSettings } {
+    let instance = orch_model.Instances.get(instance_id)
+    if instance is .Some(i) && i.driver == "grok" { return false }
+    let own = orch_model.DecisionSettings.setting("projectSettingsOverrides")
+    for key in [project_id.clone(), "providerInstances", instance_id.clone(), "enabled"] {
+        own = match own { .Some(json) => json_member(json, key), .None => .None }
+    }
+    match own { .Some("true") => return true, .Some("false") => return false, _ => {} }
+    // Without a settings entry only the two default providers are on.
+    match instance { .Some(i) => i.enabled, .None => instance_id == "codex" || instance_id == "claudeAgent" }
+}
+
+priv fn json_member(json: str, key: str) -> Option<str> {
+    let fields: Result<Map<str, contracts.Json>, contracts.DecodeError> = try contracts.decode(json)
+    match fields { .Ok(m) => if m.get_cloned(key) is .Some(v) { .Some(v.text.clone()) } else { .None }, .Err(_) => .None }
+}
