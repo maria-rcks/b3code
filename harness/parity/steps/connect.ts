@@ -32,7 +32,79 @@ const open = (token: unknown, typ: string, pem?: string): { claims: any; ok: boo
   }
 };
 
+/** A client's proof key, signing as browsers and the mobile app do. */
+const proofKey = () => {
+  const { privateKey, publicKey } = NodeCrypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const { kty, crv, x, y } = publicKey.export({ format: "jwk" }) as Record<string, string>;
+  return (method: string, url: string, claims: { token?: string; age?: number } = {}) => {
+    const input = `${b64({ typ: "dpop+jwt", alg: "ES256", jwk: { kty, crv, x, y } })}.${b64({
+      htm: method,
+      htu: url,
+      jti: NodeCrypto.randomUUID(),
+      iat: Math.floor(Date.now() / 1000) - (claims.age ?? 0),
+      ...(claims.token ? { ath: NodeCrypto.createHash("sha256").update(claims.token).digest("base64url") } : {}),
+    })}`;
+    return `${input}.${NodeCrypto.sign("sha256", Buffer.from(input), { key: privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url")}`;
+  };
+};
+
 export const connectGroups: Group[] = [
+  {
+    name: "dpop",
+    async run(t) {
+      const ignore = ["traceId", "sessionId", "expiresAt", "expires_in", "access_token", "ticket", "id", "credential"];
+      const origin = t.server.origin;
+      const mine = proofKey();
+      const other = proofKey();
+      const paired = async () =>
+        (await t.http("HTTP POST /api/auth/pairing-token", "POST", "/api/auth/pairing-token", { token: t.token, json: {}, label: "for dpop", ignore }))!.body.credential as string;
+      const form = async (subject: string, type: string) => ({
+        grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+        subject_token: subject,
+        subject_token_type: type,
+        requested_token_type: "urn:ietf:params:oauth:token-type:access_token",
+      });
+      const bootstrap = "urn:t3:params:oauth:token-type:environment-bootstrap";
+      const access = "urn:ietf:params:oauth:token-type:access_token";
+      const exchange = (label: string, body: Record<string, string>, proof?: string) =>
+        t.http("HTTP POST /oauth/token", "POST", "/oauth/token", { form: body, label, ignore, headers: proof ? { dpop: proof } : {} });
+      const url = `${origin}/oauth/token`;
+
+      await exchange("dpop: tampered proof", await form(await paired(), bootstrap), `${mine("POST", url).slice(0, -4)}AAAA`);
+      await exchange("dpop: expired proof", await form(await paired(), bootstrap), mine("POST", url, { age: 1000 }));
+      await exchange("dpop: wrong method", await form(await paired(), bootstrap), mine("GET", url));
+      await exchange("dpop: wrong url", await form(await paired(), bootstrap), mine("POST", `${origin}/other`));
+      const made = await exchange("dpop: bound", await form(await paired(), bootstrap), mine("POST", url));
+      const token = (made?.body?.access_token ?? "x") as string;
+
+      const session = `${origin}/api/auth/session`;
+      const state = (label: string, authorization: string, proof?: string) =>
+        t.http("HTTP GET /api/auth/session", "GET", "/api/auth/session", { label, ignore, headers: { authorization, ...(proof ? { dpop: proof } : {}) } });
+      const once = mine("GET", session, { token });
+      await state("dpop: authenticated", `DPoP ${token}`, once);
+      await state("dpop: replayed", `DPoP ${token}`, once);
+      await state("dpop: as a bearer", `Bearer ${token}`);
+      await state("dpop: no proof", `DPoP ${token}`);
+      await state("dpop: another key", `DPoP ${token}`, other("GET", session, { token }));
+      await state("dpop: wrong method", `DPoP ${token}`, mine("POST", session, { token }));
+      await state("dpop: no token hash", `DPoP ${token}`, mine("GET", session));
+      await state("dpop: a plain token as bound", `DPoP ${t.token}`, mine("GET", session, { token: t.token }));
+
+      const tickets = "/api/auth/websocket-ticket";
+      const ticket = (label: string, proof?: string) =>
+        t.http(`HTTP POST ${tickets}`, "POST", tickets, { label, ignore, headers: { authorization: `DPoP ${token}`, ...(proof ? { dpop: proof } : {}) } });
+      await ticket("dpop: ticket", mine("POST", `${origin}${tickets}`, { token }));
+      await ticket("dpop: ticket without proof");
+
+      await exchange("dpop: renew without proof", await form(token, access));
+      await exchange("dpop: renew with another key", await form(token, access), other("POST", url));
+      const renewal = mine("POST", url);
+      const next = await exchange("dpop: renewed", await form(token, access), renewal);
+      await exchange("dpop: renewal replayed", await form(token, access), renewal);
+      const renewed = (next?.body?.access_token ?? "x") as string;
+      await state("dpop: the renewed token", `DPoP ${renewed}`, mine("GET", session, { token: renewed }));
+    },
+  },
   {
     name: "connect",
     async run(t) {
