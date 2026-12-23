@@ -92,6 +92,8 @@ export async function serve(side, argv, options = {}) {
 /** Removes what no two runs share. */
 export function normalize(text) {
   return text
+    .replace(/\/side-[ab]\//g, "/side/")
+    .replace(/(:|%3A)49\d\d\b/g, "$1<port>")
     .replace(/^\[\d\d:\d\d:\d\d\.\d{3}\] ([A-Z]+) \(#\d+\)/gm, "[time] $1")
     .replace(/^ +at .*\n/gm, (line) => (/^ {2}at \["/.test(line) ? line : ""))
     .replace(/ \{\n {2}\[cause\]:[\s\S]*?\n\}(?=\n|$)/g, "")
@@ -133,6 +135,7 @@ const report = (name, ts, bl) => {
 };
 for (const group of wanted) {
   if (!groups[group]) throw new Error(`no group ${group}`);
+  const started = Date.now();
   const cases = (await groups[group](context)).filter((c) => !only || c.name.includes(only));
   const queue = [...cases];
   const worker = async () => {
@@ -141,7 +144,8 @@ for (const group of wanted) {
       report(`${group}: ${c.name}`, ts, bl);
     }
   };
-  await Promise.all(Array.from({ length: cases[0]?.serial ? 1 : jobs }, worker));
+  await Promise.all(Array.from({ length: jobs }, worker));
+  if (verbose) console.log(`${group}: ${Math.round((Date.now() - started) / 1000)} s`);
 }
 console.log(`${passed} same, ${failures.length} differ`);
 process.exitCode = failures.length > 0 ? 1 : 0;

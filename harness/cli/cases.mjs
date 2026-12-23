@@ -33,33 +33,37 @@ const sql = (base, statements) => {
   db.close();
 };
 
-/** Runs steps on each side in its own home at the same path, one side after the other. */
+/**
+ * Runs steps on both sides at once, each in a folder of its own (`side-a`, `side-b`) that the
+ * comparison treats as one. `<name>` in an argument is what an earlier step kept.
+ */
 const session = (context, name, steps) => async () => {
-  const cases = [];
-  const base = path.join(context.root, `home-${name}`);
-  const results = { ts: [], blood: [] };
-  for (const side of ["ts", "blood"]) {
-    fs.rmSync(base, { recursive: true, force: true });
-    const vars = { base };
+  const play = async (side) => {
+    const root = path.join(context.root, side === "ts" ? "side-a" : "side-b", name);
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.mkdirSync(root, { recursive: true });
+    const vars = { root, base: path.join(root, "home"), side };
+    const fill = (text) => text.replace(/<(\w+)>/g, (_, k) => vars[k] ?? `<${k}>`);
+    const results = [];
     for (const step of steps) {
       if (typeof step === "function") {
         await step(vars, side);
         continue;
       }
-      const argv = step.argv.map((a) => a.replace(/<(\w+)>/g, (_, k) => vars[k] ?? `<${k}>`));
-      const result = await context.run(step.by ?? side, argv, { ...step, cwd: step.cwd });
+      const result = await context.run(step.by ?? side, step.argv.map(fill), { ...step, cwd: step.cwd && fill(step.cwd) });
       if (step.keep) step.keep(vars, result.stdout, result.stderr);
-      results[side].push({ name: `${name}: ${quote(step.argv)}`, result });
+      results.push({ name: `${name}: ${quote(step.argv)}`, result });
     }
-  }
-  results.ts.forEach((r, i) => cases.push({ name: r.name, both: async () => [r.result, results.blood[i].result] }));
-  return cases;
+    return results;
+  };
+  const [ts, blood] = await Promise.all([play("ts"), play("blood")]);
+  return ts.map((r, i) => ({ name: r.name, both: async () => [r.result, blood[i].result] }));
 };
 
-/** Starts a server of `kind` for `vars.base` and leaves it running until `stop`. */
+/** Starts a server of `kind` for `vars.base` and leaves it running until `stop`. Takes `port` and the next one. */
 const server = (context, kind, port, extra = []) => ({
   start: async (vars) => {
-    vars.server = await context.serve(kind, ["serve", "--base-dir", vars.base, "--port", `${port}`, ...extra]);
+    vars.server = await context.serve(kind, ["serve", "--base-dir", vars.base, "--port", `${vars.side === "ts" ? port : port + 1}`, ...extra]);
   },
   stop: async (vars) => vars.server.stop(),
 });
@@ -127,13 +131,13 @@ const replay = ["--provider", "devReplay", "--model", "multi-turn"];
 /** Threads of the Replay (dev) provider, so no agent and no account is involved. */
 const threadSteps = (context) => {
   const at = ["--base-dir", "<base>"];
-  const project = path.join(context.root, "thread-project");
-  const elsewhere = path.join(context.root, "thread-tree");
+  const project = "<root>/project";
+  const elsewhere = "<root>/tree";
   const git = (cwd, ...argv) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...argv], { cwd, stdio: "ignore" });
   return [
-    () => {
-      fs.rmSync(project, { recursive: true, force: true });
-      fs.rmSync(elsewhere, { recursive: true, force: true });
+    ({ root }) => {
+      const project = path.join(root, "project");
+      const elsewhere = path.join(root, "tree");
       fs.mkdirSync(path.join(project, "deep"), { recursive: true });
       fs.writeFileSync(path.join(project, "deep/a.txt"), "a");
       git(project, "init", "-q", "-b", "main");
@@ -191,7 +195,7 @@ const threadSteps = (context) => {
 
 export const groups = {
   async thread(context) {
-    const s = server(context, "ts", 4930, ["--dev-url", "http://localhost:5733"]);
+    const s = server(context, "ts", 4934, ["--dev-url", "http://localhost:5733"]);
     const none = await session(context, "thread-none", [step(["thread", "list", "--base-dir", "<base>"]), step(["thread", "show", "x", "--json", "--base-dir", "<base>"])])();
     return [...none, ...(await session(context, "thread-ts", [s.start, pause(8_000), ...threadSteps(context), s.stop])())];
   },
@@ -207,7 +211,7 @@ export const groups = {
     ];
     const none = await session(context, "pair-none", [step(["pair", ...at]), step(["pair"]), step(["pair", "--base-dir", " "]), step(["pair", "--base-dir", "<base>/with space"])])();
     const out = [...none];
-    for (const [kind, port, extra] of [["ts", 4922, []], ["blood", 4923, []], ["ts", 4924, ["--host", "0.0.0.0"]], ["blood", 4925, ["--host", "0.0.0.0"]], ["ts", 4926, ["--dev-url", "http://localhost:5733"]]]) {
+    for (const [kind, port, extra] of [["ts", 4924, []], ["blood", 4926, []], ["ts", 4928, ["--host", "0.0.0.0"]], ["blood", 4930, ["--host", "0.0.0.0"]], ["ts", 4932, ["--dev-url", "http://localhost:5733"]]]) {
       const s = server(context, kind, port, extra);
       out.push(...(await session(context, `pair-${kind}${extra.length > 0 ? `-${extra.at(-1).replace(/\W+/g, "-")}` : ""}`, [s.start, ...steps, s.stop, step(["pair", ...at])])()));
     }
@@ -221,7 +225,7 @@ export const groups = {
       const s = server(context, kind, port);
       return session(context, `auth-against-${kind}`, [s.start, ...accessSteps(at), s.stop])();
     };
-    return [...offline, ...(await against("ts", 4920)), ...(await against("blood", 4921))];
+    return [...offline, ...(await against("ts", 4920)), ...(await against("blood", 4922))];
   },
 
   async help(context) {
