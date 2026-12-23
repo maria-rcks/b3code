@@ -1,0 +1,219 @@
+/// What Cursor instances share across threads: the SDK worker, each instance's sign-in and the model
+/// catalog its last check loaded.
+namespace provider_cursor;
+
+pub const DRIVER: str = "cursor"
+
+struct Known {
+    auth: Auth
+    /// Moves when credentials change, so running sessions close what they opened with the old ones.
+    generation: u64 = 0
+    /// Sessions holding an agent that was opened with this instance's key.
+    users: u64 = 0
+    models: Vec<std.json.Value> = []
+    sdk_models: Vec<std.json.Value> = []
+    /// Clients that watch the sign-in.
+    watchers: Vec<str> = []
+}
+
+struct DeskState { instances: Map<str, Known> = Map.new() }
+
+pub shareable service Desk {
+    fn hub() -> std.sync.Shared<std.sync.Mutex<Hub>>
+    /// The key to use now, or what the user must do.
+    fn key(at: orch_model.Instance) -> Result<str, str>
+    fn uses_api_key(at: orch_model.Instance) -> bool
+    fn generation(instance: str) -> u64
+    /// `by` is 1 when a session opened an agent, -1 when it closed it.
+    fn count(instance: str, by: i64)
+    fn users(instance: str) -> u64
+    fn models(instance: str) -> std.json.Value
+    fn keep_models(instance: str, models: Vec<std.json.Value>, sdk_models: Vec<std.json.Value>)
+    /// The new flow's id, or "" when this client's sign-in already runs.
+    fn start(at: orch_model.Instance, owner: str) -> str fails { SetupError }
+    fn cancel(at: orch_model.Instance, owner: str, flow: str) fails { SetupError }
+    fn begin_logout(at: orch_model.Instance) fails { SetupError }
+    fn end_logout(at: orch_model.Instance) -> bool
+    fn is_running(instance: str, flow: str) -> bool
+    fn show_url(instance: str, flow: str, url: str)
+    /// Stores the credentials of a sign-in that is still wanted; false when it was cancelled.
+    fn save(at: orch_model.Instance, flow: str, credentials: str) -> bool
+    fn finish(at: orch_model.Instance, flow: str, failure: str)
+    fn state(at: orch_model.Instance, owner: str) -> str
+    fn watch(at: orch_model.Instance, owner: str) -> str
+}
+
+fn auth_topic(instance: str, owner: str) -> str { "cursor.auth.$instance.$owner" }
+
+fn env_value(at: orch_model.Instance, name: str) -> str needs { core.Config } {
+    for e in at.environment { if e.0 == name { return e.1.clone() } }
+    core.Config.env(name) ?? ""
+}
+
+fn empty_desk() -> std.sync.Shared<std.sync.Mutex<DeskState>> { std.sync.Shared.new_mutex<DeskState>(DeskState {}) }
+
+fn open_hub() -> std.sync.Shared<std.sync.Mutex<Hub>> needs { core.Config } {
+    let env = agentproc.Env.empty()
+    for line in core.Config.environ() {
+        let cut = line.find("=") ?? continue
+        env.set(line[0..cut].clone(), line[cut + 1..line.len()].clone())
+    }
+    Hub.new(worker_launch(env, ""))
+}
+
+/// The instance's entry, following what its settings say now.
+fn DeskState.at(mut s: DeskState, at: orch_model.Instance, configured: str) -> Known {
+    let known = s.instances.lookup(at.instance_id) ?? Known { auth: Auth.new(at.instance_id, at.enabled, configured) }
+    known.auth.enabled = at.enabled
+    known.auth.configured = js_trim(configured)
+    known
+}
+
+pub layer Desk.Live: Desk needs { core.Config, core.Secrets, core.Bus, std.sys.Clock, std.sys.Random } {
+    let st: std.sync.Shared<std.sync.Mutex<DeskState>> = empty_desk()
+    let worker: std.sync.Shared<std.sync.Mutex<Hub>> = open_hub()
+
+    fn hub() -> std.sync.Shared<std.sync.Mutex<Hub>> { worker.share() }
+    fn key(at: orch_model.Instance) -> Result<str, str> {
+        let configured = env_value(at, "CURSOR_API_KEY")
+        let known = std.sync.Shared.with_mutex(st, { mut s => s.at(at, configured) })
+        let stored = core.Secrets.get(credential_secret(at.instance_id)) ?? .None
+        match (try known.auth.require_api_key(stored, core.now_ms().to_u64())) {
+            .Ok(k) => .Ok(k.clone()),
+            .Err(e) => .Err(e.detail.clone()),
+        }
+    }
+    fn uses_api_key(at: orch_model.Instance) -> bool { !is_blank(env_value(at, "CURSOR_API_KEY")) }
+    fn generation(instance: str) -> u64 { std.sync.Shared.with_mutex(st, { mut s => if s.instances.get_view(instance) is .Some(k) { k.generation } else { 0 } }) }
+    fn count(instance: str, by: i64) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            if s.instances.lookup(instance) is .Some(found) {
+                let k = found
+                if by > 0 { k.users += 1 } else if k.users > 0 { k.users -= 1 }
+                s.instances.insert(instance.clone(), k)
+            }
+        })
+    }
+    fn users(instance: str) -> u64 { std.sync.Shared.with_mutex(st, { mut s => if s.instances.get_view(instance) is .Some(k) { k.users } else { 0 } }) }
+    fn models(instance: str) -> std.json.Value {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let o = obj()
+            if s.instances.get_view(instance) is .Some(k) {
+                o.v("models", list(k.models))
+                o.v("sdkModels", list(k.sdk_models))
+            }
+            o.done()
+        })
+    }
+    fn keep_models(instance: str, models: Vec<std.json.Value>, sdk_models: Vec<std.json.Value>) {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let k = s.instances.lookup(instance) ?? Known { auth: Auth.new(instance, true, "") }
+            k.models = models.clone()
+            k.sdk_models = sdk_models.clone()
+            s.instances.insert(instance.clone(), k)
+        })
+    }
+    fn start(at: orch_model.Instance, owner: str) -> str fails { SetupError } {
+        let configured = env_value(at, "CURSOR_API_KEY")
+        let flow = core.uuid()
+        let now = core.now_ms().to_u64()
+        let made = std.sync.Shared.with_mutex(st, { mut s =>
+            let k = s.at(at, configured)
+            let r = try k.auth.start(owner, flow, now)
+            if r is .Ok(fresh) { if fresh { k.generation += 1 } }
+            s.instances.insert(at.instance_id.clone(), k)
+            r
+        })
+        announce(st, at.instance_id)
+        match move made {
+            .Ok(fresh) => if fresh { flow } else { "" },
+            .Err(e) => fail e,
+        }
+    }
+    fn cancel(at: orch_model.Instance, owner: str, flow: str) fails { SetupError } {
+        let r = change(st, at.instance_id, { mut k => try k.auth.cancel(owner, flow) })
+        announce(st, at.instance_id)
+        if move r is .Err(e) { fail e }
+    }
+    fn begin_logout(at: orch_model.Instance) fails { SetupError } {
+        let configured = env_value(at, "CURSOR_API_KEY")
+        let r = std.sync.Shared.with_mutex(st, { mut s =>
+            let k = s.at(at, configured)
+            let done = try k.auth.begin_logout()
+            if done.is_ok() { k.generation += 1 }
+            s.instances.insert(at.instance_id.clone(), k)
+            done
+        })
+        if move r is .Err(e) { fail e }
+    }
+    fn end_logout(at: orch_model.Instance) -> bool {
+        let gone = (try core.Secrets.remove(credential_secret(at.instance_id))).is_ok()
+        let _ = change(st, at.instance_id, { mut k =>
+            k.auth.signed_out(gone)
+            Result<(), SetupError>.Ok(())
+        })
+        announce(st, at.instance_id)
+        gone
+    }
+    fn is_running(instance: str, flow: str) -> bool { std.sync.Shared.with_mutex(st, { mut s => if s.instances.get_view(instance) is .Some(k) { k.auth.is_running(flow) } else { false } }) }
+    fn show_url(instance: str, flow: str, url: str) {
+        let _ = change(st, instance, { mut k =>
+            k.auth.show_url(flow, url)
+            Result<(), SetupError>.Ok(())
+        })
+        announce(st, instance)
+    }
+    fn save(at: orch_model.Instance, flow: str, credentials: str) -> bool {
+        // Checked and written under one lock: a cancel cannot slip in between.
+        let kept = std.sync.Shared.with_mutex(st, { mut s =>
+            let found = s.instances.lookup(at.instance_id) ?? Known { auth: Auth.new(at.instance_id, at.enabled, "") }
+            if !found.auth.is_running(flow) { return false }
+            let k = found
+            k.auth.verifying(flow)
+            s.instances.insert(at.instance_id.clone(), k)
+            (try core.Secrets.set(credential_secret(at.instance_id), std.bytes.of_str(credentials))).is_ok()
+        })
+        announce(st, at.instance_id)
+        kept
+    }
+    fn finish(at: orch_model.Instance, flow: str, failure: str) {
+        let _ = change(st, at.instance_id, { mut k =>
+            k.auth.finish(flow, failure)
+            Result<(), SetupError>.Ok(())
+        })
+        announce(st, at.instance_id)
+    }
+    fn state(at: orch_model.Instance, owner: str) -> str {
+        let configured = env_value(at, "CURSOR_API_KEY")
+        encode(std.sync.Shared.with_mutex(st, { mut s => s.at(at, configured) }).auth.state(owner))
+    }
+    fn watch(at: orch_model.Instance, owner: str) -> str {
+        let configured = env_value(at, "CURSOR_API_KEY")
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let k = s.at(at, configured)
+            if !k.watchers.contains(owner) { k.watchers.push(owner.clone()) }
+            s.instances.insert(at.instance_id.clone(), k)
+        })
+        auth_topic(at.instance_id, owner)
+    }
+}
+
+fn change(st: std.sync.Shared<std.sync.Mutex<DeskState>>, instance: str, edit: (mut Known) -> Result<(), SetupError>) -> Result<(), SetupError> {
+    std.sync.Shared.with_mutex(st, { mut s =>
+        let k = s.instances.lookup(instance) ?? Known { auth: Auth.new(instance, true, "") }
+        let r = edit(mut k)
+        s.instances.insert(instance.clone(), k)
+        r
+    })
+}
+
+/// Tells every watching client what it may see. Clients that stopped watching are forgotten.
+fn announce(st: std.sync.Shared<std.sync.Mutex<DeskState>>, instance: str) needs { core.Bus } {
+    let known = std.sync.Shared.with_mutex(st, { mut s => s.instances.lookup(instance) })
+    let .Some(k) = known else { return }
+    for owner in k.watchers {
+        let topic = auth_topic(instance, owner)
+        if core.Bus.listeners(topic) == 0 { continue }
+        core.Bus.publish(core.Event { topic, json: encode(k.auth.state(owner)) })
+    }
+}

@@ -1,0 +1,198 @@
+/// Cursor in the provider registry: its health check and browser sign-in.
+namespace provider_cursor;
+
+pub layer Cursor.Drivers: providers.Drivers needs {
+    providers.Drivers, Desk, core.Bus, core.Config, core.Spawner,
+    std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+} {
+    fn probe(ask: providers.Ask) -> Option<contracts.ServerProvider> {
+        if ask.instance.driver != DRIVER { return providers.Drivers.probe(ask) }
+        .Some(check(ask))
+    }
+    fn continuation_key(instance: orch_model.Instance) -> Option<str> { providers.Drivers.continuation_key(instance) }
+    fn handle(ask: providers.Ask, c: rpc.Call) -> rpc.Exit {
+        if ask.instance.driver != DRIVER { return providers.Drivers.handle(ask, c) }
+        sign_in_call(ask, c)
+    }
+}
+
+fn typed<T: contracts.Codec>(v: std.json.Value) -> Option<T> {
+    let words = encode(v)
+    match move (try contracts.decode<T>(words)) {
+        .Ok(x) => .Some(x),
+        .Err(_) => .None,
+    }
+}
+
+fn typed_all<T: contracts.Codec>(values: Vec<std.json.Value>) -> Vec<T> {
+    let out: Vec<T> = []
+    for v in values { if typed<T>(v) is .Some(x) { out.push(x) } }
+    out
+}
+
+/// The status snapshot for a finished check.
+fn snapshot_of(ask: providers.Ask, h: Health, limits: std.json.Value, browser: bool) -> contracts.ServerProvider {
+    let state: contracts.ServerProviderState = match h.status {
+        "ready" => .Ready,
+        "error" => .Error,
+        _ => .Warning,
+    }
+    let out = providers.snapshot(ask, providers.Status { installed: h.installed, status: state, message: if h.message.is_empty() { .None } else { .Some(h.message.clone()) } })
+    let auth = with(h.auth, "canLogout", jbool(browser))
+    if typed<contracts.ServerProviderAuth>(auth) is .Some(a) { out.auth = a }
+    out.supports_conversation_rollback = .Some(true)
+    out.show_interaction_mode_toggle = .Some(true)
+    out.setup = .Some(contracts.ServerProviderSetup { can_authenticate: browser, can_install: false })
+    out.models = typed_all<contracts.ServerProviderModel>(h.models)
+    for m in providers.custom_models(ask.instance) {
+        let known = false
+        for i in 0..out.models.len() {
+            if out.models[i].slug != m.slug { continue }
+            known = true
+            if m.name != m.slug { out.models[i].name = m.name.clone() }
+        }
+        if !known { out.models.push(m.clone()) }
+    }
+    if h.installed {
+        let command = obj()
+        command.s("name", "compact")
+        command.s("description", "Summarize the conversation and reduce context usage")
+        out.slash_commands = typed_all<contracts.ServerProviderSlashCommand>([command.done()])
+    }
+    if limits.is_object() { out.usage_limits = typed<contracts.ServerProviderUsageLimits>(limits) }
+    out
+}
+
+fn check(ask: providers.Ask) -> contracts.ServerProvider needs {
+    Desk, core.Config, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+} {
+    let at = ask.instance.clone()
+    let browser = !Desk.uses_api_key(at)
+    if !at.enabled { return snapshot_of(ask, disabled_health(), null(), browser) }
+    let key = match Desk.key(at) { .Ok(k) => k.clone(), .Err(_) => "" }
+    if key.is_empty() { return snapshot_of(ask, signed_out_health(), null(), browser) }
+    let config = try { std.json.Value.parse(at.config_json)? } catch { std.json.Bad { .. } => null() }
+    let base = env_value(at, "CURSOR_BACKEND_URL")
+    let env_endpoint = env_value(at, "CURSOR_API_ENDPOINT")
+    let env_token = env_value(at, "CURSOR_AUTH_TOKEN")
+    let checked_at = if ask.checked_at.is_empty() { core.now_iso() } else { ask.checked_at }
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let (h, sdk_models) = check_health(base, key, browser)
+        // A failed check lists no models of its own, so the last catalog stays in use.
+        if !h.models.is_empty() { Desk.keep_models(at.instance_id, h.models, sdk_models) }
+        let limits = if text(h.auth, "status") == "authenticated" { read_usage_limits(text(config, "apiEndpoint"), env_endpoint, env_token, key, checked_at) } else { null() }
+        snapshot_of(ask, h, limits, browser)
+    }
+}
+
+// ---- sign-in ------------------------------------------------------------------------------------
+
+fn refuse(instance: str, e: SetupError) -> rpc.Exit {
+    rpc.Exit.fail(contracts.ProviderAuthStartError.ProviderSetupError(contracts.ProviderSetupError {
+        instance_id: contracts.ProviderInstanceId { value: instance.clone() },
+        operation: e.operation.clone(),
+        detail: e.detail.clone(),
+    }))
+}
+
+const STOP_WAIT_MS: u64 = 5000
+
+fn sign_in_call(ask: providers.Ask, c: rpc.Call) -> rpc.Exit needs { providers.Drivers, Desk, core.Bus, core.Spawner, std.sys.Clock } {
+    let at = ask.instance.clone()
+    let owner = c.session.id.clone()
+    let body = try { std.json.Value.parse(c.payload)? } catch { std.json.Bad { .. } => null() }
+    match c.method {
+        .ProviderAuthStart => {
+            let flow = try { Desk.start(at, owner)? } catch { e => return refuse(at.instance_id, e) }
+            let name = ask.display_name ?? "Grok Build"
+            if !flow.is_empty() { core.Spawner.start("cursor.login", "${at.instance_id}\n$flow\n$name") }
+            .Ok { json: Desk.state(at, owner) }
+        }
+        .ProviderAuthComplete => refuse(at.instance_id, SetupError { operation: "complete", detail: "Finish signing in on the page that opened. No redirect URL is needed." })
+        .ProviderAuthCancel => {
+            try { Desk.cancel(at, owner, text(body, "flowId"))? } catch { e => return refuse(at.instance_id, e) }
+            .Ok { json: Desk.state(at, owner) }
+        }
+        .ProviderAuthLogout => {
+            try { Desk.begin_logout(at)? } catch { e => return refuse(at.instance_id, e) }
+            // Running agents hold the old key in memory; their sessions notice and close them.
+            let end = core.now_ms() + STOP_WAIT_MS.to_i64()
+            while Desk.users(at.instance_id) > 0 && core.now_ms() < end { std.sys.Clock.sleep(std.time.millis(50)) }
+            let gone = Desk.end_logout(at)
+            core.Spawner.start("providers.probe", at.instance_id)
+            if gone { .Ok { json: Desk.state(at, owner) } } else { refuse(at.instance_id, SetupError { operation: "logout", detail: "Could not clear the Grok Build sign-in. Try again." }) }
+        }
+        .ProviderAuthSubscribe => {
+            core.Bus.follow(c.feed, Desk.watch(at, owner))
+            c.push_json(Desk.state(at, owner))
+            .Open
+        }
+        _ => providers.Drivers.handle(ask, c)
+    }
+}
+
+/// Runs one sign-in to its end: shows the page, waits for its approval, mints a key and checks it.
+fn log_in(at: orch_model.Instance, flow: str, name: str) needs {
+    Desk, core.Config, core.Secrets, core.Spawner, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+} {
+    let website = core.Config.env("CURSOR_WEBSITE_URL") ?? "https://cursor.com"
+    let base = trim_slash(core.Config.env("CURSOR_BACKEND_URL") ?? API2)
+    let started = core.now_ms().to_u64()
+    let h = Handshake.new(website, core.uuid(), core.random_bytes(32))
+    Desk.show_url(at.instance_id, flow, h.url)
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let failures: u64 = 0
+        let attempt: u64 = 0
+        let token = ""
+        while token.is_empty() {
+            if !Desk.is_running(at.instance_id, flow) { return }
+            if core.now_ms().to_u64() - started > AUTH_TIMEOUT_MS {
+                Desk.finish(at, flow, "Grok Build sign-in expired. Start sign-in again.")
+                return
+            }
+            match h.poll(base) {
+                .SignedIn(t) => token = t.clone(),
+                .Waiting => failures = 0,
+                .Failed => failures += 1,
+            }
+            if failures >= 3 {
+                Desk.finish(at, flow, login_failure(false))
+                return
+            }
+            if token.is_empty() { std.sys.Clock.sleep(std.time.millis(poll_delay_ms(attempt).to_i64())) }
+            attempt += 1
+        }
+        let credentials = try { mint_credentials(base, token, "T3 Code - $name", core.now_ms().to_u64())? } catch { ApiError { .. } => {
+            Desk.finish(at, flow, login_failure(true))
+            return
+        } }
+        if !Desk.save(at, flow, encode(credentials)) {
+            Desk.finish(at, flow, "Could not save the Grok Build sign-in. Try again.")
+            return
+        }
+        let (health, _) = check_health(core.Config.env("CURSOR_BACKEND_URL") ?? "", text(credentials, "apiKey"), true)
+        let accepted = text(health.auth, "status") == "authenticated"
+        if !accepted { let _ = try core.Secrets.remove(credential_secret(at.instance_id)) }
+        Desk.finish(at, flow, if accepted { "" } else if health.message.is_empty() { "Could not verify the Grok Build sign-in. Try again." } else { health.message })
+    }
+    core.Spawner.start("providers.probe", at.instance_id)
+}
+
+pub layer Cursor.Loops: core.Loops needs {
+    core.Loops, orch_model.Instances, Desk, core.Config, core.Secrets, core.Spawner,
+    std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+} {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: "cursor.login", on_demand: true })
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) {
+        if name != "cursor.login" {
+            core.Loops.run(name, arg)
+            return
+        }
+        let parts = arg.split("\n")
+        if parts.len() < 3 { return }
+        if orch_model.Instances.get(parts[0]) is .Some(at) { log_in(at, parts[1], parts[2]) }
+    }
+}

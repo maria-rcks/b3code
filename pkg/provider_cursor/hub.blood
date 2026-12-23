@@ -1,0 +1,198 @@
+/// The one SDK worker all Cursor sessions share, and the step that moves a session's adapter
+/// against it. The SDK needs about 250 MB before it does anything, so a worker per session is out.
+///
+/// The hub sits behind a lock. Every session thread polls the worker's descriptors: whoever wakes
+/// first pumps, leaves what belongs to others in their inboxes and rings their bells.
+namespace provider_cursor;
+
+pub struct Hub {
+    /// `.None` when this server has no SDK worker; opening an agent then fails with a typed error.
+    launch: Option<Launch>
+    worker: Option<Worker> = .None
+    /// Workers told to exit that have not yet.
+    leaving: Vec<Worker> = []
+    inbox: Map<str, Vec<Said>> = Map.new()
+    /// The write end of each session's bell, by owner.
+    bells: Map<str, i32> = Map.new()
+}
+
+pub fn Hub.new(launch: Option<Launch>) -> std.sync.Shared<std.sync.Mutex<Hub>> { std.sync.Shared.new_mutex<Hub>(Hub { launch: launch.clone() }) }
+
+/// Registers a session. `bell` is a descriptor to write a byte to when its inbox fills, or -1.
+pub fn Hub.join(mut h: Hub, owner: str, bell: i32) {
+    h.inbox.insert(owner.clone(), [])
+    if bell >= 0 { h.bells.insert(owner.clone(), bell) }
+}
+
+pub fn Hub.leave(mut h: Hub, owner: str) {
+    let _ = h.inbox.shift_remove(owner)
+    let _ = h.bells.shift_remove(owner)
+}
+
+pub fn Hub.has_sessions(h: Hub) -> bool { h.inbox.len() > 0 }
+pub fn Hub.has_worker(h: Hub) -> bool { h.worker.is_some() || !h.leaving.is_empty() }
+
+/// What arrived for `owner` since the last call.
+pub fn Hub.take(mut h: Hub, owner: str) -> Vec<Said> {
+    let found = h.inbox.shift_remove(owner) ?? return []
+    h.inbox.insert(owner.clone(), [])
+    found
+}
+
+fn Hub.deliver(mut h: Hub, move said: Vec<Said>) needs { agentproc.Os } {
+    for s in move said {
+        let owner = owner_of(s)
+        let waiting = h.inbox.shift_remove(owner) ?? continue
+        waiting.push(move s)
+        h.inbox.insert(owner.clone(), waiting)
+        // A full pipe already holds a ring.
+        if h.bells.lookup(owner) is .Some(fd) { let _ = try std.os.Libc.write(fd, "!") }
+    }
+}
+
+fn owner_of(said: Said) -> str {
+    match said {
+        .Reply { owner, .. } => owner.clone(),
+        .Delta { owner, .. } => owner.clone(),
+        .Phase { owner, .. } => owner.clone(),
+        .Shell { owner, .. } => owner.clone(),
+        .RunDone { owner, .. } => owner.clone(),
+        .Ended { owner, .. } => owner.clone(),
+    }
+}
+
+/// Starts the worker unless one is running. Returns the runner error, or null.
+fn Hub.ready(mut h: Hub, method: str) -> std.json.Value needs { agentproc.Os } {
+    if std.mem.take(mut h.worker) is .Some(w) {
+        if w.is_alive() {
+            h.worker = .Some(move w)
+            return null()
+        }
+        h.leaving.push(move w)
+    }
+    let .Some(launch) = h.launch.clone() else {
+        return runner_error("worker.launch", "CursorSdkUnavailable", "This server cannot run Grok Build: it has no Cursor SDK worker, which $method needs.")
+    }
+    h.worker = try { Option.Some(Worker.spawn(launch)?) } catch {
+        agentproc.SpawnError { program, code } => return runner_error("worker.spawn", "Error", "Could not start $program (error $code).")
+    }
+    null()
+}
+
+/// Sends a session's operations.
+pub fn Hub.perform(mut h: Hub, owner: str, move ops: Vec<Op>, now_ms: u64) needs { agentproc.Os } {
+    let said: Vec<Said> = []
+    for op in move ops {
+        let refused = if op.kind == "open" { h.ready(method_of(op)) } else { null() }
+        if !refused.is_null() {
+            said.push(.Reply { owner: owner.clone(), op: op.id, reply: .Err(refused) })
+            continue
+        }
+        if std.mem.take(mut h.worker) is .Some(w) {
+            let worker = w
+            worker.perform(owner, op, now_ms, mut said)
+            h.worker = .Some(move worker)
+        } else {
+            let gone = op.kind == "close" || op.kind == "stopShell"
+            said.push(.Reply { owner: owner.clone(), op: op.id, reply: if gone { .Ok(null()) } else { .Err(runner_error(method_of(op), "Error", "Cursor SDK session is not open.")) } })
+        }
+    }
+    h.deliver(move said)
+}
+
+/// One prompt outside any session: `{ prompt, apiKey, model, cwd, stateRoot }`. `owner` must have
+/// joined; its inbox gets one `Reply` with a `RunResult`.
+pub fn Hub.generate(mut h: Hub, owner: str, input: std.json.Value) needs { agentproc.Os } {
+    let said: Vec<Said> = []
+    let refused = h.ready("textGenerate")
+    if !refused.is_null() {
+        said.push(.Reply { owner: owner.clone(), op: 0, reply: .Err(refused) })
+    } else if std.mem.take(mut h.worker) is .Some(w) {
+        let worker = w
+        worker.generate(owner, input, mut said)
+        h.worker = .Some(move worker)
+    }
+    h.deliver(move said)
+}
+
+pub fn Hub.cancel_generate(mut h: Hub, owner: str) needs { agentproc.Os } {
+    let said: Vec<Said> = []
+    if std.mem.take(mut h.worker) is .Some(w) {
+        let worker = w
+        worker.cancel_generate(owner, mut said)
+        h.worker = .Some(move worker)
+    }
+    h.deliver(move said)
+}
+
+/// Reads what the workers said and lets idle ones exit.
+pub fn Hub.pump(mut h: Hub, now_ms: u64) needs { agentproc.Os } {
+    let said: Vec<Said> = []
+    if std.mem.take(mut h.worker) is .Some(w) {
+        let worker = w
+        worker.pump(now_ms, mut said)
+        if worker.is_alive() { h.worker = .Some(move worker) } else { h.leaving.push(move worker) }
+    }
+    let leaving = std.mem.take(mut h.leaving)
+    for w in move leaving {
+        w.pump(now_ms, mut said)
+        if !w.is_over() { h.leaving.push(move w) }
+    }
+    h.deliver(move said)
+}
+
+/// Descriptors to poll. Read them again after every call.
+pub fn Hub.watches(h: Hub) -> Vec<agentproc.Watch> {
+    let out: Vec<agentproc.Watch> = []
+    if h.worker is .Some(w) { for x in w.proc.watches() { out.push(x) } }
+    for w in h.leaving { for x in w.proc.watches() { out.push(x) } }
+    out
+}
+
+fn hear(mut a: Adapter, said: Said, now: str) needs { Host } {
+    match said {
+        .Reply { op, reply, .. } => a.reply(op, reply.clone(), now),
+        .Delta { op, update, .. } => a.delta(op, update, now),
+        .Phase { op, phase, .. } => a.startup_phase(op, phase, now),
+        .Shell { op, event, .. } => a.background_shell(op, event, now),
+        .RunDone { op, reply, .. } => a.run_done(op, reply.clone(), now),
+        .Ended { op, .. } => a.agent_ended(op, now),
+    }
+}
+
+/// Moves an adapter as far as it goes without waiting: its operations go to the worker, what the
+/// worker said comes back, and everything else lands in `out`, in order.
+pub fn settle(mut a: Adapter, hub: std.sync.Shared<std.sync.Mutex<Hub>>, owner: str, now_ms: u64, now: str, mut out: Vec<Out>) needs { agentproc.Os, Host } {
+    loop {
+        let ops: Vec<Op> = []
+        for o in a.take_out() {
+            match o {
+                .Op(op) => ops.push(with_key(Op { id: op.id, session: op.session, kind: op.kind.clone(), input: op.input.clone() })),
+                _ => out.push(o.clone()),
+            }
+        }
+        // An agent without a key cannot open, and says why.
+        let denied: Vec<Op> = []
+        let sent: Vec<Op> = []
+        for op in move ops { if op.kind == "open" && has(op.input, "denied") { denied.push(move op) } else { sent.push(move op) } }
+        let quiet = sent.is_empty() && denied.is_empty()
+        for op in denied { a.reply(op.id, .Err(get(op.input, "denied")), now) }
+        let heard = std.sync.Shared.with_mutex(hub, { mut h =>
+            h.perform(owner, sent.clone(), now_ms)
+            h.take(owner)
+        })
+        for s in heard { hear(mut a, s, now) }
+        if quiet && heard.is_empty() { return }
+    }
+}
+
+/// An `open` with the key to use, read when it is needed so a sign-out takes effect at once.
+fn with_key(move op: Op) -> Op needs { Host } {
+    if op.kind != "open" { return op }
+    let key = Host.api_key()
+    let input = match key {
+        .Ok(k) => with(op.input, "options", with(get(op.input, "options"), "apiKey", jstr(k))),
+        .Err(why) => with(op.input, "denied", runner_error("open", "ProviderSetupError", why)),
+    }
+    Op { id: op.id, session: op.session, kind: op.kind.clone(), input }
+}
