@@ -555,9 +555,9 @@ Expo account or Simlock gateway.
   install was driven through the built binary or compared with TypeScript.
 - **Usage limits.** Reset-time fallbacks from hubs and live updates from running turns are not ported.
 - **Model manifest.** Claude's adapter block is checked by its driver only, which falls back to the bundled copy.
-- **Known wire differences.** Codex status has no `auth.canLogout` (Codex sign-out is not ported), an invalid
-  settings patch dies with other wording than TypeScript's schema error, and Replay (dev) accepts an unknown model
-  where TypeScript fails to open the session.
+- **Known wire differences.** An invalid settings patch is worded as TypeScript's schema error for booleans, strings,
+  numbers and instance ids, not for enums or nested unions. Replay (dev) accepts an unknown model where TypeScript fails
+  to open the session, and stores no `thread.metadata-updated` when a launched thread learns its branch (orchestration).
 - **Workspace snapshots.** `refreshProviders` with a `cwd` scans Claude, Codex and Pi the same as TypeScript over real
   folder trees (`harness/workspace-scan.ts`). Missing: OpenCode, Antigravity, Cursor, fx and managed Codex scans,
   per-folder models and options, `providerCatalogsOnDemand`, rescans a session asks for itself, the git-root scan
