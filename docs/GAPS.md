@@ -251,3 +251,24 @@ method is registered for any of it, so clients get the "not available" defect:
   bootstrap injection (`shared/htmlRender`), local image inlining and `recordHtmlRender`; `preview` and page height
   measurement need headless Chrome.
 - The preview theme is kept (`html_render.Themes.current`) for that port; nothing reads it yet.
+
+## mcp
+
+- **Tool handlers.** See the table in [MCP.md](MCP.md). An unported tool answers `OrchestratorMcpFailure`.
+- **Thread credentials are never issued** by the server yet: no provider session calls `mcp.Credentials.issue`.
+- **Outside MCP clients** cannot sign in: `/oauth/mcp/*` is missing from auth, so `Clients.None` refuses them.
+- **MCP events** (milestones, workflow events, webhooks with their pinned client) and `subscriptions/listen`
+  are not ported and not advertised.
+- **Gateway.** An upstream answer is held whole before it is passed on (32 MB, 5 minutes), so progress
+  arrives with the result; `GET` answers 405, so server-initiated messages do not arrive. Each relay holds
+  one of the 8 HTTP workers, as does each tool call: handlers that wait (`delegate_task`, `t3_thread_wait`)
+  need a bounded pool of their own before they are ported. A sign-in needed mid-turn is only logged, not
+  posted to the timeline. IPv4 and the pre-alpha TLS of `pkg/http` apply.
+- **MCP Apps** and an agent's own sign-in (`provider.mcpSignIn.*`) need a live provider session's MCP
+  connection. They answer `McpAppRequestError provider-unsupported` (TypeScript says `not-an-app` for a
+  thread it does not have, which needs orchestration reads) and `ProviderMcpSignInError`.
+- **Server icons** find the registrable domain from the common country-code shapes, not the public suffix list.
+- **`${NAME}` references** read the server's environment only, not the login shell's.
+- **Not ported around a call:** analytics, spans, tool result capture for adapters, elicitation
+  (`input_required`), managed-policy runtime ceilings, `T3-Sender-Thread`, `T3-Link-Expires-At`.
+- **Credential endpoint** uses the configured port, so `--port 0` gives agents the wrong address.
