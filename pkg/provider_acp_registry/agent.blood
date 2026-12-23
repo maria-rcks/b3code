@@ -1,0 +1,402 @@
+/// One ACP agent process, for work outside a turn: asking what it offers, signing in, managing its
+/// sessions, one hidden prompt. One thread owns it and waits in place. Speaks ACP 1 and 2 and hands out
+/// version 1 shapes, as `effect-acp/client.ts` does. Running turns is `provider_acp`'s.
+///
+/// Covers [[AgentLink]], [[AgentLink.start]], [[AgentLink.call]], [[AgentError]], [[Limits]], [[Links]].
+namespace provider_acp_registry
+
+const START_TIMEOUT_MS: u64 = 90_000
+/// The longest wait before cancellation and sign-in answers are looked at again.
+const POLL_MS: u64 = 50
+
+@derive(Eq, Show)
+pub enum AgentError {
+    /// The agent's own JSON-RPC error.
+    Request { code: i64, message: str }
+    /// It could not be started, spoke something else or went away. `detail` can hold what it printed.
+    Transport { detail: str }
+    TimedOut
+    /// Something more important needs the agent, or the caller left.
+    Cancelled
+}
+
+pub fn AgentError.detail(e: AgentError) -> str {
+    match e { .Request { message, .. } => message.clone(), .Transport { detail } => detail.clone(), .TimedOut => "The agent did not answer in time.", .Cancelled => "The agent was stopped." }
+}
+
+/// When to give up. `deadline_ms` is on the monotonic clock.
+@derive(Copy)
+pub struct Limits { pub deadline_ms: u64, pub cancel: Option<core.Feed> = .None }
+
+fn tick_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+fn within(ms: u64, cancel: Option<core.Feed> = .None) -> Limits needs { std.sys.Clock } { Limits { deadline_ms: tick_ms() + ms, cancel } }
+
+/// Where sign-in links go that an agent wants opened.
+pub shareable service Links {
+    /// The ticket reads the answer.
+    fn open(instance: str, action: contracts.AcpRegistryUrlAuthAction) -> u64
+    fn answer(instance: str, ticket: u64) -> Option<bool>
+    fn close(instance: str, ticket: u64)
+}
+
+/// Provider settings show the link.
+pub layer Links.Settings: Links needs { Coordinator } {
+    fn open(instance: str, action: contracts.AcpRegistryUrlAuthAction) -> u64 { Coordinator.open_url_auth(instance, action) }
+    fn answer(instance: str, ticket: u64) -> Option<bool> { Coordinator.url_auth_answer(instance, ticket) }
+    fn close(instance: str, ticket: u64) { Coordinator.close_url_auth(instance, ticket) }
+}
+
+pub bundle AgentHost = { agentproc.Os, core.Bus, core.Config, Links, std.sys.Clock }
+
+pub struct AgentLink {
+    priv proc: agentproc.Proc,
+    priv rpc: agentproc.Rpc = agentproc.Rpc {},
+    priv instance: str,
+    priv cwd: str,
+    priv client: str,
+    priv terminal: bool,
+    priv v2: bool = false,
+    /// Lines read while waiting for something else.
+    priv lines: Vec<str> = [],
+    /// Links waiting for the user: the agent's request id and the ticket.
+    priv asked: Vec<(std.json.Value, u64)> = [],
+    /// The last link shown, for the failure that follows when nobody answers.
+    pub link: Option<contracts.AcpRegistryUrlAuthAction> = .None,
+    /// The `initialize` answer.
+    pub hello: std.json.Value = .Null,
+    pub session: str = "",
+    /// The answer to `session/new`.
+    pub setup: std.json.Value = .Null,
+    pub commands: Option<Commands> = .None,
+    /// The options the agent sent last; an empty list counts.
+    pub options: Option<Vec<ConfigOption>> = .None,
+    /// Whether [[options]] came after `session/new`.
+    pub announced: bool = false,
+    priv updates: u64 = 0,
+    pub mode: Option<ModeState> = .None,
+    /// The reply so far, by message id.
+    priv replies: Vec<(str, str)> = [],
+    priv idle: bool = false,
+}
+
+/// Starts the process. `client` is the name it is told; `terminal` says sign-in terminals can be shown.
+pub fn AgentLink.start(l: Launch, instance: str, client: str, terminal: bool = false) -> AgentLink needs { AgentHost } fails { AgentError } {
+    let spec = agentproc.Spec.new(l.program)
+    spec.args = l.args.clone()
+    spec.cwd = l.cwd.clone()
+    spec.env = l.env.lines()
+    spec.state_dir = core.Config.paths().state_dir
+    let started = try agentproc.spawn(spec)
+    match move started {
+        .Ok(proc) => AgentLink { proc, instance: instance.clone(), cwd: l.cwd.clone(), client: client.clone(), terminal }
+        .Err(_) => fail .Transport { detail: "Failed to spawn ACP process for command: ${l.program}" }
+    }
+}
+
+/// Ends the process and everything it started.
+pub fn AgentLink.stop(mut a: AgentLink) needs { AgentHost } {
+    for q in a.asked { Links.close(a.instance, q.1) }
+    a.asked = []
+    a.proc.terminate(tick_ms())
+    let until = tick_ms() + 6_000
+    let unread: Vec<str> = []
+    while a.proc.finished().is_none() && tick_ms() < until {
+        a.proc.wait(100)
+        a.proc.pump(mut unread)
+        unread.clear()
+        let _ = a.proc.tick(tick_ms())
+    }
+    a.proc.kill()
+    a.proc.pump(mut unread)
+}
+
+priv fn send(mut a: AgentLink, line: str) needs { AgentHost } fails { AgentError } {
+    if (try a.proc.send(line)) is .Err(_) { fail gone(mut a) }
+}
+
+/// Why the process is no longer there.
+priv fn gone(mut a: AgentLink) -> AgentError needs { AgentHost } {
+    let printed: str = contracts.trim_js(a.proc.stderr_tail()).to_owned()
+    let how: str = match a.proc.finished() {
+        .Some(e) => match (e.signal, e.code) { (.Some(s), _) => "ACP process exited after signal $s", (_, .Some(c)) => "ACP process exited with code $c", _ => "ACP process exited" }
+        .None => "ACP input stream ended."
+    }
+    .Transport { detail: if printed.is_empty() { how } else { "$how\n$printed" } }
+}
+
+/// Takes what arrived, waiting up to `POLL_MS` for something, and answers the agent's own requests.
+/// Returns the reply to `id`.
+priv fn turn(mut a: AgentLink, id: u64, l: Limits) -> Option<std.json.Value> needs { AgentHost } fails { AgentError } {
+    if l.cancel is .Some(f) && core.Bus.is_cancelled(f) { fail .Cancelled }
+    let now = tick_ms()
+    if now >= l.deadline_ms { fail .TimedOut }
+    if a.lines.is_empty() {
+        a.proc.wait(std.num.min(l.deadline_ms - now, POLL_MS).to_i32())
+        a.proc.pump(mut a.lines)
+    }
+    answer_links(mut a)?
+    let lines: Vec<str> = std.mem.take(mut a.lines)
+    for i in 0..lines.len() {
+        match a.rpc.receive(lines[i]) {
+            .Unknown { .. } => {}
+            .Notification { method, params } => if method == "session/update" { take_update(mut a, params) }
+            .Request { id: asked, method, params } => serve(mut a, asked, method, params)?
+            .Reply { id: of, result, error, .. } => {
+                if of != id { continue }
+                // What came with the reply is read by the next wait.
+                a.lines = lines.slice(i + 1, lines.len())
+                if error is .Some(e) {
+                    let code: i64 = match field(e, "code") { .Some(c) => c.as_i64() ?? -32603, .None => -32603 }
+                    fail .Request { code, message: text_at(e, "message") ?? "The agent reported an error." }
+                }
+                return .Some(result)
+            }
+        }
+    }
+    if a.proc.finished().is_some() { fail gone(mut a) }
+    .None
+}
+
+/// Sends a request and waits for its result.
+pub fn AgentLink.call(mut a: AgentLink, method: str, params: std.json.Value, l: Limits) -> std.json.Value needs { AgentHost } fails { AgentError } {
+    let line = match (try a.rpc.request(method, params.encode())) { .Ok(x) => x.clone(), .Err(_) => fail .Transport { detail: "Too many requests are waiting for the agent." } }
+    let id = a.rpc.next_id - 1
+    send(mut a, line)?
+    loop { if turn(mut a, id, l)? is .Some(v) { return v.clone() } }
+}
+
+/// Waits until `done`, or the time is up, which is not a failure.
+priv fn settle(mut a: AgentLink, ms: u64, l: Limits, done: AgentLink -> bool from { done }) needs { AgentHost } fails { AgentError } {
+    let until = std.num.min(tick_ms() + ms, l.deadline_ms)
+    while !done(a) && tick_ms() < until { let _ = turn(mut a, 0, l)? }
+}
+
+priv fn serve(mut a: AgentLink, id: std.json.Value, method: str, params: std.json.Value) needs { AgentHost } fails { AgentError } {
+    match method {
+        "elicitation/create" => {
+            let url = web_url(text_at(params, "url") ?? "")
+            let link = opaque(text_at(params, "elicitationId") ?? "", MAX_ID)
+            if text_at(params, "mode") == .Some("url") && url is .Some(u) && link is .Some(e) {
+                let action = contracts.AcpRegistryUrlAuthAction { elicitation_id: e.clone(), url: u.clone(), message: bounded(text_at(params, "message") ?? "", MAX_DESCRIPTION) }
+                a.link = .Some(action.clone())
+                a.asked.push((id.clone(), Links.open(a.instance, action)))
+            } else {
+                send(mut a, a.rpc.respond(id, r#"{"action":"decline"}"#))?
+            }
+        }
+        // A hidden session must never act on the checkout.
+        "session/request_permission" => send(mut a, a.rpc.respond(id, r#"{"outcome":{"outcome":"cancelled"}}"#))?
+        _ => send(mut a, a.rpc.respond_error(id, -32601, "Method not found: $method"))?
+    }
+}
+
+priv fn answer_links(mut a: AgentLink) needs { AgentHost } fails { AgentError } {
+    let waiting: Vec<(std.json.Value, u64)> = std.mem.take(mut a.asked)
+    for q in waiting {
+        match Links.answer(a.instance, q.1) {
+            .None => a.asked.push(q.clone())
+            .Some(yes) => {
+                Links.close(a.instance, q.1)
+                send(mut a, a.rpc.respond(q.0, if yes { r#"{"action":"accept"}"# } else { r#"{"action":"decline"}"# }))?
+            }
+        }
+    }
+}
+
+priv fn take_update(mut a: AgentLink, params: std.json.Value) {
+    // Updates can arrive before the answer that names the session.
+    let of = text_at(params, "sessionId") ?? ""
+    if !a.session.is_empty() && of != a.session { return }
+    let u = field(params, "update") ?? .Null
+    match text_at(u, "sessionUpdate") ?? "" {
+        "available_commands_update" => a.commands = .Some(agent_commands(field(u, "availableCommands")))
+        "config_option_update" => {
+            take_options(mut a, config_options(field(u, "configOptions")))
+            a.announced = true
+            a.updates += 1
+        }
+        "current_mode_update" => if a.mode is .Some(m) && text_at(u, "currentModeId") is .Some(id) { a.mode = .Some(ModeState { current: id.clone(), modes: m.modes.clone() }) }
+        "agent_message_chunk" => {
+            let c = field(u, "content") ?? .Null
+            if text_at(c, "type") == .Some("text") { add_reply(mut a, text_at(u, "messageId") ?? "", text_at(c, "text") ?? "", false) }
+        }
+        "agent_message" => if field(u, "content") is .Some(c) {
+            let all: str = ""
+            for b in elements(.Some(c)) { if text_at(b, "type") == .Some("text") { all.push(text_at(b, "text") ?? "") } }
+            add_reply(mut a, text_at(u, "messageId") ?? "", all, true)
+        }
+        "state_update" => if text_at(u, "state") == .Some("idle") { a.idle = true }
+        _ => {}
+    }
+}
+
+priv fn take_options(mut a: AgentLink, options: Vec<ConfigOption>) {
+    if mode_state(.None, options) is .Some(m) { a.mode = .Some(m.clone()) }
+    a.options = .Some(options.clone())
+}
+
+/// ACP replaces and clears messages by id, so each keeps its own text.
+priv fn add_reply(mut a: AgentLink, id: str, text: str, replace: bool) {
+    for r in mut a.replies {
+        if r.0 == id {
+            if replace { r.1 = text.clone() } else { r.1.push(text) }
+            return
+        }
+    }
+    a.replies.push((id.clone(), text.clone()))
+}
+
+// ---- the operations
+
+/// Introduces T3 and learns what the agent offers.
+pub fn AgentLink.initialize(mut a: AgentLink, l: Limits) needs { AgentHost } fails { AgentError } {
+    if !a.hello.is_null() { return }
+    let info = "{\"name\":\"${a.client}\",\"version\":\"0.0.0\"}"
+    let auth2: str = if a.terminal { "\"auth\":{\"terminal\":{}}," } else { "" }
+    // Both versions' fields: an agent reads its own.
+    let params = json_or_null("{\"protocolVersion\":2,\"info\":$info,\"capabilities\":{${auth2}\"elicitation\":{\"url\":{}}},\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false,\"session\":{\"notices\":{},\"compaction\":{}},\"auth\":{\"terminal\":${a.terminal}},\"elicitation\":{\"url\":{}}},\"clientInfo\":$info}")
+    let answer = a.call("initialize", params, Limits { deadline_ms: std.num.min(l.deadline_ms, tick_ms() + START_TIMEOUT_MS), cancel: l.cancel })?
+    // Version numbers do not tell the shapes apart: Antigravity says 2 and answers as 1.
+    a.v2 = answer.get_view("info").is_some()
+    a.hello = if a.v2 { from_v2(answer) } else { answer }
+}
+
+/// A version 2 `initialize` answer in version 1 shape.
+fn from_v2(r: std.json.Value) -> std.json.Value {
+    let session = field(field(r, "capabilities") ?? .Null, "session") ?? .Null
+    let has_session = !session.is_null()
+    let own = std.json.object()
+    if has_session {
+        for name in ["list", "resume", "close"] { own.push(name.clone(), std.json.object().finish()) }
+        for name in ["delete", "fork", "additionalDirectories"] { if offers(session, [name.clone()]) { own.push(name.clone(), std.json.object().finish()) } }
+    }
+    let methods: Vec<std.json.Value> = []
+    for m in elements(field(r, "authMethods")) {
+        let kind = text_at(m, "type") ?? ""
+        if kind != "agent" && kind != "terminal" && kind != "env_var" { continue }
+        let one = with_key(m, "id", .Str(text_at(m, "methodId") ?? ""))
+        if field(m, "env") is .Some(env) && env.is_array() {
+            let named = std.json.object()
+            for v in elements(.Some(env)) { named.push(text_at(v, "name") ?? "", .Str(text_at(v, "value") ?? "")) }
+            one = with_key(one, "env", named.finish())
+        }
+        methods.push(one)
+    }
+    let agent = std.json.object()
+    agent.push("loadSession", .Bool(has_session))
+    agent.push("sessionCapabilities", own.finish())
+    if offers(r, ["capabilities", "providers"]) { agent.push("providers", std.json.object().finish()) }
+    if !methods.is_empty() { agent.push("auth", json_or_null(r#"{"logout":{}}"#)) }
+    let out = std.json.object()
+    out.push("agentInfo", field(r, "info") ?? .Null)
+    out.push("agentCapabilities", agent.finish())
+    out.push("authMethods", .List { items: methods.items })
+    out.finish()
+}
+
+pub fn AgentLink.can(a: AgentLink, path: Vec<str>) -> bool {
+    let full: Vec<str> = ["agentCapabilities"]
+    for p in path { full.push(p.clone()) }
+    offers(a.hello, full)
+}
+
+/// `initialize`, then a check that the agent advertises what is about to be asked.
+priv fn ready_for(mut a: AgentLink, path: Vec<str>, what: str, l: Limits) needs { AgentHost } fails { AgentError } {
+    a.initialize(l)?
+    if !a.can(path) { fail .Request { code: -32601, message: "ACP agent does not advertise $what support" } }
+}
+
+/// Opens a session in the launch folder.
+pub fn AgentLink.open_session(mut a: AgentLink, l: Limits) needs { AgentHost } fails { AgentError } {
+    a.initialize(l)?
+    let o = std.json.object()
+    o.push("cwd", .Str(a.cwd.clone()))
+    o.push("mcpServers", json_or_null("[]"))
+    a.setup = a.call("session/new", o.finish(), Limits { deadline_ms: std.num.min(l.deadline_ms, tick_ms() + START_TIMEOUT_MS), cancel: l.cancel })?
+    a.session = text_at(a.setup, "sessionId") ?? fail .Transport { detail: "The agent opened a session without an id." }
+    let options = config_options(field(a.setup, "configOptions"))
+    a.mode = mode_state(field(a.setup, "modes"), options)
+    if a.options.is_none() { a.options = .Some(options) }
+}
+
+/// Sets a session option and takes the options that follow from it.
+pub fn AgentLink.set_option(mut a: AgentLink, option: str, value: str, l: Limits) needs { AgentHost } fails { AgentError } {
+    let o = std.json.object()
+    o.push("sessionId", .Str(a.session.clone()))
+    o.push("configId", .Str(option.clone()))
+    if a.v2 { o.push("type", .Str("id")) }
+    o.push("value", .Str(value.clone()))
+    let before = a.updates
+    let r = a.call("session/set_config_option", o.finish(), l)?
+    // An update sent meanwhile is newer than the answer: Kiro 2.32 answers without `model`.
+    if a.updates == before { take_options(mut a, config_options(field(r, "configOptions"))) }
+}
+
+pub fn AgentLink.set_model(mut a: AgentLink, model: str, l: Limits) needs { AgentHost } fails { AgentError } {
+    if a.v2 { fail .Request { code: -32601, message: "Method not found: session/set_model" } }
+    let o = std.json.object()
+    o.push("sessionId", .Str(a.session.clone()))
+    o.push("modelId", .Str(model.clone()))
+    let _ = a.call("session/set_model", o.finish(), l)?
+}
+
+pub fn AgentLink.authenticate(mut a: AgentLink, method: str, l: Limits) needs { AgentHost } fails { AgentError } {
+    a.initialize(l)?
+    let o = std.json.object()
+    o.push("methodId", .Str(method.clone()))
+    let _ = a.call(if a.v2 { "auth/login" } else { "authenticate" }, o.finish(), l)?
+}
+
+pub fn AgentLink.logout(mut a: AgentLink, l: Limits) needs { AgentHost } fails { AgentError } {
+    ready_for(mut a, ["auth", "logout"], "logout", l)?
+    let _ = a.call(if a.v2 { "auth/logout" } else { "logout" }, std.json.object().finish(), l)?
+}
+
+pub fn AgentLink.list_sessions(mut a: AgentLink, cursor: Option<str>, l: Limits) -> std.json.Value needs { AgentHost } fails { AgentError } {
+    ready_for(mut a, ["sessionCapabilities", "list"], "session/list", l)?
+    let o = std.json.object()
+    o.push("cwd", .Str(a.cwd.clone()))
+    if cursor is .Some(c) { o.push("cursor", .Str(c.clone())) }
+    a.call("session/list", o.finish(), l)?
+}
+
+pub fn AgentLink.delete_session(mut a: AgentLink, id: str, l: Limits) needs { AgentHost } fails { AgentError } {
+    ready_for(mut a, ["sessionCapabilities", "delete"], "session/delete", l)?
+    let o = std.json.object()
+    o.push("sessionId", .Str(id.clone()))
+    let _ = a.call("session/delete", o.finish(), l)?
+}
+
+/// `providers/list`, `providers/set` or `providers/disable`. Version 1 has none of them, whatever the
+/// agent advertises.
+pub fn AgentLink.providers(mut a: AgentLink, verb: str, params: std.json.Value, l: Limits) -> std.json.Value needs { AgentHost } fails { AgentError } {
+    ready_for(mut a, ["providers"], "provider configuration", l)?
+    if !a.v2 { fail .Request { code: -32601, message: "Method not found: providers/$verb" } }
+    a.call("providers/$verb", params, l)?
+}
+
+/// Sends one prompt and returns everything the agent said.
+pub fn AgentLink.ask(mut a: AgentLink, text: str, l: Limits) -> str needs { AgentHost } fails { AgentError } {
+    let part = std.json.object()
+    part.push("type", .Str("text"))
+    part.push("text", .Str(text.clone()))
+    let parts: Vec<std.json.Value> = [part.finish()]
+    let o = std.json.object()
+    o.push("sessionId", .Str(a.session.clone()))
+    o.push("prompt", .List { items: parts.items })
+    a.replies = []
+    a.idle = false
+    let _ = a.call("session/prompt", o.finish(), l)?
+    // Version 2 answers at once and reports the end as a state.
+    while a.v2 && !a.idle { let _ = turn(mut a, 0, l)? }
+    // Lines read with the answer belong to it.
+    while !a.lines.is_empty() { let _ = turn(mut a, 0, l)? }
+    std.text.join([r.1.clone() for r in a.replies], "")
+}
+
+/// Waits for a list of models and for commands, which many agents send just after the session opens.
+/// Later ones are lost: the session is about to be deleted.
+pub fn AgentLink.await_catalog(mut a: AgentLink, l: Limits) needs { AgentHost } fails { AgentError } {
+    let complete = has_catalog(a.options.clone() ?? [], field(a.setup, "models"))
+    settle(mut a, 5_000, l, { x => x.commands.is_some() && (complete || has_catalog(x.options.clone() ?? [], .None)) })?
+}

@@ -1,0 +1,332 @@
+/// Opening an agent to learn what it offers, and the operations on its native sessions, providers and
+/// account (the live half of `probe.ts`).
+///
+/// Covers [[Target]], [[probe_agent]], [[Managed]], [[manage]], [[probe_failure]].
+namespace provider_acp_registry
+
+const PROBE_TIMEOUT_MS: u64 = 60_000
+const MANAGE_TIMEOUT_MS: u64 = 60_000
+const DISCOVERY_TIMEOUT_MS: u64 = 30_000
+/// Large catalogs list well over a hundred models.
+const DISCOVERY_BATCH: u64 = 24
+pub const LONG_CURSOR: u64 = 65_536
+const LEGACY_CURSOR: u64 = 2_048
+
+/// The instance to open, and where.
+pub struct Target { pub instance_id: str, pub settings: Settings, pub cwd: str, pub env: EnvList }
+
+pub bundle ProbeHost = { Catalog, AgentHost, std.sys.Fs, std.sys.Random, std.Log }
+
+fn operation_error(reason: contracts.AcpRegistryOperationErrorReason, message: str) -> contracts.AcpRegistryOperationError {
+    contracts.AcpRegistryOperationError { reason, message: message.clone() }
+}
+
+/// `\b(authenticate|authenticates|authenticated|authenticating|authentication|credential|credentials|
+/// login|log in|log-in)\b`, ignoring case.
+fn mentions_sign_in(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    let words: Vec<str> = []
+    let one = std.bytes.Bytes.new()
+    for i in 0..low.len() {
+        let c = low.byte(i)
+        if contracts.is_alnum(c) || c == '_' { one.push_byte(c) } else if !one.is_empty() {
+            words.push(one.to_str() ?? "")
+            one.clear()
+            // Only spaces and dashes may stand between `log` and `in`.
+            if c != ' ' && c != '-' && c != '\t' && c != '\n' && c != '\r' { words.push("") }
+        } else if c != ' ' && c != '-' && c != '\t' && c != '\n' && c != '\r' { words.push("") }
+    }
+    if !one.is_empty() { words.push(one.to_str() ?? "") }
+    for i in 0..words.len() {
+        match words[i] {
+            "authenticate" | "authenticates" | "authenticated" | "authenticating" | "authentication" | "credential" | "credentials" | "login" => return true
+            "log" => if i + 1 < words.len() && words[i + 1] == "in" { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// A session that could not be opened: because nobody is signed in, or for any other reason.
+pub fn probe_failure(e: AgentError, methods: Vec<contracts.AcpRegistryProbeAuthMethod> = [], link: Option<contracts.AcpRegistryUrlAuthAction> = .None) -> contracts.AcpRegistryOperationError {
+    let signed_out = e is .Request { code: -32000, .. } || mentions_sign_in(e.detail())
+    let out = if signed_out { operation_error(.AuthenticationFailed, "The ACP agent could not complete authentication.") } else { operation_error(.ProbeFailed, "The ACP agent could not create a test session.") }
+    if !methods.is_empty() { out.auth_methods = .Some(methods.clone()) }
+    out.auth_action = link.clone()
+    out
+}
+
+/// Which models still need opening to learn their options. [[Discovery.next]] is asked again after each
+/// batch, and [[Discovery.found]] takes what each one reported.
+pub shareable service Discovery {
+    fn next(t: Target, probed: Probed) -> Vec<str>
+    fn found(instance: str, live: LiveConfiguration)
+}
+
+/// Opens no other model.
+pub layer Discovery.None: Discovery {
+    fn next(_t: Target, _probed: Probed) -> Vec<str> { [] }
+    fn found(_instance: str, _live: LiveConfiguration) {}
+}
+
+/// The probe's time limit; an override may only extend it.
+priv fn probe_timeout(env: EnvList) -> u64 {
+    let asked: u64 = std.num.parse_u64(contracts.trim_js(env.get("T3CODE_ACP_REGISTRY_PROBE_TIMEOUT_MS") ?? "").to_owned()) ?? 0
+    if asked > PROBE_TIMEOUT_MS && asked <= 2_147_483_647 { asked } else { PROBE_TIMEOUT_MS }
+}
+
+/// Starts the agent, opens a session in it, reads what it offers and deletes the session again.
+/// Installing the agent first has its own time limits.
+pub fn probe_agent(t: Target, terminal: bool, cancel: Option<core.Feed>) -> Probed needs { ProbeHost, Discovery } fails { contracts.AcpRegistryOperationError } {
+    let env = t.env.clone()
+    env.set("MISE_OFFLINE", "1")
+    let launch = resolve_target(t, env)?
+    defer launch.close()
+    let timeout = probe_timeout(t.env)
+    let limits = within(timeout, cancel)
+    let history = own_history(t.settings, launch) catch { std.sys.IoError { .. } => fail operation_error(.ProbeFailed, "Could not prepare temporary history for the DeepSeek Harness probe.") }
+    defer drop_history(history)
+    let spawn = launch.clone()
+    if history is .Some(h) { spawn.args = h.args.clone() }
+    let started = try AgentLink.start(spawn, t.instance_id, "t3-code-provider-test", terminal)
+    let a: AgentLink = match move started { .Ok(x) => move x, .Err(e) => fail probe_failure(e) }
+    let got = try probe_session(mut a, t, launch, limits)
+    let out: Result<Probed, contracts.AcpRegistryOperationError> = match got {
+        .Ok(p) => .Ok(p.clone())
+        .Err(.TimedOut) => .Err(operation_error(.ProbeFailed, "The ACP agent did not create a test session within ${timeout / 1000} seconds. Agent startup may be slow; this check retries on the next provider refresh."))
+        .Err(e) => .Err(probe_failure(e, auth_methods(field(a.hello, "authMethods"), launch.program, launch.args), a.link))
+    }
+    // Agents that keep sessions would otherwise gain an empty one per probe.
+    if !a.session.is_empty() { let _ = try a.delete_session(a.session.clone(), within(5_000)) }
+    a.stop()
+    match out { .Ok(p) => p.clone(), .Err(e) => fail e.clone() }
+}
+
+fn resolve_target(t: Target, env: EnvList) -> Launch needs { Catalog } fails { contracts.AcpRegistryOperationError } {
+    let got = try Catalog.resolve(t.settings, t.cwd, .Some(env.clone()))
+    match move got { .Ok(l) => move l, .Err(e) => fail e.contract() }
+}
+
+priv fn probe_session(mut a: AgentLink, t: Target, launch: Launch, l: Limits) -> Probed needs { ProbeHost, Discovery } fails { AgentError } {
+    a.open_session(l)?
+    a.await_catalog(l)?
+    let version = bounded(text_at(field(a.hello, "agentInfo") ?? .Null, "version") ?? "", MAX_ID)
+    let icon: Option<str> = match launch.agent { .Some(x) => x.icon.clone(), .None => .None }
+    let out = Probed {
+        icon,
+        agent_version: some_text(version),
+        auth_methods: auth_methods(field(a.hello, "authMethods"), launch.program, launch.args),
+        can: contracts.AcpRegistryProbeResultSessionManagement {
+            can_list: a.can(["sessionCapabilities", "list"]),
+            can_load: loads_sessions(a.hello),
+            can_resume: a.can(["sessionCapabilities", "resume"]),
+            can_logout: a.can(["auth", "logout"]),
+            can_delete: a.can(["sessionCapabilities", "delete"]),
+            can_configure_providers: a.can(["providers"]),
+        },
+        live: live_configuration(a.options.clone() ?? [], a.mode, field(a.setup, "models")),
+        commands: a.commands.clone() ?? Commands {},
+    }
+    // The answer stands whatever happens while other models are opened.
+    if (try open_models(mut a, t, out, l.cancel)) is .Err(e) && e == .Cancelled { fail .Cancelled }
+    out
+}
+
+fn loads_sessions(hello: std.json.Value) -> bool { match field(field(hello, "agentCapabilities") ?? .Null, "loadSession") { .Some(b) => b.as_bool() ?? false, .None => false } }
+
+/// Agents report the options of one model only: the session's. Each model asked for is opened once.
+priv fn open_models(mut a: AgentLink, t: Target, p: Probed, cancel: Option<core.Feed>) needs { ProbeHost, Discovery } fails { AgentError } {
+    let (Some(select), Some(original)) = (model_option(a.options.clone() ?? []), p.live.current_model.clone()) else { return }
+    let offered: Vec<str> = [c.value.clone() for c in select.choices]
+    let tried: Vec<str> = [original.clone()]
+    let failure: Option<AgentError> = .None
+    loop {
+        let batch: Vec<str> = []
+        for id in Discovery.next(t, p) { if batch.len() < DISCOVERY_BATCH && offered.contains(id) && !tried.contains(id) { batch.push(id.clone()) } }
+        if batch.is_empty() || failure.is_some() { break }
+        let limits = within(DISCOVERY_TIMEOUT_MS, cancel)
+        for id in batch {
+            tried.push(id.clone())
+            match (try a.set_option(select.id, id, limits)) {
+                .Ok(_) => {
+                    let live = live_configuration(a.options.clone() ?? [], a.mode, .None)
+                    if live.current_model == .Some(id.clone()) { Discovery.found(t.instance_id, live) }
+                }
+                // A model the agent refuses keeps no options.
+                .Err(.Request { .. }) => {}
+                // One too slow is left for a later probe.
+                .Err(e) => {
+                    failure = .Some(e.clone())
+                    break
+                }
+            }
+        }
+    }
+    // Some agents save the selected model as the user's default, so the original always goes back.
+    if tried.len() > 1 { let _ = try a.set_option(select.id, original, within(5_000)) }
+    if failure is .Some(e) { fail e.clone() }
+}
+
+// ---- DeepSeek
+
+/// DeepSeek Harness keeps every session and cannot delete one, so a probe gives it its own folder.
+priv struct History { dir: str, args: Vec<str> }
+
+priv fn own_history(s: Settings, l: Launch) -> Option<History> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let program = file_name((if s.command_path.is_empty() { l.program.clone() } else { s.command_path.clone() }).replace("\\", "/"))
+    if std.text.ascii_lower_str(program) != "dsh" { return .None }
+    let own: u64 = l.args.len()
+    for i in 0..l.args.len() {
+        if l.args[i] == "--" {
+            own = i
+            break
+        }
+    }
+    let acp = own > 0 && l.args[0] == "acp"
+    for i in 0..own { if l.args[i] == "--profile=acp" || (l.args[i] == "--profile" && i + 1 < own && l.args[i + 1] == "acp") { acp = true } }
+    if !acp { return .None }
+    let dir = make_temp_dir("/tmp", "t3-dsh-acp-probe-")?
+    let patch = "$dir/probe.json"
+    write_file(patch, "[{\"id\":\"session-persistence-jsonl\",\"config\":{\"root\":${std.json.encode<str>("$dir/sessions")}}},{\"id\":\"session-projection-cache\",\"disabled\":true}]")?
+    let args = l.args.slice(0, own)
+    args.push("--patch")
+    args.push(patch)
+    for i in own..l.args.len() { args.push(l.args[i].clone()) }
+    .Some(History { dir, args })
+}
+
+priv fn drop_history(h: Option<History>) needs { std.sys.Fs, std.Log } {
+    if h is .Some(x) && (try remove_all(x.dir)) is .Err(_) { std.Log.warn("Could not remove a DeepSeek probe folder.") }
+}
+
+// ---- management
+
+/// One request to an agent outside a session.
+pub enum Managed {
+    ListSessions { cursor: Option<str> }
+    DeleteSession { id: str }
+    ListProviders
+    /// `params` can hold secrets; never log it.
+    SetProvider { params: std.json.Value }
+    DisableProvider { id: str }
+    Logout
+}
+
+/// What an operation says when it takes too long, when the agent lacks it and when it fails.
+priv fn wording(m: Managed) -> (contracts.AcpRegistryOperationError, contracts.AcpRegistryOperationError, Option<contracts.AcpRegistryOperationError>) {
+    let providers = operation_error(.ProvidersUnsupported, "The ACP agent does not advertise provider configuration.")
+    let unchanged = operation_error(.ProviderConfigurationFailed, "Could not update the ACP provider configuration.")
+    match m {
+        .ListSessions { .. } => (operation_error(.ProbeFailed, "The ACP session list request timed out."), operation_error(.SessionListUnsupported, "The ACP agent does not advertise session listing."), .None)
+        .DeleteSession { .. } => (operation_error(.SessionDeleteFailed, "The ACP session delete request timed out."), operation_error(.SessionDeleteUnsupported, "The ACP agent does not advertise session deletion."), .Some(operation_error(.SessionDeleteFailed, "Could not delete the ACP session.")))
+        .ListProviders => (operation_error(.ProvidersListFailed, "The ACP provider list request timed out."), providers, .Some(operation_error(.ProvidersListFailed, "Could not list ACP providers.")))
+        .SetProvider { .. } => (operation_error(.ProviderConfigurationFailed, "The ACP provider configuration request timed out."), providers, .Some(unchanged))
+        .DisableProvider { .. } => (operation_error(.ProviderConfigurationFailed, "The ACP provider disable request timed out."), providers, .Some(unchanged))
+        .Logout => (operation_error(.ProbeFailed, "The ACP logout request timed out."), operation_error(.LogoutUnsupported, "The ACP agent does not advertise logout."), .None)
+    }
+}
+
+/// Starts the agent, runs one operation and ends it. Returns the agent's answer and its `initialize`
+/// answer.
+pub fn manage(t: Target, m: Managed) -> (std.json.Value, std.json.Value) needs { ProbeHost } fails { contracts.AcpRegistryOperationError } {
+    let launch = resolve_target(t, t.env)?
+    defer launch.close()
+    let started = try AgentLink.start(launch, t.instance_id, "t3-code-session-manager")
+    let a: AgentLink = match move started { .Ok(x) => move x, .Err(e) => fail probe_failure(e) }
+    let done = try run_managed(mut a, m, within(MANAGE_TIMEOUT_MS))
+    let hello = a.hello.clone()
+    a.stop()
+    let (late, lacking, other) = wording(m)
+    match done {
+        .Ok(v) => (v.clone(), hello)
+        .Err(.TimedOut) => fail late
+        .Err(.Request { code: -32601, .. }) => fail lacking
+        .Err(e) => {
+            let said = probe_failure(e)
+            if said.reason == .AuthenticationFailed { fail said }
+            fail (other ?? said)
+        }
+    }
+}
+
+priv fn run_managed(mut a: AgentLink, m: Managed, l: Limits) -> std.json.Value needs { ProbeHost } fails { AgentError } {
+    match m {
+        .ListSessions { cursor } => a.list_sessions(cursor, l)?
+        .DeleteSession { id } => {
+            a.delete_session(id, l)?
+            .Null
+        }
+        .ListProviders => a.providers("list", std.json.object().finish(), l)?
+        .SetProvider { params } => a.providers("set", params, l)?
+        .DisableProvider { id } => {
+            let o = std.json.object()
+            o.push("providerId", .Str(id.clone()))
+            a.providers("disable", o.finish(), l)?
+        }
+        .Logout => {
+            a.logout(l)?
+            .Null
+        }
+    }
+}
+
+/// A folder path keeps its edge spaces; only a blank or oversized one is refused.
+priv fn folder(s: Option<str>) -> Option<str> {
+    let path = s?
+    if contracts.trim_js(path).is_empty() || contracts.len16(path) > 4096 { .None } else { .Some(path.clone()) }
+}
+
+/// One page of native sessions. It can hold more than the contract allows; [[SessionPages]] splits it.
+pub fn list_native_sessions(t: Target, cursor: Option<str>) -> contracts.AcpRegistryListSessionsResult needs { ProbeHost } fails { contracts.AcpRegistryOperationError } {
+    let (page, hello) = manage(t, .ListSessions { cursor: cursor.clone() })?
+    let next = text_at(page, "nextCursor")
+    let length: u64 = match next { .Some(c) => contracts.len16(c), .None => 0 }
+    // A cursor is the agent's own, so one that does not fit is refused, not changed.
+    if length > LONG_CURSOR { fail operation_error(.ProbeFailed, "The ACP agent returned a session page cursor that is too long.") }
+    let sessions: Vec<contracts.AcpRegistrySession> = []
+    for s in elements(field(page, "sessions")) {
+        let (Some(id), Some(cwd)) = (opaque(text_at(s, "sessionId") ?? "", 1024), folder(text_at(s, "cwd"))) else { continue }
+        let extra: Vec<str> = []
+        for d in elements(field(s, "additionalDirectories")) { if extra.len() < 32 && folder(d.as_str()) is .Some(p) { extra.push(p.clone()) } }
+        sessions.push(contracts.AcpRegistrySession {
+            session_id: id,
+            cwd,
+            additional_directories: extra,
+            title: some_text(bounded(text_at(s, "title") ?? "", 1024)),
+            updated_at: some_text(bounded(text_at(s, "updatedAt") ?? "", 128)),
+            imported_thread_id: .None,
+        })
+    }
+    let caps = field(hello, "agentCapabilities") ?? .Null
+    let long = length > LEGACY_CURSOR
+    contracts.AcpRegistryListSessionsResult {
+        sessions,
+        next_cursor: if long { .None } else { next.clone() },
+        long_next_cursor: if long { next } else { .None },
+        can_load: loads_sessions(hello),
+        can_resume: offers(caps, ["sessionCapabilities", "resume"]),
+        can_delete: offers(caps, ["sessionCapabilities", "delete"]),
+    }
+}
+
+pub fn list_native_providers(t: Target) -> contracts.AcpRegistryListProvidersResult needs { ProbeHost } fails { contracts.AcpRegistryOperationError } {
+    let (answer, _hello) = manage(t, .ListProviders)?
+    let out: Vec<contracts.AcpRegistryConfigurableProvider> = []
+    let all = elements(field(answer, "providers"))
+    for i in 0..std.num.min(all.len(), 64) {
+        let p = all[i].clone()
+        let .Some(id) = opaque(text_at(p, "providerId") ?? "", 256) else { continue }
+        let supported: Vec<str> = []
+        for x in elements(field(p, "supported")) { if supported.len() < 16 && opaque(x.as_str() ?? "", 64) is .Some(s) { supported.push(s.clone()) } }
+        let current = field(p, "current") ?? .Null
+        let api = opaque(text_at(current, "apiType") ?? "", 64)
+        let url = web_url(text_at(current, "baseUrl") ?? "")
+        out.push(contracts.AcpRegistryConfigurableProvider {
+            provider_id: id,
+            supported,
+            required: match field(p, "required") { .Some(r) => r.as_bool() ?? false, .None => false },
+            current: if api is .Some(a) && url is .Some(u) { .Some(contracts.AcpRegistryConfigurableProviderCurrent { api_type: a.clone(), base_url: u.clone() }) } else { .None },
+        })
+    }
+    contracts.AcpRegistryListProvidersResult { providers: out }
+}
