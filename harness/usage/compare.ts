@@ -88,7 +88,12 @@ const settled = (raw: any, side: Side) => {
   const answer = JSON.parse(JSON.stringify(raw ?? null).replaceAll(side.root, "ROOT"));
   if (answer?.buckets === undefined) return answer;
   const { readAt: _a, scanDurationMs: _b, ...rest } = answer;
-  return { ...rest, pricing: { ...rest.pricing, fetchedAt: rest.pricing.fetchedAt === null ? null : "set" } };
+  // Whether the list was fetched by this process or read from its file depends on how long ago the
+  // last fetch was.
+  // Likewise whether Cursor's records are older than a minute.
+  for (const source of rest.sources) if (source.fingerprint.provider === "cursor") delete source.refreshing;
+  const status = rest.pricing.status === "fresh" ? "cached" : rest.pricing.status;
+  return { ...rest, pricing: { ...rest.pricing, status, fetchedAt: rest.pricing.fetchedAt === null ? null : "set" } };
 };
 
 const ask = async (rpc: Rpc, label: string, payload: object): Promise<Asked> => {
@@ -102,7 +107,7 @@ const connect = async (server: Server) => Rpc.connect(server.origin, await excha
 
 const certs = option("certs", "/tmp/usage-certs");
 const fakes = await startFakes(certs);
-const bin = writeMuse(path.join(os.tmpdir(), "usage-fake-bin"), path.join(data, "muse"));
+const bin = writeMuse(path.join(os.tmpdir(), `usage-fake-bin-${process.pid}`), path.join(data, "muse"));
 {
   let seed = 7;
   const next = (n: number) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
@@ -219,7 +224,7 @@ if (!quick) {
     db.exec("COMMIT");
     db.close();
   }
-  for (const side of sides) await phase(side, "known tiers", [list[2]!, list[0]!, list[3]!], "tiers");
+  for (const side of sides) await phase(side, "known tiers", [["7 days, UTC", { ...span(7), ...wait }], list[0]!, list[3]!], "tiers");
   // The database forgets and the files are written again: what was found out stays.
   for (const side of sides) {
     const db = new DatabaseSync(path.join(side.root, "base/userdata/statev2.sqlite"));
