@@ -6,12 +6,13 @@ import * as path from "node:path";
 import * as os from "node:os";
 
 const REPO = process.env.BLOOD_REPO ?? path.join(os.homedir(), "w/mcp-forge");
-const source = fs.readFileSync(path.join(REPO, "pkg/forge_github/queries.blood"), "utf8");
+const beside = new URL("./queries.blood", import.meta.url);
+const source = fs.readFileSync(fs.existsSync(beside) ? beside : path.join(REPO, "pkg/forge_github/queries.blood"), "utf8");
 const shapes = new Map(
   [...source.matchAll(/name: "(\w+)",[\s\S]*?shape: r#"([\s\S]*?)"#/g)].map((m) => [m[1]!, m[2]!]),
 );
 
-const URL_OF = "https://github.com/bench/project";
+const URL_OF = `https://${process.env.FAKE_HOST ?? "github.com"}/bench/project`;
 const TEXT: Record<string, string> = {
   login: "octo", name: "Octo", body: "A remark.", title: "A bench issue", state: "OPEN", url: `${URL_OF}/issues/7`,
   createdAt: "2026-01-02T00:00:00Z", updatedAt: "2026-01-03T00:00:00Z", committedDate: "2026-01-02T00:00:00Z",

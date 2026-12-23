@@ -3,8 +3,10 @@ import * as readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
 export const startForge = async () => {
-  const child = spawn(process.execPath, [fileURLToPath(new URL("./forge.ts", import.meta.url))], {
+  // The extended fake: the checkout's, plus writes, issues and reviews, behind a CA-signed certificate.
+  const child = spawn(process.execPath, [fileURLToPath(new URL("../mcp-forge/forge.ts", import.meta.url))], {
     stdio: ["pipe", "pipe", "inherit"],
+    env: { ...process.env, FAKE_HOST: "bench.test" },
   });
   const lines = readline.createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   const next = async () => {
