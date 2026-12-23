@@ -426,19 +426,14 @@ Gaps in what is ported:
 ## orch_run (sessions, turns, recovery)
 
 The turn scenarios of `harness/runs/scenarios.ts` store the same items as the TypeScript server for Claude, Codex, OpenCode, OpenCode 2,
-Pi, Muse and Replay. Not ported:
+Pi, Muse and Replay. `harness/lifecycle-cross.ts` compares whole sequences of commands and turns, `harness/replays/run.ts` the TypeScript
+repo's recorded fixtures through both servers. Left:
 
-- **`/logout`** as a message starts an ordinary turn; TypeScript signs the provider out and records a command. Needs the accounts of `providers`.
-- **A worktree that was deleted** is not checked out again when the next turn starts: the run fails with the missing folder's message
-  (`restoreMissingWorktree`). `pkg/folders/restore.blood` has the pieces.
-- **Composer context and citations** (`composerContextReferences.ts`, `assistantCitations.ts`): the prompt is the message's text, without the
-  records quotes and element picks refer to.
-- **Extra folders of a project** are not in the runtime policy, so agents hear of the main folder only.
-- **Retry stall**: a provider that keeps announcing a retry for 15 minutes is not ended; Claude's own watchdog covers Claude.
-- **Reset time from a usage hub** when a proxied CLI drops it (`usageLimitResets.resetAt`): such a run is not armed to go on.
-- **Images inside tool output** are stored as they come; TypeScript moves their bytes out (`toolOutputImageBytes.ts`).
-- **Unloading one idle thread** of a session several threads share: the session ends as a whole after two idle minutes.
-- **Run metrics** (`RunMetrics.ts`): no counters or queue-wait times.
+- **Linked environments and a loaded thread**: TypeScript unloads an idle thread of a shared session when linked environments appear or go
+  (`unloadForLinkedEnvironments`), so its tools match; here they change with the thread's next load.
+- **A thread moved to another session** (`awaitClosed`) is unloaded without waiting for the provider to close it.
+- **Kiro's title** of a turn stopped at once: Kiro sends another one after the stop, which TypeScript drops and this server keeps.
+- **Replay fixtures below the process** (Cursor's SDK, OpenCode's HTTP) and those that move the test clock do not run in `harness/replays`.
 - After a crash of OpenCode's server the next message fails once, in TypeScript too; after a Codex crash both leave the cut reply `running`.
 
 ## orch_core
@@ -601,25 +596,19 @@ Expo account or Simlock gateway.
 
 ## provider_acp, provider_kiro, provider_fx
 
-Proved by the recorded replay scenarios (17 Kiro, 11 fx, 12 registry), by `provider_acp/after_tests.blood` (the end of
-a prompt, frame by frame) and by `harness/runs/acp.ts` through `server.main` with scripted agents, which the
-TypeScript server passes too except where the script says. No real Kiro, fx or registry agent was run.
-`pkg/provider_acp/testdata/adapter_cases.tsv` lists every case of the TypeScript adapter tests with its proof or why
-there is none; most ported behavior has no case of its own yet. Missing:
+Proved by the recorded replay scenarios (17 Kiro, 11 fx, 12 registry), by `provider_acp/after_tests.blood` and the
+`rules_tests.blood` of the flavor packages, and through `server.main` by `harness/runs/acp.ts` (scripted agents) and
+`harness/runs/acp_mock.ts`, which drives the TypeScript tests' own mock agent and a scripted ACP 2 Claude agent
+through both servers and compares stored rows and what the agent was sent. No real Kiro, fx, Claude or registry agent
+was run. `pkg/provider_acp/testdata/adapter_cases.tsv` lists every case of the TypeScript adapter tests with its
+proof or why there is none. Missing:
 
-- **Claude over ACP** (`followAgentWorkState`): native child sessions, their state reports and the runs that follow them.
-- **Work carried between runs**: subagents of a finished turn are not handed to the next one, a steering interrupt does
-  not keep them, and parked Antigravity swarm workers are not adopted (`detached_children_at_work` is not called).
-- **Grok's background task ids and monitors**: no flavor here has them.
-- **Hard teardown failures** (`durably poisons start and resume` and its siblings).
-- **Stop** does not end an MCP-over-ACP call in flight, and one that arrives while Antigravity waits for its MCP
-  servers still sends the prompt.
+- **A refused `/compact`** is stored with failure class `unknown`; TypeScript stores `provider_error`. The class is set
+  in `orch_run/start.blood`.
+- **Background task ids, monitors and process-group teardown** (`extractBackgroundTaskId` and friends,
+  `terminateRuntimeProcessGroupOnInterrupt`): no TypeScript flavor sets these hooks, so they are not ported.
 - **Recovered tool results** cover `send_to_user` and `html_render`, the two the MCP server keeps.
-- **MCP over ACP** goes through one `acp-mcp-bridge` process per connection. The TypeScript server answers the scripted
-  agent's `mcp/message` with -32603; why was not found, so that step runs on this server only.
-- **Updates that cannot be read** are not tracked for the edit policy, a `session/load` that answers after the open is
-  not adopted, and a native steer carries no `appContext`.
-- **A turn the agent starts** carries no background-work notification saying what woke it.
+- **A turn the agent starts** says what woke it only for subagents, the only work ACP flavors report.
 - **Attachments** have no extracted text path.
 - **Native protocol logs** and usage history are not written. Windows launchers are not ported.
 - **fx status** probes its backends one after another, and its update ownership does not know macOS older than 24,
@@ -1088,7 +1077,7 @@ account were never used: `testdata/bin/agy` stands in for them. There are no Ant
 TypeScript testkit to run. What is missing:
 
 - **Turns** run on `provider_acp` (`acp.blood`). Its cases are in `pkg/provider_acp/testdata/adapter_cases.tsv`. Still
-  missing: parked swarm workers in a later turn, and the instance's default model.
+  missing: the instance's default model.
 - **Usage history** (`Drivers/antigravityUsageReader.ts`) is not read for the usage page.
 - **Refreshing models by hand** (`server.refreshProviders` with `refreshModels`) checks the status only. Models are read
   after sign-in and after an installation.

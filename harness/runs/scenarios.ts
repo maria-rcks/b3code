@@ -367,6 +367,28 @@ const scenarios: Record<string, (w: World) => Promise<string>> = {
     const stored = w.rows("turn_items", t).find((i) => i.type === "command_execution");
     return `live before the end; stored ${JSON.stringify(stored.output)} exit ${stored.exitCode}; ${outline(w, t)}`;
   },
+  // Two idle minutes unload one thread of the process both share; its next turn loads it again.
+  async unload(w) {
+    if (!CODEX) return "only where threads share a process";
+    const [quiet, busy] = [await w.thread(), await w.thread()];
+    const long = await w.send(busy, "count [[slow:170:1000]]");
+    await w.ended(quiet, await w.send(quiet, "hello"));
+    const detached = () => {
+      const db = new DatabaseSync(path.join(w.server.baseDir, "userdata/statev2.sqlite"), { readOnly: true });
+      try {
+        return db.prepare("select payload_json p from orchestration_events where stream_id = ? and event_type = 'provider-session.detached'").all(quiet).map((r: any) => JSON.parse(r.p).reason);
+      } finally {
+        db.close();
+      }
+    };
+    for (let i = 0; i < 150 && detached().length === 0; i++) await sleep(1000);
+    const reasons = detached();
+    const again = await w.ended(quiet, await w.send(quiet, "hello again"));
+    const native = new Set(w.rows("run_attempts", quiet).map((x) => x.nativeThreadId));
+    const sessions = new Set([quiet, busy].flatMap((t) => w.rows("provider_threads", t).map((x) => x.providerSessionId)));
+    const other = await w.until("the long turn's end", () => (w.run(busy, long)?.status === "completed" ? w.run(busy, long) : undefined), 120_000);
+    return `${JSON.stringify(reasons)}, then ${again.status} on ${native.size} native thread; the other ${other.status}, ${sessions.size} session`;
+  },
   // A run that failed at a usage limit is armed, and goes on by itself when the limit ends.
   async limit(w) {
     await w.rpc.call("server.updateSettings", { patch: { autoResumeLimitedThreads: true } });

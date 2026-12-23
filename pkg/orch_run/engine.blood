@@ -56,7 +56,12 @@ priv struct Entry {
     /// Events not stored yet. At most one worker takes them at a time, so their order holds.
     queue: Vec<contracts.ProviderAdapterV2Event> = [],
     storing: bool = false,
+    /// Events wait here while a turn's start is being recorded ([[Engine]]`.ask_first`).
+    held: bool = false,
+    later: Vec<contracts.ProviderAdapterV2Event> = [],
     flush_due: i64 = FOREVER,
+    retries: Retries = Retries {},
+    waits: Waits = Waits {},
 }
 
 /// Threads that can wait for a reply at once. Every waiter is a parked worker, so this is far above need.
@@ -77,14 +82,17 @@ priv struct State {
     stopping: bool = false,
     /// When memory freed by the last turns goes back to the system, if nothing runs by then.
     trim_due: i64 = FOREVER,
+    trim_again: bool = false,
 }
 
 /// Long enough that turns sent one after another do not trim between them.
 const TRIM_MS: i64 = 3_000
+/// The threads a burst of turns brought leave one by one over minutes, and what they kept is free only then.
+const TRIM_AGAIN_MS: i64 = 300_000
 
 /// What the timer must do now.
 @derive(Eq, Show)
-pub enum Due { Flush { session_id: str }, Idle { session_id: str, generation: u64 }, Trim }
+pub enum Due { Flush { session_id: str }, Idle { session_id: str, generation: u64 }, Stalled { arg: str }, Unload { session_id: str, idler: Idler }, Trim }
 
 pub shareable service Engine {
     /// Creates the entry and returns its generation; `.None` when the session already exists.
@@ -103,6 +111,10 @@ pub shareable service Engine {
     fn ids() -> Vec<str>
     /// Asks the session's thread and waits for the reply.
     fn ask(session_id: str, op: orch_model.SessionOp, timeout_ms: u64) -> orch_model.SessionReply
+    /// The same, and what the session reports meanwhile is not stored before [[Engine]]`.go_on`: the caller
+    /// has something to store that comes first. Only the session's own state still shows.
+    fn ask_first(session_id: str, op: orch_model.SessionOp, timeout_ms: u64) -> orch_model.SessionReply
+    fn go_on(session_id: str)
     /// Asks without waiting.
     fn tell(session_id: str, op: orch_model.SessionOp)
     fn next(session_id: str) -> Option<orch_model.Ticket>
@@ -114,6 +126,16 @@ pub shareable service Engine {
     fn detach(session_id: str, thread_id: str) -> bool
     fn loaded(session_id: str, thread_id: str) -> Option<str>
     fn set_loaded(session_id: str, thread_id: str, key: Option<str>)
+    /// Keeps a thread of a shared session loaded for a turn that starts. Waits while it is being unloaded.
+    fn hold_loaded(session_id: str, thread_id: str, provider_thread_id: str)
+    /// Whether `x` is still the idle time it was, with no turn on its provider thread.
+    fn can_unload(session_id: str, x: Idler) -> bool
+    fn unload_later(session_id: str, x: Idler, due: i64)
+    /// Takes `x` for unloading: whether `native` is what its thread has loaded. `.None` when it is in use.
+    fn start_unload(session_id: str, x: Idler, native: str) -> Option<bool>
+    /// Whether the thread left the session with it.
+    fn end_unload(session_id: str, thread_id: str, detach: bool) -> bool
+    fn idlers(session_id: str) -> Vec<Idler>
     fn mark_busy(session_id: str, provider_thread_id: str, ordinal: i64) -> bool
     fn mark_idle(session_id: str, provider_thread_id: str, ordinal: i64, now: i64)
     fn touch(session_id: str, now: i64)
@@ -142,6 +164,11 @@ pub shareable service Engine {
     /// `.None` after [[Engine]]`.stop`.
     fn take_events() -> Option<(str, Vec<contracts.ProviderAdapterV2Event>)>
     fn stored(session_id: str)
+    /// Whether the session's provider announced a retry that is not over.
+    fn has_retries(session_id: str) -> bool
+    /// [[Retries.track]] for the session.
+    fn track_retry(session_id: str, e: contracts.ProviderAdapterV2Event, now: i64) -> contracts.ProviderAdapterV2Event
+    fn forget_stall(session_id: str, turn: str)
     /// Waits until everything a session reported is stored.
     fn await_stored(session_id: str)
     /// The server stops: new sessions and events are refused, nobody waits for storing any more, and
@@ -194,6 +221,20 @@ pub layer Engine.Live: Engine needs { agentproc.WakeSys, std.sys.Clock } {
         agentproc.wake_ring(fd)
         await_reply(st, slots, id, timeout_ms)
     }
+    fn ask_first(session_id: str, op: orch_model.SessionOp, timeout_ms: u64) -> orch_model.SessionReply {
+        let (id, fd): (u64, i32) = std.sync.Shared.with_mutex(st, { mut s =>
+            let made = push_op(mut s, session_id, op, true)
+            if made.0 != 0 { let _ = with_entry(mut s, session_id, { mut e => e.held = true }) }
+            made
+        })
+        if id == 0 { return session_gone(session_id) }
+        agentproc.wake_ring(fd)
+        await_reply(st, slots, id, timeout_ms)
+    }
+    fn go_on(session_id: str) {
+        let more = std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut e => release_events(mut e) }) ?? false })
+        if more { let _ = ready.try_send(session_id.clone()) }
+    }
     fn tell(session_id: str, op: orch_model.SessionOp) {
         let (id, fd): (u64, i32) = std.sync.Shared.with_mutex(st, { mut s => push_op(mut s, session_id, op, false) })
         if id != 0 { agentproc.wake_ring(fd) }
@@ -222,12 +263,24 @@ pub layer Engine.Live: Engine needs { agentproc.WakeSys, std.sys.Clock } {
     fn set_loaded(session_id: str, thread_id: str, key: Option<str>) {
         std.sync.Shared.with_mutex(st, { mut s => let _ = with_entry(mut s, session_id, { mut e => put_loaded(mut e, thread_id, key) }) })
     }
+    fn hold_loaded(session_id: str, thread_id: str, provider_thread_id: str) {
+        loop {
+            let held: bool = std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut e => hold_wait(mut e, thread_id, provider_thread_id) }) ?? true })
+            if held { return }
+            pause()
+        }
+    }
+    fn can_unload(session_id: str, x: Idler) -> bool { std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut e => thread_idle(e, x) }) ?? false }) }
+    fn unload_later(session_id: str, x: Idler, due: i64) { std.sync.Shared.with_mutex(st, { mut s => let _ = with_entry(mut s, session_id, { mut e => e.waits.again(x, due) }) }) }
+    fn start_unload(session_id: str, x: Idler, native: str) -> Option<bool> { std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut e => take_unload(mut e, x, native) }) ?? .None }) }
+    fn end_unload(session_id: str, thread_id: str, detach: bool) -> bool { std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut e => finish_unload(mut e, thread_id, detach) }) ?? false }) }
+    fn idlers(session_id: str) -> Vec<Idler> { std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut e => e.waits.list() }) ?? [] }) }
     fn mark_busy(session_id: str, provider_thread_id: str, ordinal: i64) -> bool {
         std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut e => set_busy(mut e, provider_thread_id, ordinal) }) ?? false })
     }
     fn mark_idle(session_id: str, provider_thread_id: str, ordinal: i64, now: i64) {
         std.sync.Shared.with_mutex(st, { mut s => let _ = with_entry(mut s, session_id, { mut e => clear_busy(mut e, provider_thread_id, ordinal, now) }) })
-        std.sync.Shared.with_mutex(st, { mut s => s.trim_due = now + TRIM_MS })
+        std.sync.Shared.with_mutex(st, { mut s => s.trim_due = now + TRIM_MS; s.trim_again = true })
         let _ = bell.try_send(true)
     }
     fn touch(session_id: str, now: i64) {
@@ -296,6 +349,11 @@ pub layer Engine.Live: Engine needs { agentproc.WakeSys, std.sys.Clock } {
         let events = std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, id, { mut e => std.mem.take(mut e.queue) }) })
         match events { .Some(v) => .Some((id.clone(), v.clone())), .None => .Some((id.clone(), [])) }
     }
+    fn has_retries(session_id: str) -> bool { std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut x => !x.retries.is_idle() }) ?? false }) }
+    fn track_retry(session_id: str, e: contracts.ProviderAdapterV2Event, now: i64) -> contracts.ProviderAdapterV2Event {
+        std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut x => x.retries.track(e, now) }) ?? e.clone() })
+    }
+    fn forget_stall(session_id: str, turn: str) { std.sync.Shared.with_mutex(st, { mut s => let _ = with_entry(mut s, session_id, { mut x => x.retries.forget(turn) }) }) }
     fn stored(session_id: str) {
         let more = std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut e => finish_storing(mut e) }) ?? false })
         if more { let _ = ready.try_send(session_id.clone()) }
@@ -309,7 +367,7 @@ pub layer Engine.Live: Engine needs { agentproc.WakeSys, std.sys.Clock } {
         let _ = bell.try_send(true)
     }
     fn stopping() -> bool { std.sync.Shared.with_mutex(st, { mut s => s.stopping }) }
-    fn wait_timer(timeout_ms: u64) { let _ = bell.recv_timeout(timeout_ms * 1_000_000) }
+    fn wait_timer(timeout_ms: u64) { let _ = bell.recv_timeout(within.ns(timeout_ms)) }
 }
 
 // ---- state, under the lock ---------------------------------------------------------------------
@@ -422,7 +480,23 @@ priv fn set_busy(mut e: Entry, thread: str, ordinal: i64) -> bool {
 }
 priv fn clear_busy(mut e: Entry, thread: str, ordinal: i64, now: i64) {
     e.busy.retain { b => !(b.0 == thread && b.1 == ordinal) }
+    if !e.busy.any({ b => b.0 == thread }) { e.waits.rest(thread, now + IDLE_MS) }
     postpone(mut e, now)
+}
+/// Its adapter can unload one thread of the process it shares.
+priv fn unloads_threads(e: Entry) -> bool { match e.opened { .Some(o) => o.traits.unload_thread && o.session.capabilities.sessions.supports_multiple_provider_threads_per_session, .None => false } }
+priv fn hold_wait(mut e: Entry, thread_id: str, provider_thread_id: str) -> bool { !unloads_threads(e) || e.waits.hold(thread_id, provider_thread_id) }
+priv fn thread_idle(e: Entry, x: Idler) -> bool { e.closing.is_none() && e.waits.is_current(x) && !e.busy.any({ b => b.0 == x.provider_thread_id }) }
+priv fn take_unload(mut e: Entry, x: Idler, native: str) -> Option<bool> {
+    if !thread_idle(e, x) || !e.waits.leave(x) { return .None }
+    // A native thread a fresh one replaced is not what the thread has loaded.
+    let loaded = match e.loaded.get_view(x.thread_id) { .Some(k) => k.starts_with("$native "), .None => true }
+    if loaded { let _ = e.loaded.remove(x.thread_id) }
+    .Some(loaded)
+}
+priv fn finish_unload(mut e: Entry, thread_id: str, detach: bool) -> bool {
+    let last = e.waits.left(thread_id)
+    detach && last && e.loaded.get_view(thread_id).is_none() && drop_thread(mut e, thread_id)
 }
 /// Any activity restarts the idle time and the pin budget.
 priv fn postpone(mut e: Entry, now: i64) {
@@ -475,11 +549,22 @@ priv enum Added { Ended, Full, Queued, Wake }
 
 priv fn add_events(mut e: Entry, events: Vec<contracts.ProviderAdapterV2Event>) -> Added {
     if e.closing.is_some() { return .Ended }
-    if e.queue.len() >= MAX_QUEUED { return .Full }
-    e.queue.append_cloned(events)
+    if e.queue.len() + e.later.len() >= MAX_QUEUED { return .Full }
+    if e.held {
+        // Start-up phases still show while the turn starts.
+        for x in events { if x is .ProviderSessionUpdated(_) { e.queue.push(x.clone()) } else { e.later.push(x.clone()) } }
+        if e.queue.is_empty() { return .Queued }
+    } else { e.queue.append_cloned(events) }
     if e.storing { return .Queued }
     e.storing = true
     .Wake
+}
+priv fn release_events(mut e: Entry) -> bool {
+    e.held = false
+    e.queue.append_move(std.mem.take(mut e.later))
+    if e.storing || e.queue.is_empty() { return false }
+    e.storing = true
+    true
 }
 /// Whether more arrived meanwhile, which keeps the session with the workers.
 priv fn finish_storing(mut e: Entry) -> bool {
@@ -535,12 +620,27 @@ priv fn collect_due(mut s: State, now: i64) -> (Vec<Due>, i64) {
             all[i].idle_due = FOREVER
             out.push(.Idle { session_id: ids[i].clone(), generation: all[i].generation })
         }
+        if all[i].retries.next() <= now && all[i].closing.is_none() {
+            for x in all[i].retries.due(now) { out.push(.Stalled { arg: "${ids[i]}\n${x.provider_thread_id}\n${x.turn}\n${x.thread_id}" }) }
+        }
+        if all[i].waits.next() <= now && all[i].closing.is_none() {
+            for x in all[i].waits.due(now) { out.push(.Unload { session_id: ids[i].clone(), idler: x.clone() }) }
+        }
+        if all[i].waits.next() < next { next = all[i].waits.next() }
+        if all[i].retries.next() < next { next = all[i].retries.next() }
         if all[i].flush_due < next { next = all[i].flush_due }
         if all[i].idle_due < next { next = all[i].idle_due }
         if !all[i].busy.is_empty() { running = true }
     }
     // The turn that still runs asks again when it ends.
-    if trim && !running { out.push(.Trim) }
+    if trim && !running {
+        out.push(.Trim)
+        if s.trim_again {
+            s.trim_again = false
+            s.trim_due = now + TRIM_AGAIN_MS
+            if s.trim_due < next { next = s.trim_due }
+        }
+    }
     (out, next)
 }
 
@@ -556,7 +656,7 @@ priv fn ring_slot(slots: std.sync.Shared<Slots>, i: u64) { std.sync.Shared.with(
 priv fn await_reply(st: std.sync.Shared<std.sync.Mutex<State>>, slots: std.sync.Shared<Slots>, ticket: u64, timeout_ms: u64) -> orch_model.SessionReply {
     let slot = std.sync.Shared.with_mutex(st, { mut s => match s.waiters.get_view(ticket) { .Some(w) => w.slot, .None => SLOTS } })
     if slot == SLOTS { return no_answer(timeout_ms) }
-    let rung = std.sync.Shared.with(slots, { s => s.all[slot].acquire_timeout(1, std.time.millis(timeout_ms.to_i64())) })
+    let rung = std.sync.Shared.with(slots, { s => s.all[slot].acquire_timeout(1, within.millis(timeout_ms.to_i64())) })
     let got = std.sync.Shared.with_mutex(st, { mut s => s.waiters.remove(ticket) })
     let reply: Option<orch_model.SessionReply> = match got { .Some(w) => w.reply.clone(), .None => .None }
     // A reply stored just after the wait ended still rings: take that ring before the slot is reused.

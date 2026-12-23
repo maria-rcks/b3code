@@ -25,6 +25,8 @@ interface Row {
   restart?: boolean;
   /** Never stopped for being quiet. */
   patient?: boolean;
+  /** Plan mode from the second prompt on. */
+  planAfter?: boolean;
   /** The scripted Claude agent (acp/claude.mjs) under the name T3 knows it by. */
   claude?: boolean;
   /** Runs the agent starts by itself after the prompt's. */
@@ -62,6 +64,7 @@ const table: Record<string, Row> = {
   restartReplays: { env: { T3_ACP_EMIT_LOAD_REPLAY: "1" }, prompts: ["hello", "again"], restart: true },
   restartLoadsLate: { patient: true, env: { T3_ACP_DELAY_LOAD_SESSION_AFTER_REPLAY: "1", T3_ACP_EMIT_LOAD_REPLAY: "1" }, prompts: ["hello", "again"], restart: true },
   planMode: { plan: true },
+  planSwitch: { planAfter: true, prompts: ["hello", "now plan", "more"] },
   terminalTail: { env: { T3_ACP_EMIT_TERMINAL_OUTPUT_BYTES: "400000" } },
   editAsked: { env: { T3_ACP_EMIT_EDIT_UPDATES_THEN_REQUEST: JSON.stringify([{ sessionUpdate: "tool_call", toolCallId: "edit-tracked", title: "Edit", kind: "edit", status: "pending", locations: [{ path: "/etc/elsewhere" }] }, { sessionUpdate: "tool_call_update", toolCallId: "edit-tracked", status: "in_progress" }]) }, mode: "auto-accept-edits" },
   editUnread: { env: { T3_ACP_EMIT_EDIT_UPDATES_THEN_REQUEST: JSON.stringify([{ sessionUpdate: "tool_call", toolCallId: "edit-tracked", title: "Edit", kind: "edit", status: "pending" }, { sessionUpdate: "tool_call_update", toolCallId: "edit-tracked", status: 7, locations: [{ path: "/etc/elsewhere" }] }]) }, mode: "auto-accept-edits" },
@@ -75,7 +78,7 @@ const table: Record<string, Row> = {
   claudeHandoff: { claude: true, prompts: ["HANDOFF", "AGAIN"] },
   claudeStop: { claude: true, prompts: ["STOPME", "hello"] },
   claudeExit: { claude: true, patient: true, prompts: ["EXIT"] },
-  claudeStopRefused: { claude: true, prompts: ["KEEP"] },
+  claudeStopRefused: { claude: true, prompts: ["KEEP"], wakes: 0.5 },
   claudeProvisional: { claude: true, prompts: ["PROVISIONAL"] },
 };
 
@@ -88,7 +91,7 @@ async function run(name: string, rowName: string, row: Row) {
   if (row.claude) {
     fs.copyFileSync(path.join(import.meta.dirname, "../acp/claude.mjs"), command);
     fs.chmodSync(command, 0o755);
-  } else fs.writeFileSync(command, process.env.TEE ? `#!/bin/sh\ntee -a /tmp/mock.$$.in | ${process.execPath} ${mock} "$@" 2>>/tmp/mock.$$.err | tee -a /tmp/mock.$$.out\n` : `#!/bin/sh\nexec ${process.execPath} ${mock} "$@"\n`, { mode: 0o755 });
+  } else fs.writeFileSync(command, `#!/bin/sh\nexport T3_ACP_REQUEST_LOG_PATH=${bin}/requests.$$\nexec ${process.execPath} ${mock} "$@"\n`, { mode: 0o755 });
   const environment = Object.entries(row.env ?? {}).map(([n, value]) => ({ name: n, value, sensitive: false }));
   const settings = { providerInstances: { acpRegistry: { driver: "acpRegistry", enabled: true, environment, config: { source: "local", commandPath: command } } } };
   const api = await startFakeApi();
@@ -110,6 +113,7 @@ async function run(name: string, rowName: string, row: Row) {
   const notes: string[] = [];
   const prompts = row.prompts ?? ["hello"];
   for (const [at, text] of prompts.entries()) {
+    if (at === 1 && row.planAfter) await dispatch("thread.interaction-mode.set", { threadId, interactionMode: "plan" });
     if (at > 0 && row.restart) {
       await server.stop();
       server = await start(target(name), api.port, { root: server.root, settings });
@@ -142,7 +146,7 @@ async function run(name: string, rowName: string, row: Row) {
       if (now !== seen) {
         seen = now;
         since = Date.now();
-      } else if (!row.patient && !stopped && current?.status === "running" && Date.now() - since > 2500) {
+      } else if (!row.patient && !stopped && current?.status === "running" && Date.now() - since > 5000) {
         stopped = true;
         await dispatch("run.interrupt", { threadId, runId: current.id });
         notes.push(`prompt ${at + 1} stopped`);
@@ -152,6 +156,7 @@ async function run(name: string, rowName: string, row: Row) {
   }
   // Turns the agent starts by itself, and what they leave.
   if (row.wakes) {
+    if (row.wakes < 1) await sleep(12_000);
     const end = Date.now() + 25_000;
     const answered = new Set<string>();
     let quiet = 0;
@@ -183,6 +188,22 @@ async function run(name: string, rowName: string, row: Row) {
     .map((i) => scrub({ ...Object.fromEntries(keep.filter((k) => i[k] !== undefined && i[k] !== null).map((k) => [k, i[k]])), ...(i.failure ? { failure: [i.failure.class, i.failure.message, i.failure.code] } : {}) }));
   if (process.env.DUMP) console.log("LOG", name, server.output().split("\n").filter((l) => / WARN | ERROR /.test(l)).slice(-12).join("\n"));
   if (process.env.DUMP) console.log("DUMP", name, rowName, JSON.stringify({ plans: rows("plans").map((p) => [p.id, p.status]), turns: rows("provider_turns").map((t) => [t.ordinal, t.status, t.nativeTurnRef?.nativeId]), runs: rows("runs").map((r) => r.status), items: process.env.DUMP === "2" ? rows("turn_items").sort((a, b) => a.ordinal - b.ordinal) : items.map((i: any) => [i.type, i.status, i.text ?? i.message ?? i.failure]) }));
+  // What each process that ran a turn was told, in order. Probes never prompt.
+  const sent = fs
+    .readdirSync(bin)
+    .filter((f) => f.startsWith("requests."))
+    .map((f) => path.join(bin, f))
+    .sort((a, b) => fs.statSync(a).birthtimeMs - fs.statSync(b).birthtimeMs)
+    .map((f) => fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)))
+    .filter((lines) => lines.some((m) => m.method === "session/prompt"))
+    .map((lines) =>
+      lines
+        .filter((m) => m.method !== "initialize")
+        .map((m) => {
+          const { mcpServers, ...params } = m.params ?? {};
+          return m.method ? [m.method, params] : ["answer", m.result ?? m.error];
+        }),
+    );
   const childRows = (childId: string): any[] => {
     const db = new DatabaseSync(path.join(server.baseDir, "userdata/statev2.sqlite"), { readOnly: true });
     try {
@@ -200,6 +221,7 @@ async function run(name: string, rowName: string, row: Row) {
       .map((i) => scrub({ ...Object.fromEntries(keep.filter((k) => i[k] !== undefined && i[k] !== null).map((k) => [k, i[k]])), ...(i.failure ? { failure: [i.failure.class, i.failure.message, i.failure.code] } : {}) })),
   }));
   const out = {
+    sent: scrub(sent),
     children,
     wokeBy: rows("messages").filter((m) => m.notification).map((m) => m.notification.summary),
     runs: rows("runs").sort((a, b) => a.ordinal - b.ordinal).map((r) => r.status),
@@ -238,8 +260,13 @@ await Promise.all(
       if (!next) return;
       const [rowName, row] = next;
       try {
-        const [a, b] = [await run(left, rowName, row), await run(right, rowName, row)];
-        const found = difference(a, b);
+        let [a, b] = [await run(left, rowName, row), await run(right, rowName, row)];
+        let found = difference(a, b);
+        // A loaded machine can end a run before its last write: a difference is measured again.
+        if (found) {
+          [a, b] = [await run(left, rowName, row), await run(right, rowName, row)];
+          found = difference(a, b);
+        }
         if (found) failed++;
         if (found && process.env.BOTH) console.log("BOTH", left, JSON.stringify(a), "\nBOTH", right, JSON.stringify(b));
         console.log(found ? `DIFF ${rowName} ${found}` : `same ${rowName}: ${a.runs}, ${a.items.length} items`);

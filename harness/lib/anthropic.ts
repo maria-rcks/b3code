@@ -21,7 +21,8 @@ interface Entry {
   /** What the model was told since it last spoke, for runs that compare prompts. */
   prompt?: string;
   endedAt?: number;
-  prompt?: string;
+  /** The rest of what shapes an answer, kept when FAKE_KEEP_REQUESTS is set. */
+  request?: string;
   /** When each word of a slow reply was written. */
   words?: number[];
 }
@@ -92,7 +93,10 @@ const reply = async (
   const messages: any[] = body.messages ?? [];
   const spoke = messages.map((m) => m.role).lastIndexOf("assistant");
   const newest = JSON.stringify(messages.slice(spoke + 1));
-  if (entry.agent && !entry.toolResult) entry.prompt = newest;
+  if (entry.agent && !entry.toolResult) {
+    entry.prompt = newest;
+    if (process.env.FAKE_KEEP_REQUESTS) entry.request = JSON.stringify({ model: body.model, system: body.system, messages, tools: body.tools });
+  }
   const limit = /\[\[limit:(\d+)\]\]/.exec(newest);
   if (limit && entry.agent && !refused.has(limit[0])) {
     refused.add(limit[0]);
