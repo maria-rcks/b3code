@@ -1,0 +1,337 @@
+/// Open guest streams. One loop serves them all: it waits for a commit, reads each thread's events
+/// from that stream's own cursor and pushes what its guest may see. A stream ends with `ended` when
+/// its share closes, is replaced, or expires, and closes quietly when T3 Connect stops serving its
+/// host or the beta is turned off, so a tunnel that comes back keeps the guest in.
+///
+/// Covers [[Hub]], [[coalesced]].
+namespace guest
+
+/// How soon an open read notices that its link stopped working for a reason outside the thread.
+priv const RECHECK_MS: i64 = 30_000
+priv const PING_MS: i64 = 20_000
+/// Updates of one running item closer together than this reach the guest as one.
+priv const COALESCE_MS: i64 = 50
+/// How often command output is looked at while a guest watches one.
+priv const OUTPUT_MS: u64 = 100
+/// Shares without an open stream whose sent image replies are still kept.
+priv const KEPT_SHARES: u64 = 64
+
+/// A reply a guest's stream sent, with its images once a request asked for one.
+priv struct Reply { text: str, paths: Option<Vec<str>> = .None }
+priv struct Sent { open: u64 = 0, replies: Map<str, Reply> }
+
+/// The command a stream shows output of.
+priv struct Watched { thread_id: str, item_id: str }
+
+priv struct Watcher {
+    stream: u64,
+    session: str,
+    share_id: str,
+    thread_id: str,
+    host: str,
+    expires_ms: i64,
+    /// The last event this guest was sent.
+    cursor: i64 = 0,
+    checked_ms: i64,
+    pinged_ms: i64,
+    output: Option<Watched> = .None,
+}
+
+priv struct Hub { watchers: Vec<Watcher> = [], running: bool = false, sent: Map<str, Sent> }
+
+priv fn fresh_hub() -> std.sync.Shared<std.sync.Mutex<Hub>> { std.sync.Shared.new_mutex<Hub>(Hub { sent: Map.new() }) }
+
+// ---- the replies a guest was sent ---------------------------------------------------------------
+
+/// The images of these replies load for this share: a guest's page can show each of them.
+priv fn remember(mut h: Hub, share_id: str, item: contracts.OrchestrationV2TurnItem) {
+    let .AssistantMessage(m) = item else { return }
+    let key = "${m.thread_id.value}\u{0}${m.id.value}"
+    if has_image_syntax(m.text) {
+        let at = sent_at(mut h, share_id)
+        h.sent.with_value_mut(at, { mut s => s.replies.insert(key.clone(), Reply { text: m.text.clone() }) })
+    } else if h.sent.index_of_opt(share_id) is .Some(at) {
+        // One edited to drop its images stops allowing them.
+        h.sent.with_value_mut(at, { mut s => forget_reply(mut s, key) })
+    }
+}
+
+priv fn forget_reply(mut s: Sent, key: str) { let _ = s.replies.shift_remove(key) }
+
+priv fn remember_rows(mut h: Hub, share_id: str, rows: Vec<contracts.OrchestrationV2ProjectedTurnItem>) {
+    for row in rows { remember(mut h, share_id, row.item) }
+}
+
+/// Where the share's record is, making room for a new one by dropping shares nobody watches.
+priv fn sent_at(mut h: Hub, share_id: str) -> u64 {
+    if h.sent.index_of_opt(share_id) is .Some(at) { return at }
+    let idle: Vec<str> = []
+    for id in h.sent.keys_view() { if h.sent.get_view(id) is .Some(s) && s.open == 0 { idle.push(id.clone()) } }
+    for id in idle {
+        if h.sent.len() < KEPT_SHARES { break }
+        let _ = h.sent.shift_remove(id)
+    }
+    h.sent.ensure(share_id.clone(), Sent { replies: Map.new() })
+}
+
+priv fn shows_image(mut h: Hub, share_id: str, path: str) -> bool {
+    let .Some(at) = h.sent.index_of_opt(share_id) else { return false }
+    let shown = false
+    h.sent.with_value_mut(at, { mut s => shown = any_reply_shows(mut s, path) })
+    shown
+}
+
+priv fn any_reply_shows(mut s: Sent, path: str) -> bool {
+    let all: [Reply] = s.replies.values_view_mut()
+    for i in 0..all.len {
+        // Each reply is parsed once, on the first request that needs it.
+        if all[i].paths.is_none() { all[i].paths = .Some(image_paths(all[i].text)) }
+        if all[i].paths is .Some(paths) && paths.contains(path) { return true }
+    }
+    false
+}
+
+// ---- opening ------------------------------------------------------------------------------------
+
+/// The share as its guest sees it; `.None` before the guest joined.
+priv fn view_of(t: contracts.OrchestrationV2AppThread) -> Option<contracts.GuestShareView> needs { Host } {
+    let .Some(share) = guest_model.share_of(t) else { return .None }
+    let .Some(name) = share.guest_name else { return .None }
+    .Some(contracts.GuestShareView {
+        share_id: share.id.clone(),
+        title: t.title.clone(),
+        guest_name: name.clone(),
+        expires_at: share.expires_at.clone(),
+        messages: share.messages.clone(),
+        model: Host.model(t.model_selection.instance_id.value, t.model_selection.model),
+    })
+}
+
+priv fn push_event(stream: u64, e: contracts.GuestStreamEvent) -> bool needs { web.Streams } { web.Streams.push(stream, web.sse(contracts.encode(e))) }
+priv fn push_view(stream: u64, view: contracts.GuestShareView) -> bool needs { web.Streams } { push_event(stream, .View(contracts.GuestStreamEventView { view_: view.clone() })) }
+priv fn push_item(stream: u64, item: contracts.OrchestrationV2ThreadStreamItemWire) -> bool needs { web.Streams } { push_event(stream, .Thread(contracts.GuestStreamEventThread { item: item.clone() })) }
+
+priv fn open_stream(hub: std.sync.Shared<std.sync.Mutex<Hub>>, at: Access, session: str) -> u64 needs { Threads, Host, core.Spawner, web.Streams, std.Log, std.sys.Clock } fails { AccessError } {
+    let got = try Threads.opening(at.thread.id.value, SNAPSHOT_ROWS, SNAPSHOT_USER_TURNS)
+    let opening: Opening = match move got { .Ok(o) => o, .Err(e) => fail unread(e, .Inactive) }
+    // The share can end between the check and this read; the live events start after it.
+    let same = match guest_model.share_of(opening.thread) { .Some(s) => s.id.value == at.share.id.value, .None => false }
+    if !same || opening.thread.archived_at.is_some() || opening.thread.deleted_at.is_some() { fail refused(.Inactive) }
+    let .Some(view) = view_of(opening.thread) else { fail refused(.Inactive) }
+    for item in mut opening.snapshot.projection.turn_items { item = without_file_text(item) }
+    for row in mut opening.snapshot.projection.visible_turn_items { row.item = without_file_text(row.item) }
+
+    let stream = web.Streams.open()
+    let _ = push_view(stream, view)
+    let sequence = opening.snapshot.snapshot_sequence
+    let share_id = at.share.id.value.clone()
+    std.sync.Shared.with_mutex(hub, { mut h =>
+        let place = sent_at(mut h, share_id)
+        h.sent.with_value_mut(place, { mut s => s.open += 1 })
+        remember_rows(mut h, share_id, opening.snapshot.projection.visible_turn_items)
+    })
+    let _ = push_item(stream, .Snapshot(opening.snapshot))
+    watch(hub, at, session, stream, sequence, .None)
+    stream
+}
+
+priv fn open_output(hub: std.sync.Shared<std.sync.Mutex<Hub>>, at: Access, session: str, thread_id: str, item_id: str) -> u64 needs { core.Spawner, web.Streams, std.sys.Clock } {
+    let stream = web.Streams.open()
+    watch(hub, at, session, stream, 0, .Some(Watched { thread_id: thread_id.clone(), item_id: item_id.clone() }))
+    stream
+}
+
+/// Hands the stream to the loop, starting it when it is not running.
+priv fn watch(hub: std.sync.Shared<std.sync.Mutex<Hub>>, at: Access, session: str, stream: u64, cursor: i64, output: Option<Watched>) needs { core.Spawner, std.sys.Clock } {
+    let now = core.now_ms()
+    let expires: i64 = core.parse_iso(at.share.expires_at) ?? now
+    let start = std.sync.Shared.with_mutex(hub, { mut h =>
+        h.watchers.push(Watcher {
+            stream, session: session.clone(), share_id: at.share.id.value.clone(), thread_id: at.thread.id.value.clone(), host: at.share.host.clone(),
+            expires_ms: expires, cursor, checked_ms: now, pinged_ms: now,
+            output: match output { .Some(o) => .Some(Watched { thread_id: o.thread_id.clone(), item_id: o.item_id.clone() }), .None => .None },
+        })
+        let idle = !h.running
+        h.running = true
+        idle
+    })
+    if start { core.Spawner.start(STREAMS_LOOP, "") }
+}
+
+// ---- serving ------------------------------------------------------------------------------------
+
+pub const STREAMS_LOOP: str = "guest.streams"
+
+/// Takes the new streams, or marks the loop stopped when it serves none and there are none.
+priv fn take_watchers(hub: std.sync.Shared<std.sync.Mutex<Hub>>, serving: bool) -> Vec<Watcher> {
+    std.sync.Shared.with_mutex(hub, { mut h =>
+        if h.watchers.is_empty() && !serving { h.running = false }
+        std.mem.take(mut h.watchers)
+    })
+}
+
+priv fn serve_streams(hub: std.sync.Shared<std.sync.Mutex<Hub>>, key: std.sync.Shared<std.sync.Mutex<Vec<u8>>>) needs { Threads, Host, store.Store, core.Secrets, web.Streams, std.Log, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let seen: i64 = 0
+    let watchers: Vec<Watcher> = []
+    loop {
+        let fresh = take_watchers(hub, !watchers.is_empty())
+        for w in move fresh { watchers.push(move w) }
+        if watchers.is_empty() {
+            // `take_watchers` said stopped under the lock, so a stream opened from here on starts a new loop.
+            return
+        }
+        let head = Threads.wait(seen, wait_ms(watchers))
+        if std.tasks.scope_cancelled() { return }
+        if head > seen && (try std.tasks.sleep(std.time.millis(COALESCE_MS))).is_err() { return }
+        let kept: Vec<Watcher> = []
+        for w in move watchers {
+            let open = if w.output is .Some(_) { step_output(mut w, key) } else { step_thread(mut w, hub) }
+            if open { kept.push(move w) } else { drop_watcher(hub, w) }
+        }
+        watchers = kept
+        seen = head
+    }
+}
+
+/// Until the next timed check of any stream, at most a second so a client that left is noticed.
+priv fn wait_ms(watchers: Vec<Watcher>) -> u64 needs { std.sys.Clock } {
+    let now = core.now_ms()
+    let best: i64 = 1000
+    for w in watchers {
+        if w.output.is_some() { best = std.num.min(best, OUTPUT_MS.to_i64()) }
+        best = std.num.min(best, w.expires_ms - now)
+    }
+    std.num.max(best, 1).to_u64()
+}
+
+priv fn drop_watcher(hub: std.sync.Shared<std.sync.Mutex<Hub>>, w: Watcher) needs { Threads, web.Streams } {
+    web.Streams.finish(w.stream)
+    if w.output is .Some(_) { Threads.output_closed(w.stream); return }
+    std.sync.Shared.with_mutex(hub, { mut h =>
+        if h.sent.index_of_opt(w.share_id) is .Some(at) { h.sent.with_value_mut(at, { mut s => if s.open > 0 { s.open -= 1 } }) }
+    })
+}
+
+/// Keeps proxies from closing an idle stream. `false` when the guest left.
+priv fn keep_alive(mut w: Watcher, now: i64) -> bool needs { web.Streams } {
+    if now - w.pinged_ms < PING_MS { return web.Streams.alive(w.stream) }
+    w.pinged_ms = now
+    web.Streams.push(w.stream, web.SSE_PING)
+}
+
+priv fn step_thread(mut w: Watcher, hub: std.sync.Shared<std.sync.Mutex<Hub>>) -> bool needs { Threads, Host, web.Streams, std.Log, std.sys.Clock } {
+    let got = try Threads.events(w.thread_id, w.cursor)
+    let events: Vec<contracts.OrchestrationV2ThreadStreamItemWireEvent> = match move got {
+        .Ok(e) => e,
+        // The stream closes without `ended`: the browser reconnects, and the link is checked again.
+        .Err(e) => { let _ = unread(e, .Unavailable); return false }
+    }
+    if !events.is_empty() { w.cursor = events[events.len() - 1].sequence }
+    // What the ending flushes comes before it, and nothing comes after.
+    let ending: u64 = events.len()
+    for i in 0..events.len() { if ending == events.len() && ends_share(events[i].event, w.share_id) { ending = i } }
+    let shown = coalesced(events.slice(0, ending))
+    for e in shown { if !send_event(w, hub, e) { return false } }
+    let now = core.now_ms()
+    if ending < events.len() || now >= w.expires_ms {
+        let _ = push_event(w.stream, .Ended(contracts.GuestStreamEventEnded {}))
+        return false
+    }
+    if now - w.checked_ms >= RECHECK_MS {
+        w.checked_ms = now
+        if !Host.sharing_enabled() || Host.hostname() != .Some(w.host.clone()) { return false }
+    }
+    keep_alive(mut w, now)
+}
+
+priv fn send_event(w: Watcher, hub: std.sync.Shared<std.sync.Mutex<Hub>>, e: contracts.OrchestrationV2ThreadStreamItemWireEvent) -> bool needs { Host, web.Streams } {
+    let shown = e.clone()
+    if e.event is .TurnItemUpdated(u) {
+        std.sync.Shared.with_mutex(hub, { mut h => remember(mut h, w.share_id, u.payload) })
+        let hidden = u.clone()
+        hidden.payload = without_file_text(u.payload)
+        shown.event = .TurnItemUpdated(hidden)
+    }
+    if !push_item(w.stream, .Event(shown)) { return false }
+    let .Some(t) = thread_shown(e.event) else { return true }
+    let .Some(view) = view_of(t) else { return true }
+    push_view(w.stream, view)
+}
+
+/// The thread record of an event that can change the share or its view.
+priv fn thread_shown(e: contracts.OrchestrationV2DomainEvent) -> Option<contracts.OrchestrationV2AppThread> {
+    let .ThreadArchived(v) = e else { return .None }
+    match v.type_ {
+        .ThreadGuestShareUpdated | .ThreadMetadataUpdated | .ThreadModelSelectionUpdated | .ThreadProviderSwitched => .Some(v.payload.clone())
+        _ => .None
+    }
+}
+
+priv fn ends_share(e: contracts.OrchestrationV2DomainEvent, share_id: str) -> bool {
+    if e is .ThreadArchived(v) && (v.type_ is .ThreadArchived || v.type_ is .ThreadDeleted) { return true }
+    let .Some(t) = thread_shown(e) else { return false }
+    match guest_model.share_of(t) { .Some(s) => s.id.value != share_id, .None => true }
+}
+
+/// Output is checked against the link before any of it is sent: a frame read after the owner closed
+/// the link must not leave.
+priv fn step_output(mut w: Watcher, key: std.sync.Shared<std.sync.Mutex<Vec<u8>>>) -> bool needs { Threads, Host, store.Store, core.Secrets, web.Streams, std.Log, std.sys.Fs, std.sys.Clock } {
+    let .Some(o) = w.output else { return false }
+    let read = try Threads.output(w.stream, o.thread_id, o.item_id)
+    let out: Output = match move read { .Ok(x) => x, .Err(e) => { let _ = unread(e, .Unavailable); return false } }
+    let secret = try signing_key(key)
+    let .Ok(k) = secret else { return false }
+    if (try authorize_session(k, w.session)).is_err() { return false }
+    for f in out.frames { if !web.Streams.push(w.stream, web.sse(contracts.encode(f))) { return false } }
+    !out.settled && keep_alive(mut w, core.now_ms())
+}
+
+// ---- coalescing ---------------------------------------------------------------------------------
+
+/// What an update replaces when a later one of the same thing follows; `.None` for what must stay.
+priv fn update_key(e: contracts.OrchestrationV2DomainEvent) -> Option<(bool, str)> {
+    match e {
+        .MessageUpdated(v) => if v.payload.role is .Assistant && v.payload.streaming { .Some((false, "${run_of(v.run_id)}\u{0}${v.payload.id.value}")) } else { .None }
+        .TurnItemUpdated(v) => {
+            let run = run_of(v.run_id)
+            match v.payload {
+                .AssistantMessage(i) => if i.streaming && i.status is .Running { .Some((true, "$run\u{0}a\u{0}${i.id.value}")) } else { .None }
+                .Reasoning(i) => if i.streaming && i.status is .Running { .Some((true, "$run\u{0}r\u{0}${i.id.value}")) } else { .None }
+                .CommandExecution(i) => if i.status is .Running { .Some((true, "$run\u{0}c\u{0}${i.id.value}")) } else { .None }
+                .FileChange(i) => if i.status is .Running { .Some((true, "$run\u{0}f\u{0}${i.id.value}")) } else { .None }
+                .FileSearch(i) => if i.status is .Running { .Some((true, "$run\u{0}s\u{0}${i.id.value}")) } else { .None }
+                .WebSearch(i) => if i.status is .Running { .Some((true, "$run\u{0}w\u{0}${i.id.value}")) } else { .None }
+                .DynamicTool(i) => if i.status is .Running { .Some((true, "$run\u{0}d\u{0}${i.id.value}")) } else { .None }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn run_of(id: Option<contracts.RunId>) -> str { match id { .Some(r) => r.value.clone(), .None => "" } }
+
+/// `coalesceLiveUpdatedEvents`: whole-entity updates of one running thing collapse into the last, which
+/// keeps its own place and sequence so a cursor cannot skip an unrelated earlier update.
+pub fn coalesced(events: Vec<contracts.OrchestrationV2ThreadStreamItemWireEvent>) -> Vec<contracts.OrchestrationV2ThreadStreamItemWireEvent> {
+    let latest: Map<str, u64> = Map.new()
+    let gone: Vec<bool> = [false for _i in 0..events.len()]
+    let item_key: str = ""
+    let message_key: str = ""
+    for i in 0..events.len() {
+        let .Some((is_item, own)) = update_key(events[i].event) else {
+            latest = Map.new()
+            item_key = ""
+            message_key = ""
+            continue
+        }
+        let key = "$is_item\u{0}$own"
+        // Each family of rows keeps its insertion order, so a switch of identity closes the batch.
+        let before = if is_item { item_key.clone() } else { message_key.clone() }
+        if !before.is_empty() && before != key { latest = Map.new() }
+        if is_item { item_key = key.clone() } else { message_key = key.clone() }
+        if latest.get_cloned(key) is .Some(at) { gone[at] = true }
+        latest.insert(key, i)
+    }
+    [events[i].clone() for i in 0..events.len() if !gone[i]]
+}
