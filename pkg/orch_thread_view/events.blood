@@ -1,0 +1,187 @@
+/// One thread's events as stream frames, and which of them a newer one makes unnecessary:
+/// `ThreadLiveEventCoalescer.ts`.
+///
+/// Covers [[Frame]], [[read_frames]], [[coalesce]], [[Memory]].
+namespace orch_thread_view
+
+/// `{"kind":"event","sequence":..,"event":..}`.
+pub struct Frame {
+    sequence: i64,
+    json: str,
+    type_: str,
+    /// Names the message or row a streaming update replaces as a whole; `.None` when it does more than that.
+    key: Option<str> = .None,
+}
+
+/// `coalescibleUpdateKey`.
+priv fn update_key(e: contracts.OrchestrationV2DomainEvent) -> Option<str> {
+    match e {
+        .MessageUpdated(m) => if m.payload.role is .Assistant && m.payload.streaming { .Some("${run_text(m.run_id)}\n${m.payload.id.value}") } else { .None }
+        .TurnItemUpdated(u) => {
+            let kind: str = match u.payload {
+                .AssistantMessage(v) => if v.status is .Running && v.streaming { "assistant_message" } else { "" }
+                .Reasoning(v) => if v.status is .Running && v.streaming { "reasoning" } else { "" }
+                .CommandExecution(v) => if v.status is .Running { "command_execution" } else { "" }
+                .FileChange(v) => if v.status is .Running { "file_change" } else { "" }
+                .FileSearch(v) => if v.status is .Running { "file_search" } else { "" }
+                .WebSearch(v) => if v.status is .Running { "web_search" } else { "" }
+                .DynamicTool(v) => if v.status is .Running { "dynamic_tool" } else { "" }
+                _ => ""
+            }
+            if kind.is_empty() { .None } else { .Some("${run_text(u.run_id)}\n$kind\n${orch_model.item_id(u.payload)}") }
+        }
+        _ => .None
+    }
+}
+
+priv fn run_text(r: Option<contracts.RunId>) -> str { match r { .Some(x) => x.value.clone(), .None => "" } }
+
+/// Decodes a stored event and writes it as a client gets it.
+priv fn frame_of(r: orch_core.RawEvent) -> Frame fails { contracts.DecodeError } {
+    let stored: contracts.OrchestrationV2StoredEvent = contracts.decode(r.json)?
+    let contracts.OrchestrationV2StoredEvent { sequence, command_id: _, event } = move stored
+    let key = update_key(event)
+    let shown = project_event(move event)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(r.json.len() + 64)
+    out.push_str("{\"kind\":\"event\",\"sequence\":$sequence,\"event\":")
+    contracts.encode_into(shown, mut out)
+    out.push_byte('}')
+    Frame { sequence, json: move out.into_str_lossy(), type_: r.type_.clone(), key }
+}
+
+/// Events in `(after, through]`, oldest first, at most `limit`. A type that a newer build wrote is left out.
+priv fn read_events(mut d: db.Db, thread_id: str, after: i64, through: i64, limit: u64) -> Vec<orch_core.RawEvent> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    orch_core.raw_events(mut d, orch_core.EventQuery { after, through, thread_id: .Some(thread_id.clone()), limit })?
+}
+
+priv fn frames_of(events: Vec<orch_core.RawEvent>) -> Vec<Frame> fails { contracts.DecodeError } {
+    let out: Vec<Frame> = Vec.with_capacity(events.len())
+    for e in events { if orch_shell.is_known_event(e.type_) { out.push(frame_of(e)?) } }
+    out
+}
+
+/// `coalesceLiveUpdatedEvents`: drops updates that a later one replaces. What survives keeps its own place and
+/// sequence, so a resume cursor never passes over another update.
+priv fn coalesce(move frames: Vec<Frame>) -> Vec<Frame> {
+    let latest: Map<str, u64> = Map.new()
+    let gone: Vec<bool> = [false for _ in 0..frames.len()]
+    // The message and the row being written, each a family of its own.
+    let current: Map<str, str> = Map.new()
+    for i in 0..frames.len() {
+        let .Some(key) = frames[i].key.clone() else {
+            latest.clear()
+            current.clear()
+            continue
+        }
+        let family = frames[i].type_.clone()
+        // Clients append in arrival order, so an update may not move past the start of another.
+        if current.get_cloned(family) is .Some(was) && was != key { latest.clear() }
+        current.insert(family.clone(), key.clone())
+        let name: str = "$family\n$key"
+        if latest.get_cloned(name) is .Some(at) { gone[at] = true }
+        latest.insert(name, i)
+    }
+    let out: Vec<Frame> = []
+    let i: u64 = 0
+    for f in move frames {
+        if !gone[i] { out.push(move f) }
+        i += 1
+    }
+    out
+}
+
+// ---- bodies the client has ---------------------------------------------------------------------
+
+const REMEMBERED: u64 = 32
+
+/// The bodies of the last records a stream sent, as digests. A record comes before the row that repeats it, so
+/// the row goes without its body; a forgotten record only costs bytes.
+pub struct Memory {
+    /// Whether the client can restore a body it was sent before.
+    on: bool = false,
+    texts: Recent = Recent {},
+    files: Recent = Recent {},
+    prompts: Recent = Recent {},
+    results: Recent = Recent {},
+}
+
+pub struct Recent { keys: Vec<str> = [], digests: Vec<[u8; 32]> = [] }
+
+priv fn Recent.put(mut r: Recent, key: str, json: str) {
+    for i in 0..r.keys.len() {
+        if r.keys[i] != key { continue }
+        let _ = try r.keys.remove(i)
+        let _ = try r.digests.remove(i)
+        break
+    }
+    if r.keys.len() == REMEMBERED {
+        let _ = try r.keys.remove(0)
+        let _ = try r.digests.remove(0)
+    }
+    r.keys.push(key.clone())
+    r.digests.push(std.hash.blake3(json))
+}
+
+priv fn Recent.has(r: Recent, key: str, json: str) -> bool {
+    for i in 0..r.keys.len() { if r.keys[i] == key { return r.digests[i] == std.hash.blake3(json) } }
+    false
+}
+
+pub fn Memory.of(l: Loaded) -> Memory {
+    let m = Memory { on: true }
+    for x in newest(l.records[MESSAGES]) { m.texts.put(text_member(x, "id") ?? "", member(x, "text") ?? "") }
+    for x in newest(l.records[CHECKPOINTS]) { m.files.put(text_member(x, "id") ?? "", member(x, "files") ?? "") }
+    for x in newest(l.records[SUBAGENTS]) { m.remember_subagent(x) }
+    m
+}
+
+priv fn newest(xs: Vec<str>) -> [str] from { xs } { xs.view_of()[(if xs.len() > REMEMBERED { xs.len() - REMEMBERED } else { 0 })..] }
+
+pub fn Memory.remember_subagent(mut m: Memory, record: str) {
+    let id: str = text_member(record, "id") ?? ""
+    m.prompts.put(id, member(record, "prompt") ?? "")
+    m.results.put(id, member(record, "result") ?? "")
+}
+
+/// `makeLiveBodyDeduper`: the frame without bodies the client has.
+pub fn Memory.pass(mut m: Memory, f: Frame) -> str {
+    if !m.on { return f.json.clone() }
+    if f.type_ != "message.updated" && f.type_ != "turn-item.updated" && f.type_ != "subagent.updated" && f.type_ != "checkpoint.captured" { return f.json.clone() }
+    let .Some(e) = span_of(f.json, "event") else { return f.json.clone() }
+    let event: view str = f.json[e.0..e.1]
+    let .Some(p) = span_of(event, "payload") else { return f.json.clone() }
+    let payload: str = event[p.0..p.1].clone()
+    let sent: str = match f.type_ {
+        "message.updated" => {
+            m.texts.put(text_member(payload, "id") ?? "", member(payload, "text") ?? "")
+            return f.json.clone()
+        }
+        "checkpoint.captured" => {
+            m.files.put(text_member(payload, "id") ?? "", member(payload, "files") ?? "")
+            return f.json.clone()
+        }
+        "subagent.updated" => {
+            let bare = m.without_known(payload, "id")
+            m.remember_subagent(payload)
+            bare
+        }
+        _ => match text_member(payload, "type") ?? "" {
+            "user_message" | "assistant_message" => drop_known(m.texts, payload, "messageId", "text", "\"\"", "textOmitted")
+            "checkpoint" => drop_known(m.files, payload, "checkpointId", "files", "[]", "filesOmitted")
+            "subagent" => m.without_known(payload, "subagentId")
+            _ => return f.json.clone()
+        }
+    }
+    "${f.json[0..e.0 + p.0]}$sent${f.json[e.0 + p.1..]}"
+}
+
+pub fn Memory.without_known(m: Memory, payload: str, id_key: str) -> str {
+    drop_known(m.results, drop_known(m.prompts, payload, id_key, "prompt", "\"\"", "promptOmitted"), id_key, "result", "null", "resultOmitted")
+}
+
+priv fn drop_known(r: Recent, json: str, id_key: str, key: str, empty: str, marker: str) -> str {
+    let .Some(s) = span_of(json, key) else { return json.clone() }
+    let body: view str = json[s.0..s.1]
+    if body == empty || !r.has(text_member(json, id_key) ?? "", body) { return json.clone() }
+    with_member("${json[0..s.0]}$empty${json[s.1..]}", marker, "true")
+}

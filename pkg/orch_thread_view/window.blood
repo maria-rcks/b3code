@@ -1,0 +1,329 @@
+/// Which turn items of one thread a snapshot starts from: `retainedWindowRows` of ProjectionStore.ts.
+///
+/// The TypeScript server asks SQLite for this in three statements over one large view. Here the rows are read
+/// newest first, without their payloads, until the window is full, and the rules run over them. Work of a
+/// finished turn folds into its first row, which needs the whole segment, so a segment that was begun is read
+/// to its start.
+///
+/// Covers [[Window]], [[Picked]], [[pick_rows]].
+namespace orch_thread_view
+
+/// `THREAD_HISTORY_PAGE_POLICY.maxTurnItems` and what else bounds a window.
+const MAX_TURN_ITEMS: i64 = 500
+const TURN_SNAPSHOT_ROWS: i64 = 502
+const MAX_RAW_TURNS: u64 = 150
+const INLINE_WORK_ITEMS: u64 = 150
+const PAGE_ROWS: i64 = 640
+
+const LIVE_RUNS: str = "('queued','preparing','starting','running','waiting')"
+
+pub struct Window {
+    pub row_limit: i64,
+    pub user_turn_limit: Option<u64> = .None,
+    /// Whether finished work folds into one row.
+    pub defer_work: bool = false,
+    /// The newest item this window may show.
+    pub anchor_item: Option<str> = .None,
+    /// A fork's source shows only the runs the fork took over, the last of them this one.
+    pub required_run: Option<str> = .None,
+    pub fork_runs: Vec<str> = [],
+}
+
+/// A row chosen by its columns.
+priv struct Line {
+    rowid: i64,
+    ordinal: i64,
+    id: str,
+    run_id: Option<str>,
+    node_id: Option<str>,
+    kind: str,
+    /// It is finished work of a run or attempt that is over, and its output need not stay in sight.
+    foldable: bool,
+    run_done: bool,
+}
+
+priv struct Fold { count: i64, last_ordinal: i64 }
+
+/// Rows in order, and for the first row of folded work what it stands for.
+priv struct Picked { rowids: Vec<i64>, folds: Map<i64, Fold> }
+
+priv struct Eligible {
+    window: Window,
+    thread_id: str,
+    top: i64,
+    required_ordinal: Option<i64>,
+    fork_runs: Set<str>,
+    imported: bool,
+    /// Runs with an attempt that another replaced: its work folds although the run may still be at work.
+    replaced: Set<str>,
+}
+
+const LINE_COLUMNS: str = "item.rowid, item.ordinal, item.turn_item_id, item.run_id, item.node_id, item.type, item.status = 'completed' AND item.inline_work_output = 0, run.status, run.ordinal, CASE WHEN item.type = 'user_message' THEN json_extract(item.payload_json, '$.inputIntent') END, CASE WHEN run.status IN ('cancelled', 'rolled_back') THEN json_extract(run.payload_json, '$.startedAt') IS NULL ELSE 0 END, CASE WHEN item.type = 'user_message' THEN json_extract(item.payload_json, '$.createdBy') END"
+
+priv fn is_work(kind: str) -> bool { kind == "command_execution" || kind == "reasoning" || kind == "file_change" || kind == "file_search" || kind == "web_search" || kind == "dynamic_tool" }
+
+priv fn exists(mut d: db.Db, sql: str, args: Vec<db.Value>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } { !db.query(mut d, sql, args)?.is_empty() }
+
+/// `eligible`: whether a row can be part of the window.
+priv fn admits(mut d: db.Db, e: Eligible, rows: db.Rows, i: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let run_status: str = rows.opt_text(i, 7) ?? ""
+    let kind: str = rows.text(i, 5)
+    if e.window.required_run.is_some() {
+        if rows.opt_text(i, 3) is .Some(run) {
+            let within = if e.required_ordinal is .Some(last) && rows.opt_int(i, 8) is .Some(at) { at <= last } else { false }
+            if !within || !e.fork_runs.contains(run) { return false }
+        } else if !e.imported {
+            return false
+        }
+    } else if run_status == "rolled_back" {
+        return false
+    }
+    if kind == "user_message" && rows.opt_text(i, 9) == .Some("queued_turn") {
+        if run_status == "queued" { return false }
+        if rows.int(i, 10) == 1 {
+            // Input that was never delivered stays hidden; a rewound run shows it was not only when it was cancelled.
+            if run_status == "cancelled" { return false }
+            if exists(mut d, "SELECT 1 FROM orchestration_v2_projection_run_attempts WHERE run_id = ? AND status = 'cancelled' LIMIT 1", [db.text(rows.text(i, 3))])? { return false }
+        }
+    }
+    if kind == "run_interrupt_result" && !rows.is_null(i, 3) && !rows.is_null(i, 4) {
+        let replaced = exists(mut d, "SELECT 1 FROM orchestration_v2_projection_run_attempts WHERE run_id = ? AND root_node_id = ? AND status = 'superseded' LIMIT 1", [db.text(rows.text(i, 3)), db.text(rows.text(i, 4))])?
+        if replaced && !exists(mut d, "SELECT 1 FROM orchestration_v2_projection_turn_items WHERE thread_id = ? AND run_id = ? AND type = 'run_interrupt_request' AND status <> 'cancelled' LIMIT 1", [db.text(e.thread_id), db.text(rows.text(i, 3))])? { return false }
+    }
+    true
+}
+
+priv fn line_of(e: Eligible, rows: db.Rows, i: u64) -> Line {
+    let kind: str = rows.text(i, 5)
+    let run_done = rows.opt_text(i, 7) == .Some("completed")
+    let folds = rows.int(i, 6) == 1 && is_work(kind) && (match rows.opt_text(i, 3) { .Some(run) => run_done || e.replaced.contains(run), .None => false })
+    Line {
+        rowid: rows.int(i, 0), ordinal: rows.int(i, 1), id: rows.text(i, 2), run_id: rows.opt_text(i, 3), node_id: rows.opt_text(i, 4),
+        foldable: folds, run_done, kind,
+    }
+}
+
+priv fn eligible_of(mut d: db.Db, thread_id: str, w: Window, imported: bool) -> Eligible needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let e = Eligible { window: Window { row_limit: w.row_limit, user_turn_limit: w.user_turn_limit, defer_work: w.defer_work, anchor_item: w.anchor_item.clone(), required_run: w.required_run.clone() }, thread_id: thread_id.clone(), top: std.i64.MAX, required_ordinal: .None, fork_runs: Set.new(), imported, replaced: Set.new() }
+    if w.anchor_item is .Some(id) {
+        let at = db.query(mut d, "SELECT ordinal FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ? AND +thread_id = ?", [db.text(id), db.text(thread_id)])?
+        if !at.is_empty() { e.top = at.int(0, 0) }
+    }
+    if w.required_run is .Some(run) {
+        let at = db.query(mut d, "SELECT ordinal FROM orchestration_v2_projection_runs WHERE run_id = ? AND +thread_id = ?", [db.text(run), db.text(thread_id)])?
+        if !at.is_empty() { e.required_ordinal = .Some(at.int(0, 0)) }
+        for id in w.fork_runs { let _ = e.fork_runs.insert(id.clone()) }
+    }
+    if w.defer_work {
+        let rows = db.query(mut d, "SELECT DISTINCT run_id FROM orchestration_v2_projection_run_attempts WHERE thread_id = ? AND status = 'superseded'", [db.text(thread_id)])?
+        for i in 0..rows.len() { let _ = e.replaced.insert(rows.text(i, 0)) }
+    }
+    e
+}
+
+/// Where the window's turns begin (`boundary`): the oldest ordinal, and the newest turn a person started.
+priv struct Bounds { from: i64 = 0, latest: Option<i64> = .None }
+
+/// `turn_anchors`, `user_anchors` and `boundary`. A run that a notification woke starts with that instead of a
+/// message, so the first input of each run counts.
+priv fn find_bounds(mut d: db.Db, e: Eligible, turns: u64) -> Bounds needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let wakes = wake_starts(mut d, e)?
+    // Ordinal and whether a person wrote it, newest first.
+    let starts: Vec<(i64, bool)> = []
+    let people: u64 = 0
+    let below = e.top
+    let size: i64 = 24
+    while people < turns + 2 && starts.len() < MAX_RAW_TURNS + 2 {
+        let rows = db.query(mut d, "SELECT $LINE_COLUMNS FROM orchestration_v2_projection_turn_items AS item INDEXED BY orchestration_v2_projection_turn_items_user_message_idx LEFT JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id WHERE item.thread_id = ? AND item.type = 'user_message' AND item.ordinal <= ? ORDER BY item.ordinal DESC LIMIT ?", [db.text(e.thread_id), db.int(below), db.int(size)])?
+        for i in 0..rows.len() {
+            below = rows.int(i, 1) - 1
+            if !starts_turn("user_message", rows.opt_text(i, 9) ?? "") || !admits(mut d, e, rows, i)? { continue }
+            let person = rows.opt_text(i, 11) == .Some("user")
+            starts.push((rows.int(i, 1), person))
+            if person { people += 1 }
+        }
+        if rows.len().to_i64() < size { break }
+        size = 152
+    }
+    for at in wakes { starts.push((at, false)) }
+    starts.sort_by { a, b => b.0.cmp(a.0) }
+    let out = Bounds {}
+    let seen: u64 = 0
+    let n = std.num.min(starts.len(), MAX_RAW_TURNS + 2)
+    for i in 0..n {
+        if !starts[i].1 { continue }
+        if out.latest.is_none() { out.latest = .Some(starts[i].0) }
+        seen += 1
+        if seen == turns + 2 {
+            out.from = starts[i].0
+            return out
+        }
+    }
+    if n == MAX_RAW_TURNS + 2 { out.from = starts[n - 1].0 }
+    out
+}
+
+/// Ordinals of notifications that are their run's first input, newest runs first.
+priv fn wake_starts(mut d: db.Db, e: Eligible) -> Vec<i64> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    if !exists(mut d, "SELECT 1 FROM orchestration_v2_projection_turn_items INDEXED BY orchestration_v2_projection_turn_items_thread_type_idx WHERE thread_id = ? AND type = 'notification' LIMIT 1", [db.text(e.thread_id)])? { return [] }
+    let newest: i64 = std.i64.MAX
+    if e.window.anchor_item is .Some(id) {
+        let at = db.query(mut d, "SELECT run.ordinal FROM orchestration_v2_projection_turn_items AS item JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id WHERE item.turn_item_id = ? AND +item.thread_id = ?", [db.text(id), db.text(e.thread_id)])?
+        if !at.is_empty() { newest = at.int(0, 0) }
+    }
+    let out: Vec<i64> = []
+    let found: u64 = 0
+    while found < MAX_RAW_TURNS + 2 {
+        let rows = db.query(mut d, "SELECT $LINE_COLUMNS FROM orchestration_v2_projection_runs AS run CROSS JOIN orchestration_v2_projection_turn_items AS item ON item.rowid = (SELECT first_input.rowid FROM orchestration_v2_projection_turn_items AS first_input WHERE first_input.run_id = run.run_id AND first_input.type IN ('user_message', 'notification') ORDER BY first_input.ordinal LIMIT 1) WHERE run.thread_id = ? AND run.ordinal <= ? AND item.thread_id = ? ORDER BY run.ordinal DESC LIMIT 160", [db.text(e.thread_id), db.int(newest), db.text(e.thread_id)])?
+        for i in 0..rows.len() {
+            newest = rows.int(i, 8) - 1
+            if found == MAX_RAW_TURNS + 2 || rows.int(i, 1) > e.top || !admits(mut d, e, rows, i)? { continue }
+            found += 1
+            if rows.text_view(i, 5) == "notification" { out.push(rows.int(i, 1)) }
+        }
+        if rows.len() < 160 { break }
+    }
+    out
+}
+
+/// Eligible rows, newest first, as far down as they were read.
+priv struct Scan { lines: Vec<Line> = [], below: i64, below_id: str = "", done: bool = false }
+
+priv fn read_page(mut d: db.Db, e: Eligible, from: i64, mut s: Scan) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let first = s.below_id.is_empty()
+    let after: str = if first { "item.ordinal <= ?" } else { "(item.ordinal, item.turn_item_id) < (?, ?)" }
+    let args: Vec<db.Value> = [db.text(e.thread_id), db.int(from), db.int(s.below)]
+    if !first { args.push(db.text(s.below_id)) }
+    args.push(db.int(PAGE_ROWS))
+    let rows = db.query(mut d, "SELECT $LINE_COLUMNS FROM orchestration_v2_projection_turn_items AS item INDEXED BY orchestration_v2_projection_turn_items_thread_ordinal_idx LEFT JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id WHERE item.thread_id = ? AND item.ordinal >= ? AND $after ORDER BY item.ordinal DESC, item.turn_item_id DESC LIMIT ?", args)?
+    for i in 0..rows.len() {
+        s.below = rows.int(i, 1)
+        s.below_id = rows.text(i, 2)
+        if admits(mut d, e, rows, i)? { s.lines.push(line_of(e, rows, i)) }
+    }
+    if rows.len().to_i64() < PAGE_ROWS { s.done = true }
+}
+
+/// The rows of a window, oldest first.
+priv fn pick_rows(mut d: db.Db, thread_id: str, w: Window, imported: bool) -> Picked needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let out = Picked { rowids: [], folds: Map.new() }
+    if w.row_limit > 0 {
+        let e = eligible_of(mut d, thread_id, w, imported)?
+        let bounds = match w.user_turn_limit { .Some(n) => find_bounds(mut d, e, n)?, .None => Bounds {} }
+        let kept = select_lines(mut d, e, bounds, mut out.folds)?
+        let stopped: Set<str> = Set.new()
+        for l in kept {
+            out.rowids.push(l.rowid)
+            if l.kind == "run_interrupt_result" && l.run_id is .Some(run) { let _ = stopped.insert(run.clone()) }
+        }
+        // A stop's result means nothing to a client without its request.
+        if stopped.len() > 0 {
+            let runs: Vec<str> = [r.clone() for r in stopped.items_view()]
+            let more = db.query(mut d, "SELECT rowid FROM orchestration_v2_projection_turn_items WHERE run_id IN (SELECT value FROM json_each(?)) AND type = 'run_interrupt_request' AND status <> 'cancelled'", [orch_core.id_list(runs)])?
+            for i in 0..more.len() { add_row(mut out.rowids, more.int(i, 0)) }
+        }
+    }
+    if w.anchor_item.is_none() && w.required_run.is_none() {
+        let newest = db.query(mut d, "SELECT rowid FROM orchestration_v2_projection_turn_items INDEXED BY orchestration_v2_projection_turn_items_thread_ordinal_idx WHERE thread_id = ? ORDER BY ordinal DESC, turn_item_id DESC LIMIT 1", [db.text(thread_id)])?
+        if !newest.is_empty() { add_row(mut out.rowids, newest.int(0, 0)) }
+    }
+    out
+}
+
+priv fn add_row(mut rowids: Vec<i64>, rowid: i64) { if !rowids.contains(rowid) { rowids.push(rowid) } }
+
+priv fn select_lines(mut d: db.Db, e: Eligible, b: Bounds, mut folds: Map<i64, Fold>) -> Vec<Line> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let s = Scan { below: e.top }
+    let .Some(latest) = b.latest else {
+        while !s.done && s.lines.len().to_i64() < e.window.row_limit { read_page(mut d, e, b.from, mut s)? }
+        s.lines.truncate(e.window.row_limit.to_u64())
+        return s.lines
+    }
+    let folding = e.window.defer_work
+    // Enough rows that are sure to keep their place, then the rest of every segment that was begun.
+    while !s.done && (sure_rows(s.lines, folding) < TURN_SNAPSHOT_ROWS || (folding && has_open_segment(mut d, e, s, b.from)?)) { read_page(mut d, e, b.from, mut s)? }
+    if folding { fold_work(mut d, e, mut s.lines, mut folds)? }
+    let in_turn: i64 = 0
+    for l in s.lines { if l.ordinal >= latest { in_turn += 1 } }
+    // Whole turns while the newest one fits a page, else a page from inside that turn.
+    let limit = if in_turn >= 1 && in_turn <= MAX_TURN_ITEMS { TURN_SNAPSHOT_ROWS } else { e.window.row_limit }
+    s.lines.truncate(limit.to_u64())
+    s.lines
+}
+
+priv fn sure_rows(lines: Vec<Line>, folding: bool) -> i64 {
+    if !folding { return lines.len().to_i64() }
+    let n: i64 = 0
+    for l in lines { if !l.foldable { n += 1 } }
+    n
+}
+
+/// Whether work at the bottom of the scan belongs to a segment that starts further down.
+priv fn has_open_segment(mut d: db.Db, e: Eligible, s: Scan, from: i64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let open: Set<str> = Set.new()
+    for l in s.lines {
+        let .Some(run) = l.run_id else { continue }
+        if l.kind == "user_message" { let _ = open.remove(run) } else if l.foldable { let _ = open.insert(run.clone()) }
+    }
+    for run in open.items_view() {
+        let more = exists(mut d, "SELECT 1 FROM orchestration_v2_projection_turn_items WHERE run_id = ? AND ordinal < ? AND ordinal >= ? AND +thread_id = ? LIMIT 1", [db.text(run), db.int(s.below), db.int(from), db.text(e.thread_id)])?
+        if more { return true }
+    }
+    false
+}
+
+/// Leaves the first row of each stretch of finished work longer than [[INLINE_WORK_ITEMS]].
+priv fn fold_work(mut d: db.Db, e: Eligible, mut lines: Vec<Line>, mut folds: Map<i64, Fold>) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let counts: Map<str, u64> = Map.new()
+    for l in lines { if l.foldable && l.run_id is .Some(run) { counts.insert(run.clone(), (counts.get_cloned(run) ?? 0) + 1) } }
+    let long: Vec<str> = []
+    for run in counts.keys_view() { if (counts.get_cloned(run) ?? 0) > INLINE_WORK_ITEMS { long.push(run.clone()) } }
+    if long.is_empty() { return }
+    let blocked = blocked_runs(mut d, e.thread_id, long)?
+    long.retain { run => !blocked.contains(run) }
+    if long.is_empty() { return }
+    let attempts = attempts_of(mut d, e.thread_id, long)?
+    // Oldest first, so a segment is named by the message before it.
+    lines.reverse()
+    let segments: Map<str, i64> = Map.new()
+    let groups: Map<str, Group> = Map.new()
+    for i in 0..lines.len() {
+        let .Some(run) = lines[i].run_id.clone() else { continue }
+        if lines[i].kind == "user_message" { segments.insert(run.clone(), lines[i].ordinal) }
+        if !lines[i].foldable || !long.contains(run) { continue }
+        let attempt = attempts.get_cloned(lines[i].rowid) ?? Attempt { id: "", superseded: false }
+        if !lines[i].run_done && !attempt.superseded { continue }
+        let at = groups.ensure("$run\n${segments.get_cloned(run) ?? 0}\n${attempt.id}", Group { first: lines[i].rowid, rows: [], last_ordinal: 0 })
+        groups.with_value_mut(at, { mut g =>
+            g.rows.push(lines[i].rowid)
+            g.last_ordinal = lines[i].ordinal
+        })
+    }
+    let hidden: Set<i64> = Set.new()
+    for g in groups.values_view() {
+        if g.rows.len() <= INLINE_WORK_ITEMS { continue }
+        for r in g.rows { if r != g.first { let _ = hidden.insert(r) } }
+        folds.insert(g.first, Fold { count: g.rows.len().to_i64(), last_ordinal: g.last_ordinal })
+    }
+    lines.retain { l => !hidden.contains(l.rowid) }
+    lines.reverse()
+}
+
+priv struct Group { first: i64, rows: Vec<i64>, last_ordinal: i64 }
+priv struct Attempt { id: str, superseded: bool }
+
+/// Runs that ended in a stop or an error keep their work in sight.
+priv fn blocked_runs(mut d: db.Db, thread_id: str, runs: Vec<str>) -> Set<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT DISTINCT run_id FROM orchestration_v2_projection_turn_items WHERE thread_id = ? AND run_id IN (SELECT value FROM json_each(?)) AND ((type IN ('run_interrupt_request', 'run_interrupt_result') AND status <> 'cancelled') OR (type = 'error' AND status = 'failed' AND parent_item_id IS NULL))", [db.text(thread_id), orch_core.id_list(runs)])?
+    let out: Set<str> = Set.new()
+    for i in 0..rows.len() { let _ = out.insert(rows.text(i, 0)) }
+    out
+}
+
+/// The attempt each row of these runs belongs to, by rowid: the newest with the same root.
+priv fn attempts_of(mut d: db.Db, thread_id: str, runs: Vec<str>) -> Map<i64, Attempt> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT item.rowid, attempt.attempt_id, attempt.status = 'superseded' FROM json_each(?) AS wanted CROSS JOIN orchestration_v2_projection_turn_items AS item ON item.run_id = wanted.value LEFT JOIN orchestration_v2_projection_nodes AS node ON node.node_id = item.node_id LEFT JOIN orchestration_v2_projection_run_attempts AS attempt ON attempt.attempt_id = (SELECT attempt_id FROM orchestration_v2_projection_run_attempts WHERE run_id = item.run_id AND root_node_id = COALESCE(node.root_node_id, item.node_id) ORDER BY attempt_ordinal DESC LIMIT 1) WHERE item.thread_id = ?", [orch_core.id_list(runs), db.text(thread_id)])?
+    let out: Map<i64, Attempt> = Map.new()
+    for i in 0..rows.len() { if !rows.is_null(i, 1) { out.insert(rows.int(i, 0), Attempt { id: rows.text(i, 1), superseded: rows.int(i, 2) == 1 }) } }
+    out
+}

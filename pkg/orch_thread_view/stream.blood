@@ -1,0 +1,258 @@
+/// `subscribeThread`: a snapshot or what a client missed, then every later event of the thread.
+///
+/// Commits only wake the stream. A pull reads the log from the stream's own cursor, so a slow client costs a
+/// cursor, and what it missed is coalesced when it has room again. Past the TypeScript server's buffer limits
+/// the stream ends with that server's error, and the client resumes from its last sequence.
+///
+/// Covers [[Streams]], [[Streams.Live]], [[open_thread]], [[pull_thread]].
+namespace orch_thread_view
+
+/// `COALESCE_WINDOW`: a streaming update waits this long for the next one.
+const WINDOW_MS: u64 = 50
+/// `LIVE_STREAM_MAX_ITEMS` and `LIVE_STREAM_MAX_SERIALIZED_BYTES`.
+const MAX_BACKLOG: u64 = 1_000
+const MAX_BACKLOG_BYTES: u64 = 8_388_608
+const PULL_EVENTS: u64 = 1_024
+/// `MAX_PENDING_UPDATES`.
+const MAX_WAITING: u64 = 512
+
+const REPLAY_EVENTS: i64 = 128
+const REPLAY_BYTES: i64 = 1_048_576
+
+const SYNCHRONIZED: str = "{\"kind\":\"synchronized\"}"
+
+pub struct State {
+    priv thread_id: str,
+    priv cursor: i64,
+    priv memory: Memory,
+    /// The window opened; the next pull sends what gathered.
+    priv armed: bool = false,
+}
+
+/// Where streams keep their state between pulls. A pull takes it and puts it back, so no lock is held while it
+/// reads.
+pub shareable service Streams {
+    fn put(f: core.Feed, move s: State)
+    fn take(f: core.Feed) -> Option<State>
+    fn feeds() -> Vec<u64>
+}
+
+pub layer Streams.Live: Streams {
+    let all: std.sync.Shared<std.sync.Mutex<Map<u64, State>>> = std.sync.Shared.new_mutex<Map<u64, State>>(Map.new())
+    fn put(f: core.Feed, move s: State) { std.sync.Shared.with_mutex(all, { mut m => m.insert(f.id, move s) }) }
+    fn take(f: core.Feed) -> Option<State> { std.sync.Shared.with_mutex(all, { mut m => m.remove(f.id) }) }
+    fn feeds() -> Vec<u64> { std.sync.Shared.with_mutex(all, { mut m => m.keys() }) }
+}
+
+/// Feeds end without telling their method, so each new stream sweeps out the ended ones.
+priv fn forget_ended() needs { Streams, core.Bus } {
+    for id in Streams.feeds() {
+        let f = core.Feed { id }
+        if core.Bus.is_cancelled(f) { let _ = Streams.take(f) }
+    }
+}
+
+/// `OrchestrationV2GetThreadProjectionError`, the one error of every read here.
+priv fn failed(thread_id: str, message: str, name: str, reason: str) -> rpc.Exit {
+    rpc.Exit.fail(contracts.OrchestrationV2GetThreadProjectionError { thread_id: contracts.ThreadId { value: thread_id.clone() }, message: "$message $thread_id", cause: .Some(contracts.Json { text: "{\"name\":\"$name\",\"message\":${quoted(reason)}}" }) })
+}
+
+/// Why a read gave nothing.
+@derive(Eq, Show)
+pub enum Failure { NotFound, Broken { reason: str } }
+
+priv fn broken(e: db.SqlError) -> Failure { .Broken { reason: "SQLite error ${e.code}: ${e.message}" } }
+
+priv fn load_failed(thread_id: str, f: Failure) -> rpc.Exit needs { std.Log } {
+    let message: str = "Failed to load orchestration V2 thread"
+    match f {
+        .NotFound => failed(thread_id, message, "ProjectionStoreThreadNotFoundError", "Thread $thread_id was not found.")
+        .Broken { reason } => {
+            std.Log.error("could not read a thread", [std.log.Field.Str("thread", thread_id), std.log.Field.Str("error", reason)])
+            failed(thread_id, message, "ProjectionStoreReadError", reason)
+        }
+    }
+}
+
+// ---- snapshots ---------------------------------------------------------------------------------
+
+/// A window as clients open a thread: whole turns, up to ten a person started.
+priv fn opening(defer_work: bool) -> Window { Window { row_limit: 77, user_turn_limit: .Some(10), defer_work } }
+
+/// Approvals and questions outlive their turn's window; clients read what is asked from the row.
+priv fn add_pending_cards(mut d: db.Db, mut l: Loaded) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let id = l.thread.id.value.clone()
+    let rows = db.query(mut d, "SELECT item.payload_json FROM orchestration_v2_projection_runtime_requests AS request CROSS JOIN orchestration_v2_projection_turn_items AS item ON item.node_id = request.node_id AND item.type IN ('approval_request', 'user_input_request') AND json_extract(item.payload_json, '$.requestId') = request.runtime_request_id WHERE request.thread_id = ?1 AND request.status = 'pending' AND item.thread_id = ?1", [db.text(id)])?
+    let known: Set<str> = Set.new()
+    for i in l.turn_items { let _ = known.insert(l.items[i].id.clone()) }
+    let added = false
+    for i in 0..rows.len() {
+        let card = read_item(rows.text_view(i, 0), .None) catch { e => fail unreadable("turn item", e) }
+        if !known.insert(card.id.clone()) { continue }
+        l.items.push(move card)
+        l.turn_items.push(l.items.len() - 1)
+        added = true
+    }
+    if !added { return }
+    let order: Vec<(i64, str, u64)> = [(l.items[i].ordinal, l.items[i].id.clone(), i) for i in l.turn_items]
+    order.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { compare_ids(a.1, b.1) } }
+    l.turn_items = [x.2 for x in order]
+}
+
+/// The thread and its newest sequence, from one read snapshot.
+priv fn read_snapshot(mut d: db.Db, thread_id: str, w: Option<Window>) -> Option<(Loaded, i64)> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let .Some(l) = move load_projection(mut d, thread_id, w, [])? else { return .None }
+    // A deleted thread keeps rows for the forks that show them, but reads as gone.
+    if l.thread.deleted_at.is_some() { return .None }
+    if w.is_some() { add_pending_cards(mut d, mut l)? }
+    let sequence = orch_read.latest_agent_sequence(mut d, thread_id)?
+    .Some((move l, sequence))
+}
+
+priv fn load_snapshot(thread_id: str, w: Option<Window>) -> (Loaded, i64) needs { store.Store, std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let got = try orch_shell.reading { mut d => read_snapshot(mut d, thread_id, w)? }
+    match move got {
+        .Ok(.Some(found)) => move found
+        .Ok(.None) => fail .NotFound
+        .Err(e) => fail broken(e)
+    }
+}
+
+// ---- resuming ----------------------------------------------------------------------------------
+
+/// `.None` when a snapshot is the better answer. Everything is read in one snapshot of the database, so nothing
+/// is pruned between the checks and the events.
+priv fn read_resume(mut d: db.Db, thread_id: str, after: i64) -> Option<(i64, Vec<orch_core.RawEvent>)> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let head = orch_read.latest_agent_sequence(mut d, thread_id)?
+    // A cursor at the thread's own head missed nothing, even where pruning has passed it.
+    if after > head { return .None }
+    if after == head { return .Some((head, [])) }
+    if after < orch_read.pruned_through(mut d)? { return .None }
+    let stats = orch_read.agent_replay_stats(mut d, thread_id, after, head, REPLAY_EVENTS)?
+    if stats.events > REPLAY_EVENTS || stats.bytes > REPLAY_BYTES { return .None }
+    // A creation can belong to an earlier thread of this id; a snapshot replaces both when there is one.
+    if stats.has_create && exists(mut d, "SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ? AND deleted_at IS NULL", [db.text(thread_id)])? { return .None }
+    .Some((head, read_events(mut d, thread_id, after, head, 129)?))
+}
+
+/// The frames of a resume, or `.None` when they are too many to replay.
+priv fn replayed(events: Vec<orch_core.RawEvent>) -> Option<Vec<Frame>> fails { contracts.DecodeError } {
+    let frames = frames_of(events)?
+    // A deleted thread reads as gone: its replay starts at the deletion.
+    let from: u64 = 0
+    for i in 0..frames.len() { if frames[i].type_ == "thread.deleted" { from = i } }
+    if from > 0 {
+        let first = frames[from].sequence
+        frames.retain { f => f.sequence >= first }
+    }
+    let kept = coalesce(move frames)
+    let bytes: i64 = 0
+    for f in kept { bytes += f.json.len().to_i64() }
+    if kept.len().to_i64() > REPLAY_EVENTS || bytes > REPLAY_BYTES { .None } else { .Some(move kept) }
+}
+
+pub fn open_thread(c: rpc.Call) -> rpc.Exit needs { Streams, orch_read.Transcripts, store.Store, core.Bus, std.Log, std.sys.Fs, std.sys.Clock } {
+    let input: contracts.OrchestrationV2SubscribeThreadInput = try { c.input()? } catch { bad => return bad.exit() }
+    let id = input.thread_id.value.clone()
+    forget_ended()
+    // Says that a client has the thread open, for as long as the stream lives.
+    core.Bus.watch(c.feed, orch_read.viewing_topic(id))
+    if (try orch_read.Transcripts.ensure(id)) is .Err(e) { return failed(id, "Failed to hydrate migrated thread", "LegacyV1TranscriptError", e.message) }
+    // Watch before reading, or an event in between is lost.
+    core.Bus.watch(c.feed, orch_read.thread_topic(id))
+    let dedupe = input.accept_deduped_bodies == .Some(true)
+    let marker = input.request_completion_marker == .Some(true)
+    let out: Vec<str> = []
+    if input.after_sequence is .Some(after) {
+        let plan = try orch_shell.reading { mut d => read_resume(mut d, id, after)? }
+        match plan {
+            .Err(e) => return failed(id, "Failed to prepare orchestration V2 thread replay of", "PersistenceSqlError", e.message)
+            .Ok(.None) => {}
+            .Ok(.Some(found)) => match move (try replayed(found.1)) {
+                .Err(e) => return failed(id, "Failed while replaying orchestration V2 thread", "PersistenceDecodeError", "Expected ${e.expected} at byte ${e.at}")
+                .Ok(.None) => {}
+                .Ok(.Some(frames)) => {
+                    let state = State { thread_id: id, cursor: found.0, memory: Memory { on: dedupe } }
+                    for f in frames { out.push(state.memory.pass(f)) }
+                    if marker { out.push(SYNCHRONIZED.clone()) }
+                    let _ = core.Bus.push_all(c.feed, out)
+                    Streams.put(c.feed, move state)
+                    return .Open
+                }
+            }
+        }
+    }
+    let bounded = input.accept_bounded_snapshot == .Some(true)
+    let window: Option<Window> = if bounded { .Some(opening(input.accept_deferred_work == .Some(true))) } else { .None }
+    let loaded = try load_snapshot(id, window)
+    let (projection, sequence): (Loaded, i64) = match move loaded { .Ok(found) => move found, .Err(f) => return load_failed(id, f) }
+    let state = State { thread_id: id.clone(), cursor: sequence, memory: Memory {} }
+    let head: str = "{\"kind\":\"snapshot\","
+    if bounded {
+        let shot = bound(move projection, sequence)
+        if dedupe { state.memory = Memory.of(shot.projection) }
+        out.push(snapshot_json(move shot, sequence, head, Shape { compact_items: input.accept_compact_turn_items == .Some(true), dedupe, compact_ids: input.accept_compact_ids == .Some(true) }))
+    } else {
+        if dedupe { state.memory = Memory.of(projection) }
+        out.push(whole_json(move projection, sequence, head, dedupe))
+    }
+    if marker { out.push(SYNCHRONIZED.clone()) }
+    let _ = core.Bus.push_all(c.feed, out)
+    Streams.put(c.feed, move state)
+    .Open
+}
+
+// ---- the live tail -----------------------------------------------------------------------------
+
+/// What a pull found after the cursor.
+priv enum Tail { Frames(Vec<Frame>), Overflow }
+
+priv fn read_tail(thread_id: str, after: i64) -> Tail needs { store.Store, std.sys.Fs, std.sys.Clock } fails { db.SqlError, contracts.DecodeError } {
+    let all: Vec<Frame> = []
+    let from = after
+    while true {
+        let page = store.read { mut d => read_events(mut d, thread_id, from, std.i64.MAX, PULL_EVENTS)? }?
+        if page.is_empty() { break }
+        from = page[page.len() - 1].sequence
+        all.append_move(frames_of(page)?)
+        all = coalesce(move all)
+        let bytes: u64 = 0
+        for f in all { bytes += f.json.len() }
+        if all.len() > MAX_BACKLOG || bytes > MAX_BACKLOG_BYTES { return .Overflow }
+        if page.len() < PULL_EVENTS { break }
+    }
+    .Frames(move all)
+}
+
+/// Sends what came since the cursor. Updates that the next one may replace wait for a window; anything else
+/// goes at once, with all that came before it.
+pub fn pull_thread(c: rpc.Call) -> rpc.Exit needs { Streams, store.Store, core.Bus, std.Log, std.sys.Fs, std.sys.Clock } {
+    let .Some(s) = move Streams.take(c.feed) else { return .Open }
+    let message: str = "Failed while streaming orchestration V2 thread"
+    let got: Tail = try { read_tail(s.thread_id, s.cursor)? } catch {
+        db.SqlError { code, message: why } => return failed(s.thread_id, message, "PersistenceSqlError", "$why ($code)")
+        contracts.DecodeError { at, expected } => return failed(s.thread_id, message, "PersistenceDecodeError", "Expected $expected at byte $at")
+    }
+    let frames: Vec<Frame> = match move got {
+        .Frames(f) => move f
+        .Overflow => {
+            std.Log.warn("orchestration live event buffer is full", [std.log.Field.Str("thread", s.thread_id)])
+            return failed(s.thread_id, message, "LiveStreamBufferError", "The live event buffer is full. Resume from the last received sequence.")
+        }
+    }
+    let settled = frames.len()
+    while settled > 0 && frames[settled - 1].key.is_some() { settled -= 1 }
+    let waiting = frames.len() - settled
+    let n = if s.armed || waiting >= MAX_WAITING { frames.len() } else { settled }
+    let out: Vec<str> = Vec.with_capacity(n)
+    for i in 0..n { out.push(s.memory.pass(frames[i])) }
+    if n > 0 { s.cursor = frames[n - 1].sequence }
+    if !out.is_empty() { let _ = core.Bus.push_all(c.feed, out) }
+    s.armed = n < frames.len()
+    if s.armed {
+        core.Bus.rest(c.feed, WINDOW_MS)
+        core.Bus.again(c.feed)
+    }
+    if !c.cancelled() { Streams.put(c.feed, move s) }
+    .Open
+}

@@ -1,0 +1,473 @@
+/// The rows of one thread a client gets: `readCanonicalProjection` and `readProjection` of ProjectionStore.ts,
+/// whole or as a window of its newest turns with the records those turns refer to.
+///
+/// Everything is read as stored, decoded once so older rows get today's shape, and kept as wire JSON.
+///
+/// Covers [[Loaded]], [[Row]], [[load_projection]].
+namespace orch_thread_view
+
+/// Collections of a projection, in the order they are sent. Turn items come after plans.
+priv const NODES: u64 = 0
+priv const SUBAGENTS: u64 = 1
+priv const PROVIDER_SESSIONS: u64 = 2
+priv const PROVIDER_THREADS: u64 = 3
+priv const PROVIDER_TURNS: u64 = 4
+priv const RUNTIME_REQUESTS: u64 = 5
+priv const MESSAGES: u64 = 6
+priv const PLANS: u64 = 7
+priv const CHECKPOINT_SCOPES: u64 = 8
+priv const CHECKPOINTS: u64 = 9
+priv const CONTEXT_HANDOFFS: u64 = 10
+priv const CONTEXT_TRANSFERS: u64 = 11
+
+const COLLECTION_NAMES: Vec<str> = ["nodes", "subagents", "providerSessions", "providerThreads", "providerTurns", "runtimeRequests", "messages", "plans", "checkpointScopes", "checkpoints", "contextHandoffs", "contextTransfers"]
+
+@derive(Copy, Eq, Show)
+pub enum Origin { Local, Inherited, Synthetic }
+
+pub fn Origin.name(o: Origin) -> str { match o { .Local => "local", .Inherited => "inherited", .Synthetic => "synthetic" } }
+
+/// A row of the conversation. `item` indexes [[Loaded.items]], so a row and `turnItems` share one item.
+pub struct Row { position: i64, origin: Origin, thread_id: str, item_id: str, item: u64 }
+
+pub struct Loaded {
+    thread: contracts.OrchestrationV2AppThread,
+    runs: Vec<str>,
+    run_facts: Vec<RunFact>,
+    /// Per run, the message that began it.
+    run_messages: Vec<str>,
+    attempts: Vec<str>,
+    attempt_facts: Vec<AttemptFact>,
+    records: Vec<Vec<str>>,
+    /// The thread's own items first, then those its rows show of other threads.
+    items: Vec<Item>,
+    turn_items: Vec<u64>,
+    rows: Vec<Row>,
+}
+
+/// One row as the client's schema writes it.
+priv fn recoded<T: contracts.Codec>(rows: db.Rows, what: str) -> Vec<str> fails { db.SqlError } {
+    let out: Vec<str> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rows.text_view(i, 0).len() + 32)
+        if (try contracts.recode<T>(rows.text_view(i, 0), mut b)) is .Err(e) { fail unreadable(what, e) }
+        out.push(move b.into_str_lossy())
+    }
+    out
+}
+
+priv fn unreadable(what: str, e: contracts.DecodeError) -> db.SqlError { db.SqlError { code: orch_core.UNREADABLE, message: "A stored $what does not decode: expected ${e.expected} at byte ${e.at}." } }
+
+priv fn ids_of(items: [Item], pick: Item -> Option<str>) -> db.Value {
+    let out: Set<str> = Set.new()
+    for x in items { if pick(x) is .Some(id) { let _ = out.insert(id) } }
+    orch_core.id_list([id.clone() for id in out.items_view()])
+}
+
+/// `todoListOfSettledRun`: nobody closes a todo list when its run ends, so its row stays active for good.
+priv fn todo_of_settled_run(row: str) -> str {
+    "($row.kind = 'todo_list' AND $row.run_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS todo_run INDEXED BY orchestration_v2_projection_runs_run_status_idx WHERE todo_run.run_id = $row.run_id AND todo_run.status IN $LIVE_RUNS))"
+}
+
+// ---- turn items --------------------------------------------------------------------------------
+
+priv fn read_items(mut d: db.Db, thread_id: str, w: Option<Window>, imported: bool) -> Vec<Item> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let out: Vec<Item> = []
+    let .Some(window) = w else {
+        let rows = db.query(mut d, "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ? ORDER BY ordinal ASC, turn_item_id ASC", [db.text(thread_id)])?
+        for i in 0..rows.len() { out.push(read_item(rows.text_view(i, 0), .None) catch { e => fail unreadable("turn item", e) }) }
+        return out
+    }
+    let picked = pick_rows(mut d, thread_id, window, imported)?
+    if picked.rowids.is_empty() { return out }
+    let wanted: Vec<str> = ["$r" for r in picked.rowids]
+    let rows = db.query(mut d, "SELECT item.payload_json, item.rowid FROM json_each(?) AS wanted CROSS JOIN orchestration_v2_projection_turn_items AS item ON item.rowid = wanted.value ORDER BY item.ordinal ASC, item.turn_item_id ASC", [db.text("[${std.text.join(wanted, ",")}]")])?
+    for i in 0..rows.len() {
+        let work: Option<contracts.OrchestrationV2TurnItemNotificationDeferredWork> = .None
+        if picked.folds.get_cloned(rows.int(i, 1)) is .Some(f) {
+            let last = db.query(mut d, "SELECT turn_item_id FROM orchestration_v2_projection_turn_items WHERE thread_id = ? AND ordinal = ? ORDER BY turn_item_id DESC LIMIT 1", [db.text(thread_id), db.int(f.last_ordinal)])?
+            let cursor = Cursor { sequence: 0, thread_id: thread_id.clone(), item_id: last.text(0, 0), position: f.last_ordinal, inclusive: true }
+            work = .Some(contracts.OrchestrationV2TurnItemNotificationDeferredWork { cursor: cursor.encode(), item_count: f.count, last_ordinal: f.last_ordinal })
+        }
+        out.push(read_item(rows.text_view(i, 0), work) catch { e => fail unreadable("turn item", e) })
+    }
+    out
+}
+
+// ---- the records around them -------------------------------------------------------------------
+
+/// What a window's records are chosen by: `cohort*` in the TypeScript.
+priv struct Cohort { runs: db.Value, required: Option<str>, nodes: db.Value, node_rows: Vec<str>, todo: Option<Todo> }
+
+/// The newest todo list's plan. An older active one must not resurface when its run was paged out.
+priv struct Todo { plan_id: str, run_id: str, provider_thread_id: Option<str>, last_plan_id: str }
+
+priv struct NodeRow { id: str, parent: Option<str>, started_at: str, json: str, stored: bool }
+
+/// The nodes of the window's items and of everything at work, up to their roots, in node order.
+priv fn read_cohort_nodes(mut d: db.Db, thread_id: str, items: [Item], runs: db.Value, required: Option<str>) -> (db.Value, Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let seen: Set<str> = Set.new()
+    let next: Vec<str> = []
+    for x in items { if x.node_id is .Some(id) && seen.insert(id.clone()) { next.push(id.clone()) } }
+    let t = db.text(thread_id)
+    let at_work = db.query(mut d, "SELECT node_id FROM orchestration_v2_projection_nodes AS live INDEXED BY orchestration_v2_projection_nodes_live_idx WHERE thread_id = ?1 AND status IN ('pending', 'starting', 'running', 'waiting') AND NOT ${todo_of_settled_run("live")} UNION SELECT root_node_id FROM orchestration_v2_projection_run_attempts WHERE thread_id = ?1 AND (status IN ('pending','starting','running','waiting') OR run_id IN (SELECT value FROM json_each(?2)) OR run_id = ?3) UNION SELECT json_extract(payload_json, '$.rootNodeId') FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND (status IN $LIVE_RUNS OR run_id IN (SELECT value FROM json_each(?2)) OR run_id = ?3) UNION SELECT node_id FROM orchestration_v2_projection_runtime_requests WHERE thread_id = ?1 AND status IN ('pending','waiting') UNION SELECT parent_node_id FROM orchestration_v2_projection_subagents WHERE thread_id = ?1 AND status IN ('pending','starting','running','waiting') UNION SELECT node_id FROM orchestration_v2_projection_provider_turns WHERE thread_id = ?1 AND status IN ('starting','running','waiting')", [t.clone(), runs.clone(), db.opt_text(required)])?
+    for i in 0..at_work.len() { if at_work.opt_text(i, 0) is .Some(id) && seen.insert(id.clone()) { next.push(id) } }
+    let all: Vec<NodeRow> = []
+    while !next.is_empty() {
+        let found = db.query(mut d, "SELECT node.payload_json, node.node_id, node.parent_node_id, COALESCE(node.started_at, '') FROM json_each(?) AS wanted CROSS JOIN orchestration_v2_projection_nodes AS node ON node.node_id = wanted.value WHERE node.thread_id = ?", [orch_core.id_list(next), t.clone()])?
+        let texts: Vec<str> = recoded<contracts.OrchestrationV2ExecutionNode>(found, "node")?
+        let known: Set<str> = Set.new()
+        let parents: Vec<str> = []
+        for i in 0..found.len() {
+            let _ = known.insert(found.text(i, 1))
+            let parent = found.opt_text(i, 2)
+            if parent is .Some(p) && seen.insert(p.clone()) { parents.push(p.clone()) }
+            all.push(NodeRow { id: found.text(i, 1), parent, started_at: found.text(i, 3), json: std.mem.take(mut texts[i]), stored: true })
+        }
+        // An id without a row of this thread still selects what refers to it.
+        for id in next { if !known.contains(id) { all.push(NodeRow { id: id.clone(), parent: .None, started_at: "", json: "", stored: false }) } }
+        next = move parents
+    }
+    all.sort_by { a, b =>
+        let by_start = a.started_at.cmp(b.started_at)
+        if by_start is .Equal { a.id.cmp(b.id) } else { by_start }
+    }
+    let ids: Vec<str> = [n.id.clone() for n in all]
+    let texts: Vec<str> = []
+    for n in mut all { if n.stored { texts.push(std.mem.take(mut n.json)) } }
+    (orch_core.id_list(ids), move texts)
+}
+
+priv fn read_todo(mut d: db.Db, thread_id: str) -> Option<Todo> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let owner = db.query(mut d, "SELECT plan.plan_id, owner.run_id, owner.provider_thread_id FROM orchestration_v2_projection_plans AS plan INNER JOIN orchestration_v2_projection_runs AS owner ON owner.run_id = plan.run_id WHERE plan.thread_id = ? AND owner.thread_id = plan.thread_id AND plan.kind = 'todo_list' AND plan.status <> 'superseded' ORDER BY owner.ordinal DESC, plan.plan_id DESC LIMIT 1", [db.text(thread_id)])?
+    if owner.is_empty() { return .None }
+    let run = db.text(owner.text(0, 1))
+    let t = Todo { plan_id: owner.text(0, 0), run_id: owner.text(0, 1), provider_thread_id: owner.opt_text(0, 2), last_plan_id: "" }
+    let plans = db.query(mut d, "SELECT plan_id, kind = 'todo_list' AND status <> 'superseded' FROM orchestration_v2_projection_plans WHERE +thread_id = ? AND run_id = ?", [db.text(thread_id), run.clone()])?
+    let lists: u64 = 0
+    for i in 0..plans.len() {
+        if plans.int(i, 1) == 1 { lists += 1 }
+        if plans.text(i, 0) > t.last_plan_id { t.last_plan_id = plans.text(i, 0) }
+    }
+    if lists > 1 {
+        // Ids are random, so the list shown last is the one the newest row names.
+        let shown = db.query(mut d, "SELECT plan.plan_id FROM orchestration_v2_projection_turn_items AS item CROSS JOIN orchestration_v2_projection_plans AS plan ON plan.plan_id = json_extract(item.payload_json, '$.planId') WHERE item.run_id = ?1 AND item.thread_id = ?2 AND item.type = 'todo_list' AND plan.run_id = ?1 AND plan.thread_id = ?2 AND plan.kind = 'todo_list' AND plan.status <> 'superseded' ORDER BY item.ordinal DESC LIMIT 1", [run, db.text(thread_id)])?
+        if !shown.is_empty() { t.plan_id = shown.text(0, 0) }
+    }
+    .Some(t)
+}
+
+priv fn read_runs(mut d: db.Db, thread_id: str, w: Option<Window>, c: Cohort) -> db.Rows needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let t = db.text(thread_id)
+    let .Some(window) = w else { return db.query(mut d, "SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ? ORDER BY ordinal ASC", [t])? }
+    let q = orch_core.Sql.of("SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ")
+    q.bind("? AND run_id IN (SELECT run_id FROM orchestration_v2_projection_runs INDEXED BY orchestration_v2_projection_runs_thread_status_idx WHERE thread_id = ?", [t.clone(), t.clone()])
+    q.bind(" AND status IN $LIVE_RUNS UNION SELECT value FROM json_each(?)", [c.runs.clone()])
+    if window.required_run is .Some(run) { q.bind(" UNION SELECT ?", [db.text(run)]) }
+    // The run the thread list presents, even when its items are outside the newest window.
+    if window.anchor_item.is_none() && window.required_run.is_none() { q.bind(" UNION SELECT ${orch_shell.presented_run_of("asked.id")} FROM (SELECT ? AS id) AS asked", [t.clone()]) }
+    if c.todo is .Some(todo) {
+        // Queued or cancelled turns must not hide the latest actual session.
+        q.bind(" UNION SELECT ? UNION SELECT (SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ? AND provider_thread_id IS NOT NULL AND json_extract(payload_json, '$.startedAt') IS NOT NULL ORDER BY ordinal DESC LIMIT 1)", [db.text(todo.run_id), t.clone()])
+    }
+    q.add(") ORDER BY ordinal ASC")
+    q.rows(mut d)?
+}
+
+priv fn read_records(mut d: db.Db, thread_id: str, w: Option<Window>, items: [Item], mut c: Cohort) -> Vec<Vec<str>> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let t = db.text(thread_id)
+    let out: Vec<Vec<str>> = []
+    if w.is_none() {
+        let p = "orchestration_v2_projection_"
+        out.push(recoded<contracts.OrchestrationV2ExecutionNode>(db.query(mut d, "SELECT payload_json FROM ${p}nodes WHERE thread_id = ? ORDER BY COALESCE(started_at, ''), node_id ASC", [t.clone()])?, "node")?)
+        out.push(recoded<contracts.OrchestrationV2Subagent>(db.query(mut d, "SELECT payload_json FROM ${p}subagents WHERE thread_id = ? ORDER BY COALESCE(started_at, ''), subagent_id ASC", [t.clone()])?, "subagent")?)
+        out.push(recoded<contracts.OrchestrationV2ProviderSession>(db.query(mut d, "SELECT sessions.payload_json FROM ${p}provider_session_bindings AS bindings CROSS JOIN ${p}provider_sessions AS sessions ON sessions.provider_session_id = bindings.provider_session_id WHERE bindings.thread_id = ? ORDER BY sessions.updated_at ASC, sessions.provider_session_id ASC", [t.clone()])?, "provider session")?)
+        out.push(recoded<contracts.OrchestrationV2ProviderThread>(db.query(mut d, "SELECT payload_json FROM ${p}provider_threads WHERE rowid IN (SELECT rowid FROM ${p}provider_threads WHERE thread_id = ?1 UNION SELECT owned.rowid FROM ${p}provider_threads AS owned INDEXED BY ${p}provider_threads_owner_idx CROSS JOIN ${p}nodes AS owner ON owner.node_id = owned.owner_node_id WHERE owned.owner_node_id IS NOT NULL AND owner.thread_id = ?1 UNION SELECT rowid FROM ${p}provider_threads WHERE provider_thread_id IN (SELECT provider_thread_id FROM ${p}subagents WHERE thread_id = ?1 AND provider_thread_id IS NOT NULL)) ORDER BY COALESCE(first_run_ordinal, 0), provider_thread_id ASC", [t.clone()])?, "provider thread")?)
+        out.push(recoded<contracts.OrchestrationV2ProviderTurn>(db.query(mut d, "SELECT payload_json FROM ${p}provider_turns WHERE thread_id = ? ORDER BY provider_thread_id ASC, ordinal ASC", [t.clone()])?, "provider turn")?)
+        out.push(recoded<contracts.OrchestrationV2RuntimeRequest>(db.query(mut d, "SELECT payload_json FROM ${p}runtime_requests WHERE thread_id = ? ORDER BY created_at ASC, runtime_request_id ASC", [t.clone()])?, "runtime request")?)
+        out.push(recoded<contracts.OrchestrationV2ConversationMessage>(db.query(mut d, "SELECT payload_json FROM ${p}messages WHERE thread_id = ? ORDER BY created_at ASC, message_id ASC", [t.clone()])?, "message")?)
+        out.push(recoded<contracts.OrchestrationV2PlanArtifact>(db.query(mut d, "SELECT payload_json FROM ${p}plans WHERE thread_id = ? ORDER BY plan_id ASC", [t.clone()])?, "plan")?)
+        out.push(recoded<contracts.OrchestrationV2CheckpointScope>(db.query(mut d, "SELECT payload_json FROM ${p}checkpoint_scopes WHERE thread_id = ? ORDER BY ordinal_within_parent ASC, scope_id ASC", [t.clone()])?, "checkpoint scope")?)
+        out.push(checkpoints_of(db.query(mut d, "SELECT payload_json FROM ${p}checkpoints WHERE thread_id = ? ORDER BY scope_id ASC, ordinal_within_scope ASC", [t.clone()])?)?)
+        out.push(handoffs_of(db.query(mut d, "SELECT payload_json FROM ${p}context_handoffs WHERE thread_id = ? ORDER BY rowid ASC", [t.clone()])?)?)
+        out.push(recoded<contracts.OrchestrationV2ContextTransfer>(db.query(mut d, "SELECT payload_json FROM ${p}context_transfers WHERE source_thread_id = ?1 OR target_thread_id = ?1 ORDER BY rowid ASC", [t.clone()])?, "context transfer")?)
+        return out
+    }
+    let p = "orchestration_v2_projection_"
+    let provider_threads = ids_of(items) { x => x.provider_thread_id.clone() }
+    let provider_turns = ids_of(items) { x => x.provider_turn_id.clone() }
+    let handoffs = ids_of(items) { x => x.handoff_id.clone() }
+    out.push(std.mem.take(mut c.node_rows))
+    out.push(recoded<contracts.OrchestrationV2Subagent>(db.query(mut d, "SELECT payload_json FROM ${p}subagents WHERE rowid IN (SELECT rowid FROM ${p}subagents INDEXED BY ${p}subagents_settled_idx WHERE thread_id = ?1 AND (status IN ('pending','starting','running','waiting') OR run_id IN (SELECT value FROM json_each(?2))) UNION SELECT child.rowid FROM json_each(?3) AS wanted CROSS JOIN ${p}subagents AS child ON child.parent_node_id = wanted.value WHERE child.thread_id = ?1) ORDER BY COALESCE(started_at, ''), subagent_id ASC", [t.clone(), c.runs.clone(), c.nodes.clone()])?, "subagent")?)
+    out.push(recoded<contracts.OrchestrationV2ProviderSession>(db.query(mut d, "SELECT DISTINCT sessions.payload_json, sessions.updated_at, sessions.provider_session_id FROM ${p}provider_session_bindings AS bindings CROSS JOIN ${p}provider_sessions AS sessions ON sessions.provider_session_id = bindings.provider_session_id WHERE bindings.thread_id = ?1 AND (sessions.status IN ('starting','running','waiting') OR EXISTS (SELECT 1 FROM ${p}provider_threads AS threads WHERE threads.provider_session_id = sessions.provider_session_id AND threads.provider_thread_id IN (SELECT value FROM json_each(?2)))) ORDER BY sessions.updated_at ASC, sessions.provider_session_id ASC", [t.clone(), provider_threads.clone()])?, "provider session")?)
+    let todo_thread: Option<str> = match c.todo { .Some(x) => x.provider_thread_id.clone(), .None => .None }
+    out.push(recoded<contracts.OrchestrationV2ProviderThread>(db.query(mut d, "SELECT payload_json FROM ${p}provider_threads WHERE rowid IN (SELECT rowid FROM ${p}provider_threads WHERE thread_id = ?1 AND (status = 'active' OR provider_thread_id = ?4) UNION SELECT rowid FROM ${p}provider_threads WHERE provider_thread_id IN (SELECT value FROM json_each(?2)) UNION SELECT owned.rowid FROM json_each(?3) AS wanted CROSS JOIN ${p}provider_threads AS owned ON owned.owner_node_id = wanted.value) ORDER BY COALESCE(first_run_ordinal, 0), provider_thread_id ASC", [t.clone(), provider_threads.clone(), c.nodes.clone(), db.opt_text(todo_thread)])?, "provider thread")?)
+    out.push(recoded<contracts.OrchestrationV2ProviderTurn>(db.query(mut d, "SELECT payload_json FROM ${p}provider_turns WHERE thread_id = ?1 AND (status IN ('starting','running','waiting') OR provider_turn_id IN (SELECT value FROM json_each(?2)) OR node_id IN (SELECT value FROM json_each(?3))) ORDER BY provider_thread_id ASC, ordinal ASC", [t.clone(), provider_turns.clone(), c.nodes.clone()])?, "provider turn")?)
+    out.push(recoded<contracts.OrchestrationV2RuntimeRequest>(db.query(mut d, "SELECT payload_json FROM ${p}runtime_requests WHERE thread_id = ?1 AND (status IN ('pending','waiting') OR node_id IN (SELECT value FROM json_each(?3)) OR provider_turn_id IN (SELECT value FROM json_each(?2))) ORDER BY created_at ASC, runtime_request_id ASC", [t.clone(), provider_turns.clone(), c.nodes.clone()])?, "runtime request")?)
+    out.push(recoded<contracts.OrchestrationV2ConversationMessage>(db.query(mut d, "SELECT payload_json FROM ${p}messages WHERE rowid IN (SELECT message.rowid FROM json_each(?2) AS wanted CROSS JOIN ${p}messages AS message ON message.message_id = wanted.value WHERE message.thread_id = ?1 UNION SELECT message.rowid FROM ${p}runs AS run CROSS JOIN ${p}messages AS message ON message.run_id = run.run_id WHERE run.thread_id = ?1 AND run.status IN $LIVE_RUNS AND message.thread_id = ?1) ORDER BY created_at ASC, message_id ASC", [t.clone(), ids_of(items) { x => x.message_id.clone() }])?, "message")?)
+    let (todo_plan, last_plan): (Option<str>, Option<str>) = match c.todo { .Some(x) => (.Some(x.plan_id.clone()), .Some(x.last_plan_id.clone())), .None => (.None, .None) }
+    // The chosen list stays last within its run for readers that take the last of equals.
+    out.push(recoded<contracts.OrchestrationV2PlanArtifact>(db.query(mut d, "SELECT payload_json FROM ${p}plans AS plan WHERE plan.thread_id = ?1 AND ((plan.status = 'active' AND NOT ${todo_of_settled_run("plan")}) OR plan.plan_id = ?2 OR plan.plan_id IN (SELECT value FROM json_each(?4))) ORDER BY CASE WHEN plan_id = ?2 THEN ?3 ELSE plan_id END ASC, plan_id = ?2 ASC", [t.clone(), db.opt_text(todo_plan), db.opt_text(last_plan), ids_of(items) { x => x.plan_id.clone() }])?, "plan")?)
+    // A repository's scope names the run that first used it; every later run's checkpoints need its label.
+    out.push(recoded<contracts.OrchestrationV2CheckpointScope>(db.query(mut d, "SELECT payload_json FROM ${p}checkpoint_scopes WHERE thread_id = ?1 AND (run_id IN (SELECT value FROM json_each(?2)) OR node_id IN (SELECT value FROM json_each(?3)) OR kind = 'manual') ORDER BY ordinal_within_parent ASC, scope_id ASC", [t.clone(), c.runs.clone(), c.nodes.clone()])?, "checkpoint scope")?)
+    // The diff of the last finished turn stays in reach while a long run is at work.
+    out.push(checkpoints_of(db.query(mut d, "SELECT payload_json FROM ${p}checkpoints WHERE thread_id = ?1 AND (status IN ('pending','capturing') OR (run_id IS NULL AND ordinal_within_scope = 0 AND status = 'ready') OR checkpoint_id = (SELECT checkpoint_id FROM ${p}checkpoints WHERE thread_id = ?1 AND status = 'ready' AND app_run_ordinal IS NOT NULL ORDER BY app_run_ordinal DESC LIMIT 1) OR checkpoint_id IN (SELECT value FROM json_each(?4)) OR run_id IN (SELECT value FROM json_each(?2)) OR node_id IN (SELECT value FROM json_each(?3))) ORDER BY scope_id ASC, ordinal_within_scope ASC", [t.clone(), c.runs.clone(), c.nodes.clone(), ids_of(items) { x => x.checkpoint_id.clone() }])?)?)
+    out.push(handoffs_of(db.query(mut d, "SELECT payload_json FROM ${p}context_handoffs AS handoff WHERE handoff.thread_id = ?1 AND (handoff.status IN ('pending', 'ready') OR handoff.context_handoff_id IN (SELECT value FROM json_each(?2))) ORDER BY rowid ASC", [t.clone(), handoffs.clone()])?)?)
+    out.push(recoded<contracts.OrchestrationV2ContextTransfer>(db.query(mut d, "SELECT payload_json FROM ${p}context_transfers WHERE (source_thread_id = ?1 OR target_thread_id = ?1) AND (status IN ('pending','running','waiting') OR target_run_id IN (SELECT value FROM json_each(?2)) OR json_extract(payload_json, '$.contextHandoffId') IN (SELECT value FROM json_each(?3))) ORDER BY rowid ASC", [t.clone(), c.runs.clone(), handoffs.clone()])?, "context transfer")?)
+    out
+}
+
+priv fn checkpoints_of(rows: db.Rows) -> Vec<str> fails { db.SqlError } {
+    let all: Vec<contracts.OrchestrationV2Checkpoint> = orch_core.decode_all(rows, "checkpoint")?
+    let out: Vec<str> = []
+    for c in mut all {
+        cap_checkpoint(mut c)
+        out.push(contracts.encode(c))
+    }
+    out
+}
+
+priv fn handoffs_of(rows: db.Rows) -> Vec<str> fails { db.SqlError } {
+    let all: Vec<contracts.OrchestrationV2ContextHandoff> = orch_core.decode_all(rows, "context handoff")?
+    let out: Vec<str> = []
+    for h in mut all {
+        project_handoff(mut h)
+        out.push(contracts.encode(h))
+    }
+    out
+}
+
+/// `sortMessagesByTurnItemOrder`: by first row, then creation, then id.
+priv fn order_messages(mut messages: Vec<str>, items: [Item]) {
+    if messages.len() < 2 { return }
+    let at: Map<str, i64> = Map.new()
+    for x in items {
+        if x.kind != "user_message" && x.kind != "assistant_message" { continue }
+        let .Some(id) = x.message_id else { continue }
+        if x.ordinal < (at.get_cloned(id) ?? std.i64.MAX) { at.insert(id.clone(), x.ordinal) }
+    }
+    let placed: Vec<Placed> = []
+    let all: Vec<str> = std.mem.take(mut messages)
+    for m in move all {
+        let id: str = text_member(m, "id") ?? ""
+        placed.push(Placed { at: at.get_cloned(id) ?? std.i64.MAX, made: text_member(m, "createdAt") ?? "", id, json: move m })
+    }
+    placed.sort_by { a, b => if a.at != b.at { a.at.cmp(b.at) } else if a.made != b.made { a.made.cmp(b.made) } else { compare_ids(a.id, b.id) } }
+    for p in move placed {
+        let Placed { at: _, made: _, id: _, json } = move p
+        messages.push(move json)
+    }
+}
+
+priv struct Placed { at: i64, made: str, id: str, json: str }
+
+priv fn run_fact(json: str) -> RunFact {
+    RunFact {
+        id: text_member(json, "id") ?? "",
+        status: contracts.decode<contracts.OrchestrationV2RunStatus>(member(json, "status") ?? "") ?? .Completed,
+        started: present(member(json, "startedAt")).is_some(),
+        ordinal: std.num.parse_i64(member(json, "ordinal") ?? "0") ?? 0,
+    }
+}
+
+priv fn attempt_fact(json: str) -> AttemptFact {
+    AttemptFact { run_id: text_member(json, "runId") ?? "", root_node_id: text_member(json, "rootNodeId") ?? "", status: contracts.decode<contracts.OrchestrationV2RunAttemptStatus>(member(json, "status") ?? "") ?? .Completed }
+}
+
+// ---- one thread --------------------------------------------------------------------------------
+
+priv fn find_thread(mut d: db.Db, thread_id: str) -> Option<contracts.OrchestrationV2AppThread> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ? LIMIT 1", [db.text(thread_id)])?
+    if rows.is_empty() { return .None }
+    .Some(contracts.decode<contracts.OrchestrationV2AppThread>(rows.text_view(0, 0)) catch { e => fail unreadable("thread", e) })
+}
+
+/// `readCanonicalProjection`. A fork's source (`source`) is read for its rows alone.
+priv fn load_thread(mut d: db.Db, move thread: contracts.OrchestrationV2AppThread, w: Option<Window>, source: bool) -> Loaded needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let thread_id = thread.id.value.clone()
+    let imported = thread.history_origin.is_some()
+    let items = read_items(mut d, thread_id, w, imported)?
+    let required: Option<str> = match w { .Some(x) => x.required_run.clone(), .None => .None }
+    let runs = ids_of(items) { x => x.run_id.clone() }
+    let c = Cohort { runs: runs.clone(), required: required.clone(), nodes: db.text("[]"), node_rows: [], todo: .None }
+    if w.is_some() && !source {
+        let (ids, rows) = read_cohort_nodes(mut d, thread_id, items, runs, required)?
+        c.nodes = ids
+        c.node_rows = move rows
+    }
+    if w.is_some() { c.todo = read_todo(mut d, thread_id)? }
+    let run_rows = recoded<contracts.OrchestrationV2Run>(read_runs(mut d, thread_id, w, c)?, "run")?
+    let attempt_rows = if w.is_none() {
+        db.query(mut d, "SELECT payload_json FROM orchestration_v2_projection_run_attempts WHERE thread_id = ? ORDER BY run_id ASC, attempt_ordinal ASC", [db.text(thread_id)])?
+    } else {
+        db.query(mut d, "SELECT payload_json FROM orchestration_v2_projection_run_attempts WHERE thread_id = ? AND (status IN ('pending','starting','running','waiting') OR run_id IN (SELECT value FROM json_each(?))) ORDER BY run_id ASC, attempt_ordinal ASC", [db.text(thread_id), c.runs.clone()])?
+    }
+    let attempts = recoded<contracts.OrchestrationV2RunAttempt>(attempt_rows, "run attempt")?
+    let records: Vec<Vec<str>> = if source { [[] for _ in 0..12] } else { read_records(mut d, thread_id, w, items, mut c)? }
+    if !source { order_messages(mut records[MESSAGES], items) }
+    let turn_items: Vec<u64> = [i for i in 0..items.len()]
+    Loaded {
+        thread: move thread,
+        run_facts: [run_fact(r) for r in run_rows], run_messages: [text_member(r, "userMessageId") ?? "" for r in run_rows], runs: move run_rows,
+        attempt_facts: [attempt_fact(a) for a in attempts], attempts: move attempts,
+        records: move records, items: move items, turn_items: move turn_items, rows: [],
+    }
+}
+
+priv fn stopped_runs(l: Loaded) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for i in l.turn_items {
+        let x = l.items[i]
+        if x.kind == "run_interrupt_request" && x.status != "cancelled" && x.run_id is .Some(run) { let _ = out.insert(run.clone()) }
+    }
+    out
+}
+
+/// `activeLocalTurnItems`, with positions from `offset`.
+priv fn local_rows(l: Loaded, offset: i64) -> Vec<Row> {
+    let v = visibility(l.run_facts, l.attempt_facts, stopped_runs(l))
+    let out: Vec<Row> = []
+    for i in l.turn_items {
+        let x = l.items[i]
+        if v.shows(x.seen()) { out.push(Row { position: offset + out.len().to_i64(), origin: .Local, thread_id: x.thread_id.clone(), item_id: x.id.clone(), item: i }) }
+    }
+    out
+}
+
+// ---- forks -------------------------------------------------------------------------------------
+
+/// `inheritedRunFork`: a side chat shows only its own rows.
+priv fn forked_from(t: contracts.OrchestrationV2AppThread) -> Option<(str, str)> {
+    if t.lineage.side_chat == .Some(true) { return .None }
+    match t.forked_from { .Some(.Run(f)) => .Some((f.thread_id.value.clone(), f.run_id.value.clone())), _ => .None }
+}
+
+/// `getForkSourceRunIds`: the source's runs a fork took over, recorded when it was made.
+priv fn fork_run_ids(mut d: db.Db, thread_id: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT COALESCE(fork.fork_run_ids_json, (SELECT json_group_array(run.run_id) FROM orchestration_v2_projection_runs AS run WHERE run.thread_id = json_extract(fork.payload_json, '$.forkedFrom.threadId') AND run.ordinal <= (SELECT ordinal FROM orchestration_v2_projection_runs WHERE run_id = json_extract(fork.payload_json, '$.forkedFrom.runId')) AND NOT COALESCE(run.status = 'rolled_back' AND julianday(run.completed_at) < julianday(fork.created_at), 0))) FROM orchestration_v2_projection_threads AS fork WHERE fork.thread_id = ?", [db.text(thread_id)])?
+    let text: str = if rows.is_empty() { "[]" } else { rows.opt_text(0, 0) ?? "[]" }
+    contracts.decode<Vec<str>>(text) catch { e => fail unreadable("fork", e) }
+}
+
+/// The newest row of the source that a fork can show.
+priv fn fork_anchor(mut d: db.Db, source_id: str, run_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let edge = db.query(mut d, "SELECT (SELECT item.ordinal FROM orchestration_v2_projection_turn_items AS item WHERE item.run_id = run.run_id ORDER BY item.ordinal DESC LIMIT 1) FROM orchestration_v2_projection_runs AS run WHERE run.thread_id = ?1 AND run.ordinal <= (SELECT ordinal FROM orchestration_v2_projection_runs WHERE run_id = ?2 AND +thread_id = ?1) AND EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items AS item WHERE item.run_id = run.run_id) ORDER BY run.ordinal DESC LIMIT 1", [db.text(source_id), db.text(run_id)])?
+    let top: i64 = if !edge.is_empty() { edge.opt_int(0, 0) ?? -1 } else {
+        let imported = db.query(mut d, "SELECT ordinal FROM orchestration_v2_projection_turn_items WHERE thread_id = ? AND run_id IS NULL AND json_extract(payload_json, '$.historyOrigin') = 'v1_import' ORDER BY ordinal DESC, turn_item_id DESC LIMIT 1", [db.text(source_id)])?
+        if imported.is_empty() { -1 } else { imported.int(0, 0) }
+    }
+    let rows = db.query(mut d, "SELECT turn_item_id FROM orchestration_v2_projection_turn_items WHERE thread_id = ? AND ordinal <= ? ORDER BY ordinal DESC, turn_item_id DESC LIMIT 1", [db.text(source_id), db.int(top)])?
+    if rows.is_empty() { .None } else { .Some(rows.text(0, 0)) }
+}
+
+/// `makeForkMarkerTurnItem`.
+priv fn fork_marker(t: contracts.OrchestrationV2AppThread, source_id: str, run_id: str) -> Item {
+    let made = t.created_at
+    let item: contracts.OrchestrationV2TurnItem = .Fork(contracts.OrchestrationV2TurnItemFork {
+        id: contracts.TurnItemId { value: "turn-item:fork:${t.id.value}" }, thread_id: t.id.clone(), run_id: .None, node_id: .None, provider_turn_id: .None, native_item_ref: .None, parent_item_id: .None,
+        ordinal: 0, status: .Completed, title: .Some("Forked from conversation"), started_at: .None, completed_at: .Some(made), updated_at: made,
+        source: .Run(contracts.OrchestrationV2AppThreadForkedFromRun { thread_id: contracts.ThreadId { value: source_id.clone() }, run_id: contracts.RunId { value: run_id.clone() } }), target_thread_id: t.id.clone(),
+    })
+    item_of(contracts.encode(item))
+}
+
+/// `visibleTurnItemsThroughRun`: the source's rows up to the fork, moved into `into`.
+priv fn inherit(mut into: Loaded, move from: Loaded, run_id: str, taken: Vec<str>) -> Vec<Row> {
+    let cutoff: Option<i64> = .None
+    let ordinals: Map<str, i64> = Map.new()
+    for r in from.run_facts {
+        if r.id == run_id { cutoff = .Some(r.ordinal) }
+        if taken.contains(r.id) { ordinals.insert(r.id.clone(), r.ordinal) }
+    }
+    let .Some(last) = cutoff else { return [] }
+    let v = inherited_visibility(from.run_facts, from.attempt_facts, stopped_runs(from))
+    let own = from.thread.id.value.clone()
+    let imported = from.thread.history_origin.is_some()
+    let picked: Vec<u64> = []
+    // What the source itself inherited, then its own rows.
+    for r in from.rows { if from.items[r.item].thread_id != own || from.items[r.item].kind == "fork" { picked.push(r.item) } }
+    let origins: Vec<(str, str)> = []
+    for r in from.rows { if from.items[r.item].thread_id != own || from.items[r.item].kind == "fork" { origins.push((r.thread_id.clone(), r.item_id.clone())) } }
+    for i in from.turn_items {
+        let x = from.items[i]
+        let within = match x.run_id { .None => imported, .Some(run) => match ordinals.get_cloned(run) { .Some(at) => at <= last, .None => false } }
+        if within && v.shows(x.seen()) {
+            picked.push(i)
+            origins.push((x.thread_id.clone(), x.id.clone()))
+        }
+    }
+    let out: Vec<Row> = []
+    for k in 0..picked.len() {
+        let item = std.mem.replace(mut from.items[picked[k]], Item { json: "" })
+        into.items.push(move item)
+        out.push(Row { position: 0, origin: .Inherited, thread_id: origins[k].0.clone(), item_id: origins[k].1.clone(), item: into.items.len() - 1 })
+    }
+    out
+}
+
+/// `readProjection`: the thread with the rows its conversation shows. `.None` when there is no such thread.
+priv fn load_projection(mut d: db.Db, thread_id: str, w: Option<Window>, seen: Vec<str>) -> Option<Loaded> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let .Some(thread) = find_thread(mut d, thread_id)? else { return .None }
+    let fork = forked_from(thread)
+    let l = load_thread(mut d, move thread, w, !seen.is_empty())?
+    let inherits = match fork { .Some(f) => !seen.contains(f.0), .None => false }
+    let .Some((source_id, run_id)) = fork else {
+        l.rows = local_rows(l, 0)
+        return .Some(move l)
+    }
+    let turns: u64 = 0
+    for i in l.turn_items { if is_user_turn(l.items[i].kind, l.items[i].input_intent, l.items[i].created_by) { turns += 1 } }
+    // A stretch without a turn pages through the thread's own rows before inherited turns count.
+    let own_page = match w { .Some(x) => x.user_turn_limit.is_some() && x.row_limit > 0 && l.turn_items.len().to_i64() >= x.row_limit && turns == 0, .None => false }
+    if !inherits || own_page {
+        l.rows = local_rows(l, 0)
+        return .Some(move l)
+    }
+    let taken = fork_run_ids(mut d, thread_id)?
+    let source_window: Option<Window> = .None
+    if w is .Some(x) {
+        let anchor = fork_anchor(mut d, source_id, run_id)?
+        let rows_left = if anchor.is_none() { 0 } else { x.row_limit }
+        source_window = .Some(Window { row_limit: rows_left, user_turn_limit: x.user_turn_limit, defer_work: x.defer_work, anchor_item: anchor, required_run: .Some(run_id.clone()), fork_runs: taken.clone() })
+        if x.user_turn_limit is .Some(limit) && seen.is_empty() {
+            let shown = local_rows(l, 0)
+            let own_turns: u64 = 0
+            for r in shown { if is_user_turn(l.items[r.item].kind, l.items[r.item].input_intent, l.items[r.item].created_by) { own_turns += 1 } }
+            // A full page of the thread's own turns needs only the number of rows before it.
+            if own_turns >= std.num.max(limit, 10) && inherited_count(mut d, source_id, run_id, source_window)? is .Some(n) {
+                l.rows = with_marker(mut l, [], source_id, run_id, n)
+                return .Some(move l)
+            }
+        }
+    }
+    let further: Vec<str> = seen.clone()
+    further.push(thread_id.clone())
+    let above: Vec<Row> = []
+    match move load_projection(mut d, source_id, source_window, further)? {
+        .Some(from) => above = inherit(mut l, move from, run_id, taken),
+        .None => return .None
+    }
+    l.rows = with_marker(mut l, move above, source_id, run_id, 0)
+    .Some(move l)
+}
+
+/// Inherited rows, the fork's marker and the thread's own rows, numbered from `offset`.
+priv fn with_marker(mut l: Loaded, move above: Vec<Row>, source_id: str, run_id: str, offset: i64) -> Vec<Row> {
+    let marker = fork_marker(l.thread, source_id, run_id)
+    let marker_id = marker.id.clone()
+    l.items.push(move marker)
+    let out = move above
+    out.push(Row { position: 0, origin: .Synthetic, thread_id: source_id.clone(), item_id: marker_id, item: l.items.len() - 1 })
+    out.append_move(local_rows(l, 0))
+    for i in 0..out.len() { out[i].position = offset + i.to_i64() }
+    out
+}
+
+/// How many rows a source would give, or `.None` when it is a fork too and its own ancestry counts.
+priv fn inherited_count(mut d: db.Db, source_id: str, run_id: str, w: Option<Window>) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT json_extract(payload_json, '$.forkedFrom.type') = 'run', json_extract(payload_json, '$.historyOrigin') IS NOT NULL FROM orchestration_v2_projection_threads WHERE thread_id = ?", [db.text(source_id)])?
+    if rows.is_empty() || (rows.opt_int(0, 0) ?? 0) == 1 { return .None }
+    if !exists(mut d, "SELECT 1 FROM orchestration_v2_projection_runs WHERE run_id = ? AND +thread_id = ?", [db.text(run_id), db.text(source_id)])? { return .Some(0) }
+    let .Some(window) = w else { return .None }
+    .Some(pick_rows(mut d, source_id, window, rows.int(0, 1) == 1)?.rowids.len().to_i64())
+}

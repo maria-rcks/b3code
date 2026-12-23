@@ -1,0 +1,410 @@
+/// A thread's snapshot as clients get it: `buildBoundedThreadProjection`, `boundedSnapshotResponseFields` and
+/// the compactions a client opts into. Written from the records' own JSON, so nothing is decoded again.
+///
+/// Covers [[Shape]], [[Shot]], [[bound]], [[write_projection]], [[snapshot_json]].
+namespace orch_thread_view
+
+/// What a client can read.
+@derive(Copy, Eq, Show)
+pub struct Shape {
+    /// `acceptCompactTurnItems`: `turnItems` leaves out what `visibleTurnItems` holds.
+    pub compact_items: bool = false,
+    /// `acceptDedupedBodies`: an item's body goes only once, with its record.
+    pub dedupe: bool = false,
+    /// `acceptCompactIds`: ids are indexes into one table.
+    pub compact_ids: bool = false,
+}
+
+/// A projection cut to one page, and where its history goes on.
+priv struct Shot {
+    projection: Loaded,
+    cursor: Option<str> = .None,
+    more: bool = false,
+    latest_ordinal: Option<i64> = .None,
+}
+
+priv fn row_head(r: Row) -> str { "{\"position\":${r.position},\"visibility\":\"${r.origin.name()}\",\"sourceThreadId\":${quoted(r.thread_id)},\"sourceItemId\":${quoted(r.item_id)},\"item\":" }
+
+/// The conversation's rows for paging. A local item counts twice: a snapshot also lists it in `turnItems`.
+priv fn candidates_of(l: Loaded) -> Vec<Candidate> {
+    let own: str = l.thread.id.value.clone()
+    let out: Vec<Candidate> = Vec.with_capacity(l.rows.len())
+    for r in l.rows {
+        let x = l.items[r.item]
+        let once = x.json.len().to_i64()
+        let local = r.origin is .Local
+        out.push(Candidate {
+            kind: x.kind.clone(), input_intent: x.input_intent.clone(), created_by: x.created_by.clone(), run_id: x.run_id.clone(), local,
+            thread_id: r.thread_id.clone(), item_id: r.item_id.clone(), position: r.position, ordinal: x.ordinal,
+            bytes: row_head(r).len().to_i64() + once + 1 + (if local || r.thread_id == own { once } else { 0 }),
+        })
+    }
+    out
+}
+
+/// Clients answer an open question from its row, and a stop's result needs its request, so both stay when the
+/// window has moved past them.
+priv fn is_dependency(x: Item, pending: Set<str>) -> bool {
+    if x.kind == "run_interrupt_request" { return true }
+    if x.kind != "user_input_request" && x.kind != "approval_request" { return false }
+    match x.request_id { .Some(id) => pending.contains(id), .None => false }
+}
+
+priv fn is_live(s: contracts.OrchestrationV2RunStatus) -> bool { s is .Preparing | .Starting | .Running | .Waiting | .Queued }
+
+/// The newest todo list that a run still owns.
+priv fn latest_todo(l: Loaded) -> str {
+    let ordinals: Map<str, i64> = Map.new()
+    for r in l.run_facts { ordinals.insert(r.id.clone(), r.ordinal) }
+    let found: str = ""
+    let at: i64 = -1
+    for p in l.records[PLANS] {
+        if !member_is(p, "kind", "\"todo_list\"") || member_is(p, "status", "\"superseded\"") { continue }
+        let .Some(run) = text_member(p, "runId") else { continue }
+        let .Some(ordinal) = ordinals.get_cloned(run) else { continue }
+        if ordinal >= at {
+            at = ordinal
+            found = text_member(p, "id") ?? ""
+        }
+    }
+    found
+}
+
+priv fn json_list_len(xs: Vec<str>) -> i64 {
+    let n: i64 = 2
+    for x in xs { n += x.len().to_i64() + 1 }
+    if xs.is_empty() { n } else { n - 1 }
+}
+
+/// `buildBoundedThreadProjection`.
+priv fn bound(move l: Loaded, sequence: i64) -> Shot {
+    let latest: Option<i64> = .None
+    let pending: Set<str> = Set.new()
+    for r in l.records[RUNTIME_REQUESTS] { if member_is(r, "status", "\"pending\"") && text_member(r, "id") is .Some(id) { let _ = pending.insert(id) } }
+    let reserve: i64 = 0
+    for i in l.turn_items {
+        let x = l.items[i]
+        if x.ordinal > (latest ?? std.i64.MIN) { latest = .Some(x.ordinal) }
+        if is_dependency(x, pending) { reserve += x.json.len().to_i64() }
+    }
+    let todo = latest_todo(l)
+    // Control state cannot be paged, so rows keep at least half the budget.
+    let control = control_bytes(l, todo)
+    let half = std.num.max(PAGE.bytes / 2 - reserve, 0)
+    let policy = Policy { bytes: std.num.max(half, PAGE.bytes - reserve - control - 1_024), ..PAGE }
+    let rows = candidates_of(l)
+    let page = select_page(rows, rows.len(), sequence, policy, .None)
+    let own = l.thread.id.value.clone()
+
+    let shown: Vec<Row> = []
+    let turn_items: Vec<u64> = []
+    let local_ids: Set<str> = Set.new()
+    let all: Vec<Row> = std.mem.take(mut l.rows)
+    let at: u64 = 0
+    for r in move all {
+        let kept = at >= page.from && at < page.to
+        at += 1
+        if !kept { continue }
+        r.position = shown.len().to_i64()
+        if r.origin is .Local || r.thread_id == own { if local_ids.insert(l.items[r.item].id.clone()) { turn_items.push(r.item) } }
+        shown.push(move r)
+    }
+    for i in l.turn_items { if is_dependency(l.items[i], pending) && local_ids.insert(l.items[i].id.clone()) { turn_items.push(i) } }
+    l.rows = move shown
+    l.turn_items = move turn_items
+    keep_records(mut l, todo)
+    Shot { projection: move l, cursor: page.next.clone(), more: page.more, latest_ordinal: latest }
+}
+
+priv fn keeps_plan(p: str, todo: str) -> bool { member_is(p, "status", "\"active\"") || (!todo.is_empty() && text_member(p, "id") == .Some(todo.clone())) }
+priv fn keeps_handoff(h: str) -> bool { member_is(h, "status", "\"pending\"") || member_is(h, "status", "\"ready\"") }
+
+/// The size of the projection without its messages and items.
+priv fn control_bytes(l: Loaded, todo: str) -> i64 {
+    // {"thread":,"runs":,"attempts":,...,"turnItems":[],"visibleTurnItems":[],"updatedAt":""}
+    let n: i64 = 2 + "\"thread\":,\"runs\":,\"attempts\":,\"turnItems\":[],\"visibleTurnItems\":[],\"updatedAt\":".len().to_i64()
+    n += contracts.encode(l.thread).len().to_i64() + contracts.encode(l.thread.updated_at).len().to_i64()
+    n += json_list_len(l.runs) + json_list_len(l.attempts)
+    for c in 0..12 {
+        n += COLLECTION_NAMES[c].len().to_i64() + 4
+        let count: i64 = 0
+        n += 2
+        for x in l.records[c] {
+            if c == MESSAGES || (c == PLANS && !keeps_plan(x, todo)) || (c == CONTEXT_HANDOFFS && !keeps_handoff(x)) { continue }
+            n += x.len().to_i64() + (if count > 0 { 1 } else { 0 })
+            count += 1
+        }
+    }
+    n
+}
+
+/// Leaves the messages, plans and handoffs that the rows left in the window need.
+priv fn keep_records(mut l: Loaded, todo: str) {
+    let messages: Set<str> = Set.new()
+    let plans: Set<str> = Set.new()
+    let handoffs: Set<str> = Set.new()
+    for i in l.turn_items {
+        let x = l.items[i]
+        if x.message_id is .Some(id) { let _ = messages.insert(id.clone()) }
+        if (x.kind == "proposed_plan" || x.kind == "todo_list") && x.plan_id is .Some(id) { let _ = plans.insert(id.clone()) }
+        if x.kind == "handoff" && x.handoff_id is .Some(id) { let _ = handoffs.insert(id.clone()) }
+    }
+    let newest: Option<u64> = .None
+    for i in 0..l.run_facts.len() { if newest is .Some(n) { if l.run_facts[i].ordinal > l.run_facts[n].ordinal { newest = .Some(i) } } else { newest = .Some(i) } }
+    let runs: Set<str> = Set.new()
+    for i in 0..l.run_facts.len() {
+        if newest == .Some(i) || is_live(l.run_facts[i].status) {
+            let _ = runs.insert(l.run_facts[i].id.clone())
+            let _ = messages.insert(l.run_messages[i].clone())
+        }
+    }
+    // A workflow's script opens its coordinator's thread, wherever it is in the history.
+    let kept_messages: Vec<str> = []
+    for m in l.records[MESSAGES] {
+        let named = messages.contains(text_member(m, "id") ?? "") || (match text_member(m, "runId") { .Some(run) => runs.contains(run), .None => false })
+        if named || member(m, "delegatedCompletion").is_some() || member_is(m, "workflowScript", "true") { kept_messages.push(m.clone()) }
+    }
+    l.records[MESSAGES] = move kept_messages
+    let kept_plans: Vec<str> = []
+    for p in l.records[PLANS] {
+        if keeps_plan(p, todo) {
+            kept_plans.push(p.clone())
+        } else if plans.contains(text_member(p, "id") ?? "") {
+            let bare: str = if member_is(p, "kind", "\"proposed_plan\"") { with_value(p, "markdown", "\"\"") } else { without_member(p, "explanation") }
+            kept_plans.push(with_member(bare, "detailInTurnItem", "true"))
+        }
+    }
+    l.records[PLANS] = move kept_plans
+    let kept_handoffs: Vec<str> = []
+    for h in l.records[CONTEXT_HANDOFFS] {
+        if keeps_handoff(h) {
+            kept_handoffs.push(h.clone())
+        } else if handoffs.contains(text_member(h, "id") ?? "") {
+            kept_handoffs.push(with_member(h, "detailInTurnItem", "true"))
+        }
+    }
+    l.records[CONTEXT_HANDOFFS] = move kept_handoffs
+}
+
+/// The object with a member's value replaced.
+priv fn with_value(json: str, key: str, value: str) -> str {
+    match span_of(json, key) { .Some(s) => "${json[0..s.0]}$value${json[s.1..]}", .None => json.clone() }
+}
+
+// ---- bodies ------------------------------------------------------------------------------------
+
+/// What a client was sent of the records that items repeat, as raw JSON.
+priv struct Bodies { texts: Map<str, str>, files: Map<str, str>, prompts: Map<str, str>, results: Map<str, str> }
+
+priv fn bodies_of(l: Loaded) -> Bodies {
+    let b = Bodies { texts: Map.new(), files: Map.new(), prompts: Map.new(), results: Map.new() }
+    for m in l.records[MESSAGES] { if text_member(m, "id") is .Some(id) && member(m, "text") is .Some(t) { b.texts.insert(id, t) } }
+    for c in l.records[CHECKPOINTS] { if text_member(c, "id") is .Some(id) && member(c, "files") is .Some(f) { b.files.insert(id, f) } }
+    for s in l.records[SUBAGENTS] {
+        let .Some(id) = text_member(s, "id") else { continue }
+        if member(s, "prompt") is .Some(p) { b.prompts.insert(id.clone(), p) }
+        if member(s, "result") is .Some(r) { b.results.insert(id, r) }
+    }
+    b
+}
+
+/// Blanks a body that is the same as the one sent, and marks it.
+priv fn blank_same(json: str, key: str, sent: Option<str>, empty: str, marker: str) -> str {
+    let .Some(was) = sent else { return json.clone() }
+    let .Some(s) = span_of(json, key) else { return json.clone() }
+    if json[s.0..s.1] != was || was == empty { return json.clone() }
+    with_member("${json[0..s.0]}$empty${json[s.1..]}", marker, "true")
+}
+
+/// `dedupeTurnItemBodies`.
+priv fn dedupe_item(x: Item, b: Bodies) -> str {
+    match x.kind {
+        "user_message" | "assistant_message" => match x.message_id { .Some(id) => blank_same(x.json, "text", b.texts.get_cloned(id), "\"\"", "textOmitted"), .None => x.json.clone() }
+        "checkpoint" => match x.checkpoint_id { .Some(id) => blank_same(x.json, "files", b.files.get_cloned(id), "[]", "filesOmitted"), .None => x.json.clone() }
+        "subagent" => match x.subagent_id {
+            .Some(id) => blank_same(blank_same(x.json, "prompt", b.prompts.get_cloned(id), "\"\"", "promptOmitted"), "result", b.results.get_cloned(id), "null", "resultOmitted")
+            .None => x.json.clone()
+        }
+        _ => x.json.clone()
+    }
+}
+
+/// Rows of other threads keep their bodies: their records are not here.
+priv fn dedupe_items(mut l: Loaded) {
+    let own = l.thread.id.value.clone()
+    let b = bodies_of(l)
+    let mine: Set<u64> = Set.new()
+    for i in l.turn_items { let _ = mine.insert(i) }
+    for r in l.rows { if r.origin is .Local || r.thread_id == own { let _ = mine.insert(r.item) } }
+    for i in mine.items_view() { l.items[i].json = dedupe_item(l.items[i], b) }
+}
+
+// ---- the text ----------------------------------------------------------------------------------
+
+/// The `ids` table: `orchestrationV2IdTable.ts`. Values under `id`, `*Id` and `*Ids` of each record, and of its
+/// `item`, become indexes.
+pub struct IdTable { on: bool, ids: Vec<str> = [], at: Map<str, u64> }
+
+pub fn IdTable.put(mut t: IdTable, json: str, mut out: std.bytes.Bytes) {
+    let c = kind_of(json)
+    if c != '"' && c != '-' && !contracts.is_digit(c) {
+        out.push_str(json)
+        return
+    }
+    let n = t.at.ensure(json.clone(), t.ids.len())
+    let index = t.at.values_view()[n]
+    if index == t.ids.len() { t.ids.push(json.clone()) }
+    out.push_u64(index)
+}
+
+/// Writes a record, with its ids replaced when the client asked for a table.
+pub fn IdTable.record(mut t: IdTable, json: str, mut out: std.bytes.Bytes) {
+    if !t.on || !is_object(json) {
+        out.push_str(json)
+        return
+    }
+    let bytes: [u8] = json
+    let at: u64 = 0
+    if (try contracts.open_obj(bytes, mut at)) is .Err(_) { return }
+    out.push_byte('{')
+    let first = true
+    while contracts.next_key(bytes, mut at) is .Some(k) {
+        at = std.json.skip_ws(bytes, at)
+        let from = at
+        contracts.skip(bytes, mut at)
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_byte('"')
+        out.push_bytes(k)
+        out.push_str("\":")
+        let value: view str = json[from..at]
+        let n = k.len()
+        if (n == 2 && std.json.key_eq(k, "id")) || (n > 2 && k[n - 2] == 'I' && k[n - 1] == 'd') {
+            t.put(value.to_owned(), mut out)
+        } else if n > 3 && k[n - 3] == 'I' && k[n - 2] == 'd' && k[n - 1] == 's' && is_list(value) {
+            out.push_byte('[')
+            let some = false
+            for id in elements(value.to_owned(), std.u64.MAX) ?? [] {
+                if some { out.push_byte(',') }
+                some = true
+                t.put(id, mut out)
+            }
+            out.push_byte(']')
+        } else if n == 4 && std.json.key_eq(k, "item") {
+            t.record(value.to_owned(), mut out)
+        } else {
+            out.push_str(value)
+        }
+    }
+    out.push_byte('}')
+}
+
+pub fn IdTable.list(mut t: IdTable, xs: Vec<str>, mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(',') }
+        t.record(xs[i], mut out)
+    }
+    out.push_byte(']')
+}
+
+/// `,"ids":[..]`, after everything that refers to it.
+pub fn IdTable.finish(t: IdTable, mut out: std.bytes.Bytes) {
+    if !t.on { return }
+    out.push_str(",\"ids\":[")
+    out.push_str(std.text.join(t.ids, ","))
+    out.push_byte(']')
+}
+
+pub fn IdTable.of(on: bool) -> IdTable { IdTable { on, at: Map.new() } }
+
+priv fn write_row(l: Loaded, r: Row, mut t: IdTable, mut out: std.bytes.Bytes) {
+    let head = row_head(r)
+    if t.on {
+        let whole: str = "$head${l.items[r.item].json}}"
+        t.record(whole, mut out)
+        return
+    }
+    out.push_str(head)
+    out.push_str(l.items[r.item].json)
+    out.push_byte('}')
+}
+
+/// The projection's JSON. `skipped` leaves that many leading turn items to the rows.
+priv fn write_projection(l: Loaded, skipped: u64, mut t: IdTable, mut out: std.bytes.Bytes) {
+    out.push_str("{\"thread\":")
+    t.record(contracts.encode(l.thread), mut out)
+    out.push_str(",\"runs\":")
+    t.list(l.runs, mut out)
+    out.push_str(",\"attempts\":")
+    t.list(l.attempts, mut out)
+    for c in 0..12 {
+        out.push_str(",\"")
+        out.push_str(COLLECTION_NAMES[c])
+        out.push_str("\":")
+        t.list(l.records[c], mut out)
+        if c != PLANS { continue }
+        out.push_str(",\"turnItems\":[")
+        for i in skipped..l.turn_items.len() {
+            if i > skipped { out.push_byte(',') }
+            t.record(l.items[l.turn_items[i]].json, mut out)
+        }
+        out.push_byte(']')
+    }
+    out.push_str(",\"visibleTurnItems\":[")
+    for i in 0..l.rows.len() {
+        if i > 0 { out.push_byte(',') }
+        write_row(l, l.rows[i], mut t, mut out)
+    }
+    out.push_str("],\"updatedAt\":")
+    contracts.encode_into(l.thread.updated_at, mut out)
+    out.push_byte('}')
+}
+
+/// `omitLocalVisibleTurnItems`: how many leading turn items the rows hold in the same order, or none.
+priv fn omittable(l: Loaded) -> u64 {
+    let own: str = l.thread.id.value.clone()
+    let n: u64 = 0
+    for r in l.rows {
+        if !(r.origin is .Local) && r.thread_id != own { continue }
+        if n >= l.turn_items.len() || l.turn_items[n] != r.item { return 0 }
+        n += 1
+    }
+    n
+}
+
+priv fn projection_size(l: Loaded) -> u64 {
+    let n: u64 = 8_192
+    for x in l.items { n += x.json.len() * 2 + 200 }
+    for c in l.records { for x in c { n += x.len() + 1 } }
+    for x in l.runs { n += x.len() + 1 }
+    for x in l.attempts { n += x.len() + 1 }
+    n
+}
+
+/// A bounded snapshot with its paging fields. `head` opens the object: `{` or `{"kind":"snapshot",`.
+priv fn snapshot_json(move shot: Shot, sequence: i64, head: str, s: Shape) -> str {
+    let Shot { projection: l, cursor, more, latest_ordinal } = move shot
+    if s.dedupe { dedupe_items(mut l) }
+    let skipped = if s.compact_items { omittable(l) } else { 0 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(projection_size(l))
+    let t = IdTable.of(s.compact_ids)
+    out.push_str("$head\"snapshotSequence\":$sequence,\"projection\":")
+    write_projection(l, skipped, mut t, mut out)
+    out.push_str(",\"historyCursor\":${match cursor { .Some(c) => quoted(c), .None => "null" }},\"hasMoreHistory\":$more,\"latestLocalTurnOrdinal\":${match latest_ordinal { .Some(n) => "$n", .None => "null" }}")
+    if skipped > 0 { out.push_str(",\"turnItemsOmitLocalVisible\":true") }
+    t.finish(mut out)
+    out.push_byte('}')
+    move out.into_str_lossy()
+}
+
+/// The whole projection, for clients from before paging.
+priv fn whole_json(move l: Loaded, sequence: i64, head: str, dedupe: bool) -> str {
+    if dedupe { dedupe_items(mut l) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(projection_size(l))
+    let t = IdTable.of(false)
+    out.push_str("$head\"snapshotSequence\":$sequence,\"projection\":")
+    write_projection(l, 0, mut t, mut out)
+    out.push_byte('}')
+    move out.into_str_lossy()
+}
