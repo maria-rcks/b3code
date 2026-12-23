@@ -1,0 +1,177 @@
+/// Expired browser artifacts and rotated logs, and the checkpoint refs of deleted threads.
+///
+/// Covers [[Freed]], [[clean_files]], [[clean_checkpoint_refs]], [[thread_log_name]].
+namespace storage
+
+@derive(Copy, Eq, Show)
+pub struct Freed { pub files: u64 = 0, pub bytes_: u64 = 0 }
+
+/// The name of a thread's provider log (`EventNdjsonLogger.providerThreadLogPath`).
+pub fn thread_log_name(id: str) -> str {
+    let safe: std.bytes.Bytes = std.bytes.Bytes.new()
+    let lower = std.text.ascii_lower_str(id.trim())
+    let gap = false
+    for i in 0..lower.len() {
+        let c = lower.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if ok { safe.push_byte(c); gap = false } else if !gap { safe.push_byte('-'); gap = true }
+    }
+    let name = safe.to_str() ?? ""
+    // `-+` runs become one dash, then dashes and underscores at the ends go.
+    while name.contains("--") { name = name.replace("--", "-") }
+    let from: u64 = 0
+    while from < name.len() && (name.byte(from) == '-' || name.byte(from) == '_') { from += 1 }
+    let to = name.len()
+    while to > from && (name.byte(to - 1) == '-' || name.byte(to - 1) == '_') { to -= 1 }
+    let cut: str = name[from..std.num.min(to, from + 80)].clone()
+    while cut.ends_with("-") || cut.ends_with("_") { cut = cut[0..cut.len() - 1].clone() }
+    if cut.is_empty() { return "events._global.log" }
+    if cut == "pending" { cut = "_pending" }
+    if id.len() <= 80 { return "events.$cut.log" }
+    "events.$cut-${std.enc.hex_32(std.crypto.sha256(id))[0..16]}.log"
+}
+
+/// `name.log.3` and `name.ndjson.12`.
+priv fn is_rotated(name: str) -> bool {
+    let end = name.len()
+    while end > 0 && name.byte(end - 1) >= '0' && name.byte(end - 1) <= '9' { end -= 1 }
+    if end == name.len() || end == 0 || name.byte(end - 1) != '.' { return false }
+    let stem: str = name[0..end - 1].clone()
+    stem.ends_with(".log") || stem.ends_with(".ndjson")
+}
+
+/// Logs of threads that only exist as deleted, by path. A thread's current log is never rotated, so
+/// only its deletion says it expired.
+priv fn dead_logs() -> Set<str> needs { core.Config, store.Store, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let dir = real_or(core.Config.paths().provider_logs_dir)
+    let live: Set<str> = Set.new()
+    for id in text_column("SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL")? { let _ = live.insert(thread_log_name(id)) }
+    let out: Set<str> = Set.new()
+    for id in text_column("SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NOT NULL")? {
+        let name = thread_log_name(id)
+        // Ids that share a file name keep it while any of them is live.
+        if !live.contains(name) { let _ = out.insert(std.path.join(dir, name)) }
+    }
+    out
+}
+
+/// Removes files under `root` older than `days`. `logs` keeps everything but rotated logs and the logs
+/// of deleted threads, and looks into folders. Counts into `freed` as it goes, so a failure still
+/// reports what went before it.
+pub fn clean_files(root: str, days: i64, logs: bool, now: i64, mut freed: Freed) needs { Neighbors, core.Config, store.Store, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    if !exists(root)? { return }
+    let dead: Set<str> = if logs { dead_logs()? } else { Set.new() }
+    // A linked parent (a linked T3 home) is fine; a linked folder is not.
+    let actual = real(root)?
+    if actual != std.path.join(real(parent(root))?, base_name(root)) { return }
+    let pending: Vec<str> = [actual]
+    while (try pending.pop()).ok() is .Some(dir) {
+        for e in listed(dir)? {
+            let path = std.path.join(dir, e.name)
+            if e.kind is .Dir && logs { pending.push(path); continue }
+            if !(e.kind is .File) || (logs && !is_rotated(e.name) && !dead.contains(path)) { continue }
+            let st = std.sys.Fs.stat(path) catch { std.sys.IoError { kind, .. } => fail trouble("$path: $kind") }
+            if !(st.kind is .File) || st.modified.ns / 1_000_000 >= now - days * DAY_MS { continue }
+            // Someone may have turned this off since the sweep began.
+            let c = Neighbors.settings()?.storage_cleanup
+            if (if logs { c.logs_after_days } else { c.browser_artifacts_after_days }) != .Some(days) { return }
+            std.sys.Fs.remove(path) catch { std.sys.IoError { kind, .. } => fail trouble("$path: $kind") }
+            freed.files += 1
+            freed.bytes_ += st.len
+        }
+    }
+}
+
+/// Deleted threads whose checkpoints nobody can still see. A fork shows its source's history even
+/// after the source is deleted, through any chain of forks.
+const DEAD_SCOPES: str = """
+    WITH RECURSIVE retained(thread_id) AS (
+      SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL
+      UNION
+      SELECT json_extract(t.payload_json, '$$.forkedFrom.threadId')
+      FROM orchestration_v2_projection_threads t
+      JOIN retained ON retained.thread_id = t.thread_id
+      WHERE json_extract(t.payload_json, '$$.forkedFrom.type') = 'run'
+    )
+    SELECT t.thread_id, json_extract(t.payload_json, '$$.worktreePath'), p.workspace_root, s.scope_id, json_extract(s.payload_json, '$$.cwd')
+    FROM orchestration_v2_projection_threads t
+    LEFT JOIN projection_projects p ON p.project_id = t.project_id
+    LEFT JOIN orchestration_v2_projection_checkpoint_scopes s ON s.thread_id = t.thread_id
+    WHERE t.deleted_at IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM retained WHERE thread_id = t.thread_id)
+      AND NOT EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox e WHERE e.thread_id = t.thread_id AND e.status IN ('pending', 'running'))
+    """
+
+priv struct DeadScope { thread: str, places: Vec<str>, scope: Option<str> }
+
+priv fn dead_scopes(mut d: db.Db) -> Vec<DeadScope> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, DEAD_SCOPES, [])?
+    let out: Vec<DeadScope> = []
+    for i in 0..rows.len() {
+        let places: Vec<str> = []
+        for c in [4u64, 1, 2] { if rows.opt_text(i, c) is .Some(p) { places.push(p) } }
+        out.push(DeadScope { thread: rows.text(i, 0), places, scope: rows.opt_text(i, 3) })
+    }
+    out
+}
+
+priv fn base64url(text: str) -> str { std.enc.base64_str(text, .UrlNoPad) }
+
+/// Ownership comes from deleted rows, never from a ref being unknown here: another T3 home can own refs
+/// in the same repository.
+pub fn clean_checkpoint_refs() needs { core.Bus, store.Store, std.sys.Process, std.sys.Clock, std.sys.Fs, std.Log } fails { Trouble } {
+    let dead: Vec<DeadScope> = match (try store.read { mut d => dead_scopes(mut d)? }) { .Ok(v) => v, .Err(e) => fail sql_trouble(e) }
+    let by_place: Map<str, Vec<str>> = Map.new()
+    for s in dead {
+        let prefixes: Vec<str> = ["refs/t3/checkpoints/${base64url(s.thread)}/turn/"]
+        if s.scope is .Some(id) { prefixes.push("refs/t3/orchestration-v2/checkpoints/${base64url(std.enc.hex_32(std.crypto.sha256(id))[0..32])}/ordinal/") }
+        // The worktree may be gone already; its refs live in the shared repository.
+        for place in s.places { for p in prefixes { by_place.push_entry(std.path.normalize(place), p.clone()) } }
+    }
+    let repositories: Map<str, (str, Set<str>)> = Map.new()
+    for place in by_place.keys_view() {
+        if !there(place, false) { continue }
+        let r = try git(Git { cwd: place.clone(), args: ["rev-parse", "--path-format=absolute", "--git-common-dir"], allow_fail: true })
+        if r is .Ok(found) && found.code == 0 {
+            let common = real_or(found.stdout.trim())
+            let entry: (str, Set<str>) = repositories.get_cloned(common) ?? (place.clone(), Set.new())
+            for p in by_place.get_cloned(place) ?? [] { let _ = entry.1.insert(p.clone()) }
+            repositories.insert(common, entry)
+        }
+    }
+    for common in repositories.keys_view() {
+        let (cwd, prefixes): (str, Set<str>) = repositories.get_cloned(common) ?? continue
+        if (try delete_refs(cwd, prefixes)) is .Err(e) { std.Log.warn("checkpoint ref cleanup failed", [std.log.Field.Str("error", e.reason)]) }
+    }
+}
+
+/// Digits without a leading zero.
+priv fn is_ordinal(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    s == "0" || (s.len() > 0 && s.byte(0) != '0')
+}
+
+priv fn delete_refs(cwd: str, prefixes: Set<str>) needs { core.Bus, std.sys.Process, std.sys.Clock, std.Log } fails { Trouble } {
+    let args: Vec<str> = ["for-each-ref", "--format=%(refname)"]
+    // A few scopes are asked for by name; many would make the command line unbounded.
+    if prefixes.len() <= 64 {
+        for p in prefixes.items_view() { args.push(p[0..p.len() - 1].clone()) }
+    } else {
+        args.push("refs/t3/checkpoints/")
+        args.push("refs/t3/orchestration-v2/checkpoints/")
+    }
+    let listing = git(Git { cwd: cwd.clone(), args, max_bytes: 16_777_216 })?
+    let orders = ""
+    let count: u64 = 0
+    for ref in listing.stdout.lines() {
+        let ordinal = base_name(ref)
+        if ordinal.is_empty() || !prefixes.contains(ref[0..ref.len() - ordinal.len()].clone()) { continue }
+        if !is_ordinal(ordinal) { continue }
+        orders.push("delete $ref\0\0")
+        count += 1
+    }
+    if count == 0 { return }
+    // The symbolic ref itself, never the branch it points at.
+    let _ = git(Git { cwd: cwd.clone(), args: ["update-ref", "--no-deref", "-z", "--stdin"], stdin: orders })?
+    std.Log.info("storage cleanup removed checkpoint refs", [std.log.Field.Uint("refCount", count)])
+}

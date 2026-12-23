@@ -1,0 +1,614 @@
+/// The pass over every worktree a thread has: which may go, checked again under the lease right before
+/// it does (`storageCleanup.ts`, `cleanWorktrees`).
+///
+/// Covers [[Pass]], [[clean_worktrees]].
+namespace storage
+
+/// Settle scripts get this long to open terminals that protect the worktree.
+const SETTLE_GRACE_MS: i64 = 60_000
+const UNDER_LEASE_MS: u64 = 30_000
+
+/// What the pass left for later.
+pub struct Pass {
+    /// A deleted thread's worktree waits for a session to stop or its deletion to finish.
+    pub waiting: bool = false,
+    /// Deleted threads' worktrees kept for another reason.
+    pub kept: Vec<str> = [],
+}
+
+/// Everything about one worktree the checks share.
+priv struct Case {
+    thread: Subject,
+    /// Live threads in this worktree.
+    group: Vec<Subject>,
+    chain: Vec<Subject>,
+    rules: contracts.WorktreeCleanupRules,
+    limits: LimitSettings,
+    now: i64,
+    path: str,
+    key: str,
+    /// Terminals, sessions and projects anywhere here protect the worktree: its task folder's paths too.
+    guarded: Vec<str>,
+    project: str,
+}
+
+/// What one check found: nothing, a reason to keep, or a reason that will pass by itself.
+priv enum Hold { Clear, Keep(str), Wait(str) }
+
+priv fn is_deleted(t: Subject) -> bool { t.deleted_root.is_some() }
+
+/// Spellings of a folder compare by where they lead.
+priv fn canonical(mut known: Map<str, str>, path: str) -> str needs { std.sys.Fs } {
+    let full = std.path.normalize(path)
+    if known.get_cloned(full) is .Some(k) { return k }
+    let k = real_or(full)
+    known.insert(full, k.clone())
+    k
+}
+
+/// A folder deleted under a process cannot be resolved, so stored spellings are compared too.
+priv fn occupies(roots: Vec<str>, target: str) -> bool needs { std.sys.Fs } {
+    let full = std.path.normalize(target)
+    for t in [full, real_or(full)] { for r in roots { if r == t || inside(r, t) { return true } } }
+    false
+}
+
+priv fn has_terminal(roots: Vec<str>) -> bool needs { Neighbors, std.sys.Fs } fails { Trouble } {
+    for t in Neighbors.terminals()? {
+        if occupies(roots, t.cwd) { return true }
+        if t.worktree is .Some(w) && occupies(roots, w) { return true }
+    }
+    false
+}
+
+priv fn holds_project(roots: Vec<str>, projects: Vec<str>) -> bool needs { std.sys.Fs } {
+    for p in projects { if occupies(roots, p) { return true } }
+    false
+}
+
+priv fn text(o: Option<str>) -> str { match o { .Some(s) => s.clone(), .None => "" } }
+
+priv fn deleted_threads(mut d: db.Db) -> Vec<Subject> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT t.payload_json, p.workspace_root FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id = t.project_id WHERE t.deleted_at IS NOT NULL AND json_extract(t.payload_json, '$$.worktreePath') IS NOT NULL", [])?
+    let out: Vec<Subject> = []
+    for i in 0..rows.len() {
+        let v: std.json.Value = settings.parse(rows.text(i, 0)) ?? continue
+        let line = settings.get(v, "lineage")
+        let opt = settings.get(v, "branch")
+        out.push(Subject {
+            id: settings.str_at(v, "id"),
+            project: settings.str_at(v, "projectId"),
+            title: settings.str_at(v, "title"),
+            branch: opt.as_str(),
+            path: settings.get(v, "worktreePath").as_str(),
+            parent: settings.get(line, "parentThreadId").as_str(),
+            relation: match settings.str_at(line, "relationshipToParent") { "subagent" => .Subagent, "fork" => .Fork, _ => .None },
+            root: settings.str_at(line, "rootThreadId"),
+            side_chat: settings.get(line, "sideChat") is .Bool { value: true },
+            deleted_root: .Some(rows.text(i, 1)),
+        })
+    }
+    out
+}
+
+/// The managed worktree folders, following links, without file system roots. A git worktree's own dev
+/// home is seeded from real data, so there only its own folder counts.
+priv fn managed_roots(s: contracts.ServerSettings) -> Vec<str> needs { core.Config, std.sys.Fs } {
+    let p = core.Config.paths()
+    let home = core.Config.env("HOME") ?? "/"
+    let wanted: Vec<str> = [p.worktrees_dir.clone()]
+    if !is_worktree_home(p.base_dir) {
+        let named = s.previous_worktrees_directories.clone()
+        named.push(s.worktrees_directory.clone())
+        for raw in named {
+            let full: str = if raw == "~" { home.clone() } else if raw.starts_with("~/") { std.path.join(home, raw[2..raw.len()].clone()) } else { raw.clone() }
+            if full.starts_with("/") && std.path.normalize(full) != "/" && !wanted.contains(std.path.normalize(full)) { wanted.push(std.path.normalize(full)) }
+        }
+    }
+    let out: Vec<str> = []
+    for dir in wanted { if (try std.sys.Fs.resolve(dir)) is .Ok(r) { if r != "/" { out.push(r) } } }
+    out
+}
+
+/// `<worktree>/.t3` of a linked worktree (`devHome.resolveWorktreeT3Home`).
+priv fn is_worktree_home(base_dir: str) -> bool needs { std.sys.Fs } {
+    let here = std.path.normalize(base_dir)
+    loop {
+        let mark = std.path.join(here, ".git")
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(mark))) is .Ok(st) {
+            if !(st.kind is .File) { return false }
+            let raw: str = (try std.sys.Fs.read_text(mark)).ok() ?? ""
+            for line in raw.lines() {
+                let l = line.trim()
+                if !l.starts_with("gitdir:") { continue }
+                let parts: Vec<str> = [w.clone() for w in std.path.normalize(l[7..l.len()].clone().trim()).split("/") if !w.is_empty()]
+                return parts.len() >= 3 && parts[parts.len() - 2] == "worktrees" && std.path.join(here, ".t3") == std.path.normalize(base_dir)
+            }
+            return false
+        }
+        let up = parent(here)
+        if up == here { return false }
+        here = up
+    }
+}
+
+/// Linked parents are fine; a linked worktree folder, one outside the managed places and one git does
+/// not know are not.
+priv fn path_reason(path: str, roots: Vec<str>) -> Option<str> needs { std.sys.Fs } fails { Trouble } {
+    let actual = real(path)?
+    if actual != std.path.join(real(parent(path))?, base_name(path)) { return .Some("worktree is a symbolic link") }
+    if !in_any(roots, actual) { return .Some("outside the managed worktree folder") }
+    if !there(std.path.join(path, ".git"), true) || !is_linked(path)? { return .Some("not a linked worktree") }
+    .None
+}
+
+/// Nothing can bring a scratch folder's files back, so these hold whatever the retention says.
+priv fn scratch_reason(c: Case) -> Option<str> needs { store.Store, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    if real(c.path)? != std.path.join(real(parent(c.path))?, base_name(c.path)) { return .Some("folder is a symbolic link") }
+    // Every file here is untracked, and only "tracked-changes" lets cleanup delete those.
+    if !(c.rules.worktree_keep_when is .TrackedChanges) {
+        for e in listed(c.path)? { if e.name != "node_modules" { return .Some("has local files (${e.name})") } }
+    }
+    let scheduled = text_column("SELECT thread_id FROM scheduled_tasks WHERE enabled = 1 AND thread_id IS NOT NULL")?
+    for t in c.group { if scheduled.contains(t.id) { return .Some("thread has a scheduled task") } }
+    .None
+}
+
+priv struct Binding { id: str, path: str }
+priv fn bindings(mut d: db.Db) -> Vec<Binding> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT thread_id, json_extract(payload_json, '$$.worktreePath') FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND json_extract(payload_json, '$$.worktreePath') IS NOT NULL", [])?
+    [Binding { id: rows.text(i, 0), path: rows.text(i, 1) } for i in 0..rows.len()]
+}
+
+priv struct OpenSession { id: str, cwd: str }
+priv fn open_sessions(mut d: db.Db) -> Vec<OpenSession> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT json_extract(payload_json, '$$.id'), json_extract(payload_json, '$$.cwd') FROM orchestration_v2_projection_provider_sessions WHERE status != 'stopped'", [])?
+    [OpenSession { id: rows.text(i, 0), cwd: rows.text(i, 1) } for i in 0..rows.len()]
+}
+
+priv fn same_member(now: Subject, was: Subject) -> bool {
+    now.settled == was.settled && (now.settled.is_none() || now.updated == was.updated) && activity_at(now) == activity_at(was)
+}
+
+/// Reads this worktree's threads, terminals and sessions again: anything new since the first look
+/// calls the removal off.
+priv fn blocked(c: Case, mut known: Map<str, str>) -> Hold needs { Neighbors, store.Store, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let projects = text_column("SELECT workspace_root FROM projection_projects WHERE deleted_at IS NULL")?
+    projects.push(c.project.clone())
+    if holds_project(c.guarded, projects) { return .Keep("contains a project checkout") }
+    let bound: Vec<Binding> = match (try store.read { mut d => bindings(mut d)? }) { .Ok(v) => v, .Err(e) => fail sql_trouble(e) }
+    let here: Vec<str> = []
+    for b in bound { if canonical(mut known, b.path) == c.key { here.push(b.id.clone()) } }
+    if has_terminal(c.guarded)? { return .Wait("open terminal") }
+    for id in here { if Neighbors.settle_script_queued(id)? { return .Wait("settle script is queued") } }
+    if is_deleted(c.thread) {
+        if !rules_for(Neighbors.settings()?, c.thread.project).worktree_on_delete { return .Keep("thread or cleanup settings changed since check") }
+        // Deletion's own work must end, or be called off, before its checkout goes.
+        let id = c.thread.id.clone()
+        let pending: Vec<str> = match (try store.read { mut d => unfinished(mut d, id)? }) { .Ok(v) => v, .Err(e) => fail sql_trouble(e) }
+        // Failed effects never run again, so only running work can finish and free the path.
+        for s in pending { if s != "failed" { return .Wait("thread deletion is still pending") } }
+        if pending.len() > 0 { return .Keep("thread deletion is still pending") }
+    }
+    let fresh: Vec<Subject> = []
+    let all: Map<str, Subject> = Map.new()
+    for id in here {
+        if Neighbors.thread(id)? is .Some(shell) {
+            let t = subject_of(shell)
+            all.insert(t.id.clone(), t.clone())
+            fresh.push(t)
+        }
+    }
+    let moved = "thread activity or shared worktree changed since check"
+    let owners = fresh.clone()
+    if is_deleted(c.thread) { owners.push(c.thread.clone()) }
+    if fresh.len() != c.group.len() || owner_of(owners) != .Some(c.thread.id.clone()) { return .Wait(moved) }
+    for t in fresh {
+        let was: Subject = member(c.group, t.id) ?? return .Wait(moved)
+        if t.branch != c.thread.branch || !is_idle(t, c.now, c.limits) || canonical(mut known, text(t.path)) != c.key || !same_member(t, was) { return .Wait(moved) }
+    }
+    if c.chain.len() > 1 {
+        for i in 1..c.chain.len() {
+            if Neighbors.thread(c.chain[i].id)? is .Some(shell) { let t = subject_of(shell); all.insert(t.id.clone(), t) }
+        }
+        let own: Subject = member(fresh, c.thread.id) ?? return .Wait(moved)
+        let again = settlement_chain(own, all, c.now, c.limits)
+        let was = c.chain[c.chain.len() - 1].clone()
+        let same = again.len() > 0 && again[again.len() - 1].id == was.id && again[again.len() - 1].settled == was.settled && again[again.len() - 1].updated == was.updated
+        if !same { return .Keep("parent settlement changed since check") }
+    }
+    // A session can outlive its run and serve several threads.
+    let sessions: Vec<OpenSession> = match (try store.read { mut d => open_sessions(mut d)? }) { .Ok(v) => v, .Err(e) => fail sql_trouble(e) }
+    for s in sessions { if occupies(c.guarded, s.cwd) && Neighbors.session_live(s.id)? { return .Wait("provider session is still open") } }
+    .Clear
+}
+
+priv fn unfinished(mut d: db.Db, id: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT status FROM orchestration_v2_effect_outbox WHERE thread_id = ? AND status NOT IN ('succeeded', 'cancelled')", [db.text(id)])?
+    [rows.text(i, 0) for i in 0..rows.len()]
+}
+
+priv fn member(group: Vec<Subject>, id: str) -> Option<Subject> {
+    for t in group { if t.id == id { return .Some(t.clone()) } }
+    .None
+}
+
+priv fn settings_changed(c: Case) -> bool needs { Neighbors } fails { Trouble } {
+    let s = Neighbors.settings()?
+    limits_of(s) != c.limits || contracts.encode(rules_for(s, c.thread.project)) != contracts.encode(c.rules)
+}
+
+/// Facts one sweep learns once per repository.
+priv struct Remotes { defaults: Map<str, Option<str>>, refreshed: Map<str, Option<str>> }
+
+/// The default branch a remote names, asked from the remote when nothing local knows it.
+priv fn default_branch(mut r: Remotes, cwd: str, remote: str) -> Option<str> needs { core.Bus, std.sys.Process, std.sys.Clock } fails { Trouble } {
+    let key = "$cwd\0$remote"
+    if r.defaults.get_cloned(key) is .Some(b) { return b }
+    let found = remote_default(cwd, remote)?
+    if found.is_none() {
+        // A conventional name may be a feature branch, so only the remote's own word counts.
+        let asked = try git(Git { cwd: cwd.clone(), args: ["ls-remote", "--symref", "--", remote.clone(), "HEAD"], timeout_ms: 20_000 })
+        if asked is .Ok(answer) {
+            for line in answer.stdout.lines() { if line.starts_with("ref: refs/heads/") && line.ends_with("\tHEAD") { found = .Some(line[16..line.len() - 5].clone()) } }
+        }
+    }
+    r.defaults.insert(key, found.clone())
+    found
+}
+
+/// Fetches the default branch once per sweep; a failure is remembered too.
+priv fn refresh(mut r: Remotes, cwd: str, remote: str, branch: str) needs { core.Bus, std.sys.Process, std.sys.Clock } fails { Trouble } {
+    let key = "$cwd\0$remote\0$branch"
+    let was: Option<Option<str>> = r.refreshed.get_cloned(key)
+    if was is .None {
+        let got = try git(Git { cwd: cwd.clone(), args: ["fetch", "--quiet", "--no-tags", "--", remote.clone(), "+refs/heads/$branch:refs/remotes/$remote/$branch"], timeout_ms: 300_000 })
+        let failure: Option<str> = match got { .Ok(_) => .None, .Err(e) => .Some(e.reason.clone()) }
+        r.refreshed.insert(key, failure.clone())
+        was = .Some(failure)
+    }
+    if was is .Some(.Some(reason)) { fail trouble(reason) }
+}
+
+/// Why the merge or unchanged rule lets the worktree go, or the reason to keep it.
+priv enum Shipped { Go(str), Stay(str) }
+
+priv fn is_commit(s: str) -> bool {
+    if s.len() < 40 || s.len() > 64 { return false }
+    for i in 0..s.len() { let c = s.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false } }
+    true
+}
+
+priv fn shipped(c: Case, all: Map<str, Subject>, head: str, unchanged: bool, not_due: str, manual: bool, mut r: Remotes) -> Shipped needs { Neighbors, core.Bus, std.sys.Process, std.sys.Clock } fails { Trouble } {
+    let repository = std.path.normalize(c.project)
+    let remote = primary_remote(repository)?
+    let branch: str = ""
+    let base_ref: str = ""
+    match remote {
+        .None => {
+            if !unchanged { return .Stay(if c.rules.worktree_unchanged { not_due.clone() } else { "no remote is configured for merged-worktree cleanup" }) }
+            let own = git(Git { cwd: repository.clone(), args: ["symbolic-ref", "--quiet", "HEAD"], allow_fail: true })?
+            if own.code != 0 { return .Stay("project branch is unavailable") }
+            base_ref = own.stdout.trim()
+        }
+        .Some(name) => {
+            branch = default_branch(mut r, repository, name)? ?? return .Stay("default branch is unavailable")
+            base_ref = "refs/remotes/$name/$branch"
+            refresh(mut r, repository, name, branch)?
+        }
+    }
+    let base = resolve_commit(c.path, base_ref)?
+    let integrated = git_ok(c.path, ["merge-base", "--is-ancestor", head.clone(), base])?
+    if integrated && unchanged { return .Go(if remote.is_none() { "no commits beyond the project branch" } else { "no commits beyond the default branch" }) }
+    if remote.is_none() { return .Stay(if integrated { not_due.clone() } else { "has commits beyond the project branch" }) }
+    // A subagent's own branch ships through its parent's pull request or a direct merge.
+    let finished = c.rules.worktree_on_merge && c.thread.relation is .Subagent && c.chain.len() > 0
+    if integrated && finished { return .Go("work is on the default branch") }
+    if c.rules.worktree_on_merge && c.thread.branch is .Some(own) {
+        if merged(Neighbors.pull_request(c.path, own, manual)?, own, branch, head, integrated) { return .Go("pull request was merged") }
+    }
+    if finished {
+        // Squash and rebase merges leave a subagent's commits off the default branch, so its work counts
+        // once a parent's merged pull request contains it.
+        let seen: Vec<str> = [c.thread.id.clone()]
+        let child = c.thread.clone()
+        while child.relation is .Subagent {
+            let above: Subject = all.get_cloned(text(child.parent)) ?? break
+            if seen.contains(above.id) { break }
+            seen.push(above.id.clone())
+            child = above.clone()
+            let own: str = above.branch.clone() ?? continue
+            if above.branch == c.thread.branch { continue }
+            let pr: PullRequest = Neighbors.pull_request(c.path, own, manual)? ?? continue
+            let sha = text(pr.head_sha)
+            if pr.state != "merged" || pr.base_ref != branch || !is_commit(sha) { continue }
+            if git_ok(c.path, ["merge-base", "--is-ancestor", head.clone(), sha])? { return .Go("parent's pull request was merged") }
+        }
+    }
+    .Stay(not_due.clone())
+}
+
+/// The verdict on one worktree.
+priv enum Ending {
+    Gone
+    /// Already deleted by someone else: nothing to report.
+    Absent
+    Kept { reason: str, waits: bool }
+    Removed { reason: str, bytes_: Option<u64> }
+    /// A task folder's checkouts each have an entry of their own.
+    Several { removed: Vec<(str, Option<u64>)>, reason: str, kept: Vec<(str, str)> }
+}
+
+priv fn keep(reason: str) -> Ending { .Kept { reason: reason.clone(), waits: false } }
+priv fn hold(h: Hold) -> Option<Ending> {
+    match h { .Clear => .None, .Keep(r) => .Some(.Kept { reason: r.clone(), waits: false }), .Wait(r) => .Some(.Kept { reason: r.clone(), waits: true }) }
+}
+
+priv fn days(ms: i64) -> i64 { ms / DAY_MS }
+
+priv fn judge(c0: Case, all: Map<str, Subject>, roots: Vec<str>, scratch_root: Option<str>, manual: bool, entry: contracts.StorageCleanupReportEntry, mut known: Map<str, str>, mut r: Remotes) -> Ending needs { Neighbors, Disk, core.Config, core.Bus, core.Leases, store.Store, std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, std.Log } fails { Trouble } {
+    let c = Case { thread: c0.thread.clone(), group: c0.group.clone(), chain: c0.chain.clone(), rules: c0.rules.clone(), limits: c0.limits, now: c0.now, path: c0.path.clone(), key: c0.key.clone(), guarded: c0.guarded.clone(), project: c0.project.clone() }
+    let deleted = is_deleted(c.thread)
+    let scratch = c.thread.branch.is_none() && scratch_root == .Some(parent(c.key))
+    if !there(c.path, true) && !scratch && Neighbors.task_folder(c.path)?.is_none() { return .Absent }
+    let folder = if scratch { Option<contracts.TaskFolder>.None } else { Neighbors.task_folder(c.path)? }
+    if folder is .Some(f) { c.guarded = [f.root.clone(), real_or(f.root)] }
+    if !exists(c.guarded[0])? { return .Absent }
+    if deleted && !c.rules.worktree_on_delete { return keep("no rules apply") }
+    let members = c.group.clone()
+    if deleted { members.push(c.thread.clone()) }
+    if members.len() > 1 && owner_of(members).is_none() { return keep("shared by ${members.len()} threads") }
+    if c.project.is_empty() { return keep("project is unavailable") }
+    for t in c.group { if !is_idle(t, c.now, c.limits) { return .Kept { reason: "thread is running or has pending work", waits: true } } }
+    if c.thread.branch.is_none() && !scratch { return keep("thread has no branch") }
+    for t in c.group { if t.branch != c.thread.branch { return keep("a subagent thread's branch differs from this worktree's branch") } }
+    if has_terminal(c.guarded)? { return .Kept { reason: "open terminal", waits: true } }
+    for t in members { if Neighbors.settle_script_queued(t.id)? { return .Kept { reason: "settle script is queued", waits: true } } }
+    let active: i64 = 0
+    for t in c.group { active = std.num.max(active, activity_at(t)) }
+    let settling = c.group.clone()
+    for i in 1..std.num.max(c.chain.len(), 1) { settling.push(c.chain[i].clone()) }
+    for t in settling { if t.settled.is_some() && c.now - std.num.max(t.updated, active) < SETTLE_GRACE_MS { return .Kept { reason: "settled moments ago", waits: true } } }
+
+    let settled_for: Option<i64> = if c.chain.is_empty() { .None } else { .Some(c.now - std.num.max(c.chain[c.chain.len() - 1].settled ?? c.now, active)) }
+    let idle_days = days(c.now - active)
+    let old = !deleted && c.rules.worktree_after_days is .Some(n) && active < c.now - n * DAY_MS
+    let settled = settled_for is .Some(ms) && c.rules.worktree_settled_after_days is .Some(n) && ms >= n * DAY_MS
+    // A worktree has no changes before its first commit, so only finished threads count as unchanged.
+    let unchanged = c.rules.worktree_unchanged && (c.chain.len() > 0 || c.thread.archived.is_some())
+    let why = if deleted { "thread was deleted" } else if old { "inactive for $idle_days days" } else { "settled for ${days(settled_for ?? 0)} days" }
+    let timed = c.rules.worktree_after_days.is_some() || c.rules.worktree_settled_after_days.is_some()
+    let not_due: str = if !deleted && c.rules.worktree_after_days is .Some(n) { "inactive for $idle_days of $n days" }
+        else if c.rules.worktree_settled_after_days is .Some(n) { match settled_for { .Some(ms) => "settled for ${days(ms)} of $n days", .None => "not settled" } }
+        else if c.rules.worktree_on_merge { "not merged" }
+        else if unchanged { "has commits beyond the default branch" }
+        else if c.rules.worktree_unchanged { "not settled" }
+        else { "no rules apply" }
+    let due = deleted || old || settled
+    if scratch {
+        // The merge and unchanged rules read git, which a scratch folder does not have.
+        if !due { return keep(if timed { not_due } else { "no rules apply" }) }
+        return remove_scratch(c, why, mut known)?
+    }
+    if !due && !unchanged && !c.rules.worktree_on_merge { return keep(not_due) }
+    if folder is .Some(f) && due { return remove_folder(c, f, why, .None, roots, entry, mut known)? }
+    if folder is .Some(f) {
+        // The merge and unchanged rules read the thread's branch in the project checkout.
+        if !f.project_is_worktree { return keep(not_due) }
+        if !exists(c.path)? { return .Absent }
+    }
+    if path_reason(c.path, roots)? is .Some(reason) { return keep(reason) }
+    let projects = text_column("SELECT workspace_root FROM projection_projects WHERE deleted_at IS NULL")?
+    projects.push(c.project.clone())
+    if holds_project([c.path.clone(), c.key.clone()], projects) { return keep("contains a project checkout") }
+    if branch_changed(c.path, c.thread.branch, false)? {
+        // A deleted owner cannot follow, so its remaining subagents stay on its branch.
+        if !deleted { Neighbors.follow_branch(real(c.path)?) }
+        return keep("repository or branch changed")
+    }
+    let head = resolve_commit(c.path, "HEAD")?
+    let reason = why
+    if !due {
+        match shipped(c, all, head, unchanged, not_due, manual, mut r)? { .Stay(s) => return keep(s), .Go(g) => reason = g.clone() }
+    }
+    if folder is .Some(f) { return remove_folder(c, f, reason, .Some(head), roots, entry, mut known)? }
+    // A full status walks the whole checkout, so only a worktree that may go pays for it.
+    if local_changes(c.path, c.rules)? is .Some(s) { return keep(s) }
+    if hold(blocked(c, mut known)?) is .Some(e) { return e }
+    // Measured before the lease: provider startup must not wait for the walk.
+    let m = measure(c.path, .Checkout, 0)
+    if m.reason is .Some(s) { return keep(s) }
+    core.enter_lease(c.path)
+    defer core.Leases.leave(c.path)
+    remove_one(c, roots, head, reason, m.bytes_, entry, mut known)?
+}
+
+/// Under the lease: every check again, then the removal.
+priv fn remove_one(c: Case, roots: Vec<str>, head: str, reason: str, bytes: Option<u64>, entry: contracts.StorageCleanupReportEntry, mut known: Map<str, str>) -> Ending needs { Neighbors, core.Config, core.Bus, store.Store, std.sys.Process, std.sys.Clock, std.sys.Fs, std.Log } fails { Trouble } {
+    if path_reason(c.path, roots)? is .Some(s) { return keep(s) }
+    if hold(blocked(c, mut known)?) is .Some(e) { return e }
+    if branch_changed(c.path, c.thread.branch, false)? { return keep("repository or branch changed since check") }
+    if resolve_commit(c.path, "HEAD")? != head { return keep("commit changed since check") }
+    if local_changes(c.path, c.rules)? is .Some(s) { return keep(s) }
+    if settings_changed(c)? { return keep("settings changed since check") }
+    let sub = submodule_removal(c.path, c.rules)
+    if sub.reason is .Some(s) { return keep(s) }
+    if sub.force { if local_changes(c.path, c.rules)? is .Some(s) { return keep(s) } }
+    let repository = repository_of(c.path)?
+    // A forced removal discards local files anyway; cleaning first would only widen its last window.
+    if c.rules.worktree_keep_when is .TrackedChanges && !sub.force { clean_checkout(c.path)? }
+    let admin = admin_dir(c.path)?
+    if (try remove_worktree(repository, c.path, sub.force)) is .Err(e) {
+        note_leftover(admin, entry)
+        fail e
+    }
+    Neighbors.status_changed(c.project)
+    // The thread keeps its branch and path, so its next turn can make the checkout again.
+    std.Log.info("storage cleanup removed worktree", [std.log.Field.Str("threadId", c.thread.id)])
+    .Removed { reason: reason.clone(), bytes_: bytes }
+}
+
+priv fn remove_scratch(c: Case, why: str, mut known: Map<str, str>) -> Ending needs { Neighbors, Disk, core.Bus, core.Leases, store.Store, std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, std.Log } fails { Trouble } {
+    if scratch_reason(c)? is .Some(s) { return keep(s) }
+    if hold(blocked(c, mut known)?) is .Some(e) { return e }
+    let m = measure(c.path, .PlainFolder, UNDER_LEASE_MS)
+    if m.reason is .Some(s) { return keep(s) }
+    core.enter_lease(c.path)
+    defer core.Leases.leave(c.path)
+    remove_scratch_leased(c, why, m.bytes_, mut known)?
+}
+
+priv fn remove_scratch_leased(c: Case, why: str, bytes: Option<u64>, mut known: Map<str, str>) -> Ending needs { Neighbors, Disk, core.Bus, store.Store, std.sys.Process, std.sys.Clock, std.sys.Fs, std.Log } fails { Trouble } {
+    // Walked again: a repository deleted with the folder is gone for good. The cheap checks run last.
+    if measure(c.path, .PlainFolder, UNDER_LEASE_MS).reason is .Some(s) { return keep(s) }
+    if scratch_reason(c)? is .Some(s) { return keep(s) }
+    if hold(blocked(c, mut known)?) is .Some(e) { return e }
+    if settings_changed(c)? { return keep("settings changed since check") }
+    std.sys.Fs.remove_tree(c.path) catch { std.sys.IoError { path, kind } => fail trouble("$path: $kind") }
+    std.Log.info("storage cleanup removed scratch folder", [std.log.Field.Str("threadId", c.thread.id)])
+    .Removed { reason: why.clone(), bytes_: bytes }
+}
+
+/// A checkout's commits must be on a remote or on its repository's own branch, or removing it loses them.
+priv fn unshipped(f: contracts.TaskFolder, path: str, repository: str, project_head: str) -> Option<str> needs { core.Bus, std.sys.Process, std.sys.Clock } fails { Trouble } {
+    let head = resolve_commit(path, "HEAD")?
+    if path == f.project_path { return if head == project_head { .None } else { .Some("commit changed since check") } }
+    if !git_text(path, ["for-each-ref", "--count=1", "--format=%(refname)", "--contains", head.clone(), "refs/remotes"])?.is_empty() { return .None }
+    if git_ok(repository, ["merge-base", "--is-ancestor", head, "HEAD"])? { .None } else { .Some("has commits that are not merged or pushed") }
+}
+
+priv struct Inspected { keep: Option<str>, force: bool, bytes_: Option<u64> }
+
+priv fn inspect_checkout(c: Case, f: contracts.TaskFolder, path: str, repository: str, project_head: Option<str>, roots: Vec<str>) -> Inspected needs { Neighbors, Disk, core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Trouble } {
+    let stay = path_reason(path, roots)?
+    if stay.is_none() && branch_changed(path, .None, true)? { stay = .Some("repository or branch changed") }
+    if stay.is_none() { stay = local_changes(path, c.rules)? }
+    if stay.is_none() && project_head is .Some(h) { stay = unshipped(f, path, repository, h)? }
+    if stay.is_some() { return Inspected { keep: stay, force: false, bytes_: .None } }
+    let m = measure(path, .Checkout, UNDER_LEASE_MS)
+    if m.reason.is_some() { return Inspected { keep: m.reason.clone(), force: false, bytes_: m.bytes_ } }
+    if settings_changed(c)? { return Inspected { keep: .Some("settings changed since check"), force: false, bytes_: m.bytes_ } }
+    // Before anything is deleted: a submodule may be why this checkout stays whole.
+    let sub = submodule_removal(path, c.rules)
+    if sub.reason.is_some() { return Inspected { keep: sub.reason.clone(), force: sub.force, bytes_: m.bytes_ } }
+    if c.rules.worktree_keep_when is .TrackedChanges && !sub.force { clean_checkout(path)? }
+    Inspected { keep: if sub.force { local_changes(path, c.rules)? } else { .None }, force: sub.force, bytes_: m.bytes_ }
+}
+
+/// `project_head` is the commit the merge or unchanged rule passed; `.None` when the folder goes
+/// whatever its commits.
+priv fn remove_folder(c: Case, f: contracts.TaskFolder, reason: str, project_head: Option<str>, roots: Vec<str>, entry: contracts.StorageCleanupReportEntry, mut known: Map<str, str>) -> Ending needs { Neighbors, Disk, core.Config, core.Bus, core.Leases, store.Store, std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, std.Log } fails { Trouble } {
+    if hold(blocked(c, mut known)?) is .Some(e) { return e }
+    core.enter_lease(c.path)
+    defer core.Leases.leave(c.path)
+    remove_folder_leased(c, f, reason, project_head, roots, entry, mut known)?
+}
+
+priv fn remove_folder_leased(c: Case, f: contracts.TaskFolder, reason: str, project_head: Option<str>, roots: Vec<str>, entry: contracts.StorageCleanupReportEntry, mut known: Map<str, str>) -> Ending needs { Neighbors, Disk, core.Config, core.Bus, store.Store, std.sys.Process, std.sys.Clock, std.sys.Fs, std.Log } fails { Trouble } {
+    if hold(blocked(c, mut known)?) is .Some(e) { return e }
+    if settings_changed(c)? { return keep("settings changed since check") }
+    let checkouts: Vec<(str, str)> = [(x.worktree_path.clone(), x.repository_path.clone()) for x in f.repositories]
+    if f.project_is_worktree { checkouts.push((f.project_path.clone(), f.project_root.clone())) }
+    let verdicts: Vec<Verdict> = []
+    let sizes: Map<str, Option<u64>> = Map.new()
+    let admins: Map<str, str> = Map.new()
+    for x in checkouts {
+        if (try admin_dir(x.0)) is .Ok(a) { admins.insert(x.0.clone(), a) }
+        let i = inspect_checkout(c, f, x.0, x.1, project_head, roots) catch { Trouble { reason: why } => Inspected { keep: .Some(why.clone()), force: false, bytes_: .None } }
+        sizes.insert(x.0.clone(), i.bytes_)
+        verdicts.push(Verdict { path: x.0.clone(), keep: i.keep.clone(), force: i.force })
+    }
+    let done = Neighbors.remove_task_folder(f.root, is_deleted(c.thread), verdicts)?
+    for k in done.kept { if admins.get_view(k.0) is .Some(a) { note_leftover(a, contracts.StorageCleanupReportEntry { path: .Some(k.0.clone()), ..entry.clone() }) } }
+    Neighbors.status_changed(c.project)
+    std.Log.info("storage cleanup removed task folder", [std.log.Field.Str("threadId", c.thread.id), std.log.Field.Uint("removed", done.removed.len()), std.log.Field.Uint("kept", done.kept.len())])
+    .Several { removed: [(p.clone(), sizes.get_cloned(p) ?? .None) for p in done.removed], reason: reason.clone(), kept: [(k.0.clone(), k.1.clone()) for k in done.kept] }
+}
+
+/// Judges every worktree of a live or deleted thread, then reports folders no thread uses.
+pub fn clean_worktrees(s: contracts.ServerSettings, now: i64, manual: bool, mut sizes: Sizes, mut entries: Vec<contracts.StorageCleanupReportEntry>) -> Pass needs { Neighbors, Disk, core.Config, core.Bus, core.Leases, store.Store, std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, std.Log } fails { Trouble } {
+    let pass = Pass {}
+    if !any_rules(s, false) { return pass }
+    let roots = managed_roots(s)
+    let scratch: Option<str> = (try std.sys.Fs.resolve(std.path.join(core.Config.paths().base_dir, "scratch"))).ok()
+    let known: Map<str, str> = Map.new()
+    let gone: Vec<Subject> = match (try store.read { mut d => deleted_threads(mut d)? }) { .Ok(v) => v, .Err(e) => fail sql_trouble(e) }
+    // A deleted thread without a branch owns only a scratch folder; any other path is not its own.
+    gone.retain { t => t.branch.is_some() || (scratch is .Some(root) && parent(real_or(std.path.normalize(text(t.path)))) == root) }
+    let all: Map<str, Subject> = Map.new()
+    let groups: Map<str, Vec<Subject>> = Map.new()
+    for shell in Neighbors.threads()? {
+        let t = subject_of(shell)
+        if t.path is .Some(p) { groups.push_entry(canonical(mut known, p), t.clone()) }
+        all.insert(t.id.clone(), t)
+    }
+    let gone_at: Map<str, Vec<Subject>> = Map.new()
+    for t in gone { gone_at.push_entry(canonical(mut known, text(t.path)), t.clone()) }
+    let candidates: Vec<Subject> = []
+    for key in groups.keys_view() {
+        let group: Vec<Subject> = groups.get_cloned(key) ?? []
+        // A deleted thread still owns the worktree its remaining subagents share, but only its own rule acts.
+        let chosen: Option<Subject> = .None
+        for d in gone_at.get_cloned(key) ?? [] {
+            let with: Vec<Subject> = [d.clone()]
+            for g in group { with.push(g.clone()) }
+            if chosen.is_none() && rules_for(s, d.project).worktree_on_delete && owner_of(with) == .Some(d.id.clone()) { chosen = .Some(d.clone()) }
+        }
+        if chosen.is_none() { chosen = member(group, owner_of(group) ?? group[0].id) }
+        if chosen is .Some(t) { candidates.push(t.clone()) }
+    }
+    for t in gone { if !groups.contains(canonical(mut known, text(t.path))) { candidates.push(t.clone()) } }
+
+    let remotes = Remotes { defaults: Map.new(), refreshed: Map.new() }
+    for t in candidates {
+        let rules = rules_for(s, t.project)
+        if !is_active(rules) { continue }
+        let path = std.path.normalize(text(t.path))
+        let key = canonical(mut known, path)
+        let project: str = match t.deleted_root { .Some(root) => root.clone(), .None => project_root(t.project)? }
+        let c = Case {
+            thread: t.clone(),
+            group: groups.get_cloned(key) ?? [],
+            chain: if is_deleted(t) { [] } else { settlement_chain(t, all, now, limits_of(s)) },
+            rules,
+            limits: limits_of(s),
+            now,
+            guarded: [path.clone(), key.clone()],
+            path: path.clone(),
+            key,
+            project: project.clone(),
+        }
+        let entry = contracts.StorageCleanupReportEntry {
+            kind: .Worktree, outcome: .Kept, reason: "", path: .Some(path.clone()),
+            project_path: if project.is_empty() { .None } else { .Some(project) },
+            thread_id: .Some(contracts.ThreadId { value: t.id.clone() }), thread_title: .Some(t.title.clone()),
+        }
+        let owned = is_deleted(t) && c.rules.worktree_on_delete
+        match (try judge(c, all, roots, scratch, manual, entry, mut known, mut remotes)) {
+            .Err(e) => {
+                entries.push(contracts.StorageCleanupReportEntry { outcome: .Failed, reason: e.reason.clone(), ..entry })
+                if owned { pass.kept.push(path) }
+                std.Log.warn("storage cleanup failed for worktree", [std.log.Field.Str("threadId", t.id), std.log.Field.Str("error", e.reason)])
+            }
+            .Ok(.Absent) | .Ok(.Gone) => {}
+            .Ok(.Kept { reason, waits }) => {
+                entries.push(contracts.StorageCleanupReportEntry { reason: sentence(reason), ..entry })
+                if owned { pass.kept.push(path); if waits { pass.waiting = true } }
+            }
+            .Ok(.Removed { reason, bytes_ }) => entries.push(contracts.StorageCleanupReportEntry { outcome: .Removed, reason: sentence(reason), bytes_: as_f64(bytes_), ..entry })
+            .Ok(.Several { removed, reason, kept }) => {
+                for x in removed { entries.push(contracts.StorageCleanupReportEntry { outcome: .Removed, path: .Some(x.0.clone()), reason: sentence(reason), bytes_: as_f64(x.1), ..entry.clone() }) }
+                for x in kept { entries.push(contracts.StorageCleanupReportEntry { path: .Some(x.0.clone()), reason: sentence(x.1), ..entry.clone() }) }
+                if owned && kept.len() > 0 { pass.kept.push(path) }
+            }
+        }
+    }
+    report_orphans(roots, scratch, manual, mut sizes, mut entries)?
+    pass
+}
+
+pub fn as_f64(n: Option<u64>) -> Option<f64> { match n { .Some(v) => .Some(v.to_f64()), .None => .None } }
+
+priv fn project_root(id: str) -> str needs { store.Store, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    match (try store.read { mut d => db.query(mut d, "SELECT workspace_root FROM projection_projects WHERE project_id = ? AND deleted_at IS NULL", [db.text(id)])?.text(0, 0) }) { .Ok(v) => v.clone(), .Err(e) => fail sql_trouble(e) }
+}

@@ -1,0 +1,254 @@
+/// The sweep as a service: hourly, after changes to its rules, after a thread is deleted, and when a
+/// person asks. One runs at a time.
+///
+/// Covers [[Cleanup]], [[Cleanup.Live]], [[Cleanup.Rpc]], [[Cleanup.Loops]], [[Cleanup.Contrib]],
+/// [[REPORT_TOPIC]], [[thread_deleted]], [[session_ended]].
+namespace storage
+
+pub const REPORT_TOPIC: str = "storage.cleanup"
+const REPORT_LIMIT: u64 = 200
+const EVERY_MS: i64 = 3_600_000
+
+pub shareable service Cleanup {
+    /// Sweeps now and answers the report, after a sweep already running.
+    fn run_now(manual: bool) -> contracts.StorageCleanupReport fails { Trouble }
+    fn report() -> (u64, Option<contracts.StorageCleanupReport>)
+    /// Asks for an automatic sweep. Requests made while one waits are one request.
+    fn request()
+    /// Whether a sweep is due: requested, or an hour since the last.
+    fn due() -> bool
+    /// A thread was deleted: its worktree waits for the sweep after this moment.
+    fn note_deleted()
+    /// Whether a session that ended in `cwd` may have freed a deleted thread's worktree.
+    fn may_free(cwd: str) -> bool
+}
+
+priv struct CleanupState {
+    seq: u64 = 0,
+    report: Option<contracts.StorageCleanupReport> = .None,
+    wanted: bool = true,
+    last_ms: i64 = 0,
+    waiting: bool = true,
+    kept: Vec<str> = [],
+    deletions: u64 = 0,
+    swept: u64 = 0,
+}
+
+pub layer Cleanup.Live: Cleanup needs { Neighbors, Disk, core.Config, core.Bus, core.Leases, store.Store, std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, std.Log } {
+    let st: std.sync.Shared<std.sync.Mutex<CleanupState>> = std.sync.Shared.new_mutex<CleanupState>(CleanupState {})
+    let sizes: std.sync.Shared<std.sync.Mutex<Sizes>> = std.sync.Shared.new_mutex<Sizes>(Sizes { known: Map.new() })
+
+    fn run_now(manual: bool) -> contracts.StorageCleanupReport fails { Trouble } {
+        core.enter_lease(SWEEP_LEASE)
+        defer core.Leases.leave(SWEEP_LEASE)
+        let before = std.sync.Shared.with_mutex(st, { mut s => begin_sweep(mut s) })
+        let known = std.sync.Shared.with_mutex(sizes, { mut s => std.mem.replace(mut s.known, Map.new()) })
+        let carried = Sizes { known }
+        let (report, pass) = sweep(manual, mut carried)?
+        std.sync.Shared.with_mutex(sizes, { mut s => s.known = carried.known.clone() })
+        let event = std.sync.Shared.with_mutex(st, { mut s => end_sweep(mut s, report, pass, before) })
+        core.Bus.publish(event)
+        report
+    }
+    fn report() -> (u64, Option<contracts.StorageCleanupReport>) { std.sync.Shared.with_mutex(st, { mut s => (s.seq, s.report.clone()) }) }
+    fn request() { std.sync.Shared.with_mutex(st, { mut s => s.wanted = true }) }
+    fn due() -> bool {
+        let now = core.now_ms()
+        std.sync.Shared.with_mutex(st, { mut s => s.wanted || now - s.last_ms >= EVERY_MS })
+    }
+    fn note_deleted() { std.sync.Shared.with_mutex(st, { mut s => { s.deletions += 1; s.wanted = true } }) }
+    fn may_free(cwd: str) -> bool { std.sync.Shared.with_mutex(st, { mut s => s.waiting || s.deletions != s.swept || in_any_or_equal(s.kept, cwd) }) }
+}
+
+/// Not a folder anyone leases.
+const SWEEP_LEASE: str = "storage cleanup"
+
+priv fn in_any_or_equal(roots: Vec<str>, cwd: str) -> bool {
+    let at = std.path.normalize(cwd)
+    for r in roots { if r == at || inside(r, at) { return true } }
+    false
+}
+
+priv fn begin_sweep(mut s: CleanupState) -> u64 {
+    s.wanted = false
+    s.deletions
+}
+
+priv fn end_sweep(mut s: CleanupState, report: contracts.StorageCleanupReport, pass: Pass, deletions: u64) -> core.Event {
+    s.seq += 1
+    s.report = .Some(report.clone())
+    s.waiting = pass.waiting
+    s.kept = pass.kept.clone()
+    // A deletion stays pending until a sweep that started after it finishes.
+    s.swept = deletions
+    s.last_ms = core.parse_iso(report.finished_at) ?? 0
+    core.Event { topic: REPORT_TOPIC, seq: s.seq, json: contracts.encode(report) }
+}
+
+priv fn plain_entry(kind: contracts.StorageCleanupReportEntryKind, outcome: contracts.StorageCleanupReportEntryOutcome, reason: str, freed: Freed) -> contracts.StorageCleanupReportEntry {
+    contracts.StorageCleanupReportEntry {
+        kind, outcome, reason: reason.clone(), path: .None, thread_id: .None, thread_title: .None,
+        bytes_: if freed.files > 0 { .Some(freed.bytes_.to_f64()) } else { .None },
+        files: if freed.files > 0 { .Some(freed.files.to_f64()) } else { .None },
+    }
+}
+
+priv fn sweep(manual: bool, mut sizes: Sizes) -> (contracts.StorageCleanupReport, Pass) needs { Neighbors, Disk, core.Config, core.Bus, core.Leases, store.Store, std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, std.Log } fails { Trouble } {
+    let now = core.now_ms()
+    let s = Neighbors.settings()?
+    let paths = core.Config.paths()
+    let entries: Vec<contracts.StorageCleanupReportEntry> = []
+    if (try clean_checkpoint_refs()) is .Err(e) { std.Log.warn("checkpoint ref cleanup failed", [std.log.Field.Str("error", e.reason)]) }
+    if (try retry_leftovers(mut entries)) is .Err(e) {
+        let failed = plain_entry(.Worktree, .Failed, "Could not read the record of leftover git metadata: ${e.reason}", Freed {})
+        failed.path = .Some(leftovers_path())
+        entries.push(failed)
+        std.Log.warn("storage cleanup could not read leftover git metadata", [std.log.Field.Str("error", e.reason)])
+    }
+    let pass: Pass = match (try clean_worktrees(s, now, manual, mut sizes, mut entries)) {
+        .Ok(p) => p
+        .Err(e) => {
+            entries.push(plain_entry(.Worktree, .Failed, e.reason, Freed {}))
+            std.Log.warn("worktree cleanup failed", [std.log.Field.Str("error", e.reason)])
+            Pass { waiting: true }
+        }
+    }
+    clean_category(.BrowserArtifacts, paths.browser_artifacts_dir, s.storage_cleanup.browser_artifacts_after_days, now, mut entries)
+    clean_category(.Logs, paths.logs_dir, s.storage_cleanup.logs_after_days, now, mut entries)
+    (report_of(manual, now, core.now_ms(), move entries), pass)
+}
+
+priv fn clean_category(kind: contracts.StorageCleanupReportEntryKind, root: str, after: Option<i64>, now: i64, mut entries: Vec<contracts.StorageCleanupReportEntry>) needs { Neighbors, core.Config, store.Store, std.sys.Clock, std.sys.Fs, std.Log } {
+    let limit: i64 = after ?? return
+    let logs = kind is .Logs
+    let freed = Freed {}
+    match (try clean_files(root, limit, logs, now, mut freed)) {
+        .Err(e) => {
+            entries.push(plain_entry(kind, .Failed, e.reason, freed))
+            std.Log.warn("storage file cleanup failed", [std.log.Field.Str("error", e.reason)])
+        }
+        .Ok(_) => {
+            let what = if freed.files == 1 { if logs { "rotated log" } else { "browser artifact" } } else if logs { "rotated logs" } else { "browser artifacts" }
+            entries.push(plain_entry(kind, if freed.files > 0 { .Removed } else { .Kept }, if freed.files == 0 { "No expired files" } else { "Removed ${freed.files} $what" }, freed))
+        }
+    }
+}
+
+/// Failures first, then removals, then folders no thread uses.
+priv fn rank(e: contracts.StorageCleanupReportEntry) -> u64 {
+    match e.outcome {
+        .Failed => 0
+        .Removed => 1
+        .Kept => if e.kind is .Worktree && e.thread_id.is_none() { 2 } else { 3 }
+    }
+}
+
+pub fn report_of(manual: bool, started: i64, finished: i64, move entries: Vec<contracts.StorageCleanupReportEntry>) -> contracts.StorageCleanupReport {
+    let counts = contracts.StorageCleanupReportCounts { removed: 0.0, kept: 0.0, failed: 0.0 }
+    let freed: f64 = 0.0
+    for e in entries {
+        match e.outcome { .Removed => counts.removed += 1.0, .Kept => counts.kept += 1.0, .Failed => counts.failed += 1.0 }
+        if !(e.outcome is .Kept) { freed += e.bytes_ ?? 0.0 }
+    }
+    let shown: Vec<contracts.StorageCleanupReportEntry> = []
+    for r in 0..4 { for e in entries { if rank(e) == r && shown.len() < REPORT_LIMIT { shown.push(e.clone()) } } }
+    contracts.StorageCleanupReport {
+        trigger: if manual { .Manual } else { .Automatic },
+        started_at: core.iso(started),
+        finished_at: core.iso(finished),
+        omitted_count: (entries.len() - shown.len()).to_f64(),
+        entries: shown,
+        counts,
+        bytes_freed: freed,
+    }
+}
+
+/// For whoever deletes threads.
+pub fn thread_deleted() needs { Cleanup } { Cleanup.note_deleted() }
+
+/// For whoever ends provider sessions: a stop can free a deleted thread's worktree.
+pub fn session_ended(cwd: str) needs { Cleanup, Neighbors } {
+    if !Cleanup.may_free(cwd) { return }
+    if (try Neighbors.settings()) is .Ok(s) && any_rules(s, true) { Cleanup.request() }
+}
+
+pub layer Cleanup.Rpc: rpc.Methods needs { rpc.Methods, Cleanup, core.Bus } {
+    fn list(mut out: rpc.Table) {
+        out.add(.ServerRunStorageCleanup, .Slow)
+        out.add(.ServerGetStorageCleanupReport, .Fast)
+        rpc.Methods.list(mut out)
+    }
+    fn call(c: rpc.Call) -> rpc.Exit {
+        match c.method {
+            .ServerRunStorageCleanup => match (try Cleanup.run_now(true)) {
+                .Ok(r) => rpc.Exit.ok(r)
+                .Err(e) => .Die { message: e.reason.clone() }
+            }
+            _ => rpc.Methods.call(c)
+        }
+    }
+    fn open(c: rpc.Call) -> rpc.Exit {
+        match c.method {
+            .ServerGetStorageCleanupReport => {
+                core.Bus.follow(c.feed, REPORT_TOPIC)
+                let (seq, last) = Cleanup.report()
+                let _ = c.push(contracts.ServerGetStorageCleanupReportSuccess { value: last })
+                core.Bus.skip_through(c.feed, seq)
+                .Open
+            }
+            _ => rpc.Methods.open(c)
+        }
+    }
+    fn pull(c: rpc.Call) -> rpc.Exit { rpc.Methods.pull(c) }
+}
+
+pub layer Cleanup.Loops: core.Loops needs { core.Loops, Cleanup, Neighbors, settings.Settings, std.tasks.Tasks, std.Log } {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: "storage.cleanup" })
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) {
+        if name != "storage.cleanup" { return core.Loops.run(name, arg) }
+        let rules = ""
+        let version: u64 = 0
+        while !std.tasks.scope_cancelled() {
+            // A change to the rules asks for a sweep; other settings do not.
+            if settings.Settings.version() != version || rules.is_empty() {
+                version = settings.Settings.version()
+                let now = rules_text()
+                if !rules.is_empty() && now != rules { Cleanup.request() }
+                rules = now
+            }
+            if Cleanup.due() {
+                if (try Cleanup.run_now(false)) is .Err(e) { std.Log.warn("storage cleanup failed", [std.log.Field.Str("error", e.reason)]) }
+            }
+            if (try std.tasks.sleep(std.time.seconds(1))).is_err() { return }
+        }
+    }
+}
+
+/// The settings that decide what a sweep removes, as one text to compare.
+priv fn rules_text() -> str needs { Neighbors } {
+    match (try Neighbors.settings()) {
+        .Err(_) => "unreadable"
+        .Ok(s) => {
+            let out = contracts.encode(s.storage_cleanup)
+            out.push(contracts.encode(rules_for(s, "")))
+            for id in s.project_settings_overrides.keys_view() { out.push(id); out.push(contracts.encode(rules_for(s, id))) }
+            out
+        }
+    }
+}
+
+pub layer Cleanup.Contrib: environment.Contrib needs { environment.Contrib } {
+    fn config(ask: environment.ConfigAsk, mut out: contracts.ServerConfig) { environment.Contrib.config(ask, mut out) }
+    fn topics(ask: environment.ConfigAsk, mut out: Vec<str>) { environment.Contrib.topics(ask, mut out) }
+    fn capabilities(mut out: contracts.ExecutionEnvironmentCapabilities) {
+        out.storage_cleanup = .Some(true)
+        out.storage_cleanup_run = .Some(true)
+        environment.Contrib.capabilities(mut out)
+    }
+}
+
+/// What a server lists to include this package.
+pub bundle Live = { Disk.Host, History.Keep, Space.Live, Space.Rpc, Space.Loops, Neighbors.Unknown, Cleanup.Live, Cleanup.Rpc, Cleanup.Loops, Cleanup.Contrib }
