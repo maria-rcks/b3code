@@ -129,8 +129,8 @@ Also missing or different:
   `agentproc` watcher ends it with this one. Native protocol logs are not written.
 - `localeCompare` for skill names covers ASCII order only. `CursorSdk.ts`'s guards against the SDK's unhandled rejections
   live in the worker, so they come with it.
-- Account usage: `Accounts` and `read_account_usage` are complete, but nothing schedules them until a usage scan exists.
-  Requests do not use a proxy, and a large account's pages were only tested against stubs.
+- Account usage is scheduled by `usage`. Its requests do not use a proxy, and a large account's pages were only tested
+  against stubs.
 - Text generation returns the raw reply; decoding the JSON and asking once more is the caller's part.
 - Never run: anything against Cursor's real service. The browser sign-in's HTTP steps are tested one by one with stubs.
 
@@ -800,3 +800,32 @@ made-up credentials, the TypeScript token helper and `proper-lockfile`. No real 
 ## orch_threads: orchestration.dispatchCommand
 - Client command analytics (`recordClientCommandAnalytics`) are not recorded.
 - When claiming a file fails on a file system error, TypeScript shows the innermost system error; this server shows "Attachment 'x' cannot be sent: ...".
+
+
+## usage
+
+What is here is compared with the TypeScript server by `harness/usage/run.sh` (generated histories of every reader, prices
+and Cursor's dashboard from local fakes) and by the `usage` and `usage-hubs` parity groups.
+
+- **The `/usage-limits` command** (`withUsageLimitsCommands`) is not added to the providers sent to clients. It belongs where
+  `providers` answers and streams its list; `usage.LimitSources.current()` has the hubs it needs.
+- **When a limited turn can go on.** `usage.LimitResets.reset_at(driver, endpoint, model)` answers for a turn that failed on
+  a hub's limit without a reset time. No adapter asks it yet, so such a failure names no time.
+- **Hub quotas in the config stream** come with the first snapshot (`config.usageLimitSources`) where TypeScript sends a
+  `usageLimitSourcesUpdated` event right after it. Changes arrive as that event in both.
+- **TLS failures of a hub** all read `UNABLE_TO_VERIFY_LEAF_SIGNATURE` when nobody vouches for its certificate; Node tells
+  self-signed certificates and missing issuers apart. Needs the reason from `http.tls`.
+- **Compressed Codex rollouts** (`.jsonl.zst`) are unpacked into memory whole. `std.compress.zstd` has no streaming decoder, so
+  a scan's peak grows by the largest unpacked rollout, at most 8 GB. TypeScript streams them.
+- **OpenCode's cache stamps** hold no creation time, which `std.sys.Stat` lacks. Each server reads the other's cache file but
+  scans those databases again once. Totals are the same.
+- **While OpenCode or Antigravity databases are scanned**, a provisional answer waits for that scan; TypeScript answers from
+  what it had. The reader's state is locked during a scan; it needs a copy to answer from.
+- **Dates in prose.** `Date.parse` also takes texts such as `Sat, 01 Aug 2026 10:00:00 GMT`; here such a record is skipped.
+  ISO dates and V8's variants of them are read, and the agents write those.
+- **Sorting** follows `localeCompare` for ASCII and code points beyond it, so rows of models with other letters may come in
+  another order. **Lone surrogates** in a transcript become U+FFFD. Lines nested deeper than 400 levels are skipped.
+- **Time zones** come from the machine's zone files. Without them every zone reads as UTC.
+- **`UsageReadError`** carries no `cause`.
+- **Windows and macOS** paths (drive letters, `%APPDATA%`, `~/Library`) are ported where they are plain path rules, and none
+  of it has run there.
