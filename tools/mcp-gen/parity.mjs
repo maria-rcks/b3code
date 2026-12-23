@@ -36,6 +36,17 @@ const view = (r, url) => {
   return `${r.status}\n${headers.join("\n")}\n${r.text}`;
 };
 
+// A real server registers `send_to_user` after the HTML tools; the rig's stubs register it before them.
+const realOrder = (text) => {
+  if (!text.includes('"name":"send_to_user"') || !text.includes('"name":"html_preview"')) return text;
+  const tools = rawArray(text, "tools");
+  const names = tools.map((t) => JSON.parse(t).name);
+  const moved = tools.splice(names.indexOf("send_to_user"), 1)[0];
+  tools.splice(tools.findIndex((t) => JSON.parse(t).name === "html_preview") + 1, 0, moved);
+  const whole = rawArray(text, "tools").join(",");
+  return text.replace(whole, () => tools.join(","));
+};
+
 /** One request against both servers; `make(session)` builds it from that server's session. */
 const both = async (group, name, sessions, make) => {
   const [a, b] = await Promise.all(
@@ -46,7 +57,7 @@ const both = async (group, name, sessions, make) => {
       return view({ status: r.status, headers: r.headers, text: await r.text() }, url);
     }),
   );
-  record(group, name, a, b);
+  record(group, name, group.startsWith("tools/list") ? realOrder(a) : a, b);
   return [a, b];
 };
 
