@@ -1,0 +1,691 @@
+/// Subagents a session launched, read from the agent's own records below the profile. Everything here
+/// fails closed: a record that is missing, linked, oversized or ambiguous proves nothing.
+///
+/// Covers [[child_work]], [[subagent_transcript]], [[children_at_work]], [[detached_children_at_work]],
+/// [[executed_model]], [[pending_reply]].
+namespace provider_antigravity
+
+// Field numbers from the runtime's trajectory protos (exa.cortex_pb).
+const STEP_METADATA: u64 = 5
+const METADATA_TOOL_CALL: u64 = 4
+const STEP_PLANNER_RESPONSE: u64 = 20
+const PLANNER_TOOL_CALLS: u64 = 7
+const STEP_INVOKE_SUBAGENT: u64 = 143
+const INVOKE_SPECS: u64 = 9
+const INVOKE_RESULTS: u64 = 10
+const INVOKE_SUBAGENT_STEP: i64 = 127
+
+// One open reads at most this much; past any bound the batch view stays as it was.
+const MAX_STEP_BYTES: u64 = 1_048_576
+const MAX_INVOKE_ROWS: i64 = 200
+const MAX_SCAN_BYTES: i64 = 8_388_608
+const MAX_CHILDREN: u64 = 16
+const TRANSCRIPT_BYTE_CAP: u64 = 262_144
+const BATCH_TRANSCRIPT_BYTES: u64 = 524_288
+const PENDING_REPLY_TAIL_BYTES: u64 = 65_536
+const MAX_MESSAGE_FILES: u64 = 256
+const MAX_DETACHED_CHILDREN: u64 = 64
+
+/// The agent's records exist but could not be read.
+@derive(Copy)
+pub struct Unreadable {}
+
+/// The title and prompt T3 stored for a launch.
+pub struct Batch { pub native_task_id: str, pub title: Option<str>, pub prompt: str }
+
+pub struct ChildQuery {
+    pub profile_directory: str
+    pub root_session_id: str
+    pub batch: Batch
+    pub child_session_id: Option<str> = .None
+    /// The thread's other Antigravity batches from this instance.
+    pub siblings: Vec<Batch> = []
+}
+
+struct Child { id: str, log_uri: Option<str> = .None }
+
+struct Invoke { call: Option<str>, launches: Vec<Launch>, children: Vec<Child> }
+
+fn is_native_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() { if !std.text.is_ascii_alnum(id.byte(i)) && id.byte(i) != '-' { return false } }
+    true
+}
+
+// ---- the session database's own launch records
+
+fn invoke_record(payload: Vec<u8>) -> Option<Invoke> fails { BadProto } {
+    let .Some(invoke) = message(.Some(payload.clone()), STEP_INVOKE_SUBAGENT)? else { return .None }
+    let fields = proto_fields(invoke)?
+    let children: Vec<Child> = []
+    for result in messages(fields, INVOKE_RESULTS) {
+        let id = proto_text(.Some(result.clone()), 1)? ?? ""
+        let log = proto_text(.Some(result.clone()), 2)? ?? ""
+        if !is_native_id(id) { return .None }
+        children.push(Child { id, log_uri: .Some(log) })
+    }
+    let launches: Vec<Launch> = []
+    for spec in messages(fields, INVOKE_SPECS) {
+        launches.push(Launch { role: proto_text(.Some(spec.clone()), 2)? ?? "", prompt: proto_text(.Some(spec.clone()), 3)? ?? "" })
+    }
+    let call = message(message(.Some(payload.clone()), STEP_METADATA)?, METADATA_TOOL_CALL)?
+    .Some(Invoke { call: proto_text(call, 1)?, launches, children })
+}
+
+/// `.None` for steps this reader cannot decode, so they never count as proof.
+fn read_invoke(payload: Vec<u8>) -> Option<Invoke> {
+    let got = try { invoke_record(payload)? } catch { BadProto { .. } => return .None }
+    if got is .Some(r) { .Some(Invoke { ..r.clone() }) } else { .None }
+}
+
+fn planner_calls(payload: Vec<u8>) -> Vec<str> fails { BadProto } {
+    let out: Vec<str> = []
+    let .Some(planner) = message(.Some(payload.clone()), STEP_PLANNER_RESPONSE)? else { return out }
+    for call in messages(proto_fields(planner)?, PLANNER_TOOL_CALLS) {
+        let id = proto_text(.Some(call.clone()), 1)?
+        let name = proto_text(.Some(call.clone()), 2)? ?? ""
+        if name == "invoke_subagent" && id is .Some(i) { out.push(i.clone()) }
+    }
+    out
+}
+
+fn blob(rows: db.Rows, row: u64, col: u64) -> Option<Vec<u8>> {
+    match rows.value(row, col) { .Blob(b) => .Some(b.clone()), _ => .None }
+}
+
+/// The `invoke_subagent` calls of one planner step; `.None` when it cannot be read.
+fn planner_calls_at(mut d: db.Db, idx: i64) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT step_payload FROM steps WHERE idx = ? AND step_format = 0 AND length(step_payload) <= ?", [db.int(idx), db.int(MAX_STEP_BYTES.to_i64())])?
+    if rows.is_empty() { return .None }
+    let .Some(payload) = blob(rows, 0, 0) else { return .None }
+    try { .Some(planner_calls(payload)?) } catch { BadProto { .. } => .None }
+}
+
+/// Auto-approved calls carry `<sessionId>:<plannerStep>`. `.None` for other ids, -1 for another session's.
+fn planner_index(id: str, root: str) -> Option<i64> {
+    let cut = id.len()
+    while cut > 0 && is_digit(id.byte(cut - 1)) { cut -= 1 }
+    if cut == id.len() || cut < 2 || id.byte(cut - 1) != ':' { return .None }
+    if id[0..cut - 1].clone() != root { return .Some(-1) }
+    try { .Some(std.num.parse_i64(id[cut..].clone())?) } catch { std.Malformed { .. } | std.Overflow { .. } => .Some(-1) }
+}
+
+fn complete(r: Invoke) -> Option<Invoke> {
+    if r.launches.len() == r.children.len() && r.children.len() <= MAX_CHILDREN { .Some(Invoke { ..r.clone() }) } else { .None }
+}
+
+fn payload_at(mut d: db.Db, idx: i64) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT step_payload FROM steps WHERE idx = ?", [db.int(idx)])?
+    if rows.is_empty() { .None } else { blob(rows, 0, 0) }
+}
+
+/// An auto-approved call: the record with its planner call's id is the proof.
+fn find_approved(mut d: db.Db, planner: i64) -> Option<Invoke> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let calls = planner_calls_at(mut d, planner)? ?? []
+    if calls.len() != 1 { return .None }
+    // The record follows the planner step that issued the call.
+    let rows = db.query(mut d, "SELECT idx, length(step_payload) FROM steps WHERE step_type = ? AND step_format = 0 AND idx > ? ORDER BY idx LIMIT ?",
+        [db.int(INVOKE_SUBAGENT_STEP), db.int(planner), db.int(MAX_INVOKE_ROWS + 1)])?
+    let bytes: i64 = 0
+    for i in 0..rows.len() {
+        let size = rows.int(i, 1)
+        bytes += size
+        if i.to_i64() >= MAX_INVOKE_ROWS || size > MAX_STEP_BYTES.to_i64() || bytes > MAX_SCAN_BYTES { return .None }
+        let .Some(payload) = payload_at(mut d, rows.int(i, 0))? else { continue }
+        if read_invoke(payload) is .Some(r) && r.call == .Some(calls[0].clone()) { return complete(r) }
+    }
+    .None
+}
+
+fn same_launch(a: Batch, title: Option<str>, prompt: str) -> bool { a.title == title && a.prompt == prompt }
+
+/// Permission prompts carry a random id, so the launch text must match one record no auto-approved
+/// sibling claims, and no sibling may share the text.
+fn find_prompted(mut d: db.Db, q: ChildQuery) -> Option<Invoke> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    for s in q.siblings { if same_launch(s, q.batch.title, q.batch.prompt) { return .None } }
+    let t = db.query(mut d, "SELECT count(*), coalesce(sum(length(step_payload)), 0), coalesce(max(length(step_payload)), 0), coalesce(sum(step_format != 0), 0) FROM steps WHERE step_type = ?", [db.int(INVOKE_SUBAGENT_STEP)])?
+    if t.is_empty() || t.int(0, 0) > MAX_INVOKE_ROWS || t.int(0, 1) > MAX_SCAN_BYTES || t.int(0, 2) > MAX_STEP_BYTES.to_i64() || t.int(0, 3) > 0 { return .None }
+    let claimed: Set<str> = Set.new()
+    for s in q.siblings {
+        let .Some(idx) = planner_index(s.native_task_id, q.root_session_id) else {
+            // A sibling whose launch text is missing, or cut under the same roles, cannot be ruled out.
+            let title = s.title ?? ""
+            if title == SUBAGENT_BATCH_TITLE || is_cut_tool_text(title) { return .None }
+            if is_cut_tool_text(s.prompt) && (s.title.is_none() || s.title == q.batch.title) { return .None }
+            continue
+        }
+        if idx < 0 { continue }
+        let calls = planner_calls_at(mut d, idx)? ?? []
+        if calls.is_empty() { return .None }
+        for c in calls { let _ = claimed.insert(c.clone()) }
+    }
+    let rows = db.query(mut d, "SELECT step_payload FROM steps WHERE step_type = ? ORDER BY idx", [db.int(INVOKE_SUBAGENT_STEP)])?
+    let found: Option<Invoke> = .None
+    for i in 0..rows.len() {
+        // An unreadable record could be an identical launch, so uniqueness is unproven.
+        let .Some(payload) = blob(rows, i, 0) else { return .None }
+        let .Some(r) = read_invoke(payload) else { return .None }
+        if r.call is .Some(c) && claimed.contains(c) { continue }
+        // T3 stored the launch from the bounded tool payload, so bound the record the same way.
+        let bounded: Vec<Launch> = []
+        for l in r.launches { bounded.push(Launch { role: bound_tool_text(l.role, TOOL_TEXT_LIMIT), prompt: bound_tool_text(l.prompt, TOOL_TEXT_LIMIT) }) }
+        let d_ = describe_launches(bounded)
+        if same_launch(q.batch, .Some(d_.title.clone()), d_.prompt) {
+            if found.is_some() { return .None }
+            found = .Some(Invoke { ..r.clone() })
+        }
+    }
+    if found is .Some(r) { complete(r) } else { .None }
+}
+
+fn find_invoke(mut d: db.Db, q: ChildQuery) -> Option<Invoke> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let .Some(planner) = planner_index(q.batch.native_task_id, q.root_session_id) else { return find_prompted(mut d, q)? }
+    if planner < 0 { .None } else { find_approved(mut d, planner)? }
+}
+
+fn resolve_invoke(root: str, q: ChildQuery) -> Option<Invoke> needs { std.sys.Fs, std.sys.Clock } fails { Unreadable } {
+    if find_detached(root, q.root_session_id, q.batch.native_task_id) is .Some(r) { return .Some(Invoke { ..r.clone() }) }
+    if q.child_session_id is .Some(child) && is_native_id(child) {
+        return .Some(Invoke {
+            call: .Some(q.batch.native_task_id.clone()),
+            launches: [Launch { role: q.batch.title.clone() ?? "", prompt: q.batch.prompt.clone() }],
+            children: [Child { id: child.clone() }],
+        })
+    }
+    let .Some(file) = managed_path(root, "antigravity-acp/conversations/${q.root_session_id}.db", .File) else { return .None }
+    let opened = try open_native(file.path)
+    match move opened {
+        .Err(_) => fail Unreadable {},
+        .Ok(d) => {
+            let got = try find_invoke(mut d, q)
+            db.close(move d)
+            match got { .Err(_) => fail Unreadable {}, .Ok(r) => r.clone() }
+        }
+    }
+}
+
+// ---- transcripts
+
+struct Tail { contents: str, truncated: bool }
+
+/// The tail of the transcript at the child's own unlinked profile path.
+fn child_transcript(root: str, child: Child, cap_bytes: u64) -> Option<Tail> needs { std.sys.Fs } {
+    let .Some(file) = managed_path(root, "antigravity-acp/brain/${child.id}/.system_generated/logs/transcript.jsonl", .File) else { return .None }
+    if child.log_uri is .Some(uri) {
+        if std.text.ascii_lower_str(uri).contains("%2f") { return .None }
+        let .Some(named) = file_url_path(uri) else { return .None }
+        if profile_root(named) != .Some(file.path.clone()) { return .None }
+    }
+    // One extra byte tells whether the retained tail starts on a line boundary.
+    let .Some(got) = read_tail(file.path, cap_bytes + 1) else { return .None }
+    let (bytes, start) = got
+    let truncated = start + bytes.len() > cap_bytes
+    let from: u64 = 0
+    if truncated {
+        while from < bytes.len() && bytes[from] != '\n' { from += 1 }
+        if from == bytes.len() { return .Some(Tail { contents: "", truncated }) }
+        from += 1
+    }
+    .Some(Tail { contents: std.text.from_utf8_lossy(bytes.view_of()[from..bytes.len()]), truncated })
+}
+
+/// One budget for the whole batch, so the response stays small however many children ran.
+fn per_child_cap(children: u64) -> u64 { std.num.min(TRANSCRIPT_BYTE_CAP, BATCH_TRANSCRIPT_BYTES / std.num.max(children, 1)) }
+
+pub struct Transcript { pub entries: Vec<Entry> = [], pub model: Option<str> = .None }
+
+/// Standard timeline entries from the transcript of each child a call launched, and the model they ran
+/// when they agree. Empty when the records prove nothing.
+pub fn subagent_transcript(q: ChildQuery, finalize: bool) -> Transcript needs { std.sys.Fs, std.sys.Clock } {
+    if !is_native_id(q.root_session_id) { return Transcript {} }
+    let .Some(root) = profile_root(q.profile_directory) else { return Transcript {} }
+    let resolved = try { resolve_invoke(root, q)? } catch { Unreadable { .. } => return Transcript {} }
+    let .Some(r) = resolved else { return Transcript {} }
+    let many = r.children.len() > 1
+    let models: Set<str> = Set.new()
+    let keyed: Vec<(i64, Entry)> = []
+    for i in 0..r.children.len() {
+        let child = r.children[i].clone()
+        let .Some(raw) = child_transcript(root, child, per_child_cap(r.children.len())) else { continue }
+        if raw.contents.is_empty() { continue }
+        let launch = r.launches.get_cloned(i)
+        let role: str = if launch is .Some(l) { l.role.clone() } else { "" }
+        let entries = transcript_entries(raw.contents, EntryOptions {
+            prompt: if launch is .Some(l) { l.prompt.clone() } else { q.batch.prompt.clone() },
+            // Prefix even a lone child, so its item ids hold when a sibling appears later.
+            prefix: "${child.id}:",
+            label: if many { .Some(if role.is_empty() { child.id.clone() } else { role }) } else { .None },
+            finalize,
+            child_key: .Some(child.id.clone()),
+        })
+        if latest_planner_model(raw.contents) is .Some(m) { let _ = models.insert(m.clone()) }
+        // Undated entries take their child's previous time, so the order is total.
+        let last: i64 = 0
+        for e in entries {
+            last = e.created_ms ?? last
+            keyed.push((last, Entry { record: e.record.clone(), created_ms: e.created_ms }))
+        }
+    }
+    if many { keyed.sort_by { a, b => a.0.cmp(b.0) } }
+    let out: Vec<Entry> = []
+    for k in keyed { out.push(Entry { record: k.1.record.clone(), created_ms: k.1.created_ms }) }
+    Transcript { entries: out, model: if models.len() == 1 { .Some(models.items_view()[0].clone()) } else { .None } }
+}
+
+/// Children a subagent tool call launched, proven by the parent's own session record, as
+/// `OrchestrationV2NativeChildWork` records.
+pub fn child_work(q: ChildQuery) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Clock } fails { Unreadable } {
+    let out: Vec<std.json.Value> = []
+    if !is_native_id(q.root_session_id) { return out }
+    let .Some(root) = profile_root(q.profile_directory) else { return out }
+    let .Some(r) = resolve_invoke(root, q)? else { return out }
+    for i in 0..r.children.len() {
+        let launch = r.launches.get_cloned(i) ?? Launch { role: "", prompt: "" }
+        let raw = child_transcript(root, r.children[i], per_child_cap(r.children.len()))
+        let c = rec()
+        c.s("conversationId", r.children[i].id)
+        c.s("role", launch.role)
+        c.s("prompt", launch.prompt)
+        if raw is .Some(t) { c.v("steps", list(transcript_steps(t.contents, launch.prompt))) } else { c.v("steps", .Null) }
+        c.b("truncated", if raw is .Some(t) { t.truncated } else { false })
+        out.push(c.done())
+    }
+    out
+}
+
+// ---- detached children (agy 1.5)
+
+struct Mail { sender: str, time: Option<i64>, content: Option<str>, about: Option<str>, launch: Option<MailCall>, tool_session: Option<str> }
+
+struct MailCall { id: str, name: str, arguments: Option<str> }
+
+/// False when a member is there with another type, which the runtime's schema does not allow.
+fn texts_or_absent(v: std.json.Value, keys: [str]) -> bool {
+    for key in keys { if has(v, key) && text_at(v, key).is_none() { return false } }
+    true
+}
+
+fn read_mail(text: str) -> Option<Mail> {
+    let .Some(v) = parse(text) else { return .None }
+    let .Some(sender) = text_at(v, "sender") else { return .None }
+    let meta = at(v, "sourceMetadata")
+    let tool = at(meta, "tool")
+    let call = at(tool, "toolCall")
+    if !texts_or_absent(v, ["timestamp", "content"]) || !texts_or_absent(meta, ["conversationId"]) || !texts_or_absent(tool, ["conversationId"]) || !texts_or_absent(call, ["argumentsJson"]) { return .None }
+    if has(v, "sourceMetadata") && !is_obj(meta) || has(meta, "tool") && !is_obj(tool) { return .None }
+    let launch: Option<MailCall> = .None
+    if has(tool, "toolCall") {
+        let .Some(id) = text_at(call, "id") else { return .None }
+        let .Some(name) = text_at(call, "name") else { return .None }
+        launch = .Some(MailCall { id: id.clone(), name: name.clone(), arguments: text_at(call, "argumentsJson") })
+    }
+    .Some(Mail {
+        sender: sender.clone(),
+        time: if text_at(v, "timestamp") is .Some(t) { parse_ms(t) } else { .None },
+        content: text_at(v, "content"),
+        about: text_at(meta, "conversationId"),
+        launch,
+        tool_session: text_at(tool, "conversationId"),
+    })
+}
+
+fn message_names(names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    // `read.json` is the runtime's read receipts, not a message.
+    for n in names { if n.ends_with(".json") && n != "read.json" { out.push(n.clone()) } }
+    out
+}
+
+/// A conversation's inbox. Fails past a bound or on a file it cannot read, so nothing is proven.
+fn read_inbox(root: str, conversation: str) -> Vec<Mail> needs { std.sys.Fs } fails { Unreadable } {
+    let out: Vec<Mail> = []
+    let .Some(inbox) = managed_path(root, "antigravity-acp/brain/$conversation/.system_generated/messages", .Directory) else { return out }
+    let .Some(all) = file_names(inbox.path) else { fail Unreadable {} }
+    let names = message_names(all)
+    if names.len() > MAX_MESSAGE_FILES { fail Unreadable {} }
+    for name in names {
+        let .Some(text) = mail_text(root, conversation, name) else { fail Unreadable {} }
+        let .Some(m) = read_mail(text) else { fail Unreadable {} }
+        out.push(Mail { ..m.clone() })
+    }
+    out
+}
+
+/// A small text file at its proven path.
+fn managed_text(root: str, relative: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(file) = managed_path(root, relative, .File) else { return .None }
+    if file.info.len > MAX_STEP_BYTES { .None } else { read_lossy(file.path) }
+}
+
+fn mail_text(root: str, conversation: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    managed_text(root, "antigravity-acp/brain/$conversation/.system_generated/messages/$name")
+}
+
+fn detached_ids(root: str, session: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let .Some(folder) = managed_path(root, "antigravity-acp/brain/$session/.system_generated/subagents", .Directory) else { return .None }
+    let .Some(names) = file_names(folder.path) else { return .None }
+    let out: Vec<str> = []
+    for n in names {
+        if !n.ends_with(".json") { continue }
+        let id: str = n[0..n.len() - 5].clone()
+        if is_native_id(id) { out.push(id) }
+    }
+    if out.len() > MAX_DETACHED_CHILDREN { .None } else { .Some(out) }
+}
+
+/// The parent's `invoke_subagent` or `swarm` call in a child's inbox.
+fn launch_call(m: Mail, session: str) -> Option<MailCall> {
+    if m.sender != session { return .None }
+    if m.tool_session is .Some(s) && s != session { return .None }
+    if m.launch is .Some(c) && (c.name == "invoke_subagent" || c.name == "swarm") { .Some(MailCall { ..c.clone() }) } else { .None }
+}
+
+struct Report { child: str, time: i64 }
+
+/// Latest report per child in the parent's inbox; an undated report counts as the latest.
+fn last_reports(inbox: Vec<Mail>) -> Vec<Report> {
+    let out: Vec<Report> = []
+    for m in inbox {
+        // A child that ends its turn without send_message is reported by the runtime's "has gone idle"
+        // notice, which names the child only in its metadata.
+        let child: str = if m.sender == "system" { m.about.clone() ?? "" } else { m.sender.clone() }
+        let time = m.time ?? std.i64.MAX
+        let known = false
+        for r in mut out {
+            if r.child == child {
+                r.time = std.num.max(r.time, time)
+                known = true
+            }
+        }
+        if !known { out.push(Report { child, time }) }
+    }
+    out
+}
+
+/// Whether a child is at work: it never reported, or the parent wrote to it after its last report.
+fn working_since(reports: Vec<Report>, child: str, inbox: Vec<Mail>, session: str) -> bool {
+    for r in reports {
+        if r.child != child { continue }
+        for m in inbox { if m.sender == session && (m.time ?? std.i64.MIN) > r.time { return true } }
+        return false
+    }
+    true
+}
+
+fn has_reported(reports: Vec<Report>, child: str) -> bool {
+    for r in reports { if r.child == child { return true } }
+    false
+}
+
+struct Detached { state: str, role: Option<str> }
+
+fn read_detached(root: str, session: str, child: str) -> Option<Detached> needs { std.sys.Fs } {
+    let .Some(text) = managed_text(root, "antigravity-acp/brain/$session/.system_generated/subagents/$child.json") else { return .None }
+    let .Some(v) = parse(text) else { return .None }
+    let descriptor = at(v, "subagentDescriptor")
+    if !is_obj(v) || !texts_or_absent(v, ["conversationId", "state"]) || !texts_or_absent(descriptor, ["role"]) { return .None }
+    if has(v, "subagentDescriptor") && !is_obj(descriptor) { return .None }
+    if (text_at(v, "conversationId") ?? child) != child { return .None }
+    .Some(Detached { state: text_at(v, "state") ?? "", role: text_at(descriptor, "role") })
+}
+
+/// `@name` of a `Swarm Worker (name)` descriptor.
+fn swarm_role_label(role: Option<str>) -> Option<str> {
+    let t = trim(role ?? "")
+    if !t.starts_with("Swarm Worker (") || !t.ends_with(")") || t.len() < 16 { return .None }
+    .Some("@${trim(t[14..t.len() - 1].clone())}")
+}
+
+/// Orders role names with their numbers as numbers, so worker 10 follows worker 9.
+fn natural_order(a: str, b: str) -> std.Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if is_digit(a.byte(i)) && is_digit(b.byte(j)) {
+            let x = i
+            let y = j
+            while x < a.len() && a.byte(x) == '0' { x += 1 }
+            while y < b.len() && b.byte(y) == '0' { y += 1 }
+            i = x
+            j = y
+            while i < a.len() && is_digit(a.byte(i)) { i += 1 }
+            while j < b.len() && is_digit(b.byte(j)) { j += 1 }
+            let size = (i - x).cmp(j - y)
+            if !(size is .Equal) { return size }
+            let digits = std.text.cmp(a[x..i].clone(), b[y..j].clone())
+            if !(digits is .Equal) { return digits }
+            continue
+        }
+        let order = std.text.ascii_lower(a.byte(i)).cmp(std.text.ascii_lower(b.byte(j)))
+        if !(order is .Equal) { return order }
+        i += 1
+        j += 1
+    }
+    (a.len() - i).cmp(b.len() - j)
+}
+
+/// agy 1.5 records detached children under `subagents/` instead of a SQLite step; the child's own inbox
+/// carries the parent's launching tool call id.
+fn find_detached(root: str, session: str, task: str) -> Option<Invoke> needs { std.sys.Fs } {
+    let found: Vec<(Launch, str)> = []
+    let all_swarm = true
+    for child in detached_ids(root, session) ?? [] {
+        // An unreadable sibling inbox could also claim this id, so uniqueness is unproven.
+        let inbox = try { read_inbox(root, child)? } catch { Unreadable { .. } => return .None }
+        let hit: Option<(MailCall, Option<str>)> = .None
+        for m in inbox {
+            if hit.is_some() { break }
+            if launch_call(m, session) is .Some(c) && c.id == task { hit = .Some((MailCall { ..c.clone() }, m.content.clone())) }
+        }
+        let .Some(h) = hit else { continue }
+        let .Some(record) = read_detached(root, session, child) else { return .None }
+        if h.0.name != "swarm" { all_swarm = false }
+        found.push((detached_launch(h.0, h.1, record), child.clone()))
+    }
+    if found.is_empty() || (found.len() > 1 && !all_swarm) { return .None }
+    found.sort_by { a, b => natural_order(a.0.role, b.0.role) }
+    let launches: Vec<Launch> = []
+    let children: Vec<Child> = []
+    for f in found {
+        launches.push(Launch { ..f.0.clone() })
+        children.push(Child { id: f.1.clone() })
+    }
+    .Some(Invoke { call: .Some(task.clone()), launches, children })
+}
+
+fn detached_launch(call: MailCall, content: Option<str>, record: Detached) -> Launch {
+    let args = parse(call.arguments ?? "") ?? .Null
+    let asked = subagent_launches(args) ?? []
+    let label = swarm_role_label(record.role)
+    if call.name == "swarm" && label is .Some(l) {
+        for a in asked { if a.role.starts_with(l) { return Launch { ..a.clone() } } }
+        return Launch { role: l.clone(), prompt: content.clone() ?? (if asked.is_empty() { "" } else { asked[0].prompt.clone() }) }
+    }
+    if !asked.is_empty() { return Launch { ..asked[0].clone() } }
+    Launch { role: or_text(label, record.role) ?? "", prompt: content.clone() ?? "" }
+}
+
+// ---- who is still at work
+
+struct Member { id: str, idle: bool }
+
+/// Swarm workers from the roster on disk, without coordinators; none when it cannot be read.
+fn swarm_members(root: str, session: str) -> Vec<Member> needs { std.sys.Fs } {
+    let out: Vec<Member> = []
+    let .Some(text) = managed_text(root, "antigravity-acp/brain/$session/.system_generated/swarm/members.json") else { return out }
+    let members = at(parse(text) ?? .Null, "members")
+    for name in keys_of(members) {
+        let m = at(members, name)
+        if !is_obj(m) || !texts_or_absent(m, ["conversation_id", "role", "desired_state", "phase", "wake_mode"]) { return [] }
+        if has(m, "killed") && at(m, "killed").as_bool().is_none() { return [] }
+        let id = text_at(m, "conversation_id") ?? ""
+        if !is_native_id(id) || is_text(m, "role", "coordinator") { continue }
+        let ended = false
+        for key in ["desired_state", "phase"] { if among(text_at(m, key) ?? "", ["KILLED", "STOPPED"]) { ended = true } }
+        let parked = among(text_at(m, "wake_mode") ?? "", ["mentions", "anything"])
+        out.retain { x => x.id != id }
+        out.push(Member { id, idle: is_true(m, "killed") || ended || parked })
+    }
+    out
+}
+
+pub struct KnownChild { pub task_id: str, pub child_session_id: str }
+
+/// agy 1.5 children outlive their `invoke_subagent` call and the agent reports no end for them: a child is
+/// done, or waits for guidance, once its message or idle notice is in the parent's inbox or its record says
+/// it was killed. Answers the launching tool call ids of children with neither; none when the records prove
+/// nothing.
+pub fn children_at_work(profile_directory: str, session: str, task_ids: Vec<str>, known: Vec<KnownChild>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !is_native_id(session) { return out }
+    let .Some(root) = profile_root(profile_directory) else { return out }
+    let detached = detached_ids(root, session)
+    let members = swarm_members(root, session)
+    if detached.is_none() && members.is_empty() { return out }
+    let ids: Vec<str> = []
+    for m in members { if !m.idle && ids.len() < MAX_DETACHED_CHILDREN { ids.push(m.id.clone()) } }
+    for id in detached ?? [] { if !ids.contains(id) { ids.push(id.clone()) } }
+    // Fail closed for classic children without discarding confirmed roster matches.
+    let reports: Option<Vec<Report>> = try { .Some(last_reports(read_inbox(root, session)?)) } catch { Unreadable { .. } => .None }
+    for id in ids {
+        let in_swarm = false
+        let idle = false
+        for m in members { if m.id == id { in_swarm = true; idle = m.idle } }
+        if idle { continue }
+        if !in_swarm {
+            let .Some(known_reports) = reports else { continue }
+            if has_reported(known_reports, id) {
+                let inbox = try { read_inbox(root, id)? } catch { Unreadable { .. } => continue }
+                if !working_since(known_reports, id, inbox, session) { continue }
+            }
+        }
+        // `manage_subagents` kill only marks the record; a killed child never reports.
+        if read_detached(root, session, id) is .Some(d) && d.state == "SUBAGENT_STATE_KILLED" { continue }
+        let direct = false
+        let own = "swarm:$id"
+        if task_ids.contains(own) {
+            direct = true
+            if !out.contains(own) { out.push(own) }
+        }
+        for k in known {
+            if k.child_session_id == id && task_ids.contains(k.task_id) {
+                direct = true
+                if !out.contains(k.task_id) { out.push(k.task_id.clone()) }
+            }
+        }
+        if in_swarm && direct { continue }
+        let inbox = try { read_inbox(root, id)? } catch { Unreadable { .. } => continue }
+        for m in inbox {
+            if launch_call(m, session) is .Some(c) && task_ids.contains(c.id) && !out.contains(c.id) { out.push(c.id.clone()) }
+        }
+    }
+    out
+}
+
+pub struct WorkingChild { pub native_task_id: str, pub child_session_id: str, pub title: str, pub prompt: str }
+
+/// `invoke_subagent` children of the session still at work. Children outlive T3's process and the run that
+/// launched them; agy resumes them after a restart and wakes them on `send_message`, so a later run adopts
+/// them from these records.
+pub fn detached_children_at_work(profile_directory: str, session: str) -> Vec<WorkingChild> needs { std.sys.Fs } {
+    let out: Vec<WorkingChild> = []
+    if !is_native_id(session) { return out }
+    let .Some(root) = profile_root(profile_directory) else { return out }
+    let ids = detached_ids(root, session) ?? []
+    if ids.is_empty() { return out }
+    let reports = try { last_reports(read_inbox(root, session)?) } catch { Unreadable { .. } => return out }
+    for id in ids {
+        let .Some(record) = read_detached(root, session, id) else { continue }
+        if record.state == "SUBAGENT_STATE_KILLED" { continue }
+        let inbox = try { read_inbox(root, id)? } catch { Unreadable { .. } => continue }
+        if !working_since(reports, id, inbox, session) { continue }
+        for m in inbox {
+            let .Some(call) = launch_call(m, session) else { continue }
+            if call.name != "invoke_subagent" { continue }
+            let asked = subagent_launches(parse(call.arguments ?? "") ?? .Null)
+                ?? [Launch { role: record.role.clone() ?? SUBAGENT_BATCH_TITLE, prompt: m.content.clone() ?? "" }]
+            let d = describe_launches(asked)
+            out.push(WorkingChild { native_task_id: call.id.clone(), child_session_id: id.clone(), title: d.title.clone(), prompt: d.prompt.clone() })
+            break
+        }
+    }
+    out
+}
+
+// ---- the session's own transcript
+
+fn session_transcript(directory: str, session: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_native_id(session) { return .None }
+    let .Some(root) = profile_root(directory) else { return .None }
+    let .Some(file) = managed_path(root, "antigravity-acp/brain/$session/.system_generated/logs/transcript.jsonl", .File) else { return .None }
+    .Some(file.path.clone())
+}
+
+/// The model named on the latest `PLANNER_RESPONSE` since the last user prompt. agy reports the model it ran
+/// only there, not over ACP.
+pub fn executed_model(profile_directory: str, session: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(path) = session_transcript(profile_directory, session) else { return .None }
+    let .Some(got) = read_tail(path, TRANSCRIPT_BYTE_CAP) else { return .None }
+    let lines = std.text.from_utf8_lossy(got.0).split("\n")
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let .Some(step) = parse_step(lines[i]) else { continue }
+        if step.type_ == "USER_INPUT" { return .None }
+        if step.type_ != "PLANNER_RESPONSE" { continue }
+        if some_text(step.model) is .Some(m) { return .Some(m.clone()) }
+    }
+    .None
+}
+
+fn has_waking_mail(root: str, session: str) -> bool needs { std.sys.Fs } {
+    let .Some(inbox) = managed_path(root, "antigravity-acp/brain/$session/.system_generated/messages", .Directory) else { return false }
+    let all = file_names(inbox.path) ?? []
+    let names = message_names(all)
+    if names.is_empty() || names.len() > MAX_MESSAGE_FILES { return false }
+    let receipts = rec().done()
+    if all.contains("read.json") {
+        let .Some(text) = mail_text(root, session, "read.json") else { return false }
+        let .Some(v) = parse(text) else { return false }
+        if !is_obj(v) { return false }
+        for key in keys_of(v) { if at(v, key).as_bool().is_none() { return false } }
+        receipts = v.clone()
+    }
+    for name in names {
+        if is_true(receipts, name[0..name.len() - 5].clone()) { continue }
+        let .Some(text) = mail_text(root, session, name) else { continue }
+        let v = parse(text) ?? .Null
+        if !is_obj(v) || !texts_or_absent(v, ["id", "priority"]) { continue }
+        if is_true(receipts, text_at(v, "id") ?? "") { continue }
+        if is_text(v, "priority", "MESSAGE_PRIORITY_HIGH") { return true }
+    }
+    false
+}
+
+fn last_line(path: str) -> Option<Step> needs { std.sys.Fs } {
+    for cap_bytes in [PENDING_REPLY_TAIL_BYTES, TRANSCRIPT_BYTE_CAP] {
+        let .Some(got) = read_tail(path, cap_bytes) else { return .None }
+        let (bytes, start) = got
+        let end = bytes.len()
+        while end > 0 && (bytes[end - 1] == '\n' || bytes[end - 1] == '\r') { end -= 1 }
+        let from = end
+        while from > 0 && bytes[from - 1] != '\n' { from -= 1 }
+        if end == 0 && start == 0 { return .None }
+        if from == 0 && start > 0 { continue }
+        return parse_step(std.text.from_utf8_lossy(bytes.view_of()[from..end]))
+    }
+    .None
+}
+
+/// True when `agy` has a high-priority wake queued in the session's inbox, or already dequeued as the
+/// trailing `SYSTEM_MESSAGE` step of its transcript with no reply yet.
+pub fn pending_reply(profile_directory: str, session: str) -> bool needs { std.sys.Fs } {
+    if !is_native_id(session) { return false }
+    let .Some(root) = profile_root(profile_directory) else { return false }
+    if has_waking_mail(root, session) { return true }
+    let .Some(path) = session_transcript(profile_directory, session) else { return false }
+    let .Some(step) = last_line(path) else { return false }
+    if step.type_ != "SYSTEM_MESSAGE" { return false }
+    let .Some(content) = step.content else { return true }
+    content.contains("priority=MESSAGE_PRIORITY_HIGH") || !content.contains("priority=MESSAGE_PRIORITY_LOW")
+}

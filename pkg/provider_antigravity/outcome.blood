@@ -1,0 +1,308 @@
+/// How a prompt really ended.
+///
+/// Antigravity reports an upstream API failure as a chat message and `end_turn`. Its session log ends
+/// that turn with an error step, so the check reads only steps the current prompt added, read-only,
+/// from this session's own unlinked database. Without that evidence a typed `refusal` still fails the turn.
+///
+/// Covers [[watch_prompt]], [[PromptWatch.check]], [[turn_failure]].
+namespace provider_antigravity
+
+/// CORTEX_STEP_TYPE_ERROR_MESSAGE in the native trajectory.
+const ERROR_STEP: i64 = 17
+/// CORTEX_STEP_TYPE_PLANNER_RESPONSE: the model answered within this turn.
+const PLANNER_RESPONSE_STEP: i64 = 15
+const DONE_STATUS: i64 = 3
+/// The harness error text leads the payload; a Go stack trace follows it.
+const MAX_ERROR_PAYLOAD_BYTES: i64 = 16_384
+
+/// The Go harness's rendering of a Google API error. Status is a gRPC code, or an HTTP status line such
+/// as "502 Bad Gateway". A message stops at the next error.
+const API_ERROR: str = r"(?s)Error (\d{3}), Message: ((?:(?!, Status: |Error \d{3}, Message: ).)+), Status: ([A-Z_]+|\d{3}[^,\n]*)"
+/// Antigravity 1.5 with a Google account writes "STATUS (code NNN): message".
+const STATUS_ERROR: str = r"(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): ([^\x00-\x1f\x7f]+)"
+/// Details arrive as a Go map (`reason:QUOTA_EXHAUSTED`) or as the HTTP JSON body.
+const QUOTA_EXHAUSTED: str = r#"\breason"?\s*:\s*"?QUOTA_EXHAUSTED\b"#
+/// Claude rejects a saved thinking block without a valid signature. It sits in the native history, so
+/// every later prompt to that session fails the same way.
+const INVALID_THINKING_SIGNATURE: str = r"\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)"
+const RESET_TIMESTAMP: str = r#"\bquotaResetTimeStamp"?\s*:\s*"?([^\s\]",}]+)"#
+const GO_DURATION: str = r"((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)"
+
+pub struct LastStep { pub kind: i64, pub status: Option<i64>, pub payload: Vec<u8>, pub reached_model: bool }
+
+@derive(Copy, Eq, Show)
+pub enum Disposition { Reusable, Broken }
+
+pub struct TurnFailure {
+    pub failure: contracts.OrchestrationV2ProviderFailure
+    pub thread: Disposition
+    /// A prompt that takes the turn up again.
+    pub resume_with: Option<str> = .None
+}
+
+/// Milliseconds in a Go duration such as `1h2m3.5s`.
+fn go_duration_ms(text: str) -> f64 {
+    let total: f64 = 0.0
+    let i: u64 = 0
+    while i < text.len() {
+        let from = i
+        while i < text.len() && (is_digit(text.byte(i)) || text.byte(i) == '.') { i += 1 }
+        let amount = try { std.num.parse_f64(text[from..i].clone())? } catch { std.Malformed { .. } => return total }
+        let unit = i
+        while i < text.len() && !is_digit(text.byte(i)) { i += 1 }
+        total += amount * match text[unit..i].clone() {
+            "ns" => 0.000001,
+            "us" | "µs" | "μs" => 0.001,
+            "ms" => 1.0,
+            "s" => 1_000.0,
+            "m" => 60_000.0,
+            "h" => 3_600_000.0,
+            _ => 0.0,
+        }
+    }
+    total
+}
+
+fn reset_at(text: str, now: Option<i64>) -> Option<i64> {
+    if groups(RESET_TIMESTAMP, text) is .Some(g) {
+        if parse_ms(g[1]) is .Some(ms) { return .Some(ms) }
+    }
+    let .Some(at) = now else { return .None }
+    // Quota resets, plain rate limits' google.rpc.RetryInfo, then the message's own "Resets in 4m42s.".
+    for pattern in [
+        "\\bquotaResetDelay\"?\\s*:\\s*\"?$GO_DURATION(?=[\\s\\]\",}])",
+        "\\bretryDelay\"?\\s*:\\s*\"?$GO_DURATION(?=[\\s\\]\",}])",
+        "\\bResets in $GO_DURATION(?!\\w|\\.\\d)",
+    ] {
+        if groups(pattern, text) is .Some(g) {
+            let ms = go_duration_ms(g[1])
+            return if ms > 0.0 { .Some((at.to_f64() + ms).to_i64()) } else { .None }
+        }
+    }
+    .None
+}
+
+/// The `{...}` starting at `start`, to its matching brace.
+fn balanced_object(text: str, start: u64) -> Option<str> {
+    let depth: u64 = 0
+    let quoted = false
+    let escaped = false
+    for i in start..text.len() {
+        let c = text.byte(i)
+        if quoted {
+            if escaped { escaped = false } else if c == '\\' { escaped = true } else if c == '"' { quoted = false }
+            continue
+        }
+        if c == '"' { quoted = true }
+        if c == '{' { depth += 1 }
+        if c == '}' {
+            depth -= 1
+            if depth == 0 { return .Some(text[start..i + 1].clone()) }
+        }
+    }
+    .None
+}
+
+/// Newer Antigravity builds attach the HTTP JSON body to the error step. The outer `.Some` says it asks
+/// the user to verify the account; the inner is the page for it.
+fn verification(text: str) -> Option<Option<str>> {
+    let from: u64 = 0
+    while match_from(r#"\{\s*"error"\s*:"#, text, from) is .Some(spans) {
+        let .Some(whole) = spans[0] else { return .None }
+        from = whole.hi
+        let .Some(json) = balanced_object(text, whole.lo) else { continue }
+        let error = at(parse(json) ?? .Null, "error")
+        if int_at(error, "code") != .Some(403) || !is_text(error, "status", "PERMISSION_DENIED") { continue }
+        for detail in items(at(error, "details")) {
+            if !is_text(detail, "@type", "type.googleapis.com/google.rpc.ErrorInfo") || !is_text(detail, "domain", "cloudcode-pa.googleapis.com")
+                || !is_text(detail, "reason", "VALIDATION_REQUIRED") { continue }
+            let metadata = at(detail, "metadata")
+            if !metadata.is_null() && !is_obj(metadata) { continue }
+            return .Some(text_at(metadata, "validation_url"))
+        }
+    }
+    .None
+}
+
+/// HTTP status, message and status name of the first API error in the text.
+fn api_error(text: str) -> Option<(str, str, str)> {
+    if groups(API_ERROR, text) is .Some(g) { return .Some((g[1].clone(), g[2].clone(), g[3].clone())) }
+    if groups(STATUS_ERROR, text) is .Some(g) { return .Some((g[2].clone(), g[3].clone(), g[1].clone())) }
+    .None
+}
+
+/// What the turn's stop reason and last step say went wrong. `now` anchors a relative reset delay.
+pub fn turn_failure(stop_reason: str, step: Option<LastStep>, now: Option<i64>) -> Option<TurnFailure> {
+    let refused = stop_reason == "refusal"
+    let failed = step is .Some(s) && s.kind == ERROR_STEP
+    // The agent maps only the SDK's QUOTA_EXHAUSTED stop reason to `refusal`.
+    if !failed && !refused { return .None }
+    let text = if failed && step is .Some(s) { std.text.from_utf8_lossy(s.payload) } else { "" }
+    let found = api_error(text)
+    if refused || matches(QUOTA_EXHAUSTED, text) {
+        return .Some(TurnFailure { thread: .Reusable, failure: failure(Failing {
+            class: .UsageLimit,
+            message: "You have reached your Antigravity quota for this period.",
+            code: .Some(if found is .Some(e) { e.2.clone() } else { "QUOTA_EXHAUSTED" }),
+            retryable: .Some(true),
+            reset_at: reset_at(text, now),
+        }) })
+    }
+    if matches(INVALID_THINKING_SIGNATURE, text) {
+        return .Some(TurnFailure { thread: .Broken, failure: failure(Failing {
+            class: .ProviderError,
+            message: "Antigravity's saved conversation can no longer be sent to the model. The next message starts a fresh Antigravity session with this thread's context.",
+            code: .Some("INVALID_THINKING_SIGNATURE"),
+            retryable: .Some(true),
+        }) })
+    }
+    if verification(text) is .Some(url) {
+        return .Some(TurnFailure { thread: .Reusable, failure: failure(Failing {
+            class: .PermissionError,
+            message: "Verify your Google account, then retry this turn.",
+            code: .Some("VALIDATION_REQUIRED"),
+            retryable: .Some(false),
+            verification_url: url,
+        }) })
+    }
+    let .Some(e) = found else {
+        return .Some(TurnFailure { thread: .Reusable, failure: failure(Failing {
+            class: .ProviderError,
+            message: "Antigravity stopped this turn because of an error.",
+        }) })
+    }
+    let limited = e.0 == "429" || e.2 == "RESOURCE_EXHAUSTED"
+    // A 404 before the model answered is an unknown or unentitled model; after, a transient edge error.
+    let passing = e.0 == "404" && step is .Some(s) && s.reached_model
+    .Some(TurnFailure {
+        thread: .Reusable,
+        resume_with: if passing { .Some("continue") } else { .None },
+        failure: failure(Failing {
+            class: if limited { .UsageLimit } else { .ProviderError },
+            message: trim(e.1),
+            code: .Some(e.2.clone()),
+            retryable: .Some(limited || passing || std.text.cmp(e.0, "500") is .Greater | .Equal),
+            reset_at: reset_at(text, now),
+        }),
+    })
+}
+
+// ---- the session log
+
+fn open_native(path: str) -> db.Db needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    db.open(path, db.OpenOptions { read_only: true, any_journal: true, busy_ms: 100 })?
+}
+
+fn has_steps(mut d: db.Db) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    !db.query(mut d, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps'", [])?.is_empty()
+}
+
+fn last_index_in(mut d: db.Db) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    if !has_steps(mut d)? { return -1 }
+    let rows = db.query(mut d, "SELECT max(idx) AS idx FROM steps", [])?
+    if rows.is_empty() { -1 } else { rows.opt_int(0, 0) ?? -1 }
+}
+
+/// The final step is the current prompt's own; whether the model answered spans the whole turn.
+fn last_step_in(mut d: db.Db, after: i64, turn_start: i64) -> Option<LastStep> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    if !has_steps(mut d)? { return .None }
+    let status = if db.query(mut d, "SELECT 1 FROM pragma_table_info('steps') WHERE name = 'status'", [])?.is_empty() { "NULL" } else { "status" }
+    let rows = db.query(mut d, "SELECT step_type AS type, $status AS status, substr(step_payload, 1, ?) AS payload FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1",
+        [db.int(MAX_ERROR_PAYLOAD_BYTES), db.int(after)])?
+    if rows.is_empty() { return .None }
+    let .Some(kind) = rows.opt_int(0, 0) else { return .None }
+    let reached = db.query(mut d, "SELECT 1 FROM steps WHERE idx > ? AND step_type = ? LIMIT 1", [db.int(turn_start), db.int(PLANNER_RESPONSE_STEP)])?
+    let payload: Vec<u8> = match rows.value(0, 2) { .Blob(b) => b.clone(), _ => [] }
+    .Some(LastStep { kind, status: rows.opt_int(0, 1), payload, reached_model: !reached.is_empty() })
+}
+
+/// `.None` when the log cannot be read.
+fn last_index(path: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } {
+    let opened = try open_native(path)
+    match move opened {
+        .Err(_) => .None,
+        .Ok(d) => {
+            let got = try last_index_in(mut d)
+            db.close(move d)
+            if got is .Ok(n) { .Some(n) } else { .None }
+        }
+    }
+}
+
+fn last_step(path: str, after: i64, turn_start: i64) -> Option<LastStep> needs { std.sys.Fs, std.sys.Clock } {
+    let opened = try open_native(path)
+    match move opened {
+        .Err(_) => .None,
+        .Ok(d) => {
+            let got = try last_step_in(mut d, after, turn_start)
+            db.close(move d)
+            if got is .Ok(step) { step.clone() } else { .None }
+        }
+    }
+}
+
+/// Where a prompt started, taken before it is sent. Keep the first of a turn: a prompt-steer's own watch
+/// reads the whole turn from it.
+pub struct PromptWatch {
+    priv root: str = ""
+    priv session: str = ""
+    priv file: Option<std.sys.FileId> = .None
+    priv start: i64 = -1
+    priv turn_start: i64 = -1
+    /// False when the log is not this session's own file: only the stop reason counts.
+    priv reads_log: bool = false
+}
+
+pub enum PromptOutcome {
+    /// Nothing says the turn failed.
+    Clear
+    /// The reply finished but `session/prompt` never answered.
+    Completed
+    Failed(TurnFailure)
+}
+
+fn is_word_id(id: str) -> bool {
+    if id.is_empty() { return false }
+    for i in 0..id.len() { if !std.text.is_ascii_alnum(id.byte(i)) && id.byte(i) != '_' && id.byte(i) != '-' { return false } }
+    true
+}
+
+/// `turn` is the watch of the turn's first prompt, when this one steers it.
+pub fn watch_prompt(profile_directory: str, session: str, turn: Option<PromptWatch>) -> PromptWatch needs { std.sys.Fs, std.sys.Clock } {
+    if !is_word_id(session) { return PromptWatch {} }
+    let .Some(root) = profile_root(profile_directory) else { return PromptWatch {} }
+    if managed_path(root, "antigravity-acp/conversations", .Directory).is_none() { return PromptWatch {} }
+    let w = PromptWatch { root: root.clone(), session: session.clone(), reads_log: true }
+    let path = "$root/antigravity-acp/conversations/$session.db"
+    if managed_path(root, "antigravity-acp/conversations/$session.db", .File) is .Some(log) {
+        let .Some(start) = last_index(log.path) else { return PromptWatch {} }
+        w.start = start
+        w.file = log.info.file_id()
+    } else if (try std.sys.Fs.stat(path)).is_ok() {
+        // A path that exists but fails the proof is a link or other foreign entry.
+        return PromptWatch {}
+    }
+    w.turn_start = w.start
+    // A turn baseline from an earlier copy of this session's log has no bearing on this one.
+    if turn is .Some(t) {
+        if t.reads_log && t.root == w.root && t.session == w.session && t.start <= w.start && (t.file.is_none() || t.file == w.file) { w.turn_start = t.start }
+    }
+    w
+}
+
+/// `retired`: the prompt was given up on, and this runs long after any error, so a relative delay has no anchor.
+pub fn PromptWatch.check(w: PromptWatch, stop_reason: str, retired: bool) -> PromptOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let step: Option<LastStep> = .None
+    if w.reads_log {
+        // The same file as before the prompt, or one this prompt created, still unlinked.
+        if managed_path(w.root, "antigravity-acp/conversations/${w.session}.db", .File) is .Some(log) {
+            if w.file.is_none() || log.info.file_id() == w.file { step = last_step(log.path, w.start, w.turn_start) }
+        }
+    }
+    let now: Option<i64> = if retired && w.reads_log { .None } else { .Some(std.sys.Clock.wall().ns / 1_000_000) }
+    if turn_failure(stop_reason, step, now) is .Some(f) {
+        return .Failed(TurnFailure { failure: f.failure.clone(), thread: f.thread, resume_with: f.resume_with.clone() })
+    }
+    let finished = retired && step is .Some(s) && s.kind == PLANNER_RESPONSE_STEP && s.status == .Some(DONE_STATUS)
+    if finished { .Completed } else { .Clear }
+}

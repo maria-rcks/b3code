@@ -122,6 +122,8 @@ export function effect<F extends (...args: any[]) => any>(
         Effect.onExit((exit: Exit.Exit<any, any>) =>
           Effect.sync(() => {
             if (before.some(([, files]) => files === null)) return;
+            // A live test may write while the call reads; then the snapshot is not what the call saw.
+            if (!after && before.some(([root, files]) => JSON.stringify(files) !== JSON.stringify(snapshot(root)))) return;
             write(group, {
               fn,
               args: input,
