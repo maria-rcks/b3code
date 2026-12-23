@@ -397,9 +397,6 @@ Everything `packages/source-control-bitbucket` does is ported. What differs:
 
 ## projects
 
-- **Repository lookup by name.** `projectClone.start` with `provider` and `repository` answers `SourceControlRepositoryError`
-  ("Looking up repositories is not available on this server yet."); a clone URL works. `projects.Lookup` is the one
-  function to implement over `forge.Sources.repository_clone_urls`, with `lookupRepository` in the sourceControl port.
 - **Moving threads.** `threads.moveWorkspace` and `projects.createFromThread` are complete up to
   `Orchestrator.dispatch`, which cannot run `thread.workspace.move`, `thread.project.adopt-folder` or `thread.delete` yet.
   `threadWorkspaceMoves` and `threadProjectFromScratch` are not advertised until it can. Deleting a project that has
@@ -411,8 +408,7 @@ Everything `packages/source-control-bitbucket` does is ported. What differs:
   minute. TypeScript also pushes a new snapshot when the refresh found something else; here the next config has it.
 - **Windows.** The launcher, folder rules and WSL share check are for Linux, WSL and macOS. macOS paths were only tested on
   Linux with a described desktop.
-- **Remote identity refinement.** `RepositoryIdentityResolver`'s `refine`, which asks a host's CLI about a remote nobody
-  recognizes, is not wired to `forge.Drivers.refine_unknown_remote`.
+
 ## orch_shell
 
 - A client that stops reading is not failed with "The live event buffer is full": its next pull coalesces what it missed.
