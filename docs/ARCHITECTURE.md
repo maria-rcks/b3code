@@ -283,7 +283,7 @@ On the 8-core VM, Blood 0.0.19:
 |---|---|
 | `blood check`, nothing cached | 13 to 16 s |
 | `blood check` after an edit in `core` / in a leaf | 1.4 s / 0.1 s |
-| `blood build server.main`, 16 cores | about 130 s, 8.3 GB |
+| `blood build server.main`, nothing cached, 16 cores | 138 s, 8.2 GB |
 | `blood build server.main` after an edit in `core` / in a leaf | 3.9 s / 4.5 s |
 | the same with `--dev`, after an edit in a leaf | 3.0 s (7 s cold) |
 
