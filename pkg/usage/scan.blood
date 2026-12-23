@@ -1,0 +1,895 @@
+/// One summary, from question to answer (`UsageService.scanSummary`).
+///
+/// Covers [[read_summary]], [[Asked]], [[Dir]].
+namespace usage
+
+/// Files changed around local midnight of the first day still count for it.
+priv const SLACK_MS: f64 = 129600000.0
+priv const DAY_MS: f64 = 86400000.0
+/// No zone is further from UTC than this.
+priv const ZONE_MARGIN_MS: f64 = 54000000.0
+/// Files read side by side, and how much of them is held before it is stored.
+priv const READERS: u64 = 4
+priv const BATCH_BYTES: f64 = 67108864.0
+priv const BATCH_FILES: u64 = 512
+priv const ROLLUPS_KEPT: u64 = 2
+
+/// The question, with everything derived from it.
+pub struct Asked {
+    pub input: contracts.UsageSummaryInput
+    pub hours: Option<(f64, f64)>
+    pub started: f64
+    /// Files older than this cannot hold usage of the window.
+    pub since: f64
+    pub until: f64
+    /// Inside this, a time is in the window whatever the zone.
+    pub sure_since: f64
+    pub sure_until: f64
+    pub retention: f64
+    pub provisional: bool
+}
+
+/// A folder as one summary saw it.
+pub struct Dir {
+    pub provider: Provider
+    pub dir: str
+    pub volume: str
+    pub physical: Option<str> = .None
+    pub host: Option<str> = .None
+    pub status: Option<SourceStatus> = .None
+    pub message: Option<str> = .None
+    /// Paths that count, in reading order; `.None` when the folder does not exist.
+    pub files: Option<Vec<str>> = .None
+    /// Every transcript path in walk order, after a walk.
+    pub walked: Option<Vec<str>> = .None
+    /// Which history scan and source holds the records, for folders without transcripts.
+    pub history: Option<(u64, u64)> = .None
+    pub refreshing: bool = false
+}
+
+priv struct Gathered { dirs: Vec<Dir>, histories: Vec<Scan>, scanned_at: f64, from_memory: bool }
+
+priv struct Answer { summary: contracts.UsageSummary, from_memory: bool }
+
+priv fn read_error(reason: contracts.UsageReadErrorReason, detail: str) -> contracts.UsageReadError {
+    contracts.UsageReadError { reason, detail: detail.clone() }
+}
+
+priv fn read_settings() -> contracts.ServerSettings needs { settings.Settings } fails { contracts.UsageReadError } {
+    let v: Option<std.json.Value> = try settings.Settings.current()
+    let .Some(json) = v else { fail read_error(.ScanFailed, "Server settings could not be read.") }
+    let s: Option<contracts.ServerSettings> = try contracts.decode<contracts.ServerSettings>(json.encode())
+    let .Some(x) = move s else { fail read_error(.ScanFailed, "Server settings could not be read.") }
+    x
+}
+
+/// Answers a question, or waits for the same one being answered.
+pub fn read_summary(w: World, asked: contracts.UsageSummaryInput) -> contracts.UsageSummary needs { core.Config, core.Spawner, settings.Settings, store.Store, Outbound, MuseHome, Histories, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { contracts.UsageReadError } {
+    let input = contracts.UsageSummaryInput { model_filter: canonical_filter(asked.model_filter), ..asked.clone() }
+    let s = read_settings()?
+    let wait = input.await_refresh == .Some(true)
+    let provisional = input.provisional == .Some(true) && !wait
+    let stale: i64 = if provisional { 0 } else { input.max_stale_ms ?? 0 }
+    let key = "$wait $provisional $stale ${question_key(input, s)}"
+    let mine = std.sync.Shared.with_mutex(w.flights, { mut f => take_off(mut f, key) })
+    if !mine {
+        // The same question is being answered: once it is, its scan answers this one from memory.
+        while std.sync.Shared.with_mutex(w.flights, { mut f => f.running.contains(key) }) {
+            std.sys.Clock.sleep(std.time.millis(5))
+            if std.tasks.scope_cancelled() { break }
+        }
+        let landed = std.sync.Shared.with_mutex(w.flights, { mut f => f.landed.lookup(key) })
+        if landed is .Some(summary) { return summary }
+        return answer(w, input, s, provisional)?
+    }
+    let got = try answer(w, input, s, provisional)
+    std.sync.Shared.with_mutex(w.flights, { mut f => land(mut f, key, got) })
+    match got { .Ok(x) => x.clone(), .Err(e) => fail e.clone() }
+}
+
+priv fn take_off(mut f: Flights, key: str) -> bool {
+    if f.running.contains(key) { return false }
+    let _ = f.landed.remove(key)
+    f.running.push(key.clone())
+    true
+}
+
+/// The last few answers stay for those who waited; anyone later asks anew.
+priv fn land(mut f: Flights, key: str, got: Result<contracts.UsageSummary, contracts.UsageReadError>) {
+    f.running.retain { k => k != key }
+    if f.landed.len() > 8 { f.landed.clear() }
+    if got is .Ok(x) { f.landed.insert(key.clone(), x.clone()) }
+}
+
+priv fn answer(w: World, input: contracts.UsageSummaryInput, s: contracts.ServerSettings, provisional: bool) -> contracts.UsageSummary needs { core.Config, core.Spawner, settings.Settings, store.Store, Outbound, MuseHome, Histories, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { contracts.UsageReadError } {
+    let a = summarize(w, input, s, provisional)?
+    // Nothing marked as refreshing: the client would keep a saved answer as the final one.
+    if a.from_memory && !a.summary.sources.any({ x => x.refreshing }) { return summarize(w, input, s, false)?.summary.clone() }
+    a.summary.clone()
+}
+
+priv fn instant(w: World, v: Option<str>) -> Option<f64> { if v is .Some(s) { parse_date(s, w.zone) } else { .None } }
+
+priv fn derive(w: World, input: contracts.UsageSummaryInput, s: contracts.ServerSettings, provisional: bool) -> Asked needs { std.sys.Clock } fails { contracts.UsageReadError } {
+    let since = input.since_day.value.clone()
+    let until = input.until_day.value.clone()
+    if since > until { fail read_error(.InvalidWindow, "sinceDay '$since' is after untilDay '$until'") }
+    let hours: Option<(f64, f64)> = .None
+    if input.resolution is .Some(.Hour) {
+        let from = instant(w, input.since_time)
+        let to = instant(w, input.until_time)
+        let .Some(a) = from else { fail read_error(.InvalidWindow, "Hourly usage requires valid sinceTime and untilTime instants") }
+        let .Some(b) = to else { fail read_error(.InvalidWindow, "Hourly usage requires valid sinceTime and untilTime instants") }
+        if b - a <= 0.0 || b - a > DAY_MS { fail read_error(.InvalidWindow, "Hourly usage window must be greater than zero and at most 24 hours") }
+        hours = .Some((a, b))
+    }
+    let started = now()
+    let .Some(first) = parse_date("${since}T00:00:00Z", w.zone) else { fail read_error(.InvalidWindow, "sinceDay '$since' is not a valid date") }
+    let last = parse_date("${until}T00:00:00Z", w.zone) ?? std.f64.NAN
+    let retention = match s.usage_history_retention_days { .Unlimited => 0.0, .Int(days) => larger(0.0, started - days.to_f64() * DAY_MS) }
+    Asked {
+        input: input.clone(), hours, started, retention, provisional,
+        since: (match hours { .Some(h) => h.0, .None => first }) - SLACK_MS,
+        until: match hours { .Some(h) => h.1, .None => last + DAY_MS + SLACK_MS },
+        sure_since: match hours { .Some(h) => h.0, .None => first + ZONE_MARGIN_MS },
+        sure_until: match hours { .Some(h) => h.1 - 1.0, .None => last + DAY_MS - ZONE_MARGIN_MS },
+    }
+}
+
+priv fn summarize(w: World, input: contracts.UsageSummaryInput, s: contracts.ServerSettings, provisional: bool) -> Answer needs { core.Config, core.Spawner, settings.Settings, store.Store, Outbound, MuseHome, Histories, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { contracts.UsageReadError } {
+    let a = derive(w, input, s, provisional)?
+    let dir = state_dir()
+    if provisional && a.hours is .None {
+        if saved_answer(w, a, s, dir) is .Some(x) { return x }
+    }
+    std.sync.Shared.with_mutex(w.fs, { mut f => load_files(mut f, dir) })
+    std.sync.Shared.with_mutex(w.sums, { mut t => { t.files_loaded = true } })
+    let stale: Option<f64> = match input.max_stale_ms { .Some(n) if !provisional && n > 0 => .Some(n.to_f64()), _ => .None }
+    if stale is .Some(max) {
+        load_saved_rates(w.rates.state, dir)
+        if recent_answer(w, a, s, max) is .Some(x) { return Answer { summary: x, from_memory: false } }
+    }
+    let g = gather(w, a, s, dir, stale)
+    if !g.from_memory { ask_for_prices(w, a, s, g, dir) }
+    let (summary, versions) = std.sync.Shared.with_mutex(w.fs, { mut f => aggregate(mut f, w, a, s, g) })
+    prune(w, a, s)
+    let at = if g.scanned_at < a.started { g.scanned_at } else { now() }
+    summary.read_at = iso_or_none(at) ?? ""
+    summary.scan_duration_ms = larger(0.0, now() - a.started).to_i64()
+    summary.access_requests = .Some(access_requests(s))
+    let open = summary.access_requests is .Some(r) && !r.is_empty()
+    let settled = !g.from_memory && !open && !summary.sources.any({ x => x.refreshing || x.status is .Partial | .Failed })
+    if settled {
+        let question = "${versions.0} ${versions.1} ${question_key(input, s)}"
+        let saved: Option<str> = if a.hours is .None { .Some(saved_key(input, s)) } else { .None }
+        std.sync.Shared.with_mutex(w.sums, { mut t => store_answer(mut t, question, saved, summary, g.scanned_at, versions) })
+    }
+    Answer { summary, from_memory: g.from_memory }
+}
+
+priv fn store_answer(mut t: SummaryState, question: str, saved: Option<str>, x: contracts.UsageSummary, at: f64, v: (u64, u64)) {
+    remember(mut t, question, x, at)
+    if saved is .Some(key) { keep(mut t, key, x, v.0, v.1) }
+}
+
+/// An answer still in memory whose files, prices and settings are all the same.
+priv fn recent_answer(w: World, a: Asked, s: contracts.ServerSettings, max: f64) -> Option<contracts.UsageSummary> {
+    let files = std.sync.Shared.with_mutex(w.fs, { mut f => f.files.version })
+    let rates = std.sync.Shared.with_mutex(w.rates.state, { mut r => r.version })
+    let key = "$rates $files ${question_key(a.input, s)}"
+    std.sync.Shared.with_mutex(w.sums, { mut t => find_recent(t, key, a.started - max) })
+}
+
+priv fn find_recent(t: SummaryState, key: str, oldest: f64) -> Option<contracts.UsageSummary> {
+    for r in t.recent {
+        if r.key == key && r.at >= oldest {
+            let x = r.summary.clone()
+            x.scan_duration_ms = 0
+            return .Some(x)
+        }
+    }
+    .None
+}
+
+/// Right after a restart, before the large cache is read: the summary saved for this question,
+/// marked as being refreshed, while the caches load behind it.
+priv fn saved_answer(w: World, a: Asked, s: contracts.ServerSettings, dir: str) -> Option<Answer> needs { core.Spawner, std.sys.Fs, std.sys.Clock } {
+    let key = saved_key(a.input, s)
+    let found = std.sync.Shared.with_mutex(w.sums, { mut t => find_saved(mut t, key, dir) })
+    let .Some(x) = found else { return .None }
+    let any = false
+    for i in 0..x.sources.len() {
+        let who = x.sources[i].fingerprint.provider
+        let at = x.sources[i].fingerprint.resolved_home_path.clone()
+        for b in x.buckets { if b.provider == who && (b.source_path ?? at) == at { x.sources[i].refreshing = true; any = true; break } }
+    }
+    if !any { return .None }
+    core.Spawner.start("usage.warm", "")
+    // `read_at` stays the time of the scan: with two servers on one folder the newest read wins.
+    x.scan_duration_ms = larger(0.0, now() - a.started).to_i64()
+    .Some(Answer { summary: x, from_memory: true })
+}
+
+priv fn find_saved(mut t: SummaryState, key: str, dir: str) -> Option<contracts.UsageSummary> needs { std.sys.Fs } {
+    if t.files_loaded { return .None }
+    load_summaries(mut t, dir)
+    let .Some(from) = t.made_from else { return .None }
+    for k in t.kept {
+        if k.key == key && stamp(std.path.join(dir, CACHE_FILE)) == from.0 && stamp(std.path.join(dir, RATES_FILE)) == from.1 { return .Some(k.summary.clone()) }
+    }
+    .None
+}
+
+/// Reads everything the window needs: transcripts, histories and prices, side by side.
+priv fn gather(w: World, a: Asked, s: contracts.ServerSettings, dir: str, stale: Option<f64>) -> Gathered needs { core.Config, core.Spawner, Outbound, MuseHome, Histories, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let wait = a.input.await_refresh == .Some(true)
+    let found = resolve_sources(w.fs, s, a.retention, wait)
+    // A window no complete scan has read would show partial totals, so every folder must cover it.
+    let from_memory = a.provisional && !found.dirs.is_empty() && distinct(found.dirs)
+        && std.sync.Shared.with_mutex(w.fs, { mut f => all_covered(f, found.dirs, a.since) })
+    let fresh = std.sync.Shared.with_mutex(w.fs, { mut f => f.histories_fresh_at })
+    let reuse = !a.provisional && stale is .Some(max) && fresh > 0.0 && a.started - fresh <= max
+    let ask = ScanAsk { window_start: a.since, retention: a.retention, wait, from_memory: a.provisional, max_stale: if reuse { stale } else { .None } }
+    let g = Gathered { dirs: [], histories: [], scanned_at: if reuse { smaller(a.started, fresh) } else { a.started }, from_memory }
+    scope {
+        let prices = fork { gather_prices(w.rates, dir, from_memory) }
+        let histories = fork { scan_histories(s, ask) }
+        read_folders(w, a, found.dirs, from_memory, stale, mut g)
+        g.histories = std.tasks.Task.join_ok(move histories)
+        std.tasks.Task.join_ok(move prices)
+    }
+    for p in found.pending { g.dirs.push(Dir { provider: p.0, dir: p.1.clone(), volume: "", files: .Some([]), refreshing: true }) }
+    let whole = true
+    let at: u64 = 0
+    for d in DRIVERS {
+        if !is_scan(d.1) { continue }
+        for i in 0..g.histories[at].sources.len() {
+            let x = history_dir(d.1, g.histories[at].sources[i], (at, i))
+            if x.refreshing || x.status is .Some(.Partial) | .Some(.Failed) { whole = false }
+            g.dirs.push(x)
+        }
+        at += 1
+    }
+    if !a.provisional && !reuse && whole { std.sync.Shared.with_mutex(w.fs, { mut f => { f.histories_fresh_at = larger(f.histories_fresh_at, a.started) } }) }
+    g
+}
+
+priv fn history_dir(p: Provider, x: ScanSource, at: (u64, u64)) -> Dir needs { std.sys.Fs } {
+    Dir {
+        provider: p, dir: x.dir.clone(), volume: match x.volume { .Some(v) => v.clone(), .None => volume_id(x.dir) }, host: x.host.clone(),
+        status: x.status, message: x.message.clone(), history: .Some(at), refreshing: x.refreshing,
+        files: match x.files { .Some(list) => .Some([f.path.clone() for f in list]), .None => .None },
+    }
+}
+
+priv fn gather_prices(b: RateBook, dir: str, saved_only: bool) needs { Outbound, core.Spawner, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if saved_only { load_saved_rates(b.state, dir) } else { ensure_rates(b, dir, false) }
+}
+
+priv fn scan_histories(s: contracts.ServerSettings, ask: ScanAsk) -> Vec<Scan> needs { core.Config, Histories, std.sys.Fs } {
+    let home = home_dir()
+    let out: Vec<Scan> = []
+    for d in DRIVERS { if is_scan(d.1) { out.push(Histories.scan(d.1, instances_of(d.0, s, .Allowed, home), s, ask)) } }
+    out
+}
+
+priv fn distinct(dirs: Vec<Source>) -> bool {
+    for i in 0..dirs.len() { for j in 0..i { if dirs[i].dir == dirs[j].dir { return false } } }
+    true
+}
+
+priv fn all_covered(f: FileState, dirs: Vec<Source>, since: f64) -> bool {
+    for d in dirs { if !covered(f, d, since) { return false } }
+    true
+}
+
+/// A file to read, and what was known of it when that was decided.
+priv struct Job { dir: u64, provider: Provider, path: str, size: f64, mtime: f64, had: Option<(f64, f64)>, resume: Option<Position> }
+
+priv fn read_folders(w: World, a: Asked, dirs: Vec<Source>, from_memory: bool, stale: Option<f64>, mut g: Gathered) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let jobs: Vec<Job> = []
+    let failed: Vec<u64> = Vec.filled(dirs.len(), 0)
+    let read: Vec<bool> = Vec.filled(dirs.len(), false)
+    for i in 0..dirs.len() {
+        let d: view Source = dirs[i]
+        let out = Dir { provider: d.provider, dir: d.dir.clone(), volume: d.volume.clone(), physical: d.physical.clone() }
+        let fresh: Option<f64> = .None
+        if !from_memory && stale is .Some(max) && !overlaps(dirs, i) { fresh = std.sync.Shared.with_mutex(w.fs, { mut f => fresh_scan(f, d, a.since, a.started, max) }) }
+        if fresh is .Some(at) { g.scanned_at = smaller(g.scanned_at, at) }
+        if (try stat_follow(d.dir)).is_err() {
+            finish_folder(w, d, a.since)
+        } else if from_memory || fresh.is_some() {
+            // The saved files below the folder count, as they do for one that was deleted.
+            out.files = .Some([])
+        } else {
+            let list = list_transcripts(d.dir, a.since, d.file_name)
+            failed[i] = list.failed
+            read[i] = true
+            std.sync.Shared.with_mutex(w.fs, { mut f => plan(f, i, d.provider, list.files, mut jobs) })
+            out.files = .Some([x.path.clone() for x in list.files])
+            out.walked = .Some(list.walked.clone())
+        }
+        g.dirs.push(out)
+    }
+    read_jobs(w, jobs, mut failed)
+    for i in 0..dirs.len() {
+        if !read[i] { continue }
+        if g.dirs[i].files is .Some(paths) { std.sync.Shared.with_mutex(w.fs, { mut f => drop_unpacked(mut f, dirs[i].provider, paths) }) }
+        if failed[i] == 0 {
+            finish_folder(w, dirs[i], a.since)
+        } else {
+            g.dirs[i].status = .Some(.Partial)
+            g.dirs[i].message = .Some("${failed[i]} transcript path(s) could not be read; usage may be incomplete.")
+        }
+    }
+}
+
+/// Another provider reads the same files: neither may answer for the other.
+priv fn overlaps(dirs: Vec<Source>, i: u64) -> bool {
+    for d in dirs { if d.provider != dirs[i].provider && (within_dir(d.dir, dirs[i].dir) || within_dir(dirs[i].dir, d.dir)) { return true } }
+    false
+}
+
+priv fn finish_folder(w: World, d: Source, since: f64) needs { std.sys.Clock } {
+    let at = now()
+    std.sync.Shared.with_mutex(w.fs, { mut f => {
+        cover(mut f, d, since)
+        note_scan(mut f, d, since, at)
+    } })
+}
+
+priv fn plan(f: FileState, dir: u64, p: Provider, files: Vec<FileStat>, mut jobs: Vec<Job>) {
+    for x in files {
+        let had: Option<(f64, f64)> = .None
+        let resume: Option<Position> = .None
+        if f.files.at(p, x.path) is .Some(i) {
+            let e: view Entry = f.files.slots[i]
+            if e.size == x.size && e.mtime == x.mtime { continue }
+            had = .Some((e.size, e.mtime))
+            // Only a file that grew may resume. Anything else was rewritten.
+            if x.size > e.size { resume = .Some(e.position.clone()) }
+        }
+        jobs.push(Job { dir, provider: p, path: x.path.clone(), size: x.size, mtime: x.mtime, had, resume })
+    }
+}
+
+priv fn read_jobs(w: World, jobs: Vec<Job>, mut failed: Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let formats: Vec<Format> = []
+    for p in [Provider.Claude, Provider.Codex, Provider.Grok, Provider.Pi, Provider.Muse] { if format_of(p) is .Some(f) { formats.push(f) } }
+    let from: u64 = 0
+    while from < jobs.len() {
+        let to = from
+        let bytes: f64 = 0.0
+        while to < jobs.len() && to - from < BATCH_FILES && (to == from || bytes < BATCH_BYTES) {
+            bytes += jobs[to].size
+            to += 1
+        }
+        let base = from
+        let got: Vec<Option<Parsed>> = std.tasks.for_n_bounded(to - from, READERS) { i => run_job(jobs[base + i], formats, w.zone) }
+        // Stored in walk order, not in the order reads ended: the first copy of a record wins.
+        let again: Vec<u64> = std.sync.Shared.with_mutex(w.fs, { mut f => store_batch(mut f, jobs, base, got, mut failed) })
+        for i in again {
+            // Another scan read this file meanwhile, so what this read resumed from is gone.
+            let j: view Job = jobs[i]
+            let whole = Job { resume: .None, had: .None, dir: j.dir, provider: j.provider, path: j.path.clone(), size: j.size, mtime: j.mtime }
+            let one: Vec<Option<Parsed>> = [run_job(whole, formats, w.zone)]
+            let list: Vec<Job> = [whole]
+            let _ = std.sync.Shared.with_mutex(w.fs, { mut f => store_batch(mut f, list, 0, one, mut failed) })
+        }
+        from = to
+    }
+}
+
+priv fn run_job(j: Job, formats: Vec<Format>, zone: time.TimeZone) -> Option<Parsed> needs { std.sys.Fs } {
+    for f in formats {
+        if f.provider != j.provider { continue }
+        return match j.resume { .Some(p) => read_transcript(j.path, f, .Some(p), zone), .None => read_transcript(j.path, f, .None, zone) }
+    }
+    .None
+}
+
+/// Stores what was read. Answers the jobs that must be read again whole.
+priv fn store_batch(mut f: FileState, jobs: Vec<Job>, base: u64, got: Vec<Option<Parsed>>, mut failed: Vec<u64>) -> Vec<u64> {
+    let again: Vec<u64> = []
+    for i in 0..got.len() {
+        let j: view Job = jobs[base + i]
+        let .Some(p) = got[i] else {
+            failed[j.dir] += 1
+            continue
+        }
+        let at = f.files.at(j.provider, j.path)
+        let held: Option<(f64, f64)> = match at { .Some(k) => .Some((f.files.slots[k].size, f.files.slots[k].mtime)), .None => .None }
+        if held is .Some(h) && held != j.had {
+            // A later read of the same file stands.
+            if !(j.mtime > h.1 || (j.mtime == h.1 && j.size > h.0)) { continue }
+            if p.resumed { again.push(base + i); continue }
+        }
+        let records = p.records.clone()
+        let tail = p.tail.clone()
+        f.files.adopt(p.strings, mut records, mut tail)
+        if at is .Some(k) {
+            carry_tiers(f.files.slots[k], p.resumed, mut records, mut tail)
+            if p.resumed {
+                let all = std.mem.take(mut f.files.slots[k].records)
+                // Removal below counts the old keys, so they must still be there.
+                f.files.slots[k].records = all.clone()
+                all.append_copy(records)
+                records = all
+            }
+        }
+        let kept = dedupe_within(records)
+        let e = Entry { path: j.path.clone(), provider: j.provider, size: j.size, mtime: j.mtime, meta: meta_of(kept, tail), records: kept, tail, malformed: p.malformed.clone(), position: p.position.clone() }
+        let _ = f.files.set(move e)
+        f.dirty = true
+        f.changed = true
+    }
+    again
+}
+
+priv fn same_usage(a: Rec, b: Rec) -> bool {
+    a.session == b.session && a.ts == b.ts && a.model == b.model && a.rate_model == b.rate_model && a.totals == b.totals && a.cost == b.cost && a.key == b.key
+}
+
+/// A file read again brings its requests back without the tiers found for them, and the history that
+/// told may be gone. Equal requests keep their own, in order.
+priv fn carry_tiers(old: Entry, resumed: bool, mut records: Vec<Rec>, mut tail: Vec<Rec>) {
+    if old.provider != .Codex { return }
+    if resumed {
+        for i in 0..old.tail.len() {
+            if i < records.len() { records[i] = with_tier(records[i], old.tail[i]) }
+            else if i - records.len() < tail.len() { tail[i - records.len()] = with_tier(tail[i - records.len()], old.tail[i]) }
+        }
+        return
+    }
+    let saved: Vec<Rec> = old.records.clone()
+    saved.append_copy(old.tail)
+    let used: Vec<bool> = Vec.filled(saved.len(), false)
+    // Rewritten files keep their order, so the search starts after the last match.
+    let from: u64 = 0
+    for n in 0..records.len() + tail.len() {
+        let r = if n < records.len() { records[n] } else { tail[n - records.len()] }
+        for step in 0..saved.len() {
+            let k = (from + step) % saved.len()
+            if used[k] || !same_usage(saved[k], r) { continue }
+            used[k] = true
+            from = k + 1
+            let x = with_tier(r, saved[k])
+            if n < records.len() { records[n] = x } else { tail[n - records.len()] = x }
+            break
+        }
+    }
+}
+
+priv fn with_tier(r: Rec, saved: Rec) -> Rec {
+    if r.turn != NONE && saved.turn == NONE && same_usage(r, saved) { Rec { turn: NONE, speed: saved.speed, ..r } } else { r }
+}
+
+/// A packed rollout replaces what was saved of the plain one.
+priv fn drop_unpacked(mut f: FileState, p: Provider, paths: Vec<str>) {
+    let live: Set<str> = Set.new()
+    for x in paths { if x.ends_with(".jsonl") { let _ = live.insert(x.clone()) } }
+    for x in paths {
+        if !x.ends_with(".jsonl.zst") || f.files.at(p, x) is .None { continue }
+        let plain: str = x[0..x.len() - 4].clone()
+        if live.contains(plain) { continue }
+        if f.files.at(p, plain) is .Some(i) && f.files.remove(i) { f.dirty = true; f.changed = true }
+    }
+}
+
+/// How a file takes part in one summary.
+@derive(Copy, Eq)
+priv enum Part {
+    /// All of it, so its daily totals may be used.
+    Whole
+    /// Record by record.
+    Single
+    /// Only malformed lines fall in the window.
+    Broken
+}
+
+@derive(Copy)
+priv struct Counted { slot: Option<u64>, history: u64 = 0, malformed: u64, part: Part }
+
+/// The files that count for one folder: those just read, then saved ones that are gone.
+priv fn counted(mut f: FileState, a: Asked, window: Window, mut days: Days, d: Dir, g: Gathered) -> Vec<Counted> {
+    let out: Vec<Counted> = []
+    if d.history is .Some(h) {
+        let .Some(files) = g.histories[h.0].sources[h.1].files else { return out }
+        for i in 0..files.len() { out.push(Counted { slot: .None, history: i, malformed: 0, part: .Single }) }
+        return out
+    }
+    if d.refreshing { return out }
+    let slots: Vec<u64> = []
+    let live: Set<u64> = Set.new()
+    if d.files is .Some(paths) {
+        for p in paths { if f.files.at(d.provider, p) is .Some(i) { slots.push(i); let _ = live.insert(i) } }
+    }
+    let since = larger(a.since, a.retention)
+    for i in 0..f.files.slots.len() {
+        let e: view Entry = f.files.slots[i]
+        if e.live && e.provider == d.provider && e.mtime >= since && !live.contains(i) && within_dir(e.path, d.dir) { slots.push(i) }
+    }
+    for i in slots {
+        let broken: u64 = 0
+        for t in f.files.slots[i].malformed { if window.holds(mut days, t) { broken += 1 } }
+        let m: view Meta = f.files.slots[i].meta
+        if a.hours is .None {
+            if !m.keyed && (m.max_ts < a.since || m.min_ts > a.until) {
+                if broken > 0 { out.push(Counted { slot: .Some(i), malformed: broken, part: .Broken }) }
+                continue
+            }
+            if f.files.isolated(i) {
+                out.push(Counted { slot: .Some(i), malformed: broken, part: .Whole })
+                continue
+            }
+        }
+        // A keyed copy outside the window still claims its key, so a later copy does not count.
+        let any = broken > 0 || f.files.slots[i].meta.keyed
+        if !any { any = holds_any(f.files.slots[i].records, window, mut days) || holds_any(f.files.slots[i].tail, window, mut days) }
+        if any { out.push(Counted { slot: .Some(i), malformed: broken, part: .Single }) }
+    }
+    out
+}
+
+priv fn holds_any(records: Vec<Rec>, window: Window, mut days: Days) -> bool {
+    for r in records { if window.holds(mut days, r.ts) { return true } }
+    false
+}
+
+priv fn window_of(a: Asked) -> Window { Window { since_day: a.input.since_day.value.clone(), until_day: a.input.until_day.value.clone(), hours: a.hours } }
+
+priv fn days_of(a: Asked) -> Days needs { std.sys.Fs } {
+    match load_zone(a.input.time_zone) { .Some(z) => Days.new(move z), .None => Days.new(time.TimeZone.utc()) }
+}
+
+/// Fetches a newer price table when usage names a model this one lacks.
+priv fn ask_for_prices(w: World, a: Asked, s: contracts.ServerSettings, g: Gathered, dir: str) needs { Outbound, core.Spawner, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let days = days_of(a)
+    let own = override_rates(s.usage_price_overrides)
+    let aliases = resolve_aliases(s.usage_model_aliases)
+    let models = std.sync.Shared.with_mutex(w.fs, { mut f => priced_models(mut f, a, mut days, own, aliases, g) })
+    refresh_unlisted(w.rates, dir, models)
+}
+
+/// The rate names the summary will look up, as [[Book]] resolves them.
+priv fn priced_models(mut f: FileState, a: Asked, mut days: Days, own: Rates, aliases: Vec<(str, str)>, g: Gathered) -> Vec<str> {
+    let window = window_of(a)
+    let pairs: Set<(u32, u32)> = Set.new()
+    let out: Vec<str> = []
+    let named: Set<str> = Set.new()
+    for d in g.dirs {
+        let list = counted(mut f, a, window, mut days, d, g)
+        if d.history is .Some(h) {
+            let t: view Strings = g.histories[h.0].strings
+            let .Some(files) = g.histories[h.0].sources[h.1].files else { continue }
+            let seen: Set<(u32, u32)> = Set.new()
+            for file in files {
+                for r in file.records {
+                    if (r.key != NONE || window.holds(mut days, r.ts)) && seen.insert((r.model, r.rate_model)) { add_rate_name(mut out, mut named, t.owned(r.model), t.owned(r.rate_model), r.rate_model != NONE, own, aliases) }
+                }
+            }
+            continue
+        }
+        for c in list {
+            let .Some(i) = c.slot else { continue }
+            let e: view Entry = f.files.slots[i]
+            if c.part is .Broken { continue }
+            if c.part is .Whole && (e.meta.all_keyed || (e.meta.min_ts >= a.sure_since && e.meta.max_ts <= a.sure_until)) {
+                for m in e.meta.models { let _ = pairs.insert(m) }
+                continue
+            }
+            for r in e.records { if r.key != NONE || window.holds(mut days, r.ts) { let _ = pairs.insert((r.model, r.rate_model)) } }
+            for r in e.tail { if r.key != NONE || window.holds(mut days, r.ts) { let _ = pairs.insert((r.model, r.rate_model)) } }
+        }
+    }
+    for p in pairs.items_view() { add_rate_name(mut out, mut named, f.files.names.owned(p.0), f.files.names.owned(p.1), p.1 != NONE, own, aliases) }
+    out
+}
+
+priv fn add_rate_name(mut out: Vec<str>, mut seen: Set<str>, model: str, rate: str, has_rate: bool, own: Rates, aliases: Vec<(str, str)>) {
+    let name: str = model.clone()
+    let aliased = false
+    for a in aliases { if a.0 == model { name = a.1.clone(); aliased = true } }
+    if own.exact(name) is .Some(_) { return }
+    if !aliased && has_rate { name = rate.clone() }
+    if seen.insert(name.clone()) { out.push(name) }
+}
+
+/// Asks this server's own history for the tiers rollouts left out.
+priv fn settle_tiers(mut f: FileState, a: Asked, slots: Vec<u64>) needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    let asks: Vec<TierRequest> = []
+    let seen: Set<(u32, u32, u32)> = Set.new()
+    for i in slots {
+        let e: view Entry = f.files.slots[i]
+        if e.provider != .Codex || !e.meta.unresolved { continue }
+        for part in 0..2 {
+            let list: [Rec] = if part == 0 { e.records.view_of() } else { e.tail.view_of() }
+            for r in list {
+                if r.turn == NONE || r.ts < a.since || !(r.ts < a.until) || !seen.insert((r.session, r.turn, r.model)) { continue }
+                asks.push(TierRequest { session: f.files.names.owned(r.session), turn: f.files.names.owned(r.turn), model: f.files.names.owned(r.model) })
+            }
+        }
+    }
+    if asks.is_empty() { return }
+    let found = resolve_tiers(asks)
+    if found.is_empty() { return }
+    let known: Map<(u32, u32, u32), Speed> = Map.new()
+    for q in asks {
+        if found.lookup(q) is .Some(speed) { known.insert((f.files.names.id(q.session), f.files.names.id(q.turn), f.files.names.id(q.model)), speed) }
+    }
+    for i in slots {
+        if f.files.slots[i].provider != .Codex || !f.files.slots[i].meta.unresolved { continue }
+        let moved = false
+        for r in mut f.files.slots[i].records { if tiered(mut r, a, known) { moved = true } }
+        for r in mut f.files.slots[i].tail { if tiered(mut r, a, known) { moved = true } }
+        if !moved { continue }
+        f.files.slots[i].meta = meta_of(f.files.slots[i].records, f.files.slots[i].tail)
+        f.files.slots[i].rollups = []
+        f.files.version += 1
+        f.dirty = true
+        f.changed = true
+    }
+}
+
+priv fn tiered(mut r: Rec, a: Asked, known: Map<(u32, u32, u32), Speed>) -> bool {
+    if r.turn == NONE || r.ts < a.since || !(r.ts < a.until) { return false }
+    let .Some(speed) = known.lookup((r.session, r.turn, r.model)) else { return false }
+    r.turn = NONE
+    r.speed = speed
+    true
+}
+
+/// Usage two transcripts share counts in the first one, so saved files take the order an exact scan
+/// reads them in: walked files in walk order, then the folder's deleted ones.
+priv fn reorder(mut f: FileState, g: Gathered) {
+    for d in g.dirs {
+        let .Some(walked) = d.walked else { continue }
+        let order: Vec<u64> = []
+        let members: Vec<bool> = Vec.filled(f.files.slots.len(), false)
+        let count: u64 = 0
+        for i in 0..f.files.slots.len() {
+            let e: view Entry = f.files.slots[i]
+            if e.live && e.provider == d.provider && within_dir(e.path, d.dir) { members[i] = true; count += 1 }
+        }
+        if count < 2 { continue }
+        let listed: Vec<bool> = Vec.filled(f.files.slots.len(), false)
+        let target: Vec<u64> = []
+        for p in walked { if f.files.at(d.provider, p) is .Some(i) && members[i] && !listed[i] { target.push(i); listed[i] = true } }
+        for i in 0..members.len() { if members[i] && !listed[i] { target.push(i) } }
+        let next: u64 = 0
+        let same = true
+        for i in 0..members.len() {
+            if !f.files.slots[i].live { continue }
+            if members[i] {
+                order.push(target[next])
+                if target[next] != i { same = false }
+                next += 1
+            } else { order.push(i) }
+        }
+        if same { continue }
+        f.files.reorder(order)
+        f.dirty = true
+        f.changed = true
+    }
+}
+
+/// Codex rollouts that moved after they were read leave a copy in both places. Only sessions seen in
+/// two files need comparing record by record.
+priv fn shared_sessions(f: FileState, lists: Vec<Vec<Counted>>, dirs: Vec<Dir>) -> Set<u32> {
+    let first: Map<u32, u64> = Map.new()
+    let out: Set<u32> = Set.new()
+    let n: u64 = 0
+    for k in 0..lists.len() {
+        for c in lists[k] {
+            n += 1
+            if dirs[k].provider != .Codex || c.part is .Broken { continue }
+            let .Some(i) = c.slot else { continue }
+            for id in f.files.slots[i].meta.sessions {
+                if !has_session(f.files.names, id) { continue }
+                match first.lookup(id) { .None => first.insert(id, n), .Some(at) => if at != n { let _ = out.insert(id) } }
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Twin { session: u32, ts: u64, model: u32, a: u64, b: u64, c: u64, d: u64, e: u64, nth: u64 }
+
+priv fn twin(r: Rec, nth: u64) -> Twin {
+    Twin { session: r.session, ts: r.ts.to_bits(), model: r.model, a: r.totals.uncached.to_bits(), b: r.totals.cached.to_bits(), c: r.totals.creation.to_bits(), d: r.totals.output.to_bits(), e: r.totals.reasoning.to_bits(), nth }
+}
+
+/// Keys made for shared sessions live above every real one.
+priv const TWIN_BASE: u32 = 0x8000_0000
+
+/// Adds everything up. Answers the summary and the (price, file) versions it stands for.
+priv fn aggregate(mut f: FileState, w: World, a: Asked, s: contracts.ServerSettings, g: Gathered) -> (contracts.UsageSummary, (u64, u64)) needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    let window = window_of(a)
+    let days = days_of(a)
+    if !g.from_memory {
+        reorder(mut f, g)
+        let slots: Vec<u64> = []
+        for d in g.dirs {
+            if d.provider != .Codex { continue }
+            for c in counted(mut f, a, window, mut days, d, g) { if c.slot is .Some(i) && !(c.part is .Broken) { slots.push(i) } }
+        }
+        settle_tiers(mut f, a, slots)
+    }
+    std.sync.Shared.with_mutex(w.rates.state, { mut r => add_up(mut f, r, w, a, s, g, window, mut days) })
+}
+
+priv fn add_up(mut f: FileState, r: RateState, w: World, a: Asked, s: contracts.ServerSettings, g: Gathered, window: Window, mut days: Days) -> (contracts.UsageSummary, (u64, u64)) {
+    let lists: Vec<Vec<Counted>> = []
+    for d in g.dirs { lists.push(counted(mut f, a, window, mut days, d, g)) }
+    let shared = shared_sessions(f, lists, g.dirs)
+    let uses: Map<u64, u64> = Map.new()
+    for l in lists { for c in l { if c.slot is .Some(i) { uses.insert(i, (uses.lookup(i) ?? 0) + 1) } } }
+
+    let context = f.contexts.id(rollup_context(a, s, r.version))
+    let names = std.mem.take(mut f.files.names)
+    let book = Book.new(r.table, override_rates(s.usage_price_overrides), resolve_aliases(s.usage_model_aliases), a.input.model_filter, mut names)
+    let sum = Aggregator.new(Window { since_day: window.since_day.clone(), until_day: window.until_day.clone(), hours: window.hours }, days.clone())
+    let twins: Map<Twin, u32> = Map.new()
+    let sources: Vec<contracts.UsageSource> = []
+    let moved: Vec<Vec<u32>> = []
+    for h in g.histories { moved.push([names.id(h.strings.get(i.to_u32())) for i in 0..h.strings.len()]) }
+
+    for k in 0..g.dirs.len() {
+        let d: view Dir = g.dirs[k]
+        let source = names.id(d.dir)
+        let scanned: u64 = 0
+        let skipped: u64 = 0
+        let malformed: u64 = 0
+        let sessions: Set<u32> = Set.new()
+        let any = false
+        for c in lists[k] {
+            malformed += c.malformed
+            if c.part is .Broken { skipped += 1; continue }
+            let whole = c.part is .Whole && c.slot is .Some(i) && uses.lookup(i) == .Some(1) && f.files.isolated(i) && !(d.provider is .Codex && meets(f.files.slots[i].meta, shared))
+            if whole && c.slot is .Some(i) {
+                let at = rollup_at(mut f.files.slots[i], context, mut book, mut days, mut names)
+                let roll: view Rollup = f.files.slots[i].rollups[at]
+                let relevant = f.files.slots[i].meta.keyed || roll.raw_days.any({ x => x >= window.since_day && x <= window.until_day })
+                if !relevant {
+                    if c.malformed > 0 { skipped += 1 }
+                    continue
+                }
+                scanned += 1
+                for b in roll.buckets {
+                    if sum.add_day(b, source) {
+                        any = true
+                        for id in b.sums.sessions.items_view() { let _ = sessions.insert(id) }
+                    }
+                }
+                continue
+            }
+            let seen: Map<Twin, u64> = Map.new()
+            let used = false
+            for part in 0..2 {
+                let list: [Rec] = []
+                if c.slot is .Some(i) {
+                    list = if part == 0 { f.files.slots[i].records.view_of() } else { f.files.slots[i].tail.view_of() }
+                } else if part == 0 && d.history is .Some(h) && g.histories[h.0].sources[h.1].files is .Some(files) {
+                    list = files[c.history].records.view_of()
+                }
+                for raw in list {
+                    let x = raw
+                    if d.history is .Some(h) { x = renamed(raw, moved[h.0]) }
+                    if x.key == NONE && !window.holds(mut days, x.ts) { continue }
+                    used = true
+                    if d.provider is .Codex && shared.contains(x.session) {
+                        // Copies in two files count once; equal events within one file all count.
+                        let base = twin(x, 0)
+                        let nth = (seen.lookup(base) ?? 0) + 1
+                        seen.insert(base, nth)
+                        let own = twin(x, nth)
+                        let id: u32 = match twins.lookup(own) { .Some(n) => n, .None => { let n = TWIN_BASE + twins.len().to_u32(); twins.insert(own, n); n } }
+                        x.key = id
+                    }
+                    if sum.add(x, source, mut book, mut names) {
+                        any = true
+                        if has_session(names, x.session) { let _ = sessions.insert(x.session) }
+                    }
+                }
+            }
+            if used { scanned += 1 } else if c.malformed > 0 { skipped += 1 }
+        }
+        sources.push(source_of(w, d, scanned, skipped, malformed, sessions.len(), d.refreshing || (g.from_memory && any && !is_scan(d.provider))))
+    }
+    let buckets = sum.finish(mut book, names)
+    f.files.names = names
+    let summary = contracts.UsageSummary {
+        contract_version: CONTRACT_VERSION, read_at: "", time_zone: a.input.time_zone.clone(), since_day: a.input.since_day.clone(), until_day: a.input.until_day.clone(),
+        buckets, sources, pricing: pricing_of(r), scan_duration_ms: 0, model_filter: a.input.model_filter.clone(),
+    }
+    (summary, (r.version, f.files.version))
+}
+
+priv fn renamed(r: Rec, to: Vec<u32>) -> Rec {
+    Rec {
+        model: to[r.model.to_u64()], session: to[r.session.to_u64()],
+        rate_model: if r.rate_model == NONE { NONE } else { to[r.rate_model.to_u64()] },
+        key: if r.key == NONE { NONE } else { to[r.key.to_u64()] },
+        turn: NONE,
+        ..r
+    }
+}
+
+priv fn meets(m: Meta, shared: Set<u32>) -> bool {
+    for id in m.sessions { if shared.contains(id) { return true } }
+    false
+}
+
+priv fn rollup_context(a: Asked, s: contracts.ServerSettings, rates: u64) -> str {
+    let filter: str = match a.input.model_filter { .Some(x) => contracts.encode(x), .None => "" }
+    "$rates ${a.input.time_zone} $filter ${contracts.encode(s.usage_price_overrides)} ${contracts.encode(s.usage_model_aliases)}"
+}
+
+/// The entry's rollup for this context, made when missing. Only the last two are kept.
+priv fn rollup_at(mut e: Entry, context: u32, mut book: Book, mut days: Days, mut names: Strings) -> u64 {
+    for i in 0..e.rollups.len() { if e.rollups[i].context == context { return i } }
+    let made = roll_up(e.records, context, mut book, mut days, mut names)
+    if e.rollups.len() >= ROLLUPS_KEPT { let _ = e.rollups.try_remove(0) }
+    e.rollups.push(made)
+    e.rollups.len() - 1
+}
+
+priv fn source_of(w: World, d: Dir, scanned: u64, skipped: u64, malformed: u64, sessions: u64, refreshing: bool) -> contracts.UsageSource {
+    let own: Option<str> = if d.message.is_some() { d.message.clone() } else if d.files is .None { .Some("No transcript directory on this environment.") } else { .None }
+    let status: SourceStatus = d.status ?? .Ok
+    let message = own.clone()
+    if malformed > 0 {
+        let warning = "$malformed malformed or inconsistent usage record(s) were skipped; usage may be incomplete."
+        message = .Some(match own { .Some(m) => "$m $warning", .None => warning })
+        if status is .Ok { status = .Partial }
+    }
+    if d.files is .None && scanned == 0 { status = .Missing }
+    contracts.UsageSource {
+        fingerprint: contracts.UsageSourceFingerprint {
+            host_id: match d.host { .Some(h) => h.clone(), .None => w.host.to_owned() }, provider: d.provider.kind(), resolved_home_path: d.dir.clone(), volume_id: d.volume.clone(), physical_source_id: d.physical.clone(),
+        },
+        status: match status { .Ok => .Ok, .Missing => .Missing, .Partial => .Partial, .Failed => .Failed },
+        scanned_files: scanned.to_i64(), skipped_files: skipped.to_i64(), malformed_records: malformed.to_i64(), distinct_sessions: sessions.to_i64(),
+        message, refreshing,
+    }
+}
+
+/// Forgets files past the retention the user has now, not the one this scan started with.
+priv fn prune(w: World, a: Asked, s: contracts.ServerSettings) needs { settings.Settings } {
+    let current: Option<contracts.ServerSettings> = try read_settings()
+    let .Some(x) = current else { return }
+    if contracts.encode(x.usage_history_retention_days) != contracts.encode(s.usage_history_retention_days) { return }
+    std.sync.Shared.with_mutex(w.fs, { mut f => prune_files(mut f, a.retention) })
+}
+
+priv fn prune_files(mut f: FileState, before: f64) {
+    let pruned = false
+    for i in 0..f.files.slots.len() {
+        if f.files.slots[i].live && f.files.slots[i].mtime < before && f.files.remove(i) { pruned = true }
+    }
+    if !pruned { return }
+    f.dirty = true
+    f.changed = true
+    // Nothing older than the cutoff is saved any more, so nothing older is covered.
+    for key in f.sources.covered.keys() {
+        if f.sources.covered.lookup(key) is .Some(at) && at < before { f.sources.covered.insert(key.clone(), before) }
+    }
+    for key in f.scans.keys() {
+        if f.scans.lookup(key) is .Some(list) { f.scans.insert(key.clone(), [(e.0, larger(e.1, before)) for e in list]) }
+    }
+}
+
+/// Enabled instances nobody has answered for. Naming a folder only resolves its path.
+priv fn access_requests(s: contracts.ServerSettings) -> Vec<contracts.UsageAccessRequest> needs { core.Config, MuseHome, std.sys.Fs } {
+    let home = home_dir()
+    let out: Vec<contracts.UsageAccessRequest> = []
+    for d in DRIVERS {
+        for i in instances_of(d.0, s, .Unasked, home) {
+            let paths: Vec<str> = []
+            if !is_scan(d.1) { for x in folders_of(d.1, i, home, false) { if !x.refreshing { paths.push(x.dir.clone()) } } }
+            out.push(contracts.UsageAccessRequest { instance_id: contracts.ProviderInstanceId { value: i.id.clone() }, driver: contracts.ProviderDriverKind { value: d.0.clone() }, provider: d.1.kind(), paths })
+        }
+    }
+    out
+}

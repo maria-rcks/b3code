@@ -1,0 +1,493 @@
+/// Codex rollouts. `token_count` events carry no model or tier, so both are carried forward; their
+/// cumulative counters decide which snapshots are new requests, replays, rewinds or gaps. Newer
+/// rollouts also hold a request ledger, whose identified entries are authoritative.
+///
+/// Covers [[CodexState]], [[CodexUsage]], [[codex_record]], [[CodexState.encode]], [[CodexState.decode]].
+namespace usage
+
+/// `CodexTokenUsage`.
+@derive(Copy, Eq, Show)
+pub struct CodexUsage { pub input: f64, pub cached: f64, pub written: f64, pub output: f64, pub reasoning: f64, pub total: f64 }
+
+/// A request the ledger named without an id. What it is billed as is fixed when it is read.
+@derive(Eq, Show)
+pub struct Unreported { pub at: Attribution, pub usage: CodexUsage }
+
+@derive(Eq, Show)
+pub struct Attribution { pub ts: f64, pub model: str, pub turn: str, pub speed: Speed, pub settings: bool }
+
+/// `CodexScanState`.
+@derive(Eq, Show)
+pub struct CodexState {
+    pub model: str = "",
+    pub speed: Speed = .Standard,
+    pub session: str = "",
+    pub last_signature: Option<str> = .None,
+    pub cumulative: Option<CodexUsage> = .None,
+    pub sequence_start: Option<str> = .None,
+    /// When the baseline last moved, so an older snapshot written again later is no rewind.
+    pub latest_at: Option<f64> = .None,
+    pub unreported: Option<Vec<Unreported>> = .None,
+    pub ledger: Option<bool> = .None,
+    pub malformed: f64 = 0.0,
+    pub malformed_at: Option<Vec<f64>> = .None,
+    pub saw_meta: bool = false,
+    pub model_provider: str = "",
+    pub turn: str = "",
+    pub saw_settings: bool = false,
+    pub suppressing: bool = false,
+    pub anchor: f64 = 0.0,
+}
+
+/// Forks copy and restamp the parent's history in one burst; a child's own usage follows a model turn.
+priv const FORK_GAP_MS: f64 = 1000.0
+
+priv fn is_count(n: f64) -> bool { n >= 0.0 && n <= 9007199254740991.0 && trunc(n) == n }
+
+priv fn CodexUsage.valid(u: CodexUsage) -> bool {
+    is_count(u.input) && is_count(u.cached) && is_count(u.written) && is_count(u.output) && is_count(u.reasoning) && is_count(u.total)
+        && u.cached + u.written <= u.input && u.reasoning <= u.output && u.total >= u.input + u.output
+}
+
+/// A field that may be absent; anything else that is no number spoils the whole usage.
+priv fn count_or(v: J, key: str, fallback: f64) -> f64 {
+    match v.get(key) { .None => fallback, .Some(.Num(n)) => n, .Some(_) => -1.0 }
+}
+
+pub fn read_usage(v: Option<view J>) -> Option<CodexUsage> {
+    let .Some(raw) = v else { return .None }
+    let .Some(input) = raw.num("input_tokens") else { return .None }
+    let .Some(output) = raw.num("output_tokens") else { return .None }
+    checked(CodexUsage {
+        input,
+        cached: count_or(raw, "cached_input_tokens", 0.0),
+        written: count_or(raw, "cache_write_input_tokens", 0.0),
+        output,
+        reasoning: count_or(raw, "reasoning_output_tokens", 0.0),
+        total: count_or(raw, "total_tokens", input + output),
+    })
+}
+
+priv fn checked(u: CodexUsage) -> Option<CodexUsage> { if u.valid() { .Some(u) } else { .None } }
+
+priv fn plus(a: CodexUsage, b: CodexUsage) -> CodexUsage {
+    CodexUsage { input: a.input + b.input, cached: a.cached + b.cached, written: a.written + b.written, output: a.output + b.output, reasoning: a.reasoning + b.reasoning, total: a.total + b.total }
+}
+
+priv fn minus(a: CodexUsage, b: CodexUsage) -> CodexUsage {
+    CodexUsage { input: a.input - b.input, cached: a.cached - b.cached, written: a.written - b.written, output: a.output - b.output, reasoning: a.reasoning - b.reasoning, total: a.total - b.total }
+}
+
+priv fn any_below(a: CodexUsage, b: CodexUsage) -> bool {
+    a.input < b.input || a.cached < b.cached || a.written < b.written || a.output < b.output || a.reasoning < b.reasoning || a.total < b.total
+}
+
+priv const ZERO: CodexUsage = CodexUsage { input: 0.0, cached: 0.0, written: 0.0, output: 0.0, reasoning: 0.0, total: 0.0 }
+
+priv fn advance(previous: Option<CodexUsage>, last: CodexUsage) -> Option<CodexUsage> { checked(plus(previous ?? ZERO, last)) }
+
+priv fn put_usage(mut out: std.bytes.Bytes, u: CodexUsage) {
+    out.push_str("{\"input_tokens\":")
+    put_number(mut out, u.input)
+    out.push_str(",\"cached_input_tokens\":")
+    put_number(mut out, u.cached)
+    out.push_str(",\"cache_write_input_tokens\":")
+    put_number(mut out, u.written)
+    out.push_str(",\"output_tokens\":")
+    put_number(mut out, u.output)
+    out.push_str(",\"reasoning_output_tokens\":")
+    put_number(mut out, u.reasoning)
+    out.push_str(",\"total_tokens\":")
+    put_number(mut out, u.total)
+    out.push_byte('}')
+}
+
+priv fn signature(u: CodexUsage) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(180)
+    put_usage(mut out, u)
+    out.into_str_lossy()
+}
+
+priv fn sequence_signature(ts: f64, u: CodexUsage) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200)
+    out.push_byte('[')
+    put_number(mut out, ts)
+    out.push_byte(',')
+    put_usage(mut out, u)
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn date_baseline(mut st: CodexState, ts: f64) { st.latest_at = .Some(larger(st.latest_at ?? ts, ts)) }
+
+/// A zeroed baseline restarts the counters, so the sequence start measured against it is forgotten.
+priv fn rebase(mut st: CodexState, u: CodexUsage, ts: f64) {
+    st.cumulative = .Some(u)
+    date_baseline(mut st, ts)
+    st.unreported = .None
+    if u.input + u.output == 0.0 { st.sequence_start = .None }
+}
+
+priv fn note_malformed(mut st: CodexState, ts: f64, count: u64 = 1) {
+    st.malformed += count.to_f64()
+    let at: Vec<f64> = std.mem.take(mut st.malformed_at) ?? []
+    for _i in 0..count { at.push(ts) }
+    st.malformed_at = .Some(at)
+}
+
+/// The first usage line past the copied burst ends suppression for the rest of the rollout.
+priv fn is_fork_copy(mut st: CodexState, ts: f64) -> bool {
+    if !st.suppressing { return false }
+    if ts - st.anchor < FORK_GAP_MS {
+        st.anchor = ts
+        return true
+    }
+    st.suppressing = false
+    st.last_signature = .None
+    false
+}
+
+priv fn attribution(st: CodexState, ts: f64) -> Attribution {
+    Attribution { ts, model: st.model.clone(), turn: st.turn.clone(), speed: st.speed, settings: st.saw_settings }
+}
+
+priv fn request(st: CodexState, u: CodexUsage, at: Attribution, mut t: Strings) -> Rec {
+    let open = !at.settings && st.model_provider == "openai" && !st.session.is_empty() && !at.turn.is_empty()
+    Rec {
+        ts: at.ts,
+        totals: Totals { uncached: u.input - u.cached - u.written, cached: u.cached, creation: u.written, output: u.output, reasoning: u.reasoning },
+        model: t.id(at.model),
+        session: t.id(st.session),
+        turn: if open { t.id(at.turn) } else { NONE },
+        provider: .Codex,
+        speed: at.speed,
+    }
+}
+
+/// Missing, default and standard tiers bill as standard; fast is another name for priority.
+pub fn codex_speed(tier: str) -> Speed {
+    match tier { "priority" | "fast" => .Fast, "ultrafast" => .Ultrafast, _ => .Standard }
+}
+
+/// An interrupted turn can end before a snapshot reports its last request. Those requests are billed
+/// only when the ledger explains the whole gap since the previous snapshot.
+priv fn bridge(previous: Option<CodexUsage>, now: CodexUsage, last: CodexUsage, pending: Option<Vec<Unreported>>) -> Option<Vec<Unreported>> {
+    let .Some(before) = previous else { return .None }
+    let .Some(list) = pending else { return .None }
+    let sum = ZERO
+    for r in list { sum = plus(sum, r.usage) }
+    if minus(now, before) != sum || list.is_empty() { return .None }
+    let end = list.len() - 1
+    let .Some(rest) = checked(minus(list[end].usage, last)) else { return .None }
+    let out: Vec<Unreported> = []
+    for i in 0..list.len() {
+        let u = if i == end { rest } else { list[i].usage }
+        if u.input + u.output > 0.0 { out.push(Unreported { at: list[i].at.clone(), usage: u }) }
+    }
+    .Some(out)
+}
+
+/// A rewound snapshot vouches only for the request it reports.
+priv fn discarded(pending: Option<Vec<Unreported>>, last: CodexUsage) -> u64 {
+    let .Some(list) = pending else { return 0 }
+    if list.is_empty() { return 0 }
+    if list[list.len() - 1].usage == last { list.len() - 1 } else { list.len() }
+}
+
+priv fn is_forked(p: J) -> bool {
+    if p.get("forked_from_id") is .Some(.Str(_)) { return true }
+    let .Some(source) = p.get("source") else { return false }
+    let .Some(sub) = source.get("subagent") else { return false }
+    let .Some(spawn) = sub.get("thread_spawn") else { return false }
+    spawn.get("parent_thread_id") is .Some(.Str(_))
+}
+
+/// `parseCodexRecord`.
+pub fn codex_record(v: J, mut st: CodexState, local: time.TimeZone, mut t: Strings, mut out: Vec<Rec>) {
+    let .Some(p) = v.get("payload") else { return }
+    if !p.is_object() { return }
+    let kind = v.text("type") ?? ""
+    if kind == "session_meta" {
+        // Only the first names this session; copied ancestor metas would misattribute later records.
+        if st.saw_meta { return }
+        st.saw_meta = true
+        let id: Option<view J> = match p.get("id") { .Some(.Null) | .None => p.get("session_id"), other => other }
+        if id is .Some(.Str(s)) { st.session = s.clone() }
+        if p.text("model_provider") is .Some(m) { st.model_provider = m }
+        if timestamp(v, local) is .Some(ts) && is_forked(p) {
+            st.suppressing = true
+            st.anchor = ts
+        }
+        return
+    }
+    if kind == "turn_context" {
+        st.ledger = .Some(false)
+        let model = p.text("model")
+        if model is .Some(m) { st.model = m.clone() }
+        // The model is carried, but recovering a tier needs this context's own identity.
+        st.turn = if model is .Some(m) && !m.is_empty() { p.text("turn_id") ?? "" } else { "" }
+        return
+    }
+    if kind == "token_usage_record" {
+        ledger_record(v, p, mut st, local, mut t, mut out)
+        return
+    }
+    if p.is("type", "thread_settings_applied") {
+        st.saw_settings = true
+        if p.get("thread_settings") is .Some(s) && s.is_object() { st.speed = codex_speed(s.text("service_tier") ?? "") }
+        return
+    }
+    if p.is("type", "token_count") { snapshot(v, p, mut st, local, mut t, mut out) }
+}
+
+priv fn ledger_record(v: J, p: J, mut st: CodexState, local: time.TimeZone, mut t: Strings, mut out: Vec<Rec>) {
+    let .Some(ts) = timestamp(v, local) else { return }
+    let .Some(u) = read_usage(p.get("usage")) else { return }
+    if st.model.is_empty() || is_fork_copy(mut st, ts) { return }
+    let id = p.text("response_id") ?? ""
+    if id.is_empty() {
+        st.ledger = .Some(false)
+        let at = attribution(st, ts)
+        let list: Vec<Unreported> = std.mem.take(mut st.unreported) ?? []
+        list.push(Unreported { at, usage: u })
+        st.unreported = .Some(list)
+        return
+    }
+    let pending: Vec<Unreported> = std.mem.take(mut st.unreported) ?? []
+    st.ledger = .Some(true)
+    for r in pending { st.cumulative = advance(st.cumulative, r.usage) }
+    st.cumulative = advance(st.cumulative, u)
+    date_baseline(mut st, ts)
+    for r in pending { out.push(request(st, r.usage, r.at, mut t)) }
+    let parts: Vec<str> = ["codex", st.session.clone(), id]
+    out.push(Rec { key: t.id(quote_all(parts)), ..request(st, u, attribution(st, ts), mut t) })
+}
+
+/// A `token_count` event: a context snapshot with the latest request and cumulative counters.
+priv fn snapshot(v: J, p: J, mut st: CodexState, local: time.TimeZone, mut t: Strings, mut out: Vec<Rec>) {
+    let .Some(info) = p.get("info") else { return }
+    if !info.is_object() { return }
+    let .Some(ts) = timestamp(v, local) else { return }
+    if st.model.is_empty() { return }
+    let last = read_usage(info.get("last_token_usage"))
+    let raw = info.get("total_token_usage")
+    let has_total = raw is .Some(r) && !(r is .Null)
+    let total: Option<CodexUsage> = if has_total { read_usage(raw) } else { .None }
+
+    if is_fork_copy(mut st, ts) {
+        // The parent already billed this, but it sets the child's baseline.
+        let sig: Option<str> = match last { .Some(l) => .Some(signature(l)), .None => .None }
+        if total is .Some(u) {
+            rebase(mut st, u, ts)
+        } else if !has_total && last is .Some(l) && sig != st.last_signature {
+            st.cumulative = advance(st.cumulative, l)
+            date_baseline(mut st, ts)
+        }
+        st.last_signature = sig
+        return
+    }
+    if st.ledger == .Some(true) {
+        if total is .Some(u) { rebase(mut st, u, ts) }
+        return
+    }
+
+    let previous = st.cumulative
+    let latest = st.latest_at
+    let pending = st.unreported.clone()
+    // A valid snapshot is the next baseline even when its request is malformed.
+    if total is .Some(u) { rebase(mut st, u, ts) }
+    let .Some(l) = last else {
+        note_malformed(mut st, ts)
+        return
+    }
+    if has_total && total is .None {
+        note_malformed(mut st, ts)
+        return
+    }
+    // All-zero counters report the size of the context, not a request.
+    if l.input + l.output == 0.0 {
+        st.last_signature = .None
+        return
+    }
+    if total is .Some(u) && previous == .Some(u) { return }
+    if l.total != l.input + l.output {
+        note_malformed(mut st, ts)
+        return
+    }
+
+    let sig = signature(l)
+    let extra: Vec<Unreported> = []
+    if total is .Some(u) {
+        // A session resumed in a new Codex process restarts its counters at this request.
+        let restarted = u == l
+        let start = if restarted { sequence_signature(ts, l) } else { "" }
+        if restarted && st.sequence_start is .Some(s) && s == start {
+            // The same event again. The kept baseline keeps its own age.
+            st.cumulative = previous
+            if latest is .None { st.latest_at = .None }
+            return
+        }
+        let lowered = previous is .Some(b) && any_below(u, b)
+        let rewound = lowered && latest is .Some(a) && ts > a
+        let reconciled = match previous {
+            .Some(b) if !rewound => minus(u, b) == l
+            _ => minus(u, l).valid()
+        }
+        if !restarted && !reconciled {
+            let bridged = bridge(previous, u, l, pending)
+            let .Some(list) = bridged else {
+                // A rejected snapshot from before the baseline's time is a replay, not the next baseline.
+                let replayed = latest is .Some(a) && (ts < a || (ts == a && lowered && u.input + u.output > 0.0))
+                if replayed {
+                    st.cumulative = previous
+                    if pending is .Some(_) { st.unreported = pending }
+                }
+                note_malformed(mut st, ts)
+                return
+            }
+            extra = list.clone()
+        } else if !restarted && rewound {
+            let n = discarded(pending, l)
+            // Zero still leaves an (empty) list of times behind, as the TypeScript parser does.
+            note_malformed(mut st, ts, n)
+        }
+        if restarted { st.sequence_start = .Some(start) }
+    } else {
+        if st.last_signature is .Some(s) && s == sig { return }
+        let moved = advance(previous, l)
+        if moved is .None {
+            note_malformed(mut st, ts)
+            return
+        }
+        st.cumulative = moved
+        date_baseline(mut st, ts)
+    }
+    st.last_signature = .Some(sig)
+    for r in extra { out.push(request(st, r.usage, r.at, mut t)) }
+    out.push(request(st, l, attribution(st, ts), mut t))
+}
+
+priv fn speed_name(s: Speed) -> str { match s { .Standard => "standard", .Fast => "fast", .Ultrafast => "ultrafast" } }
+priv fn speed_named(s: str) -> Option<Speed> { match s { "standard" => .Some(.Standard), "fast" => .Some(.Fast), "ultrafast" => .Some(.Ultrafast), _ => .None } }
+
+priv fn put_field(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(name)
+    quote(mut out, value)
+}
+
+priv fn put_opt(mut out: std.bytes.Bytes, name: str, value: Option<str>) {
+    out.push_str(name)
+    if value is .Some(v) { quote(mut out, v) } else { out.push_str("null") }
+}
+
+/// The state as the cache file holds it.
+pub fn CodexState.encode(st: CodexState) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(600)
+    put_field(mut out, "{\"model\":", st.model)
+    put_field(mut out, ",\"speed\":", speed_name(st.speed))
+    put_field(mut out, ",\"sessionId\":", st.session)
+    put_opt(mut out, ",\"lastUsageSignature\":", st.last_signature)
+    out.push_str(",\"lastCumulativeUsage\":")
+    if st.cumulative is .Some(u) { put_usage(mut out, u) } else { out.push_str("null") }
+    if st.sequence_start is .Some(s) { put_field(mut out, ",\"sequenceStartSignature\":", s) }
+    if st.latest_at is .Some(a) {
+        out.push_str(",\"latestCumulativeAtMs\":")
+        put_number(mut out, a)
+    }
+    if st.unreported is .Some(list) {
+        out.push_str(",\"unreportedRequests\":[")
+        for i in 0..list.len() {
+            let r: view Unreported = list[i]
+            out.push_str(if i > 0 { ",{\"timestampMs\":" } else { "{\"timestampMs\":" })
+            put_number(mut out, r.at.ts)
+            put_field(mut out, ",\"model\":", r.at.model)
+            put_field(mut out, ",\"turnId\":", r.at.turn)
+            put_field(mut out, ",\"speed\":", speed_name(r.at.speed))
+            out.push_str(if r.at.settings { ",\"sawThreadSettings\":true,\"usage\":" } else { ",\"sawThreadSettings\":false,\"usage\":" })
+            put_usage(mut out, r.usage)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    if st.ledger is .Some(b) { out.push_str(if b { ",\"requestLedgerActive\":true" } else { ",\"requestLedgerActive\":false" }) }
+    out.push_str(",\"malformedRecords\":")
+    put_number(mut out, st.malformed)
+    if st.malformed_at is .Some(list) {
+        out.push_str(",\"malformedRecordTimestamps\":")
+        put_numbers(mut out, list)
+    }
+    out.push_str(if st.saw_meta { ",\"sawSessionMeta\":true" } else { ",\"sawSessionMeta\":false" })
+    put_field(mut out, ",\"modelProvider\":", st.model_provider)
+    put_field(mut out, ",\"turnId\":", st.turn)
+    out.push_str(if st.saw_settings { ",\"sawThreadSettings\":true" } else { ",\"sawThreadSettings\":false" })
+    out.push_str(if st.suppressing { ",\"suppressingForkCopies\":true" } else { ",\"suppressingForkCopies\":false" })
+    out.push_str(",\"forkCopyAnchorMs\":")
+    put_number(mut out, st.anchor)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+pub fn put_numbers(mut out: std.bytes.Bytes, list: Vec<f64>) {
+    out.push_byte('[')
+    for i in 0..list.len() {
+        if i > 0 { out.push_byte(',') }
+        put_number(mut out, list[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn finite(v: J, key: str) -> Option<f64> { if v.num(key) is .Some(n) && contracts.is_finite(n) { .Some(n) } else { .None } }
+priv fn flag(v: J, key: str) -> Option<bool> { if v.get(key) is .Some(.Bool(b)) { .Some(b) } else { .None } }
+
+/// A saved usage must have every field: the state's schema has no defaults.
+priv fn saved_usage(v: view J) -> Option<CodexUsage> {
+    checked(CodexUsage {
+        input: v.num("input_tokens")?, cached: v.num("cached_input_tokens")?, written: v.num("cache_write_input_tokens")?,
+        output: v.num("output_tokens")?, reasoning: v.num("reasoning_output_tokens")?, total: v.num("total_tokens")?,
+    })
+}
+
+/// Reads a saved state; `.None` when it does not fit the schema.
+pub fn CodexState.decode(v: J) -> Option<CodexState> {
+    let st = CodexState {
+        model: v.text("model")?,
+        speed: speed_named(v.text("speed")?)?,
+        session: v.text("sessionId")?,
+        malformed: v.num("malformedRecords")?,
+        saw_meta: flag(v, "sawSessionMeta")?,
+        model_provider: v.text("modelProvider")?,
+        turn: v.text("turnId")?,
+        saw_settings: flag(v, "sawThreadSettings")?,
+        suppressing: flag(v, "suppressingForkCopies")?,
+        anchor: finite(v, "forkCopyAnchorMs")?,
+    }
+    if !is_count(st.malformed) { return .None }
+    match v.get("lastUsageSignature") { .Some(.Null) => {}, .Some(.Str(s)) => { st.last_signature = .Some(s.clone()) }, _ => return .None }
+    match v.get("lastCumulativeUsage") { .Some(.Null) => {}, .Some(u) => { st.cumulative = .Some(saved_usage(u)?) }, .None => return .None }
+    if v.get("sequenceStartSignature") is .Some(_) { st.sequence_start = .Some(v.text("sequenceStartSignature")?) }
+    if v.get("latestCumulativeAtMs") is .Some(_) { st.latest_at = .Some(finite(v, "latestCumulativeAtMs")?) }
+    if v.get("requestLedgerActive") is .Some(_) { st.ledger = .Some(flag(v, "requestLedgerActive")?) }
+    if v.get("malformedRecordTimestamps") is .Some(a) {
+        let .Arr(items) = a else { return .None }
+        let list: Vec<f64> = []
+        for x in items {
+            let .Num(n) = x else { return .None }
+            if !contracts.is_finite(n) { return .None }
+            list.push(n)
+        }
+        st.malformed_at = .Some(list)
+    }
+    if v.get("unreportedRequests") is .Some(a) {
+        let .Arr(items) = a else { return .None }
+        let list: Vec<Unreported> = []
+        for x in items {
+            let .Some(u) = x.get("usage") else { return .None }
+            list.push(Unreported {
+                at: Attribution { ts: finite(x, "timestampMs")?, model: x.text("model")?, turn: x.text("turnId")?, speed: speed_named(x.text("speed")?)?, settings: flag(x, "sawThreadSettings")? },
+                usage: saved_usage(u)?,
+            })
+        }
+        st.unreported = .Some(list)
+    }
+    .Some(st)
+}

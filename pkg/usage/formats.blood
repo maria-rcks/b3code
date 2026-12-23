@@ -1,0 +1,302 @@
+/// The transcript formats: which lines can hold usage, which fields are read, and how one line
+/// becomes records. Codex has its own file.
+///
+/// Covers [[Format]], [[format_of]], [[State]], [[parse_record]].
+namespace usage
+
+/// How one provider's transcripts are read.
+pub struct Format {
+    pub provider: Provider
+    pub sel: Sel
+    /// A line without any of these holds nothing.
+    pub markers: Vec<str>
+    /// Records depend on earlier lines, so a grown file resumes with the saved state.
+    pub stateful: bool = false
+}
+
+pub fn format_of(p: Provider) -> Option<Format> {
+    match p {
+        .Claude => .Some(Format { provider: p, sel: select("type timestamp requestId sessionId costUSD message{id model usage}"), markers: ["\"usage\""] })
+        .Codex => .Some(Format {
+            provider: p,
+            sel: select("type timestamp payload{type id session_id model_provider turn_id response_id model thread_settings{service_tier} forked_from_id source{subagent{thread_spawn{parent_thread_id}}} info{last_token_usage total_token_usage} usage}"),
+            markers: ["\"token_count\"", "\"token_usage_record\"", "\"turn_context\"", "\"thread_settings_applied\"", "\"session_meta\""],
+            stateful: true,
+        })
+        .Grok => .Some(Format { provider: p, sel: select("timestamp params{sessionId _meta{agentTimestampMs} update{sessionUpdate prompt_id usage}}"), markers: ["\"turn_completed\""] })
+        .Pi => .Some(Format { provider: p, sel: select("type id timestamp provider model usage message{role provider model responseModel usage}"), markers: ["\"usage\"", "\"session\""], stateful: true })
+        .Muse => .Some(Format { provider: p, sel: select("schema_version record_type payload_type payload_schema_version id recorded_at stream{kind id} payload{source_run_record_id event{kind model usage}}"), markers: ["\"model_completed\"", "\"automated_review_completed\""] })
+        _ => .None
+    }
+}
+
+/// Whether a line can hold usage. The markers are ASCII, so bytes decide.
+pub fn Format.wants(f: Format, line: [u8]) -> bool {
+    for m in f.markers { if std.bytes.find(line, 0, line.len, m) < line.len { return true } }
+    false
+}
+
+/// What a parser carries from line to line.
+pub struct State { pub session: str = "", pub codex: CodexState = CodexState {} }
+
+/// Adds the records of one line.
+pub fn parse_record(p: Provider, v: J, mut st: State, local: time.TimeZone, mut t: Strings, mut out: Vec<Rec>) {
+    match p {
+        .Claude => claude_record(v, local, mut t, mut out)
+        .Codex => codex_record(v, mut st.codex, local, mut t, mut out)
+        .Grok => grok_record(v, mut t, mut out)
+        .Pi => pi_record(v, mut st.session, local, mut t, mut out)
+        .Muse => muse_record(v, mut t, mut out)
+        _ => {}
+    }
+}
+
+/// `parseTimestampMs`.
+pub fn timestamp(v: J, local: time.TimeZone) -> Option<f64> {
+    if v.get("timestamp") is .Some(.Str(s)) { parse_date(s, local) } else { .None }
+}
+
+/// Claude Code's local placeholders, which never reached the API.
+pub const SYNTHETIC: str = "<synthetic>"
+
+/// Claude Code repeats a message's key for each content block, and a block can grow from
+/// stream start to its final usage: each key counts once, with the maximum of each channel.
+priv fn claude_record(v: J, local: time.TimeZone, mut t: Strings, mut out: Vec<Rec>) {
+    if !v.is("type", "assistant") { return }
+    let .Some(message) = v.get("message") else { return }
+    let .Some(usage) = message.get("usage") else { return }
+    if !usage.is_object() { return }
+    let .Some(ts) = timestamp(v, local) else { return }
+    let model = message.text("model") ?? ""
+    if model.is_empty() || model == SYNTHETIC { return }
+    let id = message.text("id")
+    let request = v.text("requestId")
+    let key: Option<str> = if id is .None && request is .None { .None } else { .Some("${id ?? ""}:${request ?? ""}") }
+    let cost: Option<f64> = match v.num("costUSD") { .Some(c) if contracts.is_finite(c) => .Some(c), _ => .None }
+    let session = t.id(v.text("sessionId") ?? "")
+    let speed: Speed = if usage.is("speed", "fast") { .Fast } else { .Standard }
+    out.push(Rec {
+        ts, totals: claude_totals(usage), creation_1h: claude_1h(usage), cost,
+        model: t.id(model), session, key: t.opt_id(key), provider: .Claude, speed,
+    })
+    // Advisor calls run on another model at its own rates and appear only here.
+    if usage.get("iterations") is .Some(.Arr(items)) {
+        for i in 0..items.len() {
+            let a: view J = items[i]
+            if !a.is("type", "advisor_message") { continue }
+            let named = a.text("model") ?? ""
+            if named.is_empty() || named == SYNTHETIC { continue }
+            let sub: Option<str> = match key { .Some(k) => .Some("$k:advisor:$i"), .None => .None }
+            out.push(Rec {
+                ts, totals: claude_totals(a), creation_1h: claude_1h(a),
+                model: t.id(named), session, key: t.opt_id(sub), provider: .Claude, speed,
+            })
+        }
+    }
+}
+
+priv fn claude_totals(u: J) -> Totals {
+    Totals {
+        uncached: token_count(u.get("input_tokens")),
+        cached: token_count(u.get("cache_read_input_tokens")),
+        creation: token_count(u.get("cache_creation_input_tokens")),
+        output: token_count(u.get("output_tokens")),
+    }
+}
+
+priv fn claude_1h(u: J) -> f64 {
+    if u.get("cache_creation") is .Some(split) { token_count(split.get("ephemeral_1h_input_tokens")) } else { 0.0 }
+}
+
+/// A text field that must be there and not be empty.
+priv fn filled(v: J, key: str) -> Option<str> {
+    if v.get(key) is .Some(.Str(s)) && !s.is_empty() { .Some(s.clone()) } else { .None }
+}
+
+/// Pi: assistant messages, plain usage entries, and what tools and summaries spent.
+priv fn pi_record(v: J, mut session: str, local: time.TimeZone, mut t: Strings, mut out: Vec<Rec>) {
+    let .Some(id) = filled(v, "id") else { return }
+    if v.is("type", "session") {
+        session = id
+        return
+    }
+    let .Some(.Str(stamp)) = v.get("timestamp") else { return }
+    let kind = v.text("type") ?? ""
+    let model: str = "Tools/summaries"
+    let rate: Option<str> = .None
+    let source: view J = v
+    if kind == "message" {
+        let .Some(m) = v.get("message") else { return }
+        source = m
+    }
+    if kind == "usage" || (kind == "message" && source.is("role", "assistant")) {
+        let .Some(provider) = filled(source, "provider") else { return }
+        let .Some(named) = filled(source, "model") else { return }
+        let answered: str = named
+        if kind == "message" && source.get("responseModel") is .Some(_) {
+            let .Some(r) = filled(source, "responseModel") else { return }
+            answered = r
+        }
+        model = "$provider/$answered"
+        rate = .Some(answered)
+    } else if !(kind == "message" && source.is("role", "toolResult")) && kind != "compaction" && kind != "branch_summary" {
+        return
+    }
+    let .Some(usage) = source.get("usage") else { return }
+    if !(usage is .Obj(_)) { return }
+    let cost: Option<f64> = .None
+    if usage.get("cost") is .Some(c) {
+        if c.get("total") is .None { return }
+        // Pi writes zero for rates it does not know.
+        if c.num("total") is .Some(n) && contracts.is_finite(n) && n > 0.0 { cost = .Some(n) }
+    }
+    let .Some(ts) = parse_date(stamp, local) else { return }
+    let output = token_count(usage.get("output"))
+    let totals = Totals {
+        uncached: token_count(usage.get("input")),
+        cached: token_count(usage.get("cacheRead")),
+        creation: token_count(usage.get("cacheWrite")),
+        output,
+        reasoning: smaller(output, token_count(usage.get("reasoning"))),
+    }
+    if totals.sum() == 0.0 && cost is .None { return }
+    // Forks keep ids and times; short random ids need the time and model to tell sessions apart.
+    let parts: Vec<str> = ["pi", id, stamp.clone(), model.clone()]
+    out.push(Rec {
+        ts, totals, cost, model: t.id(model), rate_model: t.opt_id(rate), session: t.id(session),
+        key: t.id(quote_all(parts)), provider: .Pi,
+    })
+}
+
+/// Muse: one inference per event. Envelopes are copied between sessions, so the source record names
+/// the inference.
+priv fn muse_record(v: J, mut t: Strings, mut out: Vec<Rec>) {
+    if v.num("schema_version") != .Some(1.0) || !v.is("record_type", "event") || !v.is("payload_type", "runtime.session") { return }
+    let version = v.num("payload_schema_version")
+    if version != .Some(1.0) && version != .Some(3.0) { return }
+    let .Some(id) = filled(v, "id") else { return }
+    let .Some(at) = v.num("recorded_at") else { return }
+    if at < 0.0 || at > 9007199254740991.0 || trunc(at) != at { return }
+    let .Some(stream) = v.get("stream") else { return }
+    if !stream.is("kind", "session") { return }
+    let .Some(session) = filled(stream, "id") else { return }
+    let .Some(payload) = v.get("payload") else { return }
+    let source: str = id
+    if payload.get("source_run_record_id") is .Some(_) {
+        let .Some(s) = filled(payload, "source_run_record_id") else { return }
+        source = s
+    }
+    let .Some(event) = payload.get("event") else { return }
+    if !event.is("kind", "model_completed") && !event.is("kind", "automated_review_completed") { return }
+    let named: Option<str> = match event.get("model") {
+        .Some(.Str(s)) => if s.is_empty() { .None } else { .Some(s.clone()) }
+        .Some(m) => filled(m, "model_id")
+        .None => .None
+    }
+    let .Some(model) = named else { return }
+    let .Some(usage) = event.get("usage") else { return }
+    if !(usage is .Obj(_)) { return }
+    let input = token_count(usage.get("input_tokens"))
+    // Cache counters are part of input, reasoning is part of output.
+    let cached = smaller(input, token_count(first_set(usage, ["cache_read_tokens", "cached_input_tokens", "cached_tokens"])))
+    let creation = smaller(input - cached, token_count(usage.get("cache_write_tokens")))
+    let output = token_count(usage.get("output_tokens"))
+    let totals = Totals { uncached: input - cached - creation, cached, creation, output, reasoning: smaller(output, token_count(usage.get("reasoning_tokens"))) }
+    if totals.sum() == 0.0 { return }
+    let parts: Vec<str> = ["muse", source]
+    out.push(Rec { ts: trunc(at / 1000.0), totals, model: t.id(model), session: t.id(session), key: t.id(quote_all(parts)), provider: .Muse })
+}
+
+/// `a ?? b ?? c`.
+priv fn first_set(v: J, keys: Vec<str>) -> Option<view J> from { v } {
+    for k in keys {
+        if v.get(k) is .Some(x) && !(x is .Null) { return .Some(x) }
+    }
+    .None
+}
+
+priv const TICKS_PER_DOLLAR: f64 = 10000000000.0
+
+@derive(Copy)
+priv struct GrokTotals { totals: Totals, calls: f64, ticks: Option<f64> }
+
+priv fn grok_totals(v: J) -> GrokTotals {
+    let cached = token_count(v.get("cachedReadTokens"))
+    let creation = token_count(v.get("cacheCreationTokens"))
+    let output = token_count(v.get("outputTokens"))
+    GrokTotals {
+        totals: Totals {
+            // `inputTokens` includes the cached part.
+            uncached: larger(0.0, token_count(v.get("inputTokens")) - cached - creation),
+            cached, creation, output,
+            reasoning: smaller(output, token_count(v.get("reasoningTokens"))),
+        },
+        calls: token_count(v.get("modelCalls")),
+        ticks: match v.num("costUsdTicks") { .Some(n) if contracts.is_finite(n) => .Some(n), _ => .None },
+    }
+}
+
+priv fn dollars(ticks: Option<f64>) -> Option<f64> { if ticks is .Some(n) && n >= 0.0 { .Some(n / TICKS_PER_DOLLAR) } else { .None } }
+
+/// Grok's ACP log: one `turn_completed` per turn, split by model when it says so.
+priv fn grok_record(v: J, mut t: Strings, mut out: Vec<Rec>) {
+    let .Some(params) = v.get("params") else { return }
+    let .Some(update) = params.get("update") else { return }
+    if !update.is("sessionUpdate", "turn_completed") { return }
+    let .Some(usage) = update.get("usage") else { return }
+    if !usage.is_object() { return }
+    let session = params.text("sessionId") ?? ""
+    // Prompt ids restart with each Grok process, so the time is part of the key.
+    let prompt = update.text("prompt_id")
+    let when: Option<f64> = .None
+    if params.get("_meta") is .Some(meta) && meta.num("agentTimestampMs") is .Some(n) && contracts.is_finite(n) { when = .Some(n) }
+    if when is .None && v.num("timestamp") is .Some(n) && contracts.is_finite(n) { when = .Some(if n > 1000000000000.0 { n } else { n * 1000.0 }) }
+    let .Some(ts) = when else { return }
+    let top = grok_totals(usage)
+    let who = t.id(session)
+    let prefix: Option<str> = match prompt {
+        .Some(p) => {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            put_number(mut b, ts)
+            .Some("$session:$p:${b.into_str_lossy()}")
+        }
+        .None => .None
+    }
+
+    let names: Vec<str> = []
+    let parts: Vec<GrokTotals> = []
+    if usage.get("modelUsage") is .Some(by) && by is .Obj(ms) {
+        for i in by.entries() {
+            if ms[i].key.is_empty() || !ms[i].value.is_object() { continue }
+            names.push(ms[i].key.clone())
+            parts.push(grok_totals(ms[i].value))
+        }
+    }
+    if parts.is_empty() {
+        if top.totals.sum() == 0.0 { return }
+        out.push(Rec { ts, totals: top.totals, cost: dollars(top.ticks), calls: larger(1.0, top.calls), model: t.id("grok"), session: who, key: grok_key(prefix, "grok", mut t), provider: .Grok })
+        return
+    }
+    // What the models without a cost of their own share of the turn's.
+    let spent = 0.0
+    let unticked = 0.0
+    for p in parts {
+        let n = p.totals.sum()
+        if n == 0.0 { continue }
+        if p.ticks is .Some(_) { spent += dollars(p.ticks) ?? 0.0 } else { unticked += n }
+    }
+    let left: Option<f64> = match dollars(top.ticks) { .Some(c) => .Some(larger(0.0, c - spent)), .None => .None }
+    for i in 0..parts.len() {
+        let p = parts[i]
+        let n = p.totals.sum()
+        if n == 0.0 { continue }
+        let cost = dollars(p.ticks)
+        if cost is .None && unticked > 0.0 && left is .Some(l) { cost = .Some(l * (n / unticked)) }
+        let calls = if p.calls > 0.0 { p.calls } else if parts.len() == 1 { top.calls } else { 1.0 }
+        out.push(Rec { ts, totals: p.totals, cost, calls: larger(1.0, calls), model: t.id(names[i]), session: who, key: grok_key(prefix, names[i], mut t), provider: .Grok })
+    }
+}
+
+priv fn grok_key(prefix: Option<str>, model: str, mut t: Strings) -> u32 {
+    match prefix { .Some(p) => t.id("$p:$model"), .None => NONE }
+}

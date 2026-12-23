@@ -1,0 +1,183 @@
+/// The price table: LiteLLM's list, fetched at most daily, kept in `usage-model-rates.json`, and
+/// fetched sooner when a transcript names a model it does not list.
+///
+/// Covers [[RateState]], [[Feed]], [[load_saved_rates]], [[ensure_rates]], [[refresh_unlisted]], [[pricing_of]].
+namespace usage
+
+pub const RATES_FILE: str = "usage-model-rates.json"
+pub const RATES_URL: str = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+priv const RATES_API_URL: str = "https://api.github.com/repos/BerriAI/litellm/contents/model_prices_and_context_window.json?ref=main"
+priv const RATES_TTL_MS: f64 = 86400000.0
+/// The least time between two fetches, also after one that failed.
+priv const RATES_FLOOR_MS: f64 = 60000.0
+
+@derive(Copy, Eq, Show)
+pub enum PriceStatus { Unavailable, Cached, Fresh }
+
+pub struct RateState {
+    pub table: Rates
+    /// Moves with every table.
+    pub version: u64 = 0
+    /// The version the saved file holds.
+    pub saved: u64 = 0
+    /// The file changed since this server started.
+    pub changed: bool = false
+    pub fetched_at: Option<f64> = .None
+    pub failed_at: Option<f64> = .None
+    pub status: PriceStatus = .Unavailable
+    pub loaded: bool = false
+    pub refreshing: bool = false
+    /// Models a fresh table was already asked about.
+    pub checked: Set<str> = Set.new()
+}
+
+/// Shared by every reader: `state` is held for moments, `gate` while a fetch runs.
+@derive(Copy)
+pub struct RateBook { pub state: view std.sync.Shared<std.sync.Mutex<RateState>>, pub gate: view std.sync.Shared<std.sync.Mutex<u64>> }
+
+pub fn now() -> f64 needs { std.sys.Clock } { core.now_ms().to_f64() }
+
+pub fn pricing_of(r: RateState) -> contracts.UsagePricing {
+    contracts.UsagePricing {
+        status: match r.status { .Fresh => .Fresh, .Cached => .Cached, .Unavailable => .Unavailable },
+        source: RATES_URL,
+        fetched_at: match r.fetched_at { .Some(at) => iso_or_none(at), .None => .None },
+        known_models: r.table.len().to_i64(),
+    }
+}
+
+/// Reads the saved table once.
+pub fn load_saved_rates(state: std.sync.Shared<std.sync.Mutex<RateState>>, dir: str) needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(state, { mut r => load_locked(mut r, dir) })
+}
+
+priv fn load_locked(mut r: RateState, dir: str) needs { std.sys.Fs } {
+    if r.loaded { return }
+    r.loaded = true
+    let raw: Option<Vec<u8>> = try std.sys.Fs.read(std.path.join(dir, RATES_FILE))
+    let .Some(bytes) = raw else { return }
+    let v: Option<J> = try parse(bytes)
+    let .Some(saved) = v else { return }
+    let .Some(at) = saved.num("fetchedAtMs") else { return }
+    let .Some(doc) = saved.get("document") else { return }
+    let table = parse_rates(doc)
+    if table.len() == 0 { return }
+    r.table = table
+    r.version += 1
+    r.saved = r.version
+    r.fetched_at = .Some(at)
+    r.status = .Cached
+}
+
+@derive(Copy, Eq)
+priv enum Due { No, Later, Now }
+
+/// Whether the table is due. A stale one still answers while a new one is fetched behind it.
+priv fn due(mut r: RateState, force: bool, at: f64) -> Due {
+    let max = if force { RATES_FLOOR_MS } else { RATES_TTL_MS }
+    if r.fetched_at is .Some(t) && at - t < max { return .No }
+    if r.failed_at is .Some(t) && at - t < RATES_FLOOR_MS { return .No }
+    if force || r.table.len() == 0 { return .Now }
+    r.status = .Cached
+    if r.refreshing { return .No }
+    r.refreshing = true
+    .Later
+}
+
+/// The table to price with is there, or known to be out of reach. A stale table is replaced by the
+/// `usage.rates` loop, so a slow GitHub never holds up a summary.
+pub fn ensure_rates(b: RateBook, dir: str, force: bool) needs { Outbound, core.Spawner, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    load_saved_rates(b.state, dir)
+    let at = now()
+    match std.sync.Shared.with_mutex(b.state, { mut r => due(mut r, force, at) }) {
+        .No => {}
+        .Later => core.Spawner.start("usage.rates", "")
+        .Now => fetch_due(b, dir, force)
+    }
+}
+
+/// Fetches unless another fetch settled it while this one waited.
+pub fn fetch_due(b: RateBook, dir: str, force: bool) needs { Outbound, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    std.sync.Shared.with_mutex(b.gate, { mut _g => fetch_gated(b.state, dir, if force { RATES_FLOOR_MS } else { RATES_TTL_MS }, [RATES_URL, RATES_API_URL]) })
+    std.sync.Shared.with_mutex(b.state, { mut r => { r.refreshing = false } })
+}
+
+priv fn recent(r: RateState, max: f64, at: f64) -> bool {
+    (r.fetched_at is .Some(t) && at - t < max) || (r.failed_at is .Some(f) && at - f < RATES_FLOOR_MS)
+}
+
+priv struct Fetched { body: Vec<u8>, table: Rates }
+
+priv fn fetch_table(url: str) -> Option<Fetched> needs { Outbound } {
+    let accept = if url.starts_with("https://api.github.com/") { "application/vnd.github.raw+json" } else { "application/json" }
+    // GitHub's API refuses requests that do not say who asks.
+    let got: Option<Got> = try Outbound.send(Ask { url: url.clone(), headers: [("accept", accept), ("user-agent", "node")] })
+    let .Some(g) = got else { return .None }
+    if !g.ok() { return .None }
+    let doc: Option<J> = try parse(g.body)
+    let .Some(v) = doc else { return .None }
+    let table = parse_rates(v)
+    if table.len() == 0 { return .None }
+    .Some(Fetched { body: g.body.clone(), table })
+}
+
+pub fn fetch_gated(state: std.sync.Shared<std.sync.Mutex<RateState>>, dir: str, max: f64, urls: Vec<str>) needs { Outbound, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let at = now()
+    if std.sync.Shared.with_mutex(state, { mut r => recent(r, max, at) }) { return }
+    let got: Option<Fetched> = .None
+    for url in urls { if got is .None { got = fetch_table(url) } }
+    let .Some(f) = move got else {
+        let failed = now()
+        std.sync.Shared.with_mutex(state, { mut r => note_failure(mut r, failed) })
+        return
+    }
+    let Fetched { body, table } = move f
+    let version = std.sync.Shared.with_mutex(state, { mut r => take_table(mut r, table, at) })
+    let text: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 64)
+    text.push_str("{\"fetchedAtMs\":")
+    put_number(mut text, at)
+    text.push_str(",\"document\":")
+    text.push_bytes(body)
+    text.push_byte('}')
+    if (try write_text_atomically(std.path.join(dir, RATES_FILE), text)).is_ok() {
+        std.sync.Shared.with_mutex(state, { mut r => { r.saved = version } })
+    }
+}
+
+priv fn note_failure(mut r: RateState, at: f64) {
+    r.failed_at = .Some(at)
+    if r.table.len() > 0 { r.status = .Cached }
+}
+
+priv fn take_table(mut r: RateState, table: Rates, at: f64) -> u64 {
+    r.table = table.clone()
+    r.version += 1
+    r.changed = true
+    r.fetched_at = .Some(at)
+    r.failed_at = .None
+    r.status = .Fresh
+    r.version
+}
+
+/// A model released after the table was fetched would stay without a price for a day. Asks for a
+/// newer table once per such model.
+pub fn refresh_unlisted(b: RateBook, dir: str, models: Vec<str>) needs { Outbound, core.Spawner, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let open = std.sync.Shared.with_mutex(b.state, { mut r => unlisted_in(r, models) })
+    if open.is_empty() { return }
+    ensure_rates(b, dir, true)
+    let at = now()
+    std.sync.Shared.with_mutex(b.state, { mut r => mark_checked(mut r, open, at) })
+}
+
+priv fn unlisted_in(r: RateState, models: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in models { if !r.checked.contains(m) && r.table.unlisted(m) { out.push(m.clone()) } }
+    out
+}
+
+/// A failed fetch leaves the models open, so a later summary tries again.
+priv fn mark_checked(mut r: RateState, models: Vec<str>, at: f64) {
+    let .Some(t) = r.fetched_at else { return }
+    if at - t >= RATES_FLOOR_MS { return }
+    for m in models { let _ = r.checked.insert(m.clone()) }
+}

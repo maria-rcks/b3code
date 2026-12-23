@@ -1,0 +1,227 @@
+/// Finding transcripts and reading one, whole or from where the last read stopped.
+///
+/// Covers [[FileStat]], [[Listing]], [[list_transcripts]], [[Position]], [[Parsed]],
+/// [[read_transcript]], [[volume_id]], [[mtime_ms]].
+namespace usage
+
+pub struct FileStat { pub path: str, pub size: f64, pub mtime: f64 }
+
+pub struct Listing {
+    /// Files new enough for the window, in walk order.
+    pub files: Vec<FileStat> = []
+    /// Every transcript path, whatever its age.
+    pub walked: Vec<str> = []
+    pub failed: u64 = 0
+}
+
+/// `Stats.mtimeMs`: seconds and nanoseconds joined as Node joins them.
+pub fn mtime_ms(t: std.time.Timestamp) -> f64 {
+    let secs = std.i64.div_floor(t.ns, 1_000_000_000)
+    secs.to_f64() * 1000.0 + (t.ns - secs * 1_000_000_000).to_f64() / 1000000.0
+}
+
+pub fn stat_follow(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+/// `<device>:<inode>`, `""` when it cannot be read.
+pub fn volume_id(path: str) -> str needs { std.sys.Fs } {
+    match (try stat_follow(path)) { .Ok(st) => "${st.dev}:${st.inode}", .Err(_) => "" }
+}
+
+/// Lists transcripts below `root`: `*.jsonl` and `*.jsonl.zst`, or only `file_name` when given.
+/// Folders list in name order, as `readdir` does, because the first copy of a record wins.
+pub fn list_transcripts(root: str, since: f64, file_name: str) -> Listing needs { std.sys.Fs } {
+    let out = Listing {}
+    walk(root, file_name, mut out)
+    for path in out.walked {
+        match (try stat_follow(path)) {
+            .Ok(st) => {
+                let m = mtime_ms(st.modified)
+                // Opening a pipe or device could block forever.
+                if st.kind is .File && m >= since { out.files.push(FileStat { path: path.clone(), size: st.len.to_f64(), mtime: m }) }
+            }
+            .Err(e) => if !(e.kind is .NotFound) { out.failed += 1 }
+        }
+    }
+    out
+}
+
+priv fn walk(dir: str, file_name: str, mut out: Listing) needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(dir) else {
+        out.failed += 1
+        return
+    }
+    for e in entries {
+        if e.kind is .Dir {
+            walk(std.path.join(dir, e.name), file_name, mut out)
+        } else if (if file_name.is_empty() { e.name.ends_with(".jsonl") || e.name.ends_with(".jsonl.zst") } else { e.name == file_name }) {
+            out.walked.push(std.path.join(dir, e.name))
+        }
+    }
+}
+
+/// Where a read stopped. A later read resumes only in the same file, and only when the bytes before
+/// `offset` still hash to `guard`.
+@derive(Eq, Show)
+pub struct Position {
+    pub file_id: Option<str> = .None,
+    pub offset: u64 = 0,
+    pub guard_len: u64 = 0,
+    pub guard: u32 = 0,
+    /// The parser's state as JSON.
+    pub state: str = "null",
+}
+
+pub const GUARD_LENGTH: u64 = 64
+
+/// One file's records, with a string table of its own so files can be read side by side.
+pub struct Parsed {
+    pub strings: Strings
+    pub records: Vec<Rec>
+    /// From an unfinished last line, which the next read starts with again.
+    pub tail: Vec<Rec>
+    pub malformed: Vec<f64>
+    pub position: Position
+    pub resumed: bool
+}
+
+priv const CHUNK: u64 = 262_144
+/// A decompressed rollout is held whole.
+priv const MAX_UNPACKED: u64 = 8_589_934_592
+
+priv fn decode_state(f: Format, text: str) -> Option<State> {
+    let v: Option<J> = try parse(text)
+    let .Some(j) = v else { return .None }
+    match f.provider {
+        .Codex => .Some(State { codex: CodexState.decode(j)? })
+        .Pi => .Some(State { session: j.text("sessionId")? })
+        _ => .None
+    }
+}
+
+/// Whether a saved state can belong to this format; `null` always can.
+pub fn state_fits(p: Provider, text: str) -> bool {
+    if text == "null" { return true }
+    match format_of(p) { .Some(f) => decode_state(f, text).is_some(), .None => false }
+}
+
+priv fn encode_state(f: Format, st: State) -> str {
+    match f.provider {
+        .Codex => st.codex.encode()
+        .Pi => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_str("{\"sessionId\":")
+            quote(mut out, st.session)
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+        _ => "null"
+    }
+}
+
+priv fn guard_matches(fd: std.os.Fd, p: Position) -> bool needs { std.sys.Fs } {
+    if p.guard_len == 0 || p.guard_len > GUARD_LENGTH || p.guard_len > p.offset { return false }
+    let window: std.bytes.Bytes = std.bytes.Bytes.new()
+    let got = try std.sys.Fs.read_at(fd, p.offset - p.guard_len, p.guard_len, mut window)
+    got is .Ok(n) && n == p.guard_len && std.hash.fnv1a32(window) == p.guard
+}
+
+priv struct Reader { f: view Format, local: view time.TimeZone, strings: Strings, state: State, records: Vec<Rec> }
+
+priv fn Reader.line(mut r: Reader, raw: [u8]) {
+    if !r.f.wants(raw) { return }
+    let v: Option<J> = try project(raw, r.f.sel)
+    if v is .Some(j) { parse_record(r.f.provider, j, mut r.state, r.local, mut r.strings, mut r.records) }
+}
+
+/// Reads complete lines out of `buf` from `start`, looking for the next line end from `seen`.
+/// Returns where the unfinished line begins.
+priv fn Reader.lines(mut r: Reader, buf: [u8], start: u64, seen: u64) -> u64 {
+    let from = start
+    let look = seen
+    while look < buf.len {
+        let end = std.bytes.find_byte(buf, look, buf.len, '\n')
+        if end == buf.len { break }
+        r.line(buf[from..end])
+        from = end + 1
+        look = from
+    }
+    from
+}
+
+/// Reads a transcript. `.None` when it could not be read: caching that as empty would hide its usage
+/// until it changes.
+pub fn read_transcript(path: str, f: Format, resume: Option<view Position>, local: time.TimeZone) -> Option<Parsed> needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open(path, .Read)
+    let .Ok(fd) = move opened else { return .None }
+    let got: Option<Parsed> = try read_open(fd, path.ends_with(".jsonl.zst"), f, resume, local)
+    std.sys.Fs.close(move fd) ?? ()
+    got
+}
+
+@derive(Copy)
+priv struct Unreadable {}
+
+priv fn read_open(fd: std.os.Fd, packed: bool, f: Format, resume: Option<view Position>, local: time.TimeZone) -> Parsed needs { std.sys.Fs } fails { Unreadable, std.sys.IoError } {
+    let st = std.sys.Fs.stat_fd(fd)?
+    let id = "${st.dev}:${st.inode}"
+    let r = Reader { f, local, strings: Strings {}, state: State {}, records: [] }
+    let from: u64 = 0
+    let resumed = false
+    if !packed && resume is .Some(p) && p.offset > 0 && p.file_id is .Some(held) && held == id && guard_matches(fd, p) {
+        if f.stateful {
+            if decode_state(f, p.state) is .Some(saved) {
+                r.state = saved
+                resumed = true
+            }
+        } else {
+            resumed = true
+        }
+        if resumed { from = p.offset }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CHUNK + 4096)
+    let start: u64 = 0
+    let offset = from
+    if packed {
+        let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(st.len)
+        let at: u64 = 0
+        while std.sys.Fs.read_at(fd, at, 4 * CHUNK, mut raw)? > 0 { at = raw.len() }
+        let plain: Option<Vec<u8>> = try std.compress.zstd.decompress(raw, MAX_UNPACKED)
+        let .Some(bytes) = move plain else { fail Unreadable {} }
+        buf = std.bytes.Bytes.from_vec(move bytes)
+        start = r.lines(buf, 0, 0)
+    } else {
+        let at = from
+        loop {
+            let seen = buf.len()
+            let n = std.sys.Fs.read_at(fd, at, CHUNK, mut buf)?
+            if n == 0 { break }
+            at += n
+            start = r.lines(buf, 0, seen)
+            offset += start
+            // Keeps only the unfinished line; one longer than the buffer grows it.
+            if start > 0 {
+                buf.consume(start)
+                start = 0
+            }
+        }
+    }
+    // The unfinished line reads a copy of the state, so the next read can replay from `offset`.
+    let state = encode_state(f, r.state)
+    let records = std.mem.take(mut r.records)
+    if start < buf.len() { r.line(buf.view_range(start, buf.len())) }
+    let position = Position { file_id: .Some(id), state }
+    if !packed {
+        let len = std.num.min(GUARD_LENGTH, offset)
+        position.offset = offset
+        position.guard_len = len
+        if len > 0 {
+            let window: std.bytes.Bytes = std.bytes.Bytes.new()
+            let _ = std.sys.Fs.read_at(fd, offset - len, len, mut window)?
+            position.guard = std.hash.fnv1a32(window)
+        }
+    }
+    let malformed: Vec<f64> = if f.provider is .Codex { std.mem.take(mut r.state.codex.malformed_at) ?? [] } else { [] }
+    Parsed { records, tail: std.mem.take(mut r.records), strings: std.mem.take(mut r.strings), malformed, position, resumed }
+}
