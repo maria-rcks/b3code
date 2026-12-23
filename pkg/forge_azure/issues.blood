@@ -1,0 +1,566 @@
+/// Azure DevOps work items as an issue tracker, over `az` (`AzureDevOpsIssueTracker.ts`). Work items
+/// belong to a project, so the scope is `organization/project` and every call names the
+/// organization. Listing is a WIQL query paged by a `(date, id)` cursor, because WIQL has no offset.
+///
+/// Covers [[Azure.Trackers]].
+namespace forge_azure
+
+const PAGE_SIZE: i64 = 100
+const CLOSED_STATES_TTL_MS: i64 = 600_000
+const CLOSED_STATES_KEPT: u64 = 256
+/// Updates are read a page per `az` process, oldest first, so a long history is bounded.
+const UPDATE_PAGES: i64 = 5
+/// Linked pull requests are read one `az` process each, so a work item's links are bounded.
+const LINKED_LIMIT: u64 = 10
+
+/// A project's finished states and when they were read; they rarely change.
+priv struct States { priv names: Vec<str>, priv until_ms: i64 }
+
+priv struct Workflows {
+    priv states: Map<str, States> = Map.new(),
+    /// Reads running now, so overlapping lists share one.
+    priv reading: Map<str, u64> = Map.new(),
+}
+
+priv fn new_workflows() -> std.sync.Shared<std.sync.Mutex<Workflows>> { std.sync.Shared.new_mutex<Workflows>(Workflows {}) }
+
+pub fn tracker() -> forge.Tracker {
+    forge.Tracker {
+        kind: KIND,
+        capabilities: contracts.IssueCapabilities {
+            create: true, edit: true, comment: true, labels: true, assignees: true,
+            // On comments only; a work item itself takes none.
+            reactions: true,
+            // Azure has no issue templates. Its work item types are picked here, not by the reader.
+            templates: false,
+            linked_pull_requests: true, events: true, search: true,
+        },
+        optional: ["create", "comment", "update", "setState", "setReaction", "listCandidates"],
+    }
+}
+
+priv fn garbled(operation: str) -> forge.HostError { refused(operation, "Azure DevOps returned an unreadable $operation response.") }
+
+priv fn not_found(operation: str) -> forge.HostError {
+    forge.HostError { provider: KIND, operation: operation.clone(), reason: .NotFound, detail: "Azure DevOps could not find the requested work item." }
+}
+
+/// A project of one organization, and the call working on it.
+priv struct Project { priv at: forge.IssueScope, priv operation: str, priv organization: str, priv name: str }
+
+/// The parts of an `organization/project` scope. A legacy organization is its hostname, so its scope
+/// may be the project alone.
+priv fn scoped(at: forge.IssueScope, operation: str) -> Project fails { forge.HostError } {
+    let bad = refused(operation, "An Azure DevOps scope is named `organization/project`.")
+    let parts = [trim(p) for p in at.scope.split("/") if !trim(p).is_empty()]
+    // `az` replaces a value starting with `@` by the contents of that local file.
+    for p in parts { if p.starts_with("@") { fail bad } }
+    let legacy = lower(at.host).ends_with(LEGACY)
+    if parts.len() != 2 && !(legacy && parts.len() == 1) { fail bad }
+    let organization: str = if legacy { "https://${at.host}" } else { "https://${at.host}/${forge.encode_component(parts[0])}" }
+    Project { at: at.clone(), operation: operation.clone(), organization, name: parts[parts.len() - 1].clone() }
+}
+
+/// A work item of one project.
+priv fn numbered(at: forge.IssueScope, operation: str, key: str) -> (Project, i64) fails { forge.HostError } {
+    let p = scoped(at, operation)?
+    (p, record_id(key) ?? fail not_found(operation))
+}
+
+priv fn run(p: Project, args: Vec<str>, stdin: Option<str>) -> str needs { Io } fails { forge.HostError } {
+    match (try az_json(Az { cwd: p.at.cwd.clone(), args: args.clone(), stdin: stdin.clone(), cancel: p.at.ctx.cancel })) {
+        .Ok(o) => o.stdout.clone(),
+        .Err(e) => fail failed(p.operation, e),
+    }
+}
+
+/// A `wit` REST route, addressed by resource and route parameters rather than by URL.
+priv struct Route {
+    priv resource: str,
+    priv route: Vec<str> = [],
+    priv query: Vec<str> = [],
+    priv method: str = "",
+    priv version: str = "7.1",
+}
+
+priv fn route_args(p: Project, r: Route) -> Vec<str> {
+    let args: Vec<str> = [
+        "devops", "invoke", "--detect", "false", "--organization", p.organization.clone(), "--area", "wit", "--resource", r.resource.clone(),
+        "--api-version", r.version.clone(), "--route-parameters", "project=${p.name}",
+    ]
+    args = joined(args, r.route)
+    if !r.query.is_empty() { args = joined(joined(args, ["--query-parameters"]), r.query) }
+    if r.method.is_empty() { args } else { joined(args, ["--http-method", r.method.clone()]) }
+}
+
+/// A request with a body, which `az devops invoke` only takes from a file.
+priv fn send(p: Project, r: Route, body: std.json.Value) -> str needs { Io } fails { forge.HostError } {
+    let unwritable = refused(p.operation, "Could not write the Azure DevOps request body.")
+    let dir = temp_dir("t3-azure-issue-") catch { std.sys.IoError { .. } => fail unwritable }
+    let file = "$dir/body.json"
+    let wrote = try std.sys.write_text(file, body.encode())
+    let got: Result<str, forge.HostError> = .Err(unwritable)
+    if wrote is .Ok(_) { got = try run(p, joined(route_args(p, r), ["--in-file", file, "--media-type", "application/json"]), .None) }
+    drop_dir(dir)
+    match got { .Ok(raw) => raw.clone(), .Err(e) => fail e.clone() }
+}
+
+/// Form layouts can exceed the CLI output cap; only workflow metadata is needed.
+const TYPES_QUERY: str = "{value: value[].{name: name, isDisabled: isDisabled || `false`, states: (states || `[]`)[].{name: name, category: category}}}"
+
+priv fn types_of(p: Project) -> Vec<WorkItemType> needs { Io } fails { forge.HostError } {
+    let raw = run(p, joined(route_args(p, Route { resource: "workitemtypes" }), ["--query", TYPES_QUERY]), .None)?
+    try { work_item_types(raw)? } catch { forge.Unreadable { .. } => fail garbled(p.operation) }
+}
+
+priv fn started(mut w: Workflows, key: str) -> bool {
+    if w.reading.contains(key) { return false }
+    w.reading.insert(key.clone(), 1)
+    true
+}
+
+/// Only a success replaces the remembered states.
+priv fn finished_read(mut w: Workflows, key: str, names: Option<Vec<str>>, now: i64) {
+    let _ = w.reading.remove(key)
+    if names is .Some(n) { remember(mut w.states, CLOSED_STATES_KEPT, key, States { names: n.clone(), until_ms: now + CLOSED_STATES_TTL_MS }) }
+}
+
+priv fn known_states(mut w: Workflows, key: str, now: i64) -> Option<Vec<str>> {
+    let held = recall(mut w.states, key)?
+    if held.until_ms > now { .Some(held.names.clone()) } else { .None }
+}
+
+/// The project's finished states. `refresh` reads them again; overlapping reads share one.
+priv fn closed_of(shelf: std.sync.Shared<std.sync.Mutex<Workflows>>, p: Project, refresh: bool) -> Vec<str> needs { Io } fails { forge.HostError } {
+    let key = "${p.at.cwd}\n${p.organization}\n${p.name}"
+    let fresh = refresh
+    loop {
+        let now = core.now_ms()
+        if !fresh {
+            let held = std.sync.Shared.with_mutex(shelf) { mut w => known_states(mut w, key, now) }
+            if held is .Some(names) { return names.clone() }
+        }
+        if std.sync.Shared.with_mutex(shelf, { mut w => started(mut w, key) }) {
+            let got = try types_of(p)
+            let names: Option<Vec<str>> = if got is .Ok(types) { .Some(closed_states(types)) } else { .None }
+            std.sync.Shared.with_mutex(shelf) { mut w => finished_read(mut w, key, names, core.now_ms()) }
+            match got { .Ok(_) => return names ?? [], .Err(e) => fail e.clone() }
+        }
+        // Someone else is reading: their answer is new enough for a refresh too.
+        while std.sync.Shared.with_mutex(shelf, { mut w => w.reading.contains(key) }) {
+            if p.at.ctx.cancel is .Some(f) && core.Bus.is_cancelled(f) { fail refused(p.operation, AzError { fault: .CommandFailed }.detail()) }
+            if (try std.tasks.sleep(std.time.millis(20))) is .Err(_) { break }
+        }
+        fresh = false
+    }
+}
+
+/// `az` addresses a work item by organization and id alone, so one from another project answers
+/// too; the scope names a project, and an item outside it is not this scope's.
+priv fn item_of(p: Project, number: i64, closed: Vec<str>) -> WorkItem needs { Io } fails { forge.HostError } {
+    let raw = run(p, ["boards", "work-item", "show", "--detect", "false", "--organization", p.organization.clone(), "--id", "$number", "--expand", "relations"], .None)?
+    let found = try { work_item(parse(raw)?, closed)? } catch { forge.Unreadable { .. } => fail garbled(p.operation) }
+    let item = found ?? fail not_found(p.operation)
+    if lower(item.project) != lower(p.name) { fail not_found(p.operation) }
+    item
+}
+
+/// Newest first on the wire, so the first page is the current discussion and a cursor leads to
+/// older ones.
+priv fn comments_of(p: Project, number: i64, cursor: str) -> contracts.IssueCommentsPage needs { Io } fails { forge.HostError } {
+    let query: Vec<str> = ["$$top=$PAGE_SIZE", "order=desc", "$$expand=reactions", "api-version=7.1-preview.4"]
+    if !cursor.is_empty() { query.push("continuationToken=$cursor") }
+    let raw = run(p, route_args(p, Route { resource: "comments", route: ["workItemId=$number"], version: "7.1-preview", query }), .None)?
+    try { comments_page(raw)? } catch { forge.Unreadable { .. } => fail garbled(p.operation) }
+}
+
+priv fn events_of(p: Project, number: i64, closed: Vec<str>) -> Vec<contracts.IssueEvent> needs { Io } fails { forge.HostError } {
+    let out: Vec<contracts.IssueEvent> = []
+    for page in 0..UPDATE_PAGES {
+        let query: Vec<str> = ["$$top=$PAGE_SIZE"]
+        if page > 0 { query.push("$$skip=${page * PAGE_SIZE}") }
+        let raw = run(p, route_args(p, Route { resource: "updates", route: ["id=$number"], query }), .None)?
+        let answer = try { updates_page(raw, closed)? } catch { forge.Unreadable { .. } => fail garbled(p.operation) }
+        for e in answer.events { out.push(e.clone()) }
+        if answer.count < PAGE_SIZE { break }
+    }
+    out
+}
+
+/// `.None` for a pull request Azure does not place, or one this account cannot see.
+priv fn linked(p: Project, number: i64) -> Option<contracts.IssueLinkedPullRequest> needs { Io } fails { forge.HostError } {
+    let raw: str = match (try run(p, ["repos", "pr", "show", "--detect", "false", "--organization", p.organization.clone(), "--id", "$number"], .None)) {
+        .Ok(text) => text.clone(),
+        .Err(e) => if e.reason == .NotFound { return .None } else { fail e.clone() },
+    }
+    let found = try { pull_request(parse(raw)?)? } catch { forge.Unreadable { .. } => fail garbled(p.operation) }
+    let pull = found ?? return .None
+    let l = pull.location ?? return .None
+    // Azure never says whether completing the pull request resolves the item.
+    .Some(contracts.IssueLinkedPullRequest {
+        repository: "${l.project}/${l.repository}", number: pull.number, title: pull.title.clone(), url: pull.url.clone(),
+        state: pull.state, is_draft: pull.is_draft, closes_issue: false,
+    })
+}
+
+priv fn try_linked(p: Project, number: i64) -> Result<Option<contracts.IssueLinkedPullRequest>, forge.HostError> needs { Io } { try linked(p, number) }
+
+priv fn links_of(p: Project, item: WorkItem) -> Vec<contracts.IssueLinkedPullRequest> needs { Io } fails { forge.HostError } {
+    let count = std.num.min<u64>(item.pull_requests.len(), LINKED_LIMIT)
+    if count == 0 { return [] }
+    let read = std.tasks.for_n_bounded(count, 2) { i => try_linked(p, item.pull_requests[i]) }
+    let out: Vec<contracts.IssueLinkedPullRequest> = []
+    for r in read { match r { .Ok(found) => if found is .Some(l) { out.push(l.clone()) }, .Err(e) => fail e.clone() } }
+    out
+}
+
+priv fn read_issue(at: forge.IssueScope, key: str) -> forge.IssueDetail needs { Io } fails { forge.HostError } {
+    let (p, number) = numbered(at, "getIssue", key)?
+    let types = types_of(p)?
+    let closed = closed_states(types)
+    let item = item_of(p, number, closed)?
+    let states = item_states(types, item)
+    let (talk, events, links) = all { try comments_of(p, number, ""), try events_of(p, number, closed), try links_of(p, item) }
+    let page = match talk { .Ok(c) => c.clone(), .Err(e) => fail e.clone() }
+    let summary = item.summary.clone()
+    // Its type's own entry, so the category is the one that type gives the name.
+    for s in states { if s.name == summary.state.name { summary.state = s.clone(); break } }
+    forge.IssueDetail {
+        summary,
+        body: item.body.clone(),
+        // Everything granted: Azure states no permission anywhere `az boards` reaches, and a viewer who
+        // may not use a control is told so by Azure.
+        viewer_permissions: contracts.IssueViewerPermissions { set_state: true, comment: true, edit: true, labels: true, assignees: true },
+        states,
+        comments: page.comments,
+        comments_cursor: page.next_cursor,
+        events: match events { .Ok(v) => v.clone(), .Err(e) => fail e.clone() },
+        linked_pull_requests: match links { .Ok(v) => v.clone(), .Err(e) => fail e.clone() },
+    }
+}
+
+/// WIQL string literals are single-quoted and escape a quote by doubling it.
+priv fn quoted(value: str) -> str { "'${value.replace("'", "''")}'" }
+
+/// `<date the list is sorted by>|<id>` of the last row handed over, where the next page starts.
+priv struct ListAt { priv date: str, priv id: i64 }
+
+priv fn parse_list_cursor(text: str) -> Option<ListAt> {
+    let parts = text.split("|")
+    if parts.len() != 2 { return .None }
+    let date = parts[0].clone()
+    let shape: str = "0000-00-00T00:00:00"
+    if date.len() < 20 || !date.ends_with("Z") { return .None }
+    for i in 0..shape.len() {
+        let digit = date.byte(i) >= '0' && date.byte(i) <= '9'
+        if shape.byte(i) == '0' { if !digit { return .None } } else if date.byte(i) != shape.byte(i) { return .None }
+    }
+    let rest: str = date[19..date.len() - 1].clone()
+    if !rest.is_empty() && (!rest.starts_with(".") || !all_digits(rest[1..rest.len()].clone())) { return .None }
+    .Some(ListAt { date, id: record_id(parts[1])? })
+}
+
+priv fn wiql(project: str, q: forge.IssueQuery, closed: Vec<str>, after: Option<ListAt>, date_field: str) -> str {
+    let out: str = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = ${quoted(project)}"
+    let names = std.text.join([quoted(c) for c in closed], ", ")
+    match q.state {
+        .Open => out.push(" AND [System.State] NOT IN ($names)"),
+        .Closed => out.push(" AND [System.State] IN ($names)"),
+        .All => {}
+    }
+    match q.involvement {
+        .Assigned => out.push(" AND [System.AssignedTo] = @Me"),
+        .Authored => out.push(" AND [System.CreatedBy] = @Me"),
+        // WIQL over REST has no way to ask who was mentioned.
+        .Mentioned | .All => {}
+    }
+    let text = trim(q.query ?? "")
+    if !text.is_empty() { out.push(" AND [System.Title] CONTAINS ${quoted(text)}") }
+    for l in q.labels { out.push(" AND [System.Tags] CONTAINS ${quoted(l)}") }
+    if q.assignee is .Some(a) { out.push(" AND [System.AssignedTo] = ${quoted(a)}") }
+    if after is .Some(c) {
+        let date = quoted(c.date)
+        out.push(" AND ($date_field < $date OR ($date_field = $date AND [System.Id] < ${c.id}))")
+    }
+    out.push(" ORDER BY $date_field DESC, [System.Id] DESC")
+    out
+}
+
+priv fn query_ids(raw: str) -> Vec<i64> fails { forge.Unreadable } {
+    let v = parse(raw)?
+    forge.shape_struct(v)?
+    let out: Vec<i64> = []
+    for r in forge.shape_opt_list(v, "workItems")? ?? [] { out.push(forge.shape_int(r, "id")?) }
+    out
+}
+
+/// Where WIQL put a row; one nobody asked for sorts first, as in TypeScript.
+priv fn position(ids: Vec<i64>, w: WorkItem) -> u64 {
+    for i in 0..ids.len() { if w.summary.key == "${ids[i]}" { return i } }
+    0
+}
+
+const LIST_FIELDS: [str; 11] = [
+    "System.Id", "System.Title", "System.State", "System.CreatedDate", "System.ChangedDate", "System.CreatedBy", "System.AssignedTo",
+    "System.CommentCount", "System.Tags", "System.TeamProject", "Microsoft.VSTS.Common.ClosedDate",
+]
+
+priv fn read_issues(shelf: std.sync.Shared<std.sync.Mutex<Workflows>>, at: forge.IssueScope, q: forge.IssueQuery) -> forge.IssuePage needs { Io } fails { forge.HostError } {
+    let operation = "listIssues"
+    let after: Option<ListAt> = .None
+    if q.cursor is .Some(text) { after = .Some(parse_list_cursor(text) ?? fail refused(operation, "The cursor was not one Azure DevOps handed out.")) }
+    let limit = std.num.min<i64>(std.num.max<i64>(q.limit, 1), PAGE_SIZE)
+    let created = q.sort == .Created
+    let p = scoped(at, operation)?
+    let closed = closed_of(shelf, p, after.is_none() && q.refresh)?
+    let ask = forge.jobj()
+    ask.s("query", wiql(p.name, q, closed, after, if created { "[System.CreatedDate]" } else { "[System.ChangedDate]" }))
+    // One more than the page, which is how a next page reveals itself.
+    let raw = send(p, Route { resource: "wiql", method: "POST", query: ["timePrecision=true", "$$top=${limit + 1}"] }, ask.done())?
+    let ids = try { query_ids(raw)? } catch { forge.Unreadable { .. } => fail garbled(operation) }
+    if ids.is_empty() { return forge.IssuePage {} }
+    let page = ids.slice(0, std.num.min<u64>(ids.len(), limit.to_u64()))
+    let body = forge.jobj()
+    body.v("ids", forge.jarr([forge.jn(id) for id in page]))
+    body.v("fields", forge.jarr([forge.js(f) for f in LIST_FIELDS]))
+    // az resolves `wit/workitems` to the create route and fails before sending; `workitemsbatch` has a
+    // single route.
+    let rows = send(p, Route { resource: "workitemsbatch", method: "POST" }, body.done())?
+    let items = try { work_items(rows, closed)? } catch { forge.Unreadable { .. } => fail garbled(operation) }
+    // The cursor is the last row WIQL sorted, so its order is restored.
+    items.sort_by { a, b => position(ids, a).cmp(position(ids, b)) }
+    let out = forge.IssuePage { items: [w.summary.clone() for w in items] }
+    if ids.len().to_i64() > limit && out.items.len() > 0 {
+        let last = out.items[out.items.len() - 1].clone()
+        out.next_cursor = .Some("${if created { last.created_at.clone() } else { last.updated_at.clone() }}|${last.key}")
+    }
+    out
+}
+
+priv fn update_item(p: Project, number: str, args: Vec<str>, stdin: Option<str>) needs { Io } fails { forge.HostError } {
+    let _ = run(p, joined(["boards", "work-item", "update", "--detect", "false", "--organization", p.organization.clone(), "--id", number.clone()], args), stdin)?
+}
+
+/// Azure keeps tags as one `; `-joined field and takes exactly one assignee.
+priv fn field_args(operation: str, labels: Option<Vec<str>>, assignees: Option<Vec<str>>) -> Vec<str> fails { forge.HostError } {
+    let fields: Vec<(str, str)> = []
+    if labels is .Some(l) { fields.push(("System.Tags", std.text.join(l, "; "))) }
+    if assignees is .Some(a) {
+        if a.len() > 1 { fail refused(operation, "An Azure DevOps work item has one assignee at most.") }
+        fields.push(("System.AssignedTo", if a.is_empty() { "" } else { a[0].clone() }))
+    }
+    // `az` reads `field=@path` as that local file, and a field value has no stdin to go through.
+    for f in fields { if f.1.starts_with("@") { fail refused(operation, "Azure DevOps takes no label or assignee that starts with `@`.") } }
+    ["${f.0}=${f.1}" for f in fields]
+}
+
+/// Which work item type a new issue is filed as, by preference across the stock processes.
+priv fn new_item_type(types: Vec<WorkItemType>) -> Option<str> {
+    let names = [t.name.clone() for t in types if !t.disabled]
+    for n in ["Issue", "Bug", "Task", "User Story", "Product Backlog Item"] { if names.contains(n) { return .Some(n.clone()) } }
+    names.get_cloned(0)
+}
+
+priv fn some_list(v: Vec<str>) -> Option<Vec<str>> { if v.is_empty() { .None } else { .Some(v.clone()) } }
+
+priv fn file_issue(at: forge.IssueScope, issue: forge.NewIssue) -> contracts.IssueCreateResult needs { Io } fails { forge.HostError } {
+    let p = scoped(at, "create")?
+    let title = text_option("--title", issue.title)
+    let body = text_option("--description", issue.body)
+    let has_body = !issue.body.is_empty()
+    // az has one stdin, so a second value read from it goes in a call of its own.
+    let follows = has_body && title.stdin.is_some() && body.stdin.is_some()
+    let types = types_of(p)?
+    let kind = new_item_type(types) ?? fail refused("create", "The project offers no work item type to file.")
+    let fields = field_args("create", some_list(issue.labels), some_list(issue.assignees))?
+    let args: Vec<str> = [
+        "boards", "work-item", "create", "--detect", "false", "--organization", p.organization.clone(), "--project", p.name.clone(),
+        "--type", kind, title.arg.clone(),
+    ]
+    if has_body && !follows { args.push(body.arg.clone()) }
+    if !fields.is_empty() { args = joined(joined(args, ["--fields"]), fields) }
+    let raw = run(p, args, if title.stdin.is_some() { title.stdin.clone() } else if has_body { body.stdin.clone() } else { .None })?
+    let found = try { work_item(parse(raw)?, closed_states(types))? } catch { forge.Unreadable { .. } => fail garbled("create") }
+    let item = found ?? fail garbled("create")
+    if follows { update_item(p, item.summary.key, [body.arg.clone()], body.stdin)? }
+    contracts.IssueCreateResult { key: item.summary.key.clone(), display_key: item.summary.display_key.clone(), url: item.summary.url.clone() }
+}
+
+/// One text of an edit: an option of its own, or a pair of `--fields`.
+priv struct Edit { priv text: TextOption, priv field: bool }
+
+priv fn edit_issue(at: forge.IssueScope, key: str, change: forge.IssueChange) needs { Io } fails { forge.HostError } {
+    let (p, number) = numbered(at, "update", key)?
+    let fields = field_args("update", change.labels, change.assignees)?
+    // The read proves the item is the scope's own and names the field it keeps its text in.
+    let item = item_of(p, number, [])?
+    let texts: Vec<Edit> = []
+    if change.title is .Some(t) { texts.push(Edit { text: text_option("--title", t), field: false }) }
+    if change.body is .Some(b) {
+        let described = item.body_field == DESCRIPTION
+        texts.push(Edit { text: text_option(if described { "--description" } else { item.body_field.clone() }, b), field: !described })
+    }
+    // az has one stdin, so each value read from it needs its own call.
+    let split = [true for t in texts if t.text.stdin.is_some()].len() > 1
+    let calls: u64 = if split { texts.len() } else { 1 }
+    for c in 0..calls {
+        let args: Vec<str> = []
+        // az keeps only the last `--fields`, so every field of a call goes in one.
+        let pairs: Vec<str> = if c == 0 { fields.clone() } else { [] }
+        let stdin: Option<str> = .None
+        for i in 0..texts.len() {
+            if split && i != c { continue }
+            if texts[i].field { pairs.push(texts[i].text.arg.clone()) } else { args.push(texts[i].text.arg.clone()) }
+            if texts[i].text.stdin.is_some() { stdin = texts[i].text.stdin.clone() }
+        }
+        if !pairs.is_empty() { args = joined(joined(args, ["--fields"]), pairs) }
+        update_item(p, "$number", args, stdin)?
+    }
+}
+
+priv fn move_issue(at: forge.IssueScope, key: str, state: str) needs { Io } fails { forge.HostError } {
+    let (p, number) = numbered(at, "setState", key)?
+    let item = item_of(p, number, [])?
+    let known = false
+    for s in item_states(types_of(p)?, item) { if s.name == state { known = true } }
+    if !known { fail refused("setState", "This work item has no \"$state\" state.") }
+    update_item(p, "$number", ["--state", state.clone()], .None)?
+}
+
+priv fn post_comment(at: forge.IssueScope, key: str, text: str) needs { Io } fails { forge.HostError } {
+    let (p, number) = numbered(at, "comment", key)?
+    let body = forge.jobj()
+    body.s("text", text)
+    let route = Route { resource: "comments", route: ["workItemId=$number"], method: "POST", version: "7.1-preview", query: ["format=markdown", "api-version=7.1-preview.4"] }
+    let _ = send(p, route, body.done())?
+}
+
+priv fn react(at: forge.IssueScope, key: str, subject_id: Option<str>, content: contracts.IssueReactionContent, reacted: bool) needs { Io } fails { forge.HostError } {
+    let (p, number) = numbered(at, "setReaction", key)?
+    let subject = subject_id ?? fail refused("setReaction", "Azure DevOps reactions go on comments only.")
+    if record_id(subject).is_none() { fail refused("setReaction", "The comment id names no Azure DevOps comment.") }
+    let kind = reaction_type(content) ?? fail refused("setReaction", "Azure DevOps has no such reaction.")
+    let _ = run(p, route_args(p, Route {
+        resource: "commentsReactions", route: ["workItemId=$number", "commentId=$subject", "reactionType=$kind"],
+        method: if reacted { "PUT" } else { "DELETE" }, version: "7.1-preview", query: ["api-version=7.1-preview.1"],
+    }), .None)?
+}
+
+priv fn read_labels_of(p: Project) -> Vec<contracts.IssueLabelCandidate> needs { Io } fails { forge.HostError } {
+    let raw = run(p, route_args(p, Route { resource: "tags" }), .None)?
+    let names = try { tag_names(raw)? } catch { forge.Unreadable { .. } => fail garbled(p.operation) }
+    [contracts.IssueLabelCandidate { name: n.clone(), color: .None, description: .None } for n in names]
+}
+
+priv fn tag_names(raw: str) -> Vec<str> fails { forge.Unreadable } {
+    let v = parse(raw)?
+    forge.shape_struct(v)?
+    let out: Vec<str> = []
+    for t in forge.shape_list(v, "value")? { out.push(forge.shape_str(t, "name")?) }
+    out
+}
+
+priv fn team_ids(raw: str) -> Vec<str> fails { forge.Unreadable } {
+    let out: Vec<str> = []
+    for t in forge.shape_objects(raw)? { out.push(forge.shape_str(t, "id")?) }
+    out
+}
+
+/// A team's people; groups inside it are left out.
+priv fn member_page(raw: str) -> Vec<contracts.IssueAssigneeCandidate> fails { forge.Unreadable } {
+    let out: Vec<contracts.IssueAssigneeCandidate> = []
+    for m in forge.shape_objects(raw)? {
+        let who = forge.shape_at(m, "identity")?
+        let login = trim(forge.shape_str(who, "uniqueName")?)
+        let name = forge.trimmed(forge.shape_opt_str(who, "displayName")?)
+        let avatar_url = forge.trimmed(forge.shape_opt_str(who, "imageUrl")?)
+        let group = forge.shape_opt_bool(who, "isContainer")? ?? false
+        if !group && !login.is_empty() { out.push(contracts.IssueAssigneeCandidate { id: login.clone(), login, name, avatar_url }) }
+    }
+    out
+}
+
+priv fn read_team(p: Project, team: str) -> Result<Vec<contracts.IssueAssigneeCandidate>, forge.HostError> needs { Io } {
+    try {
+        let raw = run(p, ["devops", "team", "list-member", "--detect", "false", "--organization", p.organization.clone(), "--project", p.name.clone(), "--team", team.clone(), "--top", "$PAGE_SIZE"], .None)?
+        match (try member_page(raw)) { .Ok(people) => people.clone(), .Err(_) => fail garbled(p.operation) }
+    }
+}
+
+/// Nothing in `az boards` lists who a work item may go to; the project's teams are the nearest thing.
+priv fn read_people(p: Project) -> Vec<contracts.IssueAssigneeCandidate> needs { Io } fails { forge.HostError } {
+    let raw = run(p, ["devops", "team", "list", "--detect", "false", "--organization", p.organization.clone(), "--project", p.name.clone(), "--top", "10"], .None)?
+    let teams = try { team_ids(raw)? } catch { forge.Unreadable { .. } => fail garbled(p.operation) }
+    let out: Vec<contracts.IssueAssigneeCandidate> = []
+    if teams.is_empty() { return out }
+    let seen: Vec<str> = []
+    let read_teams = std.tasks.for_n_bounded(teams.len(), 3) { i => read_team(p, teams[i]) }
+    for read in read_teams {
+        match read {
+            .Err(e) => fail e.clone(),
+            .Ok(people) => for one in people {
+                if seen.contains(lower(one.login)) { continue }
+                seen.push(lower(one.login))
+                out.push(one.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn read_candidates(at: forge.IssueScope) -> contracts.IssueCandidates needs { Io } fails { forge.HostError } {
+    let p = scoped(at, "listCandidates")?
+    let (labels, people) = all { try read_labels_of(p), try read_people(p) }
+    // Teams are a sample of who can be assigned, so somebody missing is not ineligible.
+    contracts.IssueCandidates {
+        labels: match labels { .Ok(v) => v.clone(), .Err(e) => fail e.clone() },
+        assignees: match people { .Ok(v) => v.clone(), .Err(e) => fail e.clone() },
+        truncated: true,
+    }
+}
+
+pub layer Azure.Trackers: forge.Trackers needs { forge.Trackers, Io } {
+    let shelf: std.sync.Shared<std.sync.Mutex<Workflows>> = new_workflows()
+
+    fn trackers(mut out: Vec<forge.Tracker>) {
+        out.push(tracker())
+        forge.Trackers.trackers(mut out)
+    }
+    /// Listing filters with WIQL's `@Me`, so nothing compares against a name. Looking one up needs a
+    /// profile host that a token saved for one organization cannot reach.
+    fn viewer(at: forge.IssueScope) -> str fails { forge.HostError } {
+        if at.kind == KIND { "@Me" } else { forge.Trackers.viewer(at)? }
+    }
+    fn list_issues(at: forge.IssueScope, query: forge.IssueQuery) -> forge.IssuePage fails { forge.HostError } {
+        if at.kind == KIND { read_issues(shelf, at, query)? } else { forge.Trackers.list_issues(at, query)? }
+    }
+    fn get_issue(at: forge.IssueScope, key: str) -> forge.IssueDetail fails { forge.HostError } {
+        if at.kind == KIND { read_issue(at, key)? } else { forge.Trackers.get_issue(at, key)? }
+    }
+    fn comments(at: forge.IssueScope, key: str, cursor: str) -> contracts.IssueCommentsPage fails { forge.HostError } {
+        if at.kind != KIND { return forge.Trackers.comments(at, key, cursor)? }
+        let (p, number) = numbered(at, "getComments", key)?
+        // `az` would read a `continuationToken=@path` as that local file.
+        if cursor.starts_with("@") { fail refused("getComments", "The cursor was not one Azure DevOps handed out.") }
+        comments_of(p, number, cursor)?
+    }
+    fn create(at: forge.IssueScope, issue: forge.NewIssue) -> contracts.IssueCreateResult fails { forge.HostError } {
+        if at.kind == KIND { file_issue(at, issue)? } else { forge.Trackers.create(at, issue)? }
+    }
+    fn comment(at: forge.IssueScope, key: str, body: str, audience: Option<contracts.IssueCommentAudience>) fails { forge.HostError } {
+        if at.kind == KIND { post_comment(at, key, body)? } else { forge.Trackers.comment(at, key, body, audience)? }
+    }
+    fn update(at: forge.IssueScope, key: str, change: forge.IssueChange) fails { forge.HostError } {
+        if at.kind == KIND { edit_issue(at, key, change)? } else { forge.Trackers.update(at, key, change)? }
+    }
+    fn set_state(at: forge.IssueScope, key: str, state: str) fails { forge.HostError } {
+        if at.kind == KIND { move_issue(at, key, state)? } else { forge.Trackers.set_state(at, key, state)? }
+    }
+    fn set_reaction(at: forge.IssueScope, key: str, subject_id: Option<str>, content: contracts.IssueReactionContent, reacted: bool) fails { forge.HostError } {
+        if at.kind == KIND { react(at, key, subject_id, content, reacted)? } else { forge.Trackers.set_reaction(at, key, subject_id, content, reacted)? }
+    }
+    fn candidates(at: forge.IssueScope, query: Option<str>) -> contracts.IssueCandidates fails { forge.HostError } {
+        if at.kind == KIND { read_candidates(at)? } else { forge.Trackers.candidates(at, query)? }
+    }
+    ..
+}

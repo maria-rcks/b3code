@@ -76,6 +76,8 @@ export async function startFake(dir) {
     const reply = take("cli", { text: [call.program, ...call.argv].join(" "), body: call.stdin });
     if (reply?.delay) await new Promise((resolve) => setTimeout(resolve, reply.delay));
     for (const [file, content] of Object.entries(reply?.files ?? {})) fs.writeFileSync(path.resolve(call.cwd, file), content);
+    // "out": {arg, base64} writes the file the command was told to, for a CLI that answers in one.
+    if (reply?.out) fs.writeFileSync(call.argv[call.argv.indexOf(reply.out.arg) + 1], Buffer.from(reply.out.base64, "base64"));
     // `pad: [text, count]` grows the output past a size limit; `base64` is output that is not text.
     const padding = reply?.pad ? reply.pad[0].repeat(reply.pad[1]) : "";
     const stdout = (typeof reply?.stdout === "object" ? JSON.stringify(reply.stdout) : (reply?.stdout ?? "")) + padding;

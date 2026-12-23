@@ -1,0 +1,315 @@
+/// The `az` commands behind [[Azure.PullRequests]] (`AzureDevOpsPullRequestCli.ts`).
+namespace forge_azure
+
+const API_VERSION: str = "7.1"
+const LIST_MAX_BYTES: u64 = 16_777_216
+/// A 2,000-file page exceeds the default output budget.
+const CHANGES_MAX_BYTES: u64 = 8_388_608
+/// JSON escaping and base64 can exceed the decoded file's size.
+const ITEM_MAX_BYTES: u64 = 4_194_304
+/// A larger batch is left to per-file reads rather than held in memory at once.
+const ARCHIVE_MAX_BYTES: u64 = 67_108_864
+/// Blobs past this, together, are left to per-file reads, which hold a few at a time.
+const BLOB_BATCH_MAX_BYTES: u64 = 16_777_216
+/// Review history is unpaged and independent of diff size.
+const HISTORY_MAX_BYTES: u64 = 8_388_608
+const POLICIES_PER_PAGE: i64 = 100
+const MAX_POLICIES: i64 = 1000
+const CHANGES_PER_PAGE: i64 = 2000
+/// Counts raw entries, including folders and malformed rows.
+const MAX_CHANGES: i64 = 10_000
+
+priv struct Texts { priv args: Vec<str>, priv stdin: Option<str>, priv dir: str }
+
+/// [[text_option]]s for one command. az has one stdin, so each further value starting with `@` goes
+/// in a file of its own, which az reads in place of the `@path` it was handed. The caller drops `dir`.
+priv fn text_options(operation: str, values: Vec<(str, str)>) -> Texts needs { Io } fails { AzError } {
+    let out = Texts { args: [], stdin: .None, dir: "" }
+    let filed: u64 = 0
+    for v in values {
+        let option = text_option(v.0, v.1)
+        if option.stdin.is_none() {
+            out.args.push(option.arg.clone())
+        } else if out.stdin.is_none() {
+            out.args.push(option.arg.clone())
+            out.stdin = option.stdin.clone()
+        } else {
+            let wrote = try {
+                if out.dir.is_empty() { out.dir = temp_dir("t3-azure-values-")? }
+                std.sys.write_text("${out.dir}/$filed", v.1)?
+            }
+            if wrote is .Err(_) {
+                drop_dir(out.dir)
+                fail unreadable(operation)
+            }
+            out.args.push("${v.0}=@${out.dir}/$filed")
+            filed += 1
+        }
+    }
+    out
+}
+
+/// One `git` REST read with the extension's credentials; `az rest` uses the default tenant.
+priv struct Invoke {
+    priv resource: str,
+    priv route: Vec<str>,
+    priv query: Vec<str> = [],
+    priv max_bytes: u64 = 1_000_000,
+}
+
+priv fn invoke(repo: forge.Repo, i: Invoke) -> str needs { Io } fails { AzError } {
+    let args = joined(["devops", "invoke", "--detect", "true", "--area", "git", "--resource", i.resource.clone(), "--api-version", API_VERSION, "--route-parameters"], i.route)
+    if !i.query.is_empty() { args = joined(joined(args, ["--query-parameters"]), i.query) }
+    az_json(Az { cwd: repo.cwd.clone(), args, max_bytes: i.max_bytes, cancel: repo.ctx.cancel })?.stdout
+}
+
+priv fn repository_route(l: Location) -> Vec<str> { ["project=${l.project}", "repositoryId=${l.repository}"] }
+
+priv fn pull_route(l: Location, number: i64) -> Vec<str> { joined(repository_route(l), ["pullRequestId=$number"]) }
+
+priv fn command(repo: forge.Repo, args: Vec<str>) -> str needs { Io } fails { AzError } {
+    az_json(Az { cwd: repo.cwd.clone(), args: args.clone(), cancel: repo.ctx.cancel })?.stdout
+}
+
+priv fn account_name(repo: forge.Repo) -> str needs { Io } fails { AzError } {
+    let raw = command(repo, ["account", "show", "--query", "user"])?
+    let name = try { viewer_name(if raw.is_empty() { "null" } else { raw })? } catch { forge.Unreadable { .. } => fail unreadable("getViewer") }
+    name ?? fail AzError { fault: .NoViewer }
+}
+
+pub fn read_viewer(repo: forge.Repo) -> str needs { Io } fails { AzError } {
+    match (try account_name(repo)) {
+        .Ok(name) => return name.clone(),
+        .Err(e) => if e.fault == .Unavailable { fail e.clone() },
+    }
+    // `az account show` cannot identify PAT logins; the extension resolves `--creator me`.
+    let raw = command(repo, ["repos", "pr", "list", "--detect", "true", "--creator", "me", "--status", "all", "--top", "1"])?
+    if (try pull_request_rows(if raw.is_empty() { "[]" } else { raw })) is .Ok(rows) {
+        if rows.items.get_view(0) is .Some(p) { if p.author is .Some(a) { return a.login.clone() } }
+    }
+    fail AzError { fault: .NoViewer }
+}
+
+pub struct ListAsk {
+    pub state: contracts.PullRequestListState,
+    pub involvement: contracts.PullRequestInvolvement,
+    pub viewer: str,
+    pub limit: i64,
+    pub author: Option<str>,
+    /// Rows already handed over: Azure has no date filter for a listing.
+    pub skip: i64,
+}
+
+pub struct Listed { pub items: Vec<PullRequest>, pub truncated: bool, pub advance: i64 }
+
+priv fn list_filters(repository: str, ask: ListAsk) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("--repository", repository.clone())]
+    if ask.involvement == .Authored {
+        out.push(("--creator", ask.viewer.clone()))
+        return out
+    }
+    if ask.involvement == .Reviewing { out.push(("--reviewer", ask.viewer.clone())) }
+    if ask.author is .Some(a) { out.push(("--creator", a.clone())) }
+    out
+}
+
+pub fn read_list(repo: forge.Repo, ask: ListAsk) -> Listed needs { Io } fails { AzError } {
+    let status: str = match ask.state { .Open => "active", .Merged => "completed", .Closed => "abandoned", .All => "all" }
+    let out = Listed { items: [], truncated: false, advance: 0 }
+    let skip = ask.skip
+    loop {
+        let remaining = ask.limit - out.items.len().to_i64()
+        let top = remaining + 1
+        // The name, viewer and author filter come from a remote, Azure and the user.
+        let filters = text_options("listPullRequests", list_filters(repo.repository, ask))?
+        let args = joined(["repos", "pr", "list", "--detect", "true"], filters.args)
+        args = joined(args, ["--status", status.clone(), "--include-links"])
+        if skip != 0 { args = joined(args, ["--skip", "$skip"]) }
+        args = joined(args, ["--top", "$top"])
+        let ran = try az_json(Az { cwd: repo.cwd.clone(), args, stdin: filters.stdin.clone(), max_bytes: LIST_MAX_BYTES, cancel: repo.ctx.cancel })
+        drop_dir(filters.dir)
+        let raw: str = match ran { .Ok(o) => o.stdout.clone(), .Err(e) => fail e.clone() }
+        if raw.is_empty() { return out }
+        let rows = try { pull_request_rows(raw)? } catch { forge.Unreadable { .. } => fail unreadable("listPullRequests") }
+        let count = rows.raw_count.to_i64()
+        if remaining > 0 && rows.items.len().to_i64() >= remaining {
+            // Decoding can shorten a non-final page, so the next page starts after raw rows.
+            let consumed = rows.raw_indexes[(remaining - 1).to_u64()].to_i64() + 1
+            for i in 0..remaining.to_u64() { out.items.push(rows.items[i].clone()) }
+            out.truncated = consumed < count || count == top
+            out.advance += consumed
+            return out
+        }
+        for p in rows.items { out.items.push(p.clone()) }
+        out.advance += count
+        if count < top { return out }
+        skip += count
+    }
+}
+
+pub fn read_pull_request(repo: forge.Repo, number: i64) -> PullRequest needs { Io } fails { AzError } {
+    let raw = command(repo, ["repos", "pr", "show", "--detect", "true", "--id", "$number"])?
+    let found = try { pull_request(parse(raw)?)? } catch { forge.Unreadable { .. } => fail unreadable("getPullRequest") }
+    found ?? fail AzError { fault: .Incomplete }
+}
+
+pub fn read_policies(repo: forge.Repo, number: i64, draft: bool) -> Vec<contracts.PullRequestCheck> needs { Io } fails { AzError } {
+    let checks: Vec<contracts.PullRequestCheck> = []
+    let skip: i64 = 0
+    while skip < MAX_POLICIES {
+        let args: Vec<str> = ["repos", "pr", "policy", "list", "--detect", "true", "--id", "$number", "--top", "$POLICIES_PER_PAGE", "--skip", "$skip"]
+        let out = az_json(Az { cwd: repo.cwd.clone(), args, cancel: repo.ctx.cancel })?
+        if out.truncated { fail unreadable("listPolicyChecks") }
+        let page = try { policy_page(out.stdout, draft)? } catch { forge.Unreadable { .. } => fail unreadable("listPolicyChecks") }
+        for c in page.checks { checks.push(c.clone()) }
+        if page.raw_count.to_i64() < POLICIES_PER_PAGE { return forge.sort_checks(checks) }
+        skip += POLICIES_PER_PAGE
+    }
+    fail unreadable("listPolicyChecks")
+}
+
+pub fn read_threads(repo: forge.Repo, l: Location, number: i64) -> Vec<contracts.PullRequestComment> needs { Io } fails { AzError } {
+    let raw = invoke(repo, Invoke { resource: "pullRequestThreads", route: pull_route(l, number), max_bytes: HISTORY_MAX_BYTES })?
+    try { threads_page(raw)? } catch { forge.Unreadable { .. } => fail unreadable("listThreads") }
+}
+
+/// `az repos pr show` returns null labels, so the detail reads them here.
+pub fn read_labels(repo: forge.Repo, l: Location, number: i64) -> Vec<contracts.IssueLabel> needs { Io } fails { AzError } {
+    let raw = invoke(repo, Invoke { resource: "pullRequestLabels", route: pull_route(l, number) })?
+    try { labels_page(raw)? } catch { forge.Unreadable { .. } => fail unreadable("listLabels") }
+}
+
+pub fn read_iterations(repo: forge.Repo, l: Location, number: i64) -> Vec<Iteration> needs { Io } fails { AzError } {
+    let raw = invoke(repo, Invoke { resource: "pullRequestIterations", route: pull_route(l, number), max_bytes: HISTORY_MAX_BYTES })?
+    try { iterations_page(raw)? } catch { forge.Unreadable { .. } => fail unreadable("listIterations") }
+}
+
+pub struct Changes { pub files: Vec<Change> = [], pub truncated: bool = false }
+
+/// The whole pull request's files, from its merge base.
+pub fn read_changes(repo: forge.Repo, l: Location, number: i64, iteration: i64) -> Changes needs { Io } fails { AzError } {
+    let out = Changes {}
+    let skip: i64 = 0
+    loop {
+        let raw = invoke(repo, Invoke {
+            resource: "pullRequestIterationChanges", route: joined(pull_route(l, number), ["iterationId=$iteration"]),
+            query: ["$$top=$CHANGES_PER_PAGE", "$$skip=$skip"], max_bytes: CHANGES_MAX_BYTES,
+        })?
+        let page = try { changes_page(raw)? } catch { forge.Unreadable { .. } => fail unreadable("listIterationChanges") }
+        for c in page.changes { out.files.push(c.clone()) }
+        let next = page.next_skip ?? return out
+        if next <= skip || next >= MAX_CHANGES {
+            out.truncated = true
+            return out
+        }
+        skip = next
+    }
+}
+
+/// One file at one commit. `az devops invoke` does not escape query values, so `#` or `&` in a path
+/// would cut the request, and it requires JSON; otherwise Azure returns raw file bytes.
+pub fn read_item(repo: forge.Repo, l: Location, path: str, commit: str) -> Item needs { Io } fails { AzError } {
+    let full: str = if path.starts_with("/") { path.clone() } else { "/$path" }
+    let raw = invoke(repo, Invoke {
+        resource: "items", route: repository_route(l), max_bytes: ITEM_MAX_BYTES,
+        query: [
+            "path=${forge.encode_component(full)}", "versionDescriptor.versionType=commit", "versionDescriptor.version=$commit",
+            "includeContent=true", "includeContentMetadata=true", "$$format=json",
+        ],
+    })?
+    try { item_content(raw)? } catch { forge.Unreadable { .. } => fail unreadable("readItemContent") }
+}
+
+priv fn is_blob_id(id: str) -> bool {
+    if id.len() != 40 { return false }
+    for i in 0..id.len() { if hex_digit(id.byte(i)).is_none() { return false } }
+    true
+}
+
+/// Many files in one `az` run, by lowercase blob id. A blob only Azure's item read decodes
+/// faithfully, or one too large to carry, is left out.
+pub fn read_blobs(repo: forge.Repo, l: Location, ids: Vec<str>) -> Map<str, Item> needs { Io } fails { AzError } {
+    // Azure states ids in uppercase and names entries in lowercase.
+    let wanted: Map<str, str> = Map.new()
+    let quoted: Vec<str> = []
+    for id in ids {
+        if is_blob_id(id) && !wanted.contains(lower(id)) {
+            wanted.insert(lower(id), id.clone())
+            quoted.push("\"$id\"")
+        }
+    }
+    if quoted.is_empty() { return Map.new() }
+    let dir = temp_dir("t3-azure-blobs-") catch { std.sys.IoError { .. } => fail unreadable("readBlobs") }
+    let got = try fetch_blobs(repo, l, wanted, "[${std.text.join(quoted, ",")}]", dir)
+    drop_dir(dir)
+    match got { .Ok(items) => items.clone(), .Err(e) => fail e.clone() }
+}
+
+priv fn fetch_blobs(repo: forge.Repo, l: Location, wanted: Map<str, str>, request: str, dir: str) -> Map<str, Item> needs { Io } fails { AzError } {
+    let in_file = "$dir/ids.json"
+    // invoke refuses to overwrite its output, so the archive gets a name nothing holds yet.
+    let archive = "$dir/blobs.zip"
+    if (try std.sys.write_text(in_file, request)) is .Err(_) { fail unreadable("readBlobs") }
+    let args = joined(["devops", "invoke", "--detect", "true", "--area", "git", "--resource", "blobs", "--api-version", API_VERSION, "--route-parameters"], repository_route(l))
+    args = joined(args, ["--http-method", "POST", "--in-file", in_file, "--accept-media-type", "application/zip", "--out-file", archive.clone(), "--only-show-errors"])
+    let _ = az(Az { cwd: repo.cwd.clone(), args, cancel: repo.ctx.cancel })?
+    let out: Map<str, Item> = Map.new()
+    let size: u64 = match (try std.sys.Fs.stat(archive)) { .Ok(s) => s.len, .Err(_) => fail unreadable("readBlobs") }
+    if size > ARCHIVE_MAX_BYTES { return out }
+    let zip = std.sys.Fs.read(archive) catch { std.sys.IoError { .. } => fail unreadable("readBlobs") }
+    let entries = read_zip(zip.view_of(), ITEM_MAX_BYTES, BLOB_BATCH_MAX_BYTES) ?? fail unreadable("readBlobs")
+    for e in entries {
+        if wanted.contains(e.name) { if blob_item(e.bytes.view_of()) is .Some(item) { out.insert(e.name.clone(), item.clone()) } }
+    }
+    out
+}
+
+pub fn write_reviewers(repo: forge.Repo, number: i64, reviewers: Vec<str>, requested: bool) needs { Io } fails { AzError } {
+    // az would read a leading dash as a flag.
+    for r in reviewers { if trim(r).is_empty() || trim(r).starts_with("-") { fail AzError { fault: .ReviewerName } } }
+    let verb: str = if requested { "add" } else { "remove" }
+    // Repeating `--reviewers` replaces the earlier list.
+    let _ = command(repo, joined(["repos", "pr", "reviewer", verb, "--detect", "true", "--id", "$number", "--reviewers"], reviewers))?
+}
+
+priv fn action_args(action: contracts.PullRequestAction, method: Option<contracts.PullRequestMergeMethod>) -> Vec<str> fails { AzError } {
+    let squash: str = if method is .Some(.Squash) { "true" } else { "false" }
+    match action {
+        .Merge => ["--status", "completed", "--squash", squash],
+        .EnableAutoMerge => if method.is_none() { ["--auto-complete", "true"] } else { ["--auto-complete", "true", "--squash", squash] },
+        .DisableAutoMerge => ["--auto-complete", "false"],
+        .Ready => ["--draft", "false"],
+        .Draft => ["--draft", "true"],
+        .Close => ["--status", "abandoned"],
+        .UpdateBranch => [],
+        .Reopen => ["--status", "active"],
+        .Revert | .ApproveWorkflows | .DeleteBranch => fail AzError { fault: .UnsupportedAction, subject: action.wire().replace("\"", "") },
+    }
+}
+
+/// `pr update` prints the pull request it left, in the shape `pr show` prints.
+pub fn write_action(repo: forge.Repo, number: i64, action: contracts.PullRequestAction, method: Option<contracts.PullRequestMergeMethod>) -> Option<PullRequest> needs { Io } fails { AzError } {
+    let raw = command(repo, joined(["repos", "pr", "update", "--detect", "true", "--id", "$number"], action_args(action, method)?))?
+    let left = try { pull_request(parse(raw)?)? }
+    match left { .Ok(p) => p.clone(), .Err(_) => .None }
+}
+
+pub fn write_text(repo: forge.Repo, number: i64, title: Option<str>, body: Option<str>) needs { Io } fails { AzError } {
+    // One argv entry preserves leading dashes and multi-line descriptions.
+    let fields: Vec<TextOption> = []
+    if title is .Some(t) { fields.push(text_option("--title", t)) }
+    if body is .Some(b) { fields.push(text_option("--description", b)) }
+    // az has one stdin, so each value read from it needs its own call.
+    let split = [true for f in fields if f.stdin.is_some()].len() > 1
+    let calls: u64 = if split { fields.len() } else { 1 }
+    for c in 0..calls {
+        let args: Vec<str> = ["repos", "pr", "update", "--detect", "true", "--id", "$number"]
+        let stdin: Option<str> = .None
+        for i in 0..fields.len() {
+            if split && i != c { continue }
+            args.push(fields[i].arg.clone())
+            if fields[i].stdin.is_some() { stdin = fields[i].stdin.clone() }
+        }
+        let _ = az_json(Az { cwd: repo.cwd.clone(), args, stdin, cancel: repo.ctx.cancel })?
+    }
+}

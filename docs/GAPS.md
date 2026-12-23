@@ -668,3 +668,9 @@ Every operation of `packages/source-control-forgejo` is ported and compared (`to
 - **Windows** locations of fj's key file.
 - **Discovery** runs `fj version` before fj's sign-in check instead of beside it, and skips the check when the version fails.
 - **The server-wide limit of four host CLIs at once** (`VcsProcess`) does not exist in Blood; one call makes at most four reads at a time.
+## forge_azure
+
+- **Windows.** TypeScript runs the Azure CLI's own `python.exe` in UTF-8 mode there (`azureCliLauncher.ts`); this port
+  always runs `az`. Needed only once the server runs on Windows.
+- **Interrupted reads.** When one of several `az` reads of a work item, its candidates or a file's two sides fails,
+  TypeScript kills the others; here they finish first, and the same error is returned.

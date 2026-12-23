@@ -1,0 +1,481 @@
+/// Azure DevOps pull requests (`AzureDevOpsPullRequestProvider.ts`).
+///
+/// Covers [[Azure.PullRequests]].
+namespace forge_azure
+
+/// Files read at once: one the blob batch missed pays for two Python startups.
+const FILES_AT_ONCE: u64 = 4
+/// Files whose contents one `az` run fetches. The run costs about the same for 10 blobs as for 100,
+/// and a slice rarely spends this many before its budgets close it.
+const BLOB_BATCH_FILES: u64 = 100
+
+priv fn actions() -> Vec<contracts.PullRequestAction> { [.Merge, .Ready, .Draft, .Close, .Reopen, .EnableAutoMerge, .DisableAutoMerge] }
+
+priv fn capabilities() -> contracts.PullRequestCapabilities {
+    contracts.PullRequestCapabilities {
+        diff: true,
+        comment: false,
+        actions: actions(),
+        // Azure has no rebase strategy.
+        merge_methods: [.Merge, .Squash],
+        // `az repos pr list` has no text filter.
+        search: false,
+        reactions: .Some(false),
+        mentions: .Some(false),
+        reference_sigils: .Some([]),
+        review: contracts.PullRequestReviewCapabilities { inline_comment: false, reply: false, resolve: false, verdicts: [] },
+        // Reviewer candidates require separate identity and graph APIs and permissions.
+        reviewers: contracts.PullRequestReviewerCapabilities { request: true, list_candidates: false, search_candidates: .Some(false) },
+        edit: .Some(contracts.PullRequestEditCapabilities { change_request: true, comment: false }),
+        // Azure's viewed marks use an undocumented endpoint and are invalidated by each push.
+        viewed_files: .Some(.Environment),
+    }
+}
+
+/// Azure states no permission anywhere `az repos pr` reaches: the answer lives in the security
+/// namespaces, several calls per pull request away.
+priv fn permissions() -> contracts.PullRequestViewerPermissions {
+    contracts.PullRequestViewerPermissions { actions: actions(), comment: false, resolve: false, verdicts: [], request_reviewers: true }
+}
+
+pub fn pull_request_host() -> forge.PullRequestHost {
+    forge.PullRequestHost {
+        kind: KIND,
+        capabilities: capabilities(),
+        missing: .Some("Azure CLI (`az`) with the Azure DevOps extension is required. Install `az`, then run `az extension add --name azure-devops`."),
+        unauthenticated: .Some("Azure CLI is not signed in. Run `az login` and retry."),
+        optional: ["repositoryKey", "getChangeRequestPreview", "getChangeRequestChecks", "getChangeRequestSummary", "getDiffFileContents", "getFileRevisions", "updateChangeRequest"],
+    }
+}
+
+priv fn failed(operation: str, e: AzError) -> forge.HostError {
+    forge.HostError { provider: KIND, operation: operation.clone(), reason: e.reason(), detail: e.detail() }
+}
+
+priv fn refused(operation: str, detail: str) -> forge.HostError {
+    forge.HostError { provider: KIND, operation: operation.clone(), detail: detail.clone() }
+}
+
+priv fn read_only(operation: str) -> forge.HostError { refused(operation, "Azure DevOps reviews cannot be written from here yet.") }
+
+priv fn closed_at(p: PullRequest) -> Option<str> { if p.state == .Closed { p.closed_at.clone() } else { .None } }
+priv fn merged_at(p: PullRequest) -> Option<str> { if p.state == .Merged { p.closed_at.clone() } else { .None } }
+
+/// The fields Azure reported as null rather than left out.
+priv fn null_dates(p: PullRequest) -> Vec<str> {
+    let out: Vec<str> = []
+    if closed_at(p).is_none() { out.push("closedAt") }
+    if merged_at(p).is_none() { out.push("mergedAt") }
+    out
+}
+
+priv fn listed(p: PullRequest) -> forge.ChangeRequest {
+    // Azure omits line counts; computing them requires both sides of every file.
+    forge.ChangeRequest {
+        number: p.number, title: p.title.clone(), url: p.url.clone(), author: p.author.clone(),
+        head_branch: p.head_branch.clone(), base_branch: p.base_branch.clone(),
+        state: p.state, is_draft: p.is_draft, mergeability: p.mergeability,
+        created_at: p.created_at.clone(), closed_at: closed_at(p), merged_at: merged_at(p), updated_at: p.updated_at.clone(),
+        review_request_logins: [r.login.clone() for r in p.reviewers], labels: p.labels.clone(),
+        nulls: null_dates(p),
+    }
+}
+
+priv fn summarized(p: PullRequest) -> forge.ChangeRequestSummary {
+    forge.ChangeRequestSummary {
+        number: p.number, title: p.title.clone(), url: p.url.clone(), author: p.author.clone(),
+        head_branch: p.head_branch.clone(), base_branch: p.base_branch.clone(),
+        state: p.state, is_draft: .Some(p.is_draft), mergeability: .Some(p.mergeability),
+        closed_at: closed_at(p), merged_at: merged_at(p), updated_at: p.updated_at.clone(),
+        nulls: if p.author.is_some() { null_dates(p) } else { joined(null_dates(p), ["author"]) },
+    }
+}
+
+priv fn key_of(repo: forge.Repo, number: i64) -> str { "${repo.cwd} $number" }
+
+/// Reads the pull request and records where it lives.
+priv fn read_pull(shelf: std.sync.Shared<std.sync.Mutex<Memory>>, repo: forge.Repo, number: i64) -> PullRequest needs { Io } fails { AzError } {
+    let key = key_of(repo, number)
+    std.sync.Shared.with_mutex(shelf) { mut m => begin_read(mut m, key) }
+    let got = try read_pull_request(repo, number)
+    let found: Option<Location> = if got is .Ok(p) { p.location.clone() } else { .None }
+    std.sync.Shared.with_mutex(shelf) { mut m => end_read(mut m, key, found) }
+    match got { .Ok(p) => p.clone(), .Err(e) => fail e.clone() }
+}
+
+/// Where the pull request lives; `.None` when Azure does not say. Joins a read already running, and
+/// reads again when that one failed.
+priv fn location_of(shelf: std.sync.Shared<std.sync.Mutex<Memory>>, repo: forge.Repo, number: i64) -> Option<Location> needs { Io } fails { AzError } {
+    let key = key_of(repo, number)
+    while std.sync.Shared.with_mutex(shelf, { mut m => m.reading.contains(key) }) {
+        if repo.ctx.cancel is .Some(f) && core.Bus.is_cancelled(f) { fail AzError { fault: .CommandFailed } }
+        if (try std.tasks.sleep(std.time.millis(20))) is .Err(_) { break }
+    }
+    let held = std.sync.Shared.with_mutex(shelf) { mut m => recall(mut m.locations, key) }
+    if held.is_some() { return held }
+    read_pull(shelf, repo, number)?.location
+}
+
+priv struct DiffScope { priv location: Location, priv iterations: Vec<Iteration> }
+
+/// A later slice names its iteration, which the list it was cut from already holds.
+priv fn diff_scope(shelf: std.sync.Shared<std.sync.Mutex<Memory>>, repo: forge.Repo, number: i64, iteration: Option<i64>) -> Option<DiffScope> needs { Io } fails { AzError } {
+    let location = location_of(shelf, repo, number)? ?? return .None
+    let key = key_of(repo, number)
+    let held = std.sync.Shared.with_mutex(shelf) { mut m => recall(mut m.iterations, key) }
+    if iteration is .Some(id) && held is .Some(list) {
+        for i in list { if i.id == id { return .Some(DiffScope { location, iterations: list.clone() }) } }
+    }
+    let iterations = read_iterations(repo, location, number)?
+    std.sync.Shared.with_mutex(shelf) { mut m => remember(mut m.iterations, LOCATIONS, key, iterations.clone()) }
+    .Some(DiffScope { location, iterations })
+}
+
+priv fn changes_of(shelf: std.sync.Shared<std.sync.Mutex<Memory>>, repo: forge.Repo, l: Location, number: i64, iteration: i64) -> Changes needs { Io } fails { AzError } {
+    let key = "${key_of(repo, number)} $iteration"
+    let held = std.sync.Shared.with_mutex(shelf) { mut m => recall(mut m.changes, key) }
+    if held is .Some(c) { return c.clone() }
+    let read = read_changes(repo, l, number, iteration)?
+    std.sync.Shared.with_mutex(shelf) { mut m => remember(mut m.changes, CHANGE_LISTS, key, read.clone()) }
+    read
+}
+
+priv fn latest_changes(shelf: std.sync.Shared<std.sync.Mutex<Memory>>, repo: forge.Repo, l: Location, number: i64, iterations: Vec<Iteration>) -> Changes needs { Io } fails { AzError } {
+    if iterations.is_empty() { return Changes {} }
+    changes_of(shelf, repo, l, number, iterations[iterations.len() - 1].id)?
+}
+
+priv fn detail(shelf: std.sync.Shared<std.sync.Mutex<Memory>>, repo: forge.Repo, number: i64) -> forge.ChangeRequestDetail needs { Io } fails { AzError } {
+    let p = read_pull(shelf, repo, number)?
+    let iterations: Vec<Iteration> = []
+    let changed: i64 = 0
+    if p.location is .Some(l) {
+        iterations = read_iterations(repo, l, number) catch { AzError { .. } => [] }
+        changed = (latest_changes(shelf, repo, l, number, iterations) catch { AzError { .. } => Changes {} }).files.len().to_i64()
+    }
+    let checks = read_policies(repo, number, p.is_draft) catch { AzError { .. } => [] }
+    let summary = listed(p)
+    if p.location is .Some(l) { summary.labels = read_labels(repo, l, number) catch { AzError { .. } => p.labels.clone() } }
+    forge.ChangeRequestDetail {
+        summary,
+        body: p.body.clone(),
+        // The trial merge's lastMergeSourceCommit can lag behind a new source push.
+        head_sha: if iterations.is_empty() { .None } else { .Some(iterations[iterations.len() - 1].head.clone()) },
+        changed_files: changed,
+        reviewers: p.reviewers.clone(),
+        checks: [forge.Check { check: c.clone() } for c in checks],
+        merge_capabilities: contracts.PullRequestMergeCapabilities { merge: true, squash: true, rebase: false },
+        viewer_permissions: permissions(),
+        auto_merge_enabled: .Some(p.auto_merge),
+        auto_merge_method: p.auto_merge_method,
+    }
+}
+
+/// The blobs a file's two sides need, as the change list names them.
+priv fn blob_ids(c: Change) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.kind != "new" { if c.original_id is .Some(id) { out.push(id.clone()) } }
+    if c.kind != "deleted" { if c.object_id is .Some(id) { out.push(id.clone()) } }
+    out
+}
+
+priv fn blob_side(blobs: Map<str, Item>, id: Option<str>) -> Option<Item> { blobs.lookup(lower(id ?? return .None)) }
+
+priv fn texts_of(old: Item, new: Item) -> FileTexts {
+    // Encoded bytes cannot identify binaries; Azure's metadata does.
+    FileTexts { old: old.contents.clone(), new: new.contents.clone(), binary: old.binary || new.binary }
+}
+
+priv fn from_blobs(blobs: Map<str, Item>, c: Change) -> Option<FileTexts> {
+    let old = if c.kind == "new" { Item {} } else { blob_side(blobs, c.original_id)? }
+    let new = if c.kind == "deleted" { Item {} } else { blob_side(blobs, c.object_id)? }
+    .Some(texts_of(old, new))
+}
+
+/// One side of a file; an empty commit is a side that does not exist, which Azure fails to read.
+priv struct SideRead { priv path: str, priv commit: str }
+
+priv fn read_side(gate: std.sync.Shared<std.sync.Semaphore>, repo: forge.Repo, l: Location, side: SideRead) -> Result<Item, AzError> needs { Io } {
+    if side.commit.is_empty() { return .Ok(Item {}) }
+    std.sync.Shared.with(gate) { g => g.acquire(1) }
+    let got = try read_item(repo, l, side.path, side.commit)
+    std.sync.Shared.with(gate) { g => g.release(1) }
+    got
+}
+
+priv fn sides(c: Change, i: Iteration) -> Vec<SideRead> {
+    [
+        SideRead { path: c.old_path.clone(), commit: if c.kind == "new" { "" } else { i.merge_base.clone() } },
+        SideRead { path: c.path.clone(), commit: if c.kind == "deleted" { "" } else { i.head.clone() } },
+    ]
+}
+
+priv fn read_sides(gate: std.sync.Shared<std.sync.Semaphore>, repo: forge.Repo, l: Location, wanted: Vec<SideRead>) -> Vec<Result<Item, AzError>> needs { Io } {
+    if wanted.is_empty() { return [] }
+    std.tasks.for_n_bounded(wanted.len(), 2 * FILES_AT_ONCE) { i => read_side(gate, repo, l, wanted[i]) }
+}
+
+/// Sign-in, rate-limit and missing-CLI failures reach the caller; any other leaves one file unread.
+priv fn is_fatal(e: AzError) -> bool { e.fault == .Unavailable || e.fault == .SignedOut || e.fault == .RateLimited }
+
+priv fn batch_blobs(gate: std.sync.Shared<std.sync.Semaphore>, repo: forge.Repo, l: Location, files: Vec<Change>) -> Map<str, Item> needs { Io } fails { AzError } {
+    let ids: Vec<str> = []
+    for f in files { for id in blob_ids(f) { ids.push(id.clone()) } }
+    std.sync.Shared.with(gate) { g => g.acquire(1) }
+    let got = try read_blobs(repo, l, ids)
+    std.sync.Shared.with(gate) { g => g.release(1) }
+    match got { .Ok(m) => m.clone(), .Err(e) => if is_fatal(e) { fail e.clone() } else { Map.new() } }
+}
+
+/// What a slice has spent. Files read beyond it must be read again, so the next batch is no wider
+/// than the average file says the budgets still admit.
+@derive(Copy)
+priv struct Spent { priv files: u64 = 0, priv bytes: u64 = 0, priv edits: u64 = 0 }
+
+priv fn admits(left: u64, spent: u64, files: u64) -> u64 {
+    let average = spent.to_f64() / files.to_f64()
+    std.f64.ceil(left.to_f64() / std.num.max<f64>(1.0, average)).to_u64()
+}
+
+priv fn Spent.width(s: Spent) -> u64 {
+    if s.files == 0 { return FILES_AT_ONCE }
+    let w = std.num.min<u64>(FILES_AT_ONCE, MAX_SLICE_FILES - s.files)
+    w = std.num.min<u64>(w, admits(MAX_SLICE_BYTES - s.bytes, s.bytes, s.files))
+    w = std.num.min<u64>(w, admits(MAX_SLICE_EDITS - MAX_FILE_EDITS - s.edits, s.edits, s.files))
+    std.num.max<u64>(1, w)
+}
+
+/// The texts of `files`, in order; `.None` where Azure refused one.
+priv fn read_batch(gate: std.sync.Shared<std.sync.Semaphore>, repo: forge.Repo, l: Location, i: Iteration, files: Vec<Change>, blobs: Map<str, Item>) -> Vec<Option<FileTexts>> needs { Io } fails { AzError } {
+    let held = [from_blobs(blobs, f) for f in files]
+    let wanted: Vec<SideRead> = []
+    for n in 0..files.len() { if held[n].is_none() { for s in sides(files[n], i) { wanted.push(s.clone()) } } }
+    let read = read_sides(gate, repo, l, wanted)
+    for r in read { if r is .Err(e) { if is_fatal(e) { fail e.clone() } } }
+    let out: Vec<Option<FileTexts>> = []
+    let at: u64 = 0
+    for h in held {
+        if h.is_some() {
+            out.push(h.clone())
+            continue
+        }
+        let texts: Option<FileTexts> = .None
+        if read[at] is .Ok(old) { if read[at + 1] is .Ok(new) { texts = .Some(texts_of(old, new)) } }
+        out.push(texts)
+        at += 2
+    }
+    out
+}
+
+/// The commit of `range` is dropped: Azure states no commit list on a pull request, so the Code tab
+/// always asks for the whole change.
+priv fn read_diff(shelf: std.sync.Shared<std.sync.Mutex<Memory>>, gate: std.sync.Shared<std.sync.Semaphore>, repo: forge.Repo, number: i64, range: forge.DiffRange) -> forge.DiffSlice needs { Io } fails { AzError } {
+    let empty = forge.DiffSlice { patch: "" }
+    let cursor = parse_cursor(range.cursor)
+    let pinned: Option<i64> = if cursor is .Some(c) { .Some(c.iteration) } else { .None }
+    let scope = diff_scope(shelf, repo, number, pinned)? ?? return empty
+    let iteration: Option<Iteration> = .None
+    for i in scope.iterations { if pinned.is_none() || pinned == .Some(i.id) { iteration = .Some(i.clone()) } }
+    let version = iteration ?? return empty
+    let all = changes_of(shelf, repo, scope.location, number, version.id)?
+    let index: u64 = if cursor is .Some(c) { c.file } else { 0 }
+    let out = forge.DiffSlice { patch: "", truncated: all.truncated }
+    let spent = Spent {}
+    let blobs: Map<str, Item> = Map.new()
+    let blobs_until = index
+    let full = false
+    while !full && index < all.files.len() {
+        if index >= blobs_until {
+            blobs_until = index + BLOB_BATCH_FILES
+            blobs = batch_blobs(gate, repo, scope.location, all.files.slice(index, std.num.min<u64>(blobs_until, all.files.len())))?
+        }
+        let end = std.num.min<u64>(std.num.min<u64>(index + spent.width(), blobs_until), all.files.len())
+        let files = all.files.slice(index, end)
+        let read = read_batch(gate, repo, scope.location, version, files, blobs)?
+        for n in 0..files.len() {
+            let patch = match read[n] { .Some(t) => file_patch(files[n], t), .None => unreadable_patch(files[n]) }
+            out.patch.push(patch.section)
+            out.truncated = out.truncated || patch.truncated
+            spent.files += 1
+            spent.bytes += patch.section.len()
+            spent.edits += patch.edits
+            index += 1
+            // A file is added before the budgets are checked, so an oversized one cannot stall the cursor.
+            if spent.bytes >= MAX_SLICE_BYTES || spent.edits + MAX_FILE_EDITS > MAX_SLICE_EDITS || spent.files >= MAX_SLICE_FILES || patch.abandoned {
+                full = true
+                break
+            }
+        }
+    }
+    if index < all.files.len() { out.next_cursor = .Some(DiffCursor { iteration: version.id, file: index }.text()) }
+    out
+}
+
+priv fn read_contents(shelf: std.sync.Shared<std.sync.Mutex<Memory>>, gate: std.sync.Shared<std.sync.Semaphore>, repo: forge.Repo, number: i64, change: Change) -> forge.DiffFileContents needs { Io } fails { AzError } {
+    let empty = forge.DiffFileContents { old_contents: "", new_contents: "" }
+    let scope = diff_scope(shelf, repo, number, .None)? ?? return empty
+    if scope.iterations.is_empty() { return empty }
+    let read = read_sides(gate, repo, scope.location, sides(change, scope.iterations[scope.iterations.len() - 1]))
+    for r in read { if r is .Err(e) { fail e.clone() } }
+    let texts = [if r is .Ok(item) { item.contents.clone() } else { "" } for r in read]
+    forge.DiffFileContents { old_contents: texts[0].clone(), new_contents: texts[1].clone() }
+}
+
+/// A path the change does not carry is at the empty revision, which is where a file the pull request
+/// deletes sits. When the change was too long to follow to its end those paths are left out:
+/// reporting them as deleted would clear a file nobody has read.
+priv fn read_revisions(shelf: std.sync.Shared<std.sync.Mutex<Memory>>, repo: forge.Repo, number: i64, paths: Vec<str>) -> forge.FileRevisions needs { Io } fails { AzError } {
+    let out = forge.FileRevisions { revisions: Map.new() }
+    if paths.is_empty() { return out }
+    let scope = diff_scope(shelf, repo, number, .None)? ?? return out
+    let all = latest_changes(shelf, repo, scope.location, number, scope.iterations)?
+    for c in all.files { if paths.contains(c.path) { if c.object_id is .Some(id) { out.revisions.insert(c.path.clone(), id.clone()) } } }
+    if !all.truncated { for p in paths { if !out.revisions.contains(p) { out.revisions.insert(p.clone(), "") } } }
+    out
+}
+
+/// Clients ask for the conversation beside the detail; an unreadable one is empty and says so.
+priv fn read_activity(shelf: std.sync.Shared<std.sync.Mutex<Memory>>, repo: forge.Repo, number: i64) -> contracts.PullRequestActivity needs { Io } fails { AzError } {
+    let comments: Vec<contracts.PullRequestComment> = []
+    let truncated = true
+    if location_of(shelf, repo, number)? is .Some(l) {
+        if (try read_threads(repo, l, number)) is .Ok(found) {
+            comments = found.clone()
+            truncated = false
+        }
+    }
+    contracts.PullRequestActivity { comment_count: comments.len().to_i64(), comments, comments_truncated: truncated, review_threads: [], commits: [] }
+}
+
+priv fn read_checks(shelf: std.sync.Shared<std.sync.Mutex<Memory>>, repo: forge.Repo, number: i64) -> forge.Checks needs { Io } fails { AzError } {
+    let p = read_pull(shelf, repo, number)?
+    let checks = read_policies(repo, number, p.is_draft)?
+    forge.Checks { state: p.state, checks: [forge.Check { check: c.clone() } for c in checks] }
+}
+
+/// Unreadable policies leave the checks state out, which keeps the last known one.
+priv fn read_summary(shelf: std.sync.Shared<std.sync.Mutex<Memory>>, repo: forge.Repo, number: i64) -> forge.ChangeRequestSummary needs { Io } fails { AzError } {
+    let p = read_pull(shelf, repo, number)?
+    let out = summarized(p)
+    if (try read_policies(repo, number, p.is_draft)) is .Ok(checks) {
+        out.checks_state = forge.rollup_checks([c.status for c in checks])
+        if out.checks_state.is_none() { out.nulls.push("checksState") }
+    }
+    out
+}
+
+priv fn read_page(repo: forge.Repo, query: forge.ListQuery) -> forge.ChangeRequestPage needs { Io } fails { AzError } {
+    let author: Option<str> = .None
+    if query.filters is .Some(f) { if f.author is .Some(a) { author = .Some(forge.author_filter(a, query.viewer)) } }
+    let skip: i64 = if query.cursor is .Some(c) { c.delivered } else { 0 }
+    let got = read_list(repo, ListAsk { state: query.state, involvement: query.involvement, viewer: query.viewer.clone(), limit: query.limit, author, skip })?
+    // Azure's ordering is stable across offset-based pages.
+    forge.ChangeRequestPage { items: [listed(p) for p in got.items], truncated: got.truncated, cursor_advance: .Some(got.advance), continues: true }
+}
+
+priv fn read_preview(shelf: std.sync.Shared<std.sync.Mutex<Memory>>, repo: forge.Repo, number: i64) -> contracts.PullRequestPreview needs { Io } fails { AzError } {
+    let p = read_pull(shelf, repo, number)?
+    contracts.PullRequestPreview {
+        project_id: contracts.ProjectId { value: "" }, repository: "",
+        number: p.number, title: p.title.clone(), url: p.url.clone(), author: p.author.clone(), state: p.state, is_draft: p.is_draft, created_at: p.created_at.clone(),
+    }
+}
+
+priv fn act(repo: forge.Repo, request: forge.ActionRequest) -> Option<forge.ChangeRequestSummary> needs { Io } fails { AzError } {
+    let p = write_action(repo, request.number, request.action, request.merge_method)? ?? return .None
+    let out = summarized(p)
+    out.auto_merge_enabled = .Some(p.auto_merge)
+    out.auto_merge_method = p.auto_merge_method
+    .Some(out)
+}
+
+pub layer Azure.PullRequests: forge.PullRequests needs { forge.PullRequests, Io } {
+    let shelf: std.sync.Shared<std.sync.Mutex<Memory>> = new_shelf()
+    let gate: std.sync.Shared<std.sync.Semaphore> = new_gate()
+
+    fn hosts(mut out: Vec<forge.PullRequestHost>) {
+        out.push(pull_request_host())
+        forge.PullRequests.hosts(mut out)
+    }
+    fn viewer(repo: forge.Repo) -> str fails { forge.HostError } {
+        if repo.kind != KIND { return forge.PullRequests.viewer(repo)? }
+        match (try read_viewer(repo)) { .Ok(v) => v, .Err(e) => fail failed("getViewer", e) }
+    }
+    fn list(repo: forge.Repo, query: forge.ListQuery) -> forge.ChangeRequestPage fails { forge.HostError } {
+        if repo.kind != KIND { return forge.PullRequests.list(repo, query)? }
+        match (try read_page(repo, query)) { .Ok(v) => v, .Err(e) => fail failed("listChangeRequests", e) }
+    }
+    fn checks(repo: forge.Repo, number: i64) -> forge.Checks fails { forge.HostError } {
+        if repo.kind != KIND { return forge.PullRequests.checks(repo, number)? }
+        match (try read_checks(shelf, repo, number)) { .Ok(v) => v, .Err(e) => fail failed("getChangeRequestChecks", e) }
+    }
+    fn get(repo: forge.Repo, number: i64) -> forge.ChangeRequestDetail fails { forge.HostError } {
+        if repo.kind != KIND { return forge.PullRequests.get(repo, number)? }
+        match (try detail(shelf, repo, number)) { .Ok(v) => v, .Err(e) => fail failed("getChangeRequest", e) }
+    }
+    fn preview(repo: forge.Repo, number: i64) -> contracts.PullRequestPreview fails { forge.HostError } {
+        if repo.kind != KIND { return forge.PullRequests.preview(repo, number)? }
+        match (try read_preview(shelf, repo, number)) { .Ok(v) => v, .Err(e) => fail failed("getChangeRequestPreview", e) }
+    }
+    fn summary(repo: forge.Repo, number: i64) -> forge.ChangeRequestSummary fails { forge.HostError } {
+        if repo.kind != KIND { return forge.PullRequests.summary(repo, number)? }
+        match (try read_summary(shelf, repo, number)) { .Ok(v) => v, .Err(e) => fail failed("getChangeRequestSummary", e) }
+    }
+    fn activity(repo: forge.Repo, number: i64) -> contracts.PullRequestActivity fails { forge.HostError } {
+        if repo.kind != KIND { return forge.PullRequests.activity(repo, number)? }
+        match (try read_activity(shelf, repo, number)) { .Ok(v) => v, .Err(e) => fail failed("getChangeRequestActivity", e) }
+    }
+    fn diff(repo: forge.Repo, number: i64, range: forge.DiffRange) -> forge.DiffSlice fails { forge.HostError } {
+        if repo.kind != KIND { return forge.PullRequests.diff(repo, number, range)? }
+        match (try read_diff(shelf, gate, repo, number, range)) { .Ok(v) => v, .Err(e) => fail failed("getDiff", e) }
+    }
+    fn diff_file_contents(repo: forge.Repo, number: i64, commit: Option<str>, change_type: str, old_path: str, new_path: str) -> forge.DiffFileContents fails { forge.HostError } {
+        if repo.kind != KIND { return forge.PullRequests.diff_file_contents(repo, number, commit, change_type, old_path, new_path)? }
+        match (try read_contents(shelf, gate, repo, number, Change { path: new_path.clone(), old_path: old_path.clone(), kind: change_type.clone() })) { .Ok(v) => v, .Err(e) => fail failed("getDiffFileContents", e) }
+    }
+    fn file_revisions(repo: forge.Repo, number: i64, paths: Vec<str>) -> forge.FileRevisions fails { forge.HostError } {
+        if repo.kind != KIND { return forge.PullRequests.file_revisions(repo, number, paths)? }
+        match (try read_revisions(shelf, repo, number, paths)) { .Ok(v) => v, .Err(e) => fail failed("getFileRevisions", e) }
+    }
+    fn run_action(repo: forge.Repo, request: forge.ActionRequest) -> Option<forge.ChangeRequestSummary> fails { forge.HostError } {
+        if repo.kind != KIND { return forge.PullRequests.run_action(repo, request)? }
+        match (try act(repo, request)) { .Ok(v) => v, .Err(e) => fail failed("runAction", e) }
+    }
+    fn update(repo: forge.Repo, request: forge.UpdateRequest) fails { forge.HostError } {
+        if repo.kind != KIND { return forge.PullRequests.update(repo, request)? }
+        match (try write_text(repo, request.number, request.title, request.body)) { .Ok(v) => (), .Err(e) => fail failed("updateChangeRequest", e) }
+    }
+    fn set_reviewers(repo: forge.Repo, number: i64, reviewers: Vec<forge.Reviewer>, requested: bool) fails { forge.HostError } {
+        if repo.kind != KIND { return forge.PullRequests.set_reviewers(repo, number, reviewers, requested)? }
+        match (try write_reviewers(repo, number, [r.id.clone() for r in reviewers], requested)) { .Ok(v) => (), .Err(e) => fail failed("setReviewerRequest", e) }
+    }
+    fn viewer_permissions(repo: forge.Repo, number: i64, include_update_branch: bool) -> contracts.PullRequestViewerPermissions fails { forge.HostError } {
+        if repo.kind != KIND { return forge.PullRequests.viewer_permissions(repo, number, include_update_branch)? }
+        permissions()
+    }
+    fn reviewer_candidates(repo: forge.Repo, number: i64, query: Option<str>) -> contracts.PullRequestReviewerCandidateList fails { forge.HostError } {
+        if repo.kind != KIND { return forge.PullRequests.reviewer_candidates(repo, number, query)? }
+        fail refused("listReviewerCandidates", "Azure DevOps cannot say who may review a pull request.")
+    }
+    fn comment(repo: forge.Repo, number: i64, body: str) fails { forge.HostError } {
+        if repo.kind != KIND { return forge.PullRequests.comment(repo, number, body)? }
+        fail read_only("comment")
+    }
+    fn submit_review(repo: forge.Repo, review: forge.ReviewSubmission) fails { forge.HostError } {
+        if repo.kind != KIND { return forge.PullRequests.submit_review(repo, review)? }
+        fail read_only("submitReview")
+    }
+    fn reply(repo: forge.Repo, number: i64, thread_id: str, body: str) fails { forge.HostError } {
+        if repo.kind != KIND { return forge.PullRequests.reply(repo, number, thread_id, body)? }
+        fail read_only("replyToThread")
+    }
+    fn set_thread_resolution(repo: forge.Repo, number: i64, thread_id: str, resolved: bool) fails { forge.HostError } {
+        if repo.kind != KIND { return forge.PullRequests.set_thread_resolution(repo, number, thread_id, resolved)? }
+        fail read_only("setThreadResolution")
+    }
+    fn set_reaction(repo: forge.Repo, request: forge.ReactionRequest) fails { forge.HostError } {
+        if repo.kind != KIND { return forge.PullRequests.set_reaction(repo, request)? }
+        fail read_only("setReaction")
+    }
+    ..
+}
