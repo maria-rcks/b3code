@@ -1,7 +1,8 @@
 /// Client input: ordering, split writes (pastes), lines too long for a shell that still reads
 /// whole lines, and the bytes the kernel has not taken yet.
 ///
-/// Covers [[write_input]], [[pump_waiting]], [[flush_input]], [[expire_paste]].
+/// Covers [[write_input]], [[pump_waiting]], [[pump_long]], [[watch_raw]], [[flush_input]],
+/// [[expire_paste]].
 namespace terminal
 
 const PASTE_START: str = "\u{1b}[200~"
@@ -125,67 +126,122 @@ priv fn copy_input(w: contracts.TerminalWriteInput) -> contracts.TerminalWriteIn
     }
 }
 
-priv fn queue_write(mut m: Manager, at: u64, feed: core.Feed, viewer: str, input: contracts.TerminalWriteInput, hold_until_ms: u64) {
-    m.sessions[at].waiting.push(Waiting { feed, viewer: viewer.clone(), input: copy_input(input), hold_until_ms })
+priv fn waiting_write(feed: core.Feed, viewer: str, input: contracts.TerminalWriteInput, reserve: bool, line: bool = false) -> Waiting {
+    Waiting { feed, viewer: viewer.clone(), input: copy_input(input), reserve, line }
 }
 
 priv fn release_paste(mut m: Manager, at: u64) { m.sessions[at].paste = .None }
 
+/// A [[write_authorized]] caller gets the terminal and the shell's pid; its bytes follow.
+priv fn grant(mut m: Manager, at: u64, feed: core.Feed, viewer: str) needs { core.Bus, std.sys.Clock } {
+    m.sessions[at].paste = .Some(Paste { owner: viewer.clone(), bracketed: false, last_write_ms: clock_ms() })
+    core.Bus.finish(feed, rpc.Exit.encode(.Ok { json: "${m.sessions[at].pid}" }))
+}
+
 /// The write that no longer has to wait for anything: starts a split write or sends the bytes.
-priv fn write_now(mut m: Manager, mut ptys: Vec<Running>, mut poll: std.sys.Poller, at: u64, feed: core.Feed, viewer: str, input: contracts.TerminalWriteInput) needs { core.Bus, pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Clock } {
-    let phase = phase_of(input)
-    let bracketed = input.bracketed_paste.is_some()
-    if phase != "start" || viewer.is_empty() {
-        if !send_bytes(mut m, mut ptys, mut poll, at, input.data, input.binary ?? false) { return finish_refused(feed, write_error(m, at, "The terminal is not reading its input")) }
-        return finish_void(feed)
+priv fn write_now(mut m: Manager, mut ptys: Vec<Running>, mut poll: std.sys.Poller, at: u64, w: Waiting) needs { core.Bus, pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Clock } {
+    if w.reserve { return grant(mut m, at, w.feed, w.viewer) }
+    let phase = phase_of(w.input)
+    let bracketed = w.input.bracketed_paste.is_some()
+    if phase != "start" || w.viewer.is_empty() {
+        if !send_bytes(mut m, mut ptys, mut poll, at, w.input.data, w.input.binary ?? false) { return finish_refused(w.feed, write_error(m, at, "The terminal is not reading its input")) }
+        return finish_void(w.feed)
     }
-    if bracketed && !input.data.starts_with(PASTE_START) { return finish_refused(feed, write_error(m, at, "Missing start of bracketed paste")) }
-    if !send_bytes(mut m, mut ptys, mut poll, at, input.data, false) { return finish_refused(feed, write_error(m, at, "The terminal is not reading its input")) }
-    m.sessions[at].paste = .Some(Paste { owner: viewer.clone(), bracketed, last_write_ms: clock_ms(), trailing: tail_of(input.data) })
-    finish_void(feed)
+    if bracketed && !w.input.data.starts_with(PASTE_START) { return finish_refused(w.feed, write_error(m, at, "Missing start of bracketed paste")) }
+    if !send_bytes(mut m, mut ptys, mut poll, at, w.input.data, false) { return finish_refused(w.feed, write_error(m, at, "The terminal is not reading its input")) }
+    m.sessions[at].paste = .Some(Paste { owner: w.viewer.clone(), bracketed, last_write_ms: clock_ms(), trailing: tail_of(w.input.data) })
+    finish_void(w.feed)
+}
+
+/// Behind a split write in progress, or out now.
+priv fn write_in_turn(mut m: Manager, mut ptys: Vec<Running>, mut poll: std.sys.Poller, at: u64, w: Waiting) needs { core.Bus, pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Clock } {
+    if m.sessions[at].paste is .Some(active) {
+        if phase_of(w.input) == "start" && active.owner == w.viewer { return finish_refused(w.feed, write_error(m, at, "Split terminal write already active")) }
+        m.sessions[at].waiting.push(waiting_write(w.feed, w.viewer, w.input, w.reserve))
+        return
+    }
+    write_now(mut m, mut ptys, mut poll, at, w)
+}
+
+priv fn line_held(s: Session) -> bool { s.long.any({ w => w.line }) }
+
+/// Looks whether the shell reads raw now; `false` while it still reads whole lines.
+pub fn watch_raw(mut m: Manager, ptys: Vec<Running>, at: u64, now_ms: u64) -> bool needs { pty.PtySys } {
+    if !reads_lines(ptys, m.sessions[at].slot) {
+        m.sessions[at].raw_seen = true
+        m.sessions[at].watch_until_ms = 0
+        return true
+    }
+    if now_ms >= m.sessions[at].watch_until_ms { m.sessions[at].watch_until_ms = 0 }
+    false
 }
 
 /// A write that has passed the checks on its session.
-priv fn write_checked(mut m: Manager, mut ptys: Vec<Running>, mut poll: std.sys.Poller, at: u64, feed: core.Feed, viewer: str, input: contracts.TerminalWriteInput) needs { core.Bus, pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Clock } {
+priv fn write_checked(mut m: Manager, mut ptys: Vec<Running>, mut poll: std.sys.Poller, at: u64, w: Waiting) needs { core.Bus, pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Clock } {
     // A command can reach a new shell before its line editor reads raw. Only a line the kernel
     // would cut waits for that, so a startup prompt can still be answered.
-    if !(input.reply ?? false) {
-        if !m.sessions[at].waiting.is_empty() && m.sessions[at].waiting[0].hold_until_ms != 0 {
+    if !(w.input.reply ?? false) {
+        if line_held(m.sessions[at]) {
             // Ctrl+C or Ctrl+D cancels the held line and reaches the shell at once.
-            if input.data.contains("\u{03}") || input.data.contains("\u{04}") {
-                cancel_held(mut m, at, "Input cancelled before the shell was ready")
+            if w.input.data.contains("\u{03}") || w.input.data.contains("\u{04}") {
+                cancel_line(mut m, at)
             } else {
-                return queue_write(mut m, at, feed, viewer, input, 0)
+                m.sessions[at].behind.push(waiting_write(w.feed, w.viewer, w.input, w.reserve))
+                return
             }
         }
         if !m.sessions[at].raw_seen {
-            let lines = reads_lines(ptys, m.sessions[at].slot)
-            if !lines {
+            let now = clock_ms()
+            let overlong = exceeds_line(w.input.data)
+            // The first input starts the watch, so a long line later finds the answer.
+            if !m.sessions[at].watched || (overlong && m.sessions[at].watch_until_ms == 0) {
+                m.sessions[at].watched = true
+                m.sessions[at].watch_until_ms = now + m.raw_wait_ms
+                let _ = watch_raw(mut m, ptys, at, now)
+            }
+            if overlong && !m.sessions[at].raw_seen {
+                if reads_lines(ptys, m.sessions[at].slot) {
+                    if m.sessions[at].watch_until_ms == 0 { m.sessions[at].watch_until_ms = now + m.raw_wait_ms }
+                    // A split write's first chunk stays cancellable even when it ends a line.
+                    let complete = (w.input.data.ends_with("\r") || w.input.data.ends_with("\n")) && (w.reserve || phase_of(w.input) != "start")
+                    m.sessions[at].long.push(waiting_write(w.feed, w.viewer, w.input, w.reserve, !complete))
+                    return
+                }
                 m.sessions[at].raw_seen = true
-            } else if exceeds_line(input.data) {
-                return queue_write(mut m, at, feed, viewer, input, clock_ms() + RAW_INPUT_WAIT_MS)
             }
         }
     }
-    if m.sessions[at].paste is .Some(active) {
-        if phase_of(input) == "start" && active.owner == viewer { return finish_refused(feed, write_error(m, at, "Split terminal write already active")) }
-        return queue_write(mut m, at, feed, viewer, input, 0)
-    }
-    write_now(mut m, mut ptys, mut poll, at, feed, viewer, input)
+    write_in_turn(mut m, mut ptys, mut poll, at, w)
 }
 
-/// The held line and everything typed behind it are dropped.
-priv fn cancel_held(mut m: Manager, at: u64, why: str) needs { core.Bus } {
-    let waiting = std.mem.take(mut m.sessions[at].waiting)
-    let first = true
-    for w in waiting {
-        if first { finish_refused(w.feed, write_error(m, at, why)) } else { finish_void(w.feed) }
-        first = false
+/// Ctrl+C: the held line fails, and what continued it is dropped.
+priv fn cancel_line(mut m: Manager, at: u64) needs { core.Bus } {
+    let kept: Vec<Waiting> = []
+    for w in std.mem.take(mut m.sessions[at].long) {
+        if w.line { finish_refused(w.feed, write_error(m, at, "Input cancelled before the shell was ready")) } else { kept.push(waiting_write(w.feed, w.viewer, w.input, w.reserve)) }
     }
+    m.sessions[at].long = kept
+    for w in std.mem.take(mut m.sessions[at].behind) { finish_void(w.feed) }
+}
+
+/// Sends the held lines once the shell reads raw, or fails them when it never does.
+pub fn pump_long(mut m: Manager, mut ptys: Vec<Running>, mut poll: std.sys.Poller, at: u64) needs { core.Bus, pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Clock } {
+    if m.sessions[at].long.is_empty() { return }
+    if !m.sessions[at].raw_seen && m.sessions[at].watch_until_ms != 0 { return }
+    let raw = m.sessions[at].raw_seen
+    let held = std.mem.take(mut m.sessions[at].long)
+    let behind = std.mem.take(mut m.sessions[at].behind)
+    if !raw {
+        for w in held { finish_refused(w.feed, write_error(m, at, "The shell reads whole lines and would cut this input")) }
+        for w in behind { finish_void(w.feed) }
+        return
+    }
+    for w in held { write_in_turn(mut m, mut ptys, mut poll, at, w) }
+    for w in behind { write_in_turn(mut m, mut ptys, mut poll, at, w) }
 }
 
 /// `terminal.write`.
-pub fn write_input(mut m: Manager, mut ptys: Vec<Running>, mut poll: std.sys.Poller, feed: core.Feed, viewer: str, input: contracts.TerminalWriteInput) needs { core.Bus, pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Clock } {
+pub fn write_input(mut m: Manager, mut ptys: Vec<Running>, mut poll: std.sys.Poller, feed: core.Feed, viewer: str, input: contracts.TerminalWriteInput, reserve: bool = false) needs { core.Bus, pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Clock } {
     let phase = phase_of(input)
     let bracketed = input.bracketed_paste.is_some()
     let key = key_of(input.thread_id, input.terminal_id)
@@ -205,6 +261,7 @@ pub fn write_input(mut m: Manager, mut ptys: Vec<Running>, mut poll: std.sys.Pol
     let reply = input.reply ?? false
     if reply && !accepts_reply(mut m, key, viewer) { return finish_void(feed) }
     let split_both = bracketed && input.plain_write.is_some()
+    if reserve { return write_checked(mut m, mut ptys, mut poll, at, waiting_write(feed, viewer, input, true)) }
     if !phase.is_empty() && (viewer.is_empty() || (input.binary ?? false) || reply || split_both) {
         return finish_refused(feed, write_error(m, at, "Invalid split terminal write"))
     }
@@ -237,24 +294,14 @@ pub fn write_input(mut m: Manager, mut ptys: Vec<Running>, mut poll: std.sys.Pol
         pump_waiting(mut m, mut ptys, mut poll, at)
         return
     }
-    write_checked(mut m, mut ptys, mut poll, at, feed, viewer, input)
+    write_checked(mut m, mut ptys, mut poll, at, waiting_write(feed, viewer, input, false))
 }
 
-/// Lets queued writes go once what they waited for is over.
+/// Lets writes queued behind a split write go once it is over.
 pub fn pump_waiting(mut m: Manager, mut ptys: Vec<Running>, mut poll: std.sys.Poller, at: u64) needs { core.Bus, pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Clock } {
-    while !m.sessions[at].waiting.is_empty() {
-        let until = m.sessions[at].waiting[0].hold_until_ms
-        if until != 0 {
-            if reads_lines(ptys, m.sessions[at].slot) {
-                if clock_ms() < until { break }
-                cancel_held(mut m, at, "The shell reads whole lines and would cut this input")
-                break
-            }
-            m.sessions[at].raw_seen = true
-        }
-        if m.sessions[at].paste.is_some() { break }
+    while !m.sessions[at].waiting.is_empty() && m.sessions[at].paste.is_none() {
         let .Ok(w) = try m.sessions[at].waiting.remove(0) else { break }
-        write_now(mut m, mut ptys, mut poll, at, w.feed, w.viewer, w.input)
+        write_now(mut m, mut ptys, mut poll, at, w)
     }
 }
 

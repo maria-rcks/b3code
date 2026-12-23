@@ -1,0 +1,636 @@
+/// `terminal/Manager.test.ts` against real PTYs. The shell under test is a script that reads raw and
+/// records what reaches it, which is what the TypeScript fake PTY records.
+namespace terminal
+
+/// Files under `$HOME/..` stand in for the packages above: `worktree-<thread>`, `leased`,
+/// `path-additions` and `ports`.
+priv layer World.Files: Surroundings needs { core.Config, std.sys.Fs, std.sys.Clock } {
+    fn path_additions() -> Vec<str> { [l.clone() for l in said("path-additions").lines() if !l.is_empty()] }
+    fn worktree_of(thread_id: str) -> Option<str> {
+        let found = said("worktree-$thread_id")
+        if found.is_empty() { .None } else { .Some(found.clone()) }
+    }
+    fn try_lease(_path: str) -> u64 { if said("leased").is_empty() { 1 } else { 0 } }
+    fn wait_lease(_path: str) -> u64 {
+        while !said("leased").is_empty() { std.sys.Clock.sleep(std.time.millis(5)) }
+        1
+    }
+    fn release_lease(_path: str, _ticket: u64) {}
+    fn restore(thread_id: str) {
+        let at = said("worktree-$thread_id")
+        let _ = try std.sys.Fs.make_dir_all("$at/src")
+    }
+    fn register_processes(_thread_id: str, terminal_id: str, pids: [u64]) {
+        let so_far = said("ports")
+        let _ = try std.sys.write_text("${base()}/ports", "$so_far$terminal_id:${pids.len()}\n")
+    }
+}
+
+priv fn base() -> str needs { core.Config } { core.Config.env("T3_WORLD") ?? "" }
+
+priv fn said(name: str) -> str needs { core.Config, std.sys.Fs } { file_text("${base()}/$name") }
+
+priv fn file_text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+}
+
+priv bundle Lab = {
+    core.Bus.Live, core.Spawner.Live, core.Secrets.Live, std.Log.Null,
+    settings.Settings.Live,
+    processes.ProviderProcesses.Live, processes.AgentScope.Live,
+    World.Files, Mailbox.Live, Outputs.Live, Terminals.Live, }
+
+/// Raw input, recorded. `GATE` keeps the terminal reading whole lines until that file exists.
+const RECORDER: str = "#!/bin/sh\nif [ -n \"$$GATE\" ]; then while [ ! -e \"$$GATE\" ]; do sleep 0.05; done; fi\nstty raw -echo\nprintf ready\n: >> \"$$RECORD\"\ncat >> \"$$RECORD\"\n"
+
+priv struct Sandbox { root: str }
+
+priv bundle Uses = { Mailbox, Outputs, core.Bus, core.Config, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Random }
+
+/// Runs `body` with a terminal thread and a fresh state folder.
+priv fn in_lab(name: str, variant: str = "") -> bool needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, HostSys } {
+    let dir = (std.test.TempDir.with_prefix(name)) ?? return false
+    defer std.test.TempDir.close_quiet(move dir)
+    let inside: str = dir.join("r") ?? return false
+    let made = try std.sys.Fs.make_dir_all(inside)
+    let root: str = workspace.realpath(inside) ?? return false
+    let paths = core.Paths.derive("$root/t3")
+    let ready = try {
+        core.ensure_dirs(paths)?
+        std.sys.write_text(paths.settings, PROVIDERS)?
+        std.sys.Fs.make_dir_all("$root/home")?
+        std.sys.write_text("$root/recorder.sh", RECORDER)?
+        let c = std.sys.command("chmod")
+        c.args = ["755", "$root/recorder.sh"]
+        let _ = std.sys.Process.run_status(c)?
+    }
+    if ready is .Err(_) { return false }
+    let env: Vec<str> = ["HOME=$root/home", "PATH=/usr/bin:/bin", "OPENAI_API_KEY=host-value", "T3CODE_SECRET=server-only", "KEPT=kept", "SHELL=/bin/bash", "TERM=xterm-256color", "T3_WORLD=$root"]
+    let ran = try { provide { core.Config.Of(core.ServerInfo { cwd: root.clone(), paths: paths.clone() }, env.clone()), policy.Policy.Of(policy.unmanaged()), store.Store.Open(paths.db, 2), Lab } {
+        scope {
+            let shells = fork { run_terminals(env, 3_000) }
+            let errands = fork { run_errands() }
+            run_case(root, name, variant)
+            std.tasks.Task.cancel(move shells)
+            std.tasks.Task.cancel(move errands)
+        }
+    } }
+    ran is .Ok(_)
+}
+
+/// What `core.run_loops` does for `terminal.prepare`.
+priv fn run_errands() needs { core.Spawner, Surroundings, Mailbox, std.Log, std.tasks.Tasks } {
+    while !std.tasks.scope_cancelled() {
+        if core.Spawner.next(20_000_000) is .Some(start) { prepare_launch(start.1) }
+    }
+}
+
+priv fn ask_for(ask: Ask, payload: str, viewer: str = "") -> core.Feed needs { Mailbox, core.Bus } {
+    let feed = core.Bus.feed()
+    Mailbox.post(Command { ask, feed, viewer: viewer.clone(), payload: payload.clone() })
+    feed
+}
+
+priv fn ended(feed: core.Feed, ms: u64 = 20_000) -> str needs { core.Bus, std.sys.Clock } {
+    for _i in 0..ms / 5 {
+        if core.Bus.take(feed).ending is .Some(e) { return e.clone() }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    ""
+}
+
+/// `"ok"`, the failure's tag, or `""` while it still waits.
+priv fn outcome(feed: core.Feed, ms: u64 = 20_000) -> str needs { core.Bus, std.sys.Clock } {
+    let exit = ended(feed, ms)
+    if exit.is_empty() { return "" }
+    let v = settings.parse(exit) ?? return "unreadable"
+    if settings.str_at(v, "_tag") == "Success" { return "ok" }
+    let causes = settings.items(settings.get(v, "cause"))
+    if causes.is_empty() { return "unreadable" }
+    settings.str_at(settings.get(causes[0], "error"), "_tag")
+}
+
+priv fn until(ms: u64, done: () -> bool) -> bool needs { std.sys.Clock } {
+    for _i in 0..ms / 10 {
+        if done() { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    done()
+}
+
+priv fn recorder(root: str, thread_id: str, terminal_id: str, record: str, gate: str = "") -> contracts.TerminalOpenInput {
+    let env: Map<str, str> = Map.new()
+    env.insert("T3CODE_TERMINAL_SHELL", "$root/recorder.sh")
+    env.insert("RECORD", "$root/$record")
+    if !gate.is_empty() { env.insert("GATE", "$root/$gate") }
+    contracts.TerminalOpenInput { thread_id: thread_id.clone(), terminal_id: terminal_id.clone(), cwd: root.clone(), cols: .Some(100), rows: .Some(24), env: .Some(env) }
+}
+
+priv fn bash(root: str, thread_id: str, terminal_id: str, stop_on_settle: bool = false) -> contracts.TerminalOpenInput {
+    contracts.TerminalOpenInput { thread_id: thread_id.clone(), terminal_id: terminal_id.clone(), cwd: root.clone(), stop_on_settle: .Some(stop_on_settle) }
+}
+
+/// Opens a recorder and waits until it reads raw.
+priv fn open_recorder(root: str, terminal_id: str, record: str) needs { Uses } {
+    assert outcome(ask_for(.Open, contracts.encode(recorder(root, "t", terminal_id, record)))) == "ok"
+    assert until(20_000, { => std.sys.Fs.exists("$root/$record") ?? false })
+}
+
+priv fn attach(input: contracts.TerminalOpenInput, viewer: str, resume: bool = false, restart: bool = false) -> core.Feed needs { Mailbox, core.Bus } {
+    ask_for(.Attach, contracts.encode(contracts.TerminalAttachInput {
+        thread_id: input.thread_id.clone(), terminal_id: input.terminal_id.clone(), cwd: .Some(input.cwd.clone()),
+        worktree_path: input.worktree_path.clone(), cols: input.cols, rows: input.rows, env: input.env.clone(),
+        resume: .Some(resume), restart_if_not_running: .Some(restart),
+    }), viewer)
+}
+
+priv fn events_of(feed: core.Feed, mut seen: Vec<std.json.Value>) needs { Outputs } {
+    for json in Outputs.take(feed.id).values { if settings.parse(json) is .Some(v) { seen.push(v.clone()) } }
+}
+
+priv fn kinds(seen: Vec<std.json.Value>) -> str { std.text.join([settings.str_at(v, "type") for v in seen], " ") }
+
+/// The grid the stream was last told, as `COLSxROWS`.
+priv fn last_grid(seen: Vec<std.json.Value>) -> str {
+    let grid: str = ""
+    for v in seen {
+        let source: std.json.Value = if settings.str_at(v, "type") == "snapshot" { settings.get(v, "snapshot") } else { v.clone() }
+        let cols: str = settings.enc(settings.get(source, "cols"))
+        let rows: str = settings.enc(settings.get(source, "rows"))
+        if cols != "null" { grid = "${cols}x$rows" }
+    }
+    grid
+}
+
+priv fn resize(cols: i64, rows: i64, viewer: str) -> str needs { Mailbox, core.Bus, std.sys.Clock } {
+    outcome(ask_for(.Resize, contracts.encode(contracts.TerminalResizeInput { thread_id: "t", terminal_id: "a", cols, rows }), viewer))
+}
+
+priv fn input_of(terminal_id: str, data: str, paste: str = "", plain: str = "", reply: bool = false) -> contracts.TerminalWriteInput {
+    contracts.TerminalWriteInput {
+        thread_id: "t", terminal_id: terminal_id.clone(), data: data.clone(),
+        bracketed_paste: phase(paste), plain_write: phase(plain), reply: if reply { .Some(true) } else { .None },
+    }
+}
+
+priv fn phase(name: str) -> Option<contracts.TerminalWriteInputBracketedPaste> {
+    match name {
+        "start" => .Some(.Start)
+        "continue" => .Some(.Continue)
+        "end" => .Some(.End)
+        "abort" => .Some(.Abort)
+        _ => .None
+    }
+}
+
+priv fn send(input: contracts.TerminalWriteInput, viewer: str = "") -> core.Feed needs { Mailbox, core.Bus } {
+    ask_for(.Write, contracts.encode(input), viewer)
+}
+
+priv fn holds(path: str, want: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if until(5_000, { => file_text(path) == want }) { return true }
+    false
+}
+
+priv fn paste_case(name: str) -> (bool, str, str) {
+    let parts = name.split("-")
+    let bracketed = parts[1] == "true"
+    let how: str = parts[0].clone()
+    let read: str = match (bracketed, how) {
+        (true, "close") => BEGIN.clone()
+        (true, _) => "$BEGIN${END}next"
+        (false, "end") => "firstlasttyping"
+        _ => "firsttyping"
+    }
+    (bracketed, how, read)
+}
+
+priv fn run_case(root: str, name: str, variant: str) needs { Uses, Calls, Terminals } {
+    match name {
+        "grid" => case_grid(root)
+        "reply" => case_reply(root)
+        "paste" => case_paste(root, variant)
+        "canonical" => case_canonical(root, variant)
+        "settle" => case_settle(root)
+        "authorized" => case_authorized(root)
+        "resume" => case_resume(root, variant)
+        "restore" => case_restore(root, variant)
+        "path" => case_path(root)
+        "provider" => case_provider(root)
+        "streams" => case_streams(root)
+        "stubborn" => case_stubborn(root)
+        _ => assert false
+    }
+}
+
+priv fn case_grid(root: str) needs { Uses, Calls, Terminals } {
+    let shell = recorder(root, "t", "a", "a.log")
+    shell.cols = .Some(130)
+    shell.rows = .Some(15)
+    let wide = attach(shell, "1")
+    let wide_seen: Vec<std.json.Value> = []
+    let narrow_seen: Vec<std.json.Value> = []
+    shell.cols = .Some(54)
+    let narrow = attach(shell, "2")
+    assert until(20_000, { =>
+        events_of(wide, mut wide_seen)
+        events_of(narrow, mut narrow_seen)
+        last_grid(wide_seen) == "54x15" && last_grid(narrow_seen) == "54x15"
+    })
+    assert resize(80, 12, "2") == "ok"
+    // A caller without a stream cannot override the viewers.
+    assert resize(200, 50, "9") == "ok"
+    assert until(5_000, { => events_of(wide, mut wide_seen); last_grid(wide_seen) == "80x12" })
+    core.Bus.cancel(narrow)
+    assert until(5_000, { => events_of(wide, mut wide_seen); last_grid(wide_seen) == "130x15" })
+}
+
+priv fn case_reply(root: str) needs { Uses, Calls, Terminals } {
+    open_recorder(root, "a", "a.log")
+    open_recorder(root, "b", "b.log")
+    let first = attach(recorder(root, "t", "a", "a.log"), "1")
+    let _ = attach(recorder(root, "t", "a", "a.log"), "2")
+    let _ = attach(recorder(root, "t", "b", "b.log"), "2")
+    std.sys.Clock.sleep(std.time.millis(100))
+    let reply = "\u{1b}[?12;2$$y"
+    for step in [("a", "1", reply.clone(), true), ("a", "2", reply.clone(), true), ("a", "2", "iHELLO", false), ("b", "2", reply.clone(), true)] {
+        assert outcome(send(input_of(step.0, step.2, "", "", step.3), step.1)) == "ok"
+    }
+    assert holds("$root/a.log", "${reply}iHELLO")
+    assert holds("$root/b.log", reply)
+    core.Bus.cancel(first)
+    std.sys.Clock.sleep(std.time.millis(500))
+    for viewer in ["1", "2", "1"] { assert outcome(send(input_of("a", reply, "", "", true), viewer)) == "ok" }
+    assert holds("$root/a.log", "${reply}iHELLO$reply")
+}
+
+priv fn case_paste(root: str, variant: str) needs { Uses, Calls, Terminals } {
+    let case = paste_case(variant)
+    open_recorder(root, "a", "a.log")
+    assert outcome(send(split(case.0, if case.0 { BEGIN } else { "first" }, "start"), "1")) == "ok"
+    let pending = send(input_of("a", if case.0 { "next" } else { "typing" }), "2")
+    assert outcome(pending, 200) == ""
+    match case.1 {
+        "end" => {
+            if case.0 {
+                assert outcome(send(split(case.0, "incomplete end", "end"), "1")) == "TerminalWriteError"
+                assert outcome(send(split(case.0, "\u{1b}[201", "continue"), "1")) == "ok"
+                assert outcome(send(split(case.0, "~", "end"), "1")) == "ok"
+            } else {
+                assert outcome(send(split(case.0, "last", "end"), "1")) == "ok"
+            }
+        }
+        "abort" => assert outcome(send(split(case.0, if case.0 { END } else { "" }, "abort"), "1")) == "ok"
+        "close" => assert outcome(ask_for(.Close, contracts.encode(contracts.TerminalCloseInput { thread_id: "t", terminal_id: .Some("a") }))) == "ok"
+        _ => {}
+    }
+    assert outcome(pending) == (if case.1 == "close" { "TerminalNotRunningError" } else { "ok" })
+    assert holds("$root/a.log", case.2)
+    if case.1 != "close" { assert outcome(send(split(case.0, END, "end"), "1")) == "TerminalWriteError" }
+}
+
+priv fn case_canonical(root: str, case: str) needs { Uses, Calls, Terminals } {
+    assert outcome(ask_for(.Open, contracts.encode(recorder(root, "t", "a", "a.log", "gate")))) == "ok"
+    // With an Enter the line is whole, so later input passes it. Without one it continues it.
+    let line = if case == "cancel" { long_line("x")[0..5_000].clone() } else { long_line("x") }
+    let first = send(input_of("a", line))
+    assert outcome(first, 300) == ""
+    if case == "cancel" {
+        let behind = send(input_of("a", "tail"))
+        assert outcome(send(input_of("a", "\u{03}"))) == "ok"
+        assert outcome(first) == "TerminalWriteError"
+        assert outcome(behind) == "ok"
+    } else {
+        let second = send(input_of("a", long_line("y")))
+        assert outcome(send(input_of("a", "y\r"))) == "ok"
+        match case {
+            "raw" => {
+                assert (try std.sys.write_text("$root/gate", "")) is .Ok(_)
+                assert outcome(first) == "ok" && outcome(second) == "ok"
+                assert until(5_000, { => file_text("$root/a.log").len() >= 2 * line.len() })
+                let got = file_text("$root/a.log")
+                assert got.ends_with("$line${long_line("y")}")
+                // Past startup, a long line goes straight through.
+                assert outcome(send(input_of("a", line))) == "ok"
+            }
+            "close" => {
+                assert outcome(ask_for(.Close, contracts.encode(contracts.TerminalCloseInput { thread_id: "t", terminal_id: .Some("a") }))) == "ok"
+                assert outcome(first) == "TerminalNotRunningError" && outcome(second) == "TerminalNotRunningError"
+            }
+            _ => assert outcome(first, 70_000) == "TerminalWriteError" && outcome(second) == "TerminalWriteError"
+        }
+    }
+}
+
+priv fn case_settle(root: str) needs { Uses, Calls, Terminals } {
+    for t in [("t", "idle", false), ("t", "dev-server", false), ("u", "a", true), ("t", "managed", true)] {
+        assert open(bash(root, t.0, t.1, t.2)).is_ok()
+    }
+    assert shell_of_terminal("t", "idle") is .Ok(s) && s == "/bin/bash"
+    assert has_running_subprocess("t") == false
+    run_in("t", "managed", "sleep 60")
+    assert until(10_000, { => file_text("$root/ports").contains("managed:2") })
+    // What settling would close does not hold settlement back.
+    assert has_running_subprocess("t") == false
+    run_in("t", "dev-server", "sleep 60")
+    assert until(10_000, { => has_running_subprocess("t") })
+    assert has_running_subprocess("nobody") == false
+
+    Terminals.close_idle("t", "")
+    assert until(5_000, { => closed_shell("idle", "t") })
+    assert !closed_shell("dev-server", "t") && !closed_shell("managed", "t") && !closed_shell("a", "u")
+    assert open(bash(root, "t", "managed", false)).is_ok()
+    Terminals.close_on_settle("t")
+    assert has_running_subprocess("t")
+    assert !closed_shell("managed", "t")
+    assert open(bash(root, "t", "managed", true)).is_ok()
+    Terminals.close_on_settle("t")
+    assert until(5_000, { => closed_shell("managed", "t") })
+    assert !closed_shell("dev-server", "t") && !closed_shell("a", "u")
+    assert until(10_000, { => file_text("$root/ports").contains("dev-server:2") })
+    assert close(contracts.TerminalCloseInput { thread_id: "t" }).is_ok()
+    assert until(5_000, { => file_text("$root/ports").contains("dev-server:0") })
+}
+
+priv fn case_authorized(root: str) needs { Uses, Calls, Terminals } {
+    open_recorder(root, "a", "a.log")
+    assert outcome(send(input_of("a", "first", "", "start"), "1")) == "ok"
+    scope {
+        let held = fork { write_authorized(input_of("a", "guarded"), { => false }) }
+        std.sys.Clock.sleep(std.time.millis(200))
+        let waiting = file_text("$root/a.log")
+        let ended = outcome(send(input_of("a", "last", "", "end"), "1"))
+        let denied = std.tasks.Task.join_ok(move held)
+        assert waiting == "first" && ended == "ok"
+        assert denied is .Ok(false)
+    }
+    assert holds("$root/a.log", "firstlast")
+    assert write_authorized(input_of("a", "guarded"), { => true }) is .Ok(true)
+    assert holds("$root/a.log", "firstlastguarded")
+}
+
+priv fn case_resume(root: str, case: str) needs { Uses, Calls, Terminals } {
+    let shell = bash(root, "t", "a")
+    if case != "unknown" { assert open(shell).is_ok() }
+    if case == "closed" { assert close(contracts.TerminalCloseInput { thread_id: "t", terminal_id: .Some("a") }).is_ok() }
+    if case == "exited" {
+        run_in("t", "a", "exit")
+        assert until(10_000, { => closed_shell("a", "t") })
+    }
+    let feed = attach(shell, "1", true, true)
+    let seen: Vec<std.json.Value> = []
+    assert until(10_000, { => events_of(feed, mut seen); !seen.is_empty() })
+    let status = if seen.is_empty() { "" } else { settings.str_at(settings.get(seen[0], "snapshot"), "status") }
+    assert (lifecycle_of(seen), status) == match case {
+        "unknown" => ("snapshot", "running")
+        "closed" => ("closed", "")
+        _ => ("snapshot", "exited")
+    }
+    if case == "closed" {
+        assert open(shell).is_ok()
+        assert until(10_000, { => events_of(feed, mut seen); kinds(seen) == "closed snapshot" })
+    }
+}
+
+priv fn case_restore(root: str, case: str) needs { Uses, Calls, Terminals } {
+    let worktree = "$root/trees/project/feature"
+    if case != "unmanaged" { assert (try std.sys.write_text("$root/worktree-t", worktree)) is .Ok(_) }
+    let cwd: str = if case == "subdirectory" { "$worktree/src" } else if case == "unmanaged" { "$root/missing" } else { worktree.clone() }
+    if case == "leased" { assert (try std.sys.write_text("$root/leased", "x")) is .Ok(_) }
+    let input = bash(cwd, "t", "a")
+    if case == "service" {
+        assert open(input) is .Err(_)
+    } else if case == "unmanaged" {
+        assert outcome(client_open(input)) == "TerminalCwdNotFoundError"
+    } else if case == "leased" {
+        let opening = client_open(input)
+        // What the thread sends next stays behind the open.
+        let closing = ask_for(.Close, contracts.encode(contracts.TerminalCloseInput { thread_id: "t", terminal_id: .Some("a") }), "7")
+        assert outcome(opening, 300) == "" && outcome(closing, 100) == ""
+        assert (try std.sys.Fs.remove("$root/leased")) is .Ok(_)
+        assert outcome(opening) == "ok" && outcome(closing) == "ok"
+    } else {
+        assert outcome(client_open(input)) == "ok"
+        assert std.sys.Fs.exists(cwd) ?? false
+    }
+}
+
+priv fn case_path(root: str) needs { Uses, Calls, Terminals } {
+    assert (try std.sys.write_text("$root/path-additions", "/usr/bin\n/opt/agent/bin\n")) is .Ok(_)
+    assert open(bash(root, "t", "a")).is_ok()
+    run_in("t", "a", "printf '%s' \"$$PATH\" > path.txt")
+    assert until(10_000, { => file_text("$root/path.txt").ends_with(":/opt/agent/bin") })
+    let dirs = file_text("$root/path.txt").split(":")
+    assert [d.clone() for d in dirs if d == "/usr/bin"].len() == 1
+}
+
+test "attached viewers share the smallest grid, and give it back when one leaves" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, HostSys } {
+        assert in_lab("grid")
+    }
+}
+
+test "one attached viewer answers terminal queries" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, HostSys } {
+        assert in_lab("reply")
+    }
+}
+
+priv fn split(bracketed: bool, data: str, p: str) -> contracts.TerminalWriteInput {
+    if bracketed { input_of("a", data, p) } else { input_of("a", data, "", p) }
+}
+
+const BEGIN: str = "\u{1b}[200~partial"
+const END: str = "\u{1b}[201~"
+
+test "a split write holds other input until it ends, is aborted, goes quiet or its shell closes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, HostSys } {
+        // (bracketed, how it ends, what the program then reads)
+        for case in [
+            (true, "end", "$BEGIN${END}next"),
+            (true, "abort", "$BEGIN${END}next"),
+            (true, "close", BEGIN),
+            (false, "end", "firstlasttyping"),
+            (false, "abort", "firsttyping"),
+        ] {
+            assert in_lab("paste", "${case.1}-${case.0}")
+        }
+    }
+}
+
+// Each waits out the 15 s a sender may stay quiet, so they are tests of their own.
+test "a bracketed paste whose sender goes quiet is closed for it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, HostSys } {
+        assert in_lab("paste", "quiet-true")
+    }
+}
+
+test "a plain split write whose sender goes quiet lets others write" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, HostSys } {
+        assert in_lab("paste", "quiet-false")
+    }
+}
+
+priv fn long_line(c: str) -> str {
+    let out: str = "echo "
+    for _i in 0..5_000 { out.push(c) }
+    out.push("\r")
+    out
+}
+
+test "a line the kernel would cut waits until the shell reads raw" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, HostSys } {
+        for case in ["raw", "close", "deadline", "cancel"] {
+            assert in_lab("canonical", case)
+        }
+    }
+}
+
+priv fn closed_shell(terminal_id: str, thread_id: str) -> bool needs { Calls } { shell_of_terminal(thread_id, terminal_id).is_err() }
+
+priv fn run_in(thread_id: str, terminal_id: str, command: str) needs { Calls } {
+    assert write(contracts.TerminalWriteInput { thread_id: thread_id.clone(), terminal_id: terminal_id.clone(), data: "$command\r" }).is_ok()
+}
+
+test "settlement closes idle shells and opted-in actions, and leaves running commands" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, HostSys } {
+        assert in_lab("settle")
+    }
+}
+
+test "an authorized write asks after a split write ends" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, HostSys } {
+        assert in_lab("authorized")
+    }
+}
+
+test "a resumed attach never brings back a closed or exited terminal, and recreates an unknown one" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, HostSys } {
+        for case in ["unknown", "closed", "exited"] {
+            assert in_lab("resume", case)
+        }
+    }
+}
+
+priv fn client_open(input: contracts.TerminalOpenInput) -> core.Feed needs { Mailbox, core.Bus } {
+    ask_for(.Open, contracts.encode(input), "7")
+}
+
+test "a client's open restores a thread's missing worktree and waits for its lease" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, HostSys } {
+        for case in ["root", "subdirectory", "unmanaged", "leased", "service"] {
+            assert in_lab("restore", case)
+        }
+    }
+}
+
+test "managed install folders go after the shell's own PATH" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, HostSys } {
+        assert in_lab("path")
+    }
+}
+
+const PROVIDERS: str = r#"{"providerInstances":{"codex_work":{"driver":"codex","config":{"homePath":"/accounts/codex-work"},"environment":[{"name":"PROVIDER_SECRET","value":"secret-value","sensitive":false},{"name":"OPENAI_API_KEY","value":"","sensitive":true,"secret":{"provider":"personal","reference":"op://Private/OpenAI/credential"}}]}}}"#
+
+priv fn status_of(shot: std.json.Value, key: str) -> str { settings.enc(settings.get(shot, key)) }
+
+priv fn case_provider(root: str) needs { Uses, Calls, Terminals } {
+    let input = bash(root, "t", "a")
+    input.provider_instance_id = .Some(contracts.ProviderInstanceId { value: "codex_work" })
+    let first = open(input)
+    assert first.is_ok()
+    run_in("t", "a", "printf '%s|' \"$$PROVIDER_SECRET\" \"$$CODEX_HOME\" \"$$OPENAI_API_KEY\" \"$$T3CODE_SECRET\" \"$$KEPT\" > env.txt")
+    assert holds("$root/env.txt", "secret-value|/accounts/codex-work|||kept|")
+    // Asking again with the same environment keeps the shell.
+    let again = open(input)
+    assert first is .Ok(a) && again is .Ok(b) && a.pid == b.pid
+    let missing = bash(root, "t", "b")
+    missing.provider_instance_id = .Some(contracts.ProviderInstanceId { value: "deleted_instance" })
+    assert outcome(client_open(missing)) == "TerminalProviderInstanceNotFoundError"
+    assert closed_shell("b", "t")
+}
+
+/// The stream's snapshot, closed and exited events, without output and activity.
+priv fn lifecycle_of(seen: Vec<std.json.Value>) -> str {
+    let out: Vec<str> = []
+    for v in seen {
+        let kind: str = settings.str_at(v, "type")
+        if kind == "snapshot" || kind == "closed" || kind == "exited" { out.push(kind) }
+    }
+    std.text.join(out, " ")
+}
+
+priv fn history_of(seen: Vec<std.json.Value>) -> str {
+    let out: str = ""
+    for v in seen { if settings.str_at(v, "type") == "snapshot" { out = settings.str_at(settings.get(v, "snapshot"), "history") } }
+    out
+}
+
+priv fn observe(thread_id: str, terminal_id: str) -> core.Feed needs { Mailbox, core.Bus } {
+    ask_for(.Observe, contracts.encode(contracts.TerminalObserveInput { thread_id: thread_id.clone(), terminal_id: terminal_id.clone() }))
+}
+
+priv fn case_streams(root: str) needs { Uses, Calls, Terminals } {
+    assert outcome(observe("t", "a")) == "TerminalSessionLookupError"
+    // A missing preferred shell falls back to the next candidate.
+    let input = recorder(root, "t", "a", "a.log")
+    let env: Map<str, str> = Map.new()
+    env.insert("T3CODE_TERMINAL_SHELL", "/definitely/missing-shell")
+    let fallback = bash(root, "t", "fallback")
+    fallback.env = .Some(env)
+    assert open(fallback) is .Ok(shot) && shot.status is .Running
+
+    let feed = attach(input, "1")
+    let seen: Vec<std.json.Value> = []
+    assert until(10_000, { => events_of(feed, mut seen); history_of(seen) == "" && !seen.is_empty() })
+    assert until(10_000, { => std.sys.Fs.exists("$root/a.log") ?? false })
+    assert close(contracts.TerminalCloseInput { thread_id: "t", terminal_id: .Some("a"), delete_history: .Some(true) }).is_ok()
+    assert open(input).is_ok()
+    assert until(10_000, { => events_of(feed, mut seen); lifecycle_of(seen) == "snapshot closed snapshot" })
+    assert until(10_000, { => events_of(feed, mut seen); kinds(seen).contains("output") })
+
+    // The cap starts inside a code point, so the tail begins at the next one.
+    run_in("t", "fallback", "clear; printf '\\033c'; printf 'aaaa\\nx名😀yz\\n'; exit 7")
+    let watched = observe("t", "fallback")
+    let events: Vec<std.json.Value> = []
+    assert until(10_000, { => events_of(watched, mut events); lifecycle_of(events).ends_with("exited") || (!events.is_empty() && status_of(settings.get(events[0], "snapshot"), "status") == "\"exited\"") })
+    let after = observe("t", "fallback")
+    let last: Vec<std.json.Value> = []
+    assert until(10_000, { => events_of(after, mut last); !last.is_empty() })
+    let shot = settings.get(last[0], "snapshot")
+    assert status_of(shot, "status") == "\"exited\"" && status_of(shot, "exitCode") == "7" && status_of(shot, "pid") == "null"
+    let bounded = ask_for(.Attach, contracts.encode(contracts.TerminalAttachInput { thread_id: "t", terminal_id: "fallback", max_history_bytes: .Some(11) }), "2")
+    let short: Vec<std.json.Value> = []
+    assert until(10_000, { => events_of(bounded, mut short); !short.is_empty() })
+    let tail = history_of(short)
+    assert !tail.is_empty() && tail.len() <= 11 && history_of(last).ends_with(tail)
+}
+
+priv fn case_stubborn(root: str) needs { Uses, Calls, Terminals } {
+    assert (try std.sys.write_text("$root/recorder.sh", "#!/bin/sh\ntrap '' HUP TERM\nwhile :; do sleep 0.1; done\n")) is .Ok(_)
+    let opened = open(recorder(root, "t", "a", "a.log"))
+    assert opened.is_ok()
+    let pid: i64 = match opened { .Ok(shot) => shot.pid ?? 0, .Err(_) => 0 }
+    std.sys.Clock.sleep(std.time.millis(200))
+    assert close(contracts.TerminalCloseInput { thread_id: "t" }).is_ok()
+    assert std.sys.Fs.exists("/proc/$pid") ?? false
+    assert until(5_000, { => !(std.sys.Fs.exists("/proc/$pid") ?? true) })
+}
+
+test "a provider instance's environment reaches the shell, without its unresolved secrets" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, HostSys } {
+        assert in_lab("provider")
+    }
+}
+
+test "streams follow close and reopen, fallback shells, exits and the client's history cap" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, HostSys } {
+        assert in_lab("streams")
+    }
+}
+
+test "a closed shell that ignores SIGHUP and SIGTERM is killed" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, HostSys } {
+        assert in_lab("stubborn")
+    }
+}
