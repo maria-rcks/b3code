@@ -1,0 +1,672 @@
+/// `delegate_task`, `task_status`, `task_cancel` and `create_threads` (the delegation half of
+/// `OrchestratorMcpService.ts`).
+///
+/// Covers [[read_task]], [[acknowledge_shown_results]], [[task_prompt]].
+namespace mcp
+
+pub bundle DelegationNeeds = { projects.Identities, providers.Registry, orch_model.Instances, orch_model.Adapters, orch_threads.ThreadLaunch, vcs.Lines, folders.Deps, settings.Settings, std.tasks.Tasks, ThreadNeeds }
+
+priv fn orchestrator_capabilities(c: ToolCall) -> Outcome needs { DelegationNeeds } fails { Refused } {
+    let input: contracts.OrchestratorMcpCapabilitiesInput = arguments_of(c)?
+    read_here(c, match input.environment_id { .Some(e) => .Some(e.value.clone()), .None => .None })?
+    capabilities_answer(service_caller(c.scope)?, input.search)?
+}
+
+priv fn own_thread_id(s: Scope) -> str { match s.thread { .Some(t) => t.thread_id.clone(), .None => "" } }
+
+// ---- statuses ----------------------------------------------------------------------------------
+
+/// `taskStatusForRun`
+priv fn task_run_status(r: Option<contracts.OrchestrationV2Run>) -> contracts.OrchestratorMcpDelegatedTaskStatus {
+    let .Some(run) = r else { return .Running }
+    match orch_core.run_outcome(run) {
+        .Queued => .Queued
+        .Starting => .Starting
+        .Waiting => .Waiting
+        .Completed => .Completed
+        .Failed => .Failed
+        .Cancelled | .RolledBack => .Cancelled
+        .Interrupted => .Interrupted
+        .Preparing | .Running => .Running
+    }
+}
+
+priv fn task_ended(s: contracts.OrchestratorMcpDelegatedTaskStatus) -> bool { s is .Completed | .Failed | .Cancelled | .Interrupted }
+
+priv fn ended_status(s: contracts.OrchestratorMcpDelegatedTaskStatus) -> Option<contracts.OrchestratorMcpTerminalDelegatedTaskStatus> {
+    match s { .Completed => .Some(.Completed), .Failed => .Some(.Failed), .Cancelled => .Some(.Cancelled), .Interrupted => .Some(.Interrupted), _ => .None }
+}
+
+/// The status a task's own row ends with.
+priv fn row_status(t: contracts.OrchestrationV2Subagent) -> Option<contracts.OrchestratorMcpDelegatedTaskStatus> {
+    match t.status { .Completed => .Some(.Completed), .Failed => .Some(.Failed), .Cancelled => .Some(.Cancelled), .Interrupted => .Some(.Interrupted), _ => .None }
+}
+
+/// `delegatedTaskRun`: the run that started the task. Older tasks are found through their transfer.
+priv fn task_run(child: contracts.OrchestrationV2ThreadProjection, t: contracts.OrchestrationV2Subagent) -> Option<contracts.OrchestrationV2Run> {
+    for r in child.runs { if r.delegated_task_id == .Some(t.id.clone()) { return .Some(r.clone()) } }
+    for x in child.context_transfers {
+        if x.type_ is .SubagentSpawn && x.source_thread_id == t.thread_id && t.child_thread_id == .Some(x.target_thread_id.clone()) {
+            return match x.target_run_id { .Some(id) => orch_core.find_run(child.runs, id.value), .None => .None }
+        }
+    }
+    child.runs.get_cloned(0)
+}
+
+/// `taskResultTransfer`. The child's transfers include the results it sent.
+priv fn result_transfer(parent_id: str, child: contracts.OrchestrationV2ThreadProjection, t: contracts.OrchestrationV2Subagent) -> Option<contracts.OrchestrationV2ContextTransfer> {
+    let first = task_run(child, t)
+    let untagged = match first { .Some(r) => r.delegated_task_id.is_none(), .None => true }
+    let ids: Set<str> = Set.new()
+    for r in child.runs { if r.delegated_task_id == .Some(t.id.clone()) || (untagged && r.delegated_task_id.is_none()) { let _ = ids.insert(r.id.value.clone()) } }
+    if first is .Some(r) { let _ = ids.insert(r.id.value.clone()) }
+    for x in child.context_transfers {
+        if !(x.type_ is .SubagentResult) || t.child_thread_id != .Some(x.source_thread_id.clone()) || x.target_thread_id.value != parent_id { continue }
+        let fits = match x.source_point.run_id { .Some(r) => ids.contains(r.value), .None => untagged }
+        if fits { return .Some(x.clone()) }
+    }
+    .None
+}
+
+/// `latestTerminalResultRun`: the last run whose end is an outcome. A run a restart cut has none while
+/// its continuation is pending, live or ran to a result.
+priv fn last_outcome_run(p: contracts.OrchestrationV2ThreadProjection, first: Option<contracts.OrchestrationV2Run>, awaiting: Option<contracts.OrchestrationV2Run>) -> Option<contracts.OrchestrationV2Run> {
+    let updates: Set<str> = Set.new()
+    for m in p.messages { if m.run_id is .Some(id) && m.notification is .Some(n) && n.source is .Monitor(_) && n.outcome is .Updated { let _ = updates.insert(id.value.clone()) } }
+    let superseded: Set<str> = Set.new()
+    if awaiting is .Some(r) { supersede(mut superseded, p.runs, .Some(r.id.clone())) }
+    for r in p.runs { if !is_terminal_status(r.status) || (!(r.status is .RolledBack) && r.started_at.is_some()) { supersede(mut superseded, p.runs, r.restart_continuation_of_run_id) } }
+    let at: Option<u64> = .None
+    for i in 0..p.runs.len() {
+        let r = p.runs[i].clone()
+        let monitor = r.status is .Queued | .Completed && updates.contains(r.id.value)
+        let started = r.started_at.is_some() || (first is .Some(f) && f.id == r.id)
+        if !is_terminal_status(r.status) || monitor || superseded.contains(r.id.value) || r.status is .RolledBack || !started { continue }
+        if !(at is .Some(j) && !orch_core.ran_after(r, p.runs[j])) { at = .Some(i) }
+    }
+    match at { .Some(i) => .Some(p.runs[i].clone()), .None => .None }
+}
+
+/// Marks a run and every cut run before it in its chain.
+priv fn supersede(mut out: Set<str>, runs: Vec<contracts.OrchestrationV2Run>, from: Option<contracts.RunId>) {
+    let id = from.clone()
+    while id is .Some(x) {
+        if !out.insert(x.value.clone()) { break }
+        id = match orch_core.find_run(runs, x.value) { .Some(r) => r.restart_continuation_of_run_id.clone(), .None => .None }
+    }
+}
+
+/// `pendingTaskApproval`: the oldest approval a run of the task waits on.
+priv fn pending_approval(child: contracts.OrchestrationV2ThreadProjection, task_id: contracts.NodeId, first: Option<contracts.OrchestrationV2Run>) -> Option<contracts.OrchestratorMcpDelegateTaskResultPendingApproval> {
+    let ids: Set<str> = Set.new()
+    for r in child.runs {
+        // Older tasks own only their original run, not later turns in the child thread.
+        let legacy = r.delegated_task_id.is_none() && first is .Some(f) && f.id == r.id
+        if !is_terminal_status(r.status) && (r.delegated_task_id == .Some(task_id.clone()) || legacy) { let _ = ids.insert(r.id.value.clone()) }
+    }
+    let found: Option<contracts.OrchestratorMcpDelegateTaskResultPendingApproval> = .None
+    let oldest: i64 = 0
+    for q in child.runtime_requests {
+        if !(q.status is .Pending) || !(q.response_capability is .Live(_)) { continue }
+        let kind: contracts.ProviderRequestKind = contracts.decode<contracts.ProviderRequestKind>(contracts.encode(q.kind)) catch { contracts.DecodeError { .. } => continue }
+        let run: Option<contracts.RunId> = .None
+        for n in child.nodes { if n.id == q.node_id { run = n.run_id.clone() } }
+        let .Some(run_id) = run else { continue }
+        if !ids.contains(run_id.value) || (found.is_some() && q.created_at.epoch_ms >= oldest) { continue }
+        oldest = q.created_at.epoch_ms
+        found = .Some(contracts.OrchestratorMcpDelegateTaskResultPendingApproval { request_id: q.id.clone(), kind, run_id })
+    }
+    found
+}
+
+// ---- reading a task ----------------------------------------------------------------------------
+
+const MAX_LISTED_TASKS: u64 = 10
+
+/// `taskNotFound`: whose task it is, or which ones are open here.
+priv fn task_not_found(s: Scope, task_id: str) -> Refused needs { ThreadNeeds } {
+    let own = own_thread_id(s)
+    let owner: Option<str> = match (try store.read { mut d => orch_core.app_owned_task_thread(mut d, task_id)? }) { .Ok(o) => o.clone(), .Err(_) => return failed_shell(own) }
+    if owner is .Some(o) && o != own { return refuse_with("task_not_found", "Delegated task $task_id belongs to thread $o, not thread $own. Only the thread that delegated a task can check or cancel it.") }
+    let p = match (try orch_model.Records.thread(own, [.Subagents], orch_model.Filter { omit_settled_subagents: true })) { .Ok(x) => x.clone(), .Err(_) => return read_failure(own) }
+    let open: Vec<str> = []
+    for t in p.subagents {
+        if !(t.origin is .AppOwned) || (t.child_thread_id.is_none() && t.remote_child.is_none()) { continue }
+        let title: str = t.title ?? ""
+        open.push(if title.is_empty() { t.id.value.clone() } else { "${t.id.value} ($title)" })
+    }
+    let more: str = if open.len() > MAX_LISTED_TASKS { ", and ${open.len() - MAX_LISTED_TASKS} more" } else { "" }
+    let listed = std.text.join(open.slice(0, std.num.min(open.len(), MAX_LISTED_TASKS)), ", ")
+    refuse_with("task_not_found", "No delegated task with id $task_id exists on thread $own. ${if open.is_empty() { "This thread has no open delegated tasks." } else { "Open delegated tasks on this thread: $listed$more." }}")
+}
+
+priv fn own_task(s: Scope, task_id: str) -> contracts.OrchestrationV2Subagent needs { ThreadNeeds } fails { Refused } {
+    let own = own_thread_id(s)
+    for t in tasks_of(own, [task_id.clone()])? {
+        if t.id.value == task_id && t.origin is .AppOwned && t.thread_id.value == own && (t.child_thread_id.is_some() || t.remote_child.is_some()) { return t.clone() }
+    }
+    fail task_not_found(s, task_id)
+}
+
+pub fn ends_task_wait(r: contracts.OrchestratorMcpDelegateTaskResult) -> bool { r.has_pending_question || r.pending_approval.is_some() || task_ended(r.status) }
+
+/// `readTask`. Reading a finished task's result can mark it delivered, so its completion wakes nobody.
+pub fn read_task(s: Scope, task_id: str, wait_timed_out: bool, acknowledge: Option<str>) -> contracts.OrchestratorMcpDelegateTaskResult needs { ThreadNeeds } fails { Refused } {
+    let task = own_task(s, task_id)?
+    let own = own_thread_id(s)
+    let disposed = task.completion_delivery is .Some(d) && d.state is .Disposed
+    let .Some(child_id) = task.child_thread_id else {
+        let result = remote_task_result(task, wait_timed_out)
+        if acknowledge is .Some(how) && task_ended(result.status) { acknowledge_task(s, task, how)? }
+        return result
+    }
+    // Progress reads only active or undelivered tasks under the child.
+    let child = match (try orch_model.Records.thread(child_id.value, [.Runs, .Messages, .ContextTransfers, .Subagents, .ProviderThreads, .ProviderTurns, .RuntimeRequests, .Nodes], orch_model.Filter { message_roles: .Some(["user"]), omit_settled_leaf_nodes: true, omit_settled_subagents: true })) { .Ok(x) => x.clone(), .Err(_) => fail failed_shell(child_id.value) }
+    let first = task_run(child, task)
+    let progress = orch_core.task_progress(child, task.result.is_none() && task.cancelled_run_id.is_none())
+    let follow_up = first is .Some(r) && r.delegated_task_id == .Some(task.id.clone())
+    let result_run = progress.result_run.clone()
+    let state: contracts.OrchestratorMcpDelegateTaskResultWorkState = match progress.state { .Working => .Working, .WaitingForChildren => .WaitingForChildren, .ResultAvailable => .ResultAvailable }
+    if follow_up {
+        let runs = orch_core.task_runs(child, task_id)
+        result_run = orch_core.task_result_run(runs)
+        state = if !task_ended(task_run_status(result_run)) { .Working } else if orch_core.task_awaits_work(runs, child.subagents, child.provider_threads) { .WaitingForChildren } else { .ResultAvailable }
+    }
+    let held = false
+    if task.result.is_none() && state is .ResultAvailable {
+        let tagged: Option<str> = match first { .Some(r) => match r.delegated_task_id { .Some(t) => .Some(t.value.clone()), .None => .None }, .None => .None }
+        held = match (try orch_core.delegated_result_pending(child_id.value, tagged)) { .Ok(b) => b, .Err(e) => fail refuse_with("orchestration_error", e.message) }
+    }
+    let last = last_outcome_run(child, first, if held { result_run } else { .None })
+    // Only the task's own result looks back for its report, and only among its own runs.
+    let reports: Vec<contracts.OrchestrationV2Run> = if task.result.is_none() && result_run is .Some(r) { orch_core.task_report_runs(child, r) } else { [] }
+    let ids: Vec<str> = []
+    if result_run is .Some(r) { ids.push(r.id.value.clone()) }
+    if last is .Some(r) && !ids.contains(r.id.value) { ids.push(r.id.value.clone()) }
+    for r in reports { if !ids.contains(r.id.value) { ids.push(r.id.value.clone()) } }
+    let said = match (try orch_model.Records.thread(child_id.value, [.Messages, .TurnItems], result_filter(ids))) { .Ok(x) => x.clone(), .Err(_) => fail failed_shell(child_id.value) }
+    let whole = child.clone()
+    whole.messages = said.messages.clone()
+    whole.turn_items = said.turn_items.clone()
+
+    if task.result.is_some() { state = .ResultAvailable } else if held { state = .Working }
+    let run_status = task_run_status(if result_run.is_some() { result_run } else { first })
+    let status: contracts.OrchestratorMcpDelegatedTaskStatus = if task.result.is_some() {
+        row_status(task) ?? task_run_status(first)
+    } else if state is .ResultAvailable {
+        // A cancelled task's finished turn settles it as interrupted.
+        if task.cancelled_run_id.is_some() && run_status is .Completed { .Interrupted } else { run_status }
+    } else if run_status is .Queued | .Starting { run_status } else { .Running }
+    let summary: Option<str> = if task.result.is_some() { task.result.clone() } else if result_run is .Some(r) && task_ended(status) { .Some(result_text(whole, reports, r, true)) } else { .None }
+
+    let exposed: Option<contracts.OrchestrationV2Run> = if last is .Some(r) && task_ended(task_run_status(.Some(r.clone()))) { .Some(r.clone()) } else { .None }
+    let last_is_first = exposed is .Some(a) && first is .Some(b) && a.id == b.id
+    let last_summary: Option<str> = match exposed { .Some(r) => if last_is_first { summary.clone() } else { .Some(result_text(whole, reports, r, result_run is .Some(x) && x.id == r.id)) }, .None => .None }
+    let transfer = result_transfer(own, child, task)
+    let last_transfer: Option<contracts.ContextTransferId> = .None
+    if exposed is .Some(r) {
+        for x in child.context_transfers { if last_transfer.is_none() && is_result_to(x, child_id, own) && x.source_point.run_id == .Some(r.id.clone()) { last_transfer = .Some(x.id.clone()) } }
+        if last_transfer.is_none() && last_is_first { for x in child.context_transfers { if last_transfer.is_none() && is_result_to(x, child_id, own) && x.source_point.run_id.is_none() { last_transfer = .Some(x.id.clone()) } } }
+    }
+    let transfer_id: Option<contracts.ContextTransferId> = match transfer { .Some(x) => .Some(x.id.clone()), .None => .None }
+    let ran: Option<contracts.OrchestrationV2Run> = if task.result.is_none() { if result_run.is_some() { result_run.clone() } else { first.clone() } } else {
+        let from: Option<contracts.OrchestrationV2Run> = match transfer { .Some(x) => match x.source_point.run_id { .Some(id) => orch_core.find_run(child.runs, id.value), .None => .None }, .None => .None }
+        if from.is_some() { from } else { first.clone() }
+    }
+    let selection = match ran { .Some(r) => r.model_selection.clone(), .None => child.thread.model_selection.clone() }
+    let later = false
+    for r in child.runs { if !is_terminal_status(r.status) && !orch_core.is_held(r) && (match first { .Some(f) => r.ordinal > f.ordinal, .None => true }) { later = true } }
+    let question = false
+    for q in child.runtime_requests { if q.kind is .UserInput && q.status is .Pending && q.response_capability is .Live(_) { question = true } }
+    let out = contracts.OrchestratorMcpDelegateTaskResult {
+        task_id: task.id.clone(), child_thread_id: .Some(child_id.clone()), link: .Some(format_thread_link(s.environment_id, child_id.value, child.thread.title)),
+        child_run_id: match first { .Some(r) => .Some(r.id.clone()), .None => .None }, child_node_id: task.id.clone(), status, work_state: state, has_pending_child_runs: later,
+        latest_terminal_run_id: match last { .Some(r) => .Some(r.id.clone()), .None => .None },
+        latest_terminal_status: match last { .Some(r) => ended_status(task_run_status(.Some(r.clone()))), .None => .None },
+        latest_terminal_summary: if last_summary == summary { .None } else { last_summary },
+        latest_terminal_result_context_transfer_id: if last_transfer == transfer_id { .None } else { last_transfer },
+        provider_instance_id: selection.instance_id.clone(), model: .Some(selection.model.clone()), executed_model: .Some(match ran { .Some(r) => executed_model(child.provider_turns, r), .None => .None }), options: .Some(options_in(selection)),
+        summary, result_context_transfer_id: transfer_id,
+        has_pending_question: !task_ended(status) && question,
+        pending_approval: if task_ended(status) || disposed { .None } else { pending_approval(child, task.id, first) },
+        wait_timed_out,
+    }
+    if !ends_task_wait(out) && !disposed { out.next = .Some(RUNNING_TASK_NEXT) }
+    if acknowledge is .Some(how) && task_ended(status) { acknowledge_task(s, task, how)? }
+    out
+}
+
+priv fn is_result_to(x: contracts.OrchestrationV2ContextTransfer, child: contracts.ThreadId, parent: str) -> bool { x.type_ is .SubagentResult && x.source_thread_id == child && x.target_thread_id.value == parent }
+
+priv fn result_filter(run_ids: Vec<str>) -> orch_model.Filter {
+    let items: Vec<Option<str>> = [.Some(id.clone()) for id in run_ids]
+    orch_model.Filter { message_roles: .Some(["assistant"]), message_run_ids: .Some(run_ids.clone()), turn_item_run_ids: .Some(items), turn_item_types: .Some(orch_core.RESULT_ITEM_TYPES) }
+}
+
+/// The text a run reports. Only the task's own run may look back at earlier ones for it.
+priv fn result_text(p: contracts.OrchestrationV2ThreadProjection, reports: Vec<contracts.OrchestrationV2Run>, run: contracts.OrchestrationV2Run, own: bool) -> str {
+    let scoped = p.clone()
+    let runs: Vec<contracts.OrchestrationV2Run> = if own { reports.clone() } else { [] }
+    scoped.runs = runs
+    orch_core.subagent_result(scoped, run).text
+}
+
+/// A task in a linked environment, answered from its row here. Nothing here follows it yet, so one
+/// without a result reads as running.
+priv fn remote_task_result(t: contracts.OrchestrationV2Subagent, wait_timed_out: bool) -> contracts.OrchestratorMcpDelegateTaskResult {
+    let status: contracts.OrchestratorMcpDelegatedTaskStatus = if t.result.is_none() { .Running } else { row_status(t) ?? .Completed }
+    let ended = task_ended(status)
+    contracts.OrchestratorMcpDelegateTaskResult {
+        task_id: t.id.clone(), child_thread_id: .None,
+        remote_child: match t.remote_child { .Some(r) => .Some(contracts.OrchestratorMcpDelegateTaskResultRemoteChild { environment_id: r.environment_id.clone(), thread_id: r.thread_id.clone(), label: r.label.clone() }), .None => .None },
+        link: match t.remote_child { .Some(r) => .Some(format_thread_link(r.environment_id.value, r.thread_id.value, r.title ?? "")), .None => .None },
+        child_run_id: .None, child_node_id: t.id.clone(), status, work_state: if ended { .ResultAvailable } else { .Working }, has_pending_child_runs: false,
+        latest_terminal_run_id: .None, latest_terminal_status: ended_status(status), latest_terminal_summary: if ended { t.result.clone() } else { .None }, latest_terminal_result_context_transfer_id: .None,
+        provider_instance_id: t.provider_instance_id.clone(), model: t.model.clone(), executed_model: .Some(t.executed_model.clone()), summary: t.result.clone(), result_context_transfer_id: .None,
+        has_pending_question: false, pending_approval: .None, wait_timed_out,
+    }
+}
+
+/// The parent read a finished task's result: its completion needs no wake.
+priv fn acknowledge_task(s: Scope, t: contracts.OrchestrationV2Subagent, operation: str) needs { ThreadNeeds } fails { Refused } {
+    if t.completion_delivery is .Some(d) && d.state is .Acknowledged | .Disposed { return }
+    let own = own_thread_id(s)
+    let instance: str = match s.thread { .Some(x) => x.provider_instance_id.clone(), .None => "" }
+    let p = service_records(own, [.Runs], orch_model.Filter { run_statuses: .Some(ACTIVE_RUNS) })?
+    let observing = latest_active_run([r.clone() for r in p.runs if r.provider_instance_id.value == instance])
+    let command: contracts.OrchestrationV2ServerCommand = .DelegatedTaskCompletionDeliveryAcknowledge(contracts.OrchestrationV2CommandDelegatedTaskCompletionDeliveryAcknowledge {
+        command_id: stable_command(s, operation, core.uuid()), parent_thread_id: contracts.ThreadId { value: own }, task_id: t.id.clone(),
+        observed_by_run_id: match observing { .Some(r) => .Some(r.id.clone()), .None => .None },
+    })
+    if (try orch_model.Orchestrator.dispatch(command)) is .Err(e) { fail refuse_with("orchestration_error", "Unable to acknowledge delegated task ${t.id.value}: ${e.message}") }
+}
+
+/// A page that shows a caller's child's whole final result delivers it.
+pub fn acknowledge_shown_results(s: Scope, parent: contracts.OrchestrationV2AppThread, target: contracts.OrchestrationV2ThreadProjection, items: Vec<contracts.OrchestratorMcpThreadTimelineItem>) needs { ThreadNeeds } fails { Refused } {
+    let shown_runs: Set<str> = Set.new()
+    for i in items { if i.source_thread_id == target.thread.id && i.run_id is .Some(r) { let _ = shown_runs.insert(r.value.clone()) } }
+    let origin: str = if target.thread.forked_from is .Some(.Node(n)) { n.node_id.value.clone() } else { "" }
+    let ids: Vec<str> = []
+    if !origin.is_empty() { ids.push(origin.clone()) }
+    for r in target.runs { if shown_runs.contains(r.id.value) && r.delegated_task_id is .Some(t) && !ids.contains(t.value) { ids.push(t.value.clone()) } }
+    let wanted: Set<str> = Set.new()
+    let tasks = tasks_of(parent.id.value, ids)?
+    let has_origin = tasks.any({ t => t.id.value == origin && t.origin is .AppOwned && t.child_thread_id == .Some(target.thread.id.clone()) })
+    for r in target.runs {
+        if !shown_runs.contains(r.id.value) { continue }
+        if r.delegated_task_id is .Some(t) { let _ = wanted.insert(t.value.clone()) } else if has_origin { let _ = wanted.insert(origin.clone()) }
+    }
+    for t in tasks {
+        if !wanted.contains(t.id.value) || !(t.origin is .AppOwned) || t.child_thread_id != .Some(target.thread.id.clone()) { continue }
+        let .Some(transfer) = result_transfer(parent.id.value, target, t) else { continue }
+        let run: Option<contracts.OrchestrationV2Run> = match transfer.source_point.run_id { .Some(id) => orch_core.find_run(target.runs, id.value), .None => task_run(target, t) }
+        let .Some(r) = run else { continue }
+        if !task_ended(task_run_status(.Some(r.clone()))) { continue }
+        let said = service_records(target.thread.id.value, [.Messages, .TurnItems], result_filter([r.id.value.clone()]))?
+        let whole = target.clone()
+        whole.messages = said.messages.clone()
+        whole.turn_items = said.turn_items.clone()
+        if shows_result(whole, r, items) { let _ = read_task(s, t.id.value, false, .Some("thread-read-acknowledge"))? }
+    }
+}
+
+/// `pageIncludesTerminalTaskResult`: the result, and the stop reason it ends with, both uncut.
+priv fn shows_result(p: contracts.OrchestrationV2ThreadProjection, run: contracts.OrchestrationV2Run, items: Vec<contracts.OrchestratorMcpThreadTimelineItem>) -> bool {
+    let result = orch_core.subagent_result(p, run)
+    if result.message_id.is_none() && result.turn_item_id.is_none() { return false }
+    let whole: Vec<contracts.OrchestratorMcpThreadTimelineItem> = [i.clone() for i in items if i.source_thread_id == p.thread.id && i.text.is_some() && !i.text_truncated]
+    let has_result = whole.any({ i => (result.turn_item_id.is_some() && result.turn_item_id == .Some(i.item_id.clone())) || (result.message_id.is_some() && i.type_ == "assistant_message" && i.message_id == result.message_id) })
+    let notices: [str; 2] = [orch_model.run_signal_turn_item_id(run.id.value, "provider-stop-reason"), orch_model.run_signal_turn_item_id(run.id.value, "interrupt-result")]
+    let notice: str = ""
+    for x in p.turn_items {
+        let id = orch_model.item_id(x)
+        if notice.is_empty() && (id == notices[0] || id == notices[1]) && !(orch_model.item_status(x) is .Cancelled) && x is .SystemNotice(_) | .RunInterruptResult(_) { notice = id }
+    }
+    has_result && (notice.is_empty() || whole.any({ i => i.item_id.value == notice }))
+}
+
+priv fn task_answer(r: contracts.OrchestratorMcpDelegateTaskResult) -> Outcome { .Value { json: contracts.encode(r) } }
+
+const STATUS_READ: str = "task-status-acknowledge"
+
+priv fn task_status(c: ToolCall) -> Outcome needs { ThreadNeeds } fails { Refused } {
+    let input: contracts.OrchestratorMcpTaskStatusInput = arguments_of(c)?
+    let _ = thread_writer(c.scope)?
+    task_answer(read_task(c.scope, input.task_id.value, false, .Some(STATUS_READ))?)
+}
+
+// ---- waiting for a task ------------------------------------------------------------------------
+
+/// `awaitTask`: a wait that ends without a result upgrades the task's wake, so a later one still reaches
+/// the parent.
+priv fn await_task(s: Scope, task_id: str, key: str, timeout_ms: i64) -> contracts.OrchestratorMcpDelegateTaskResult needs { DelegationNeeds } fails { Refused } {
+    let deadline = core.now_ms() + timeout_ms
+    let own = own_thread_id(s)
+    let committed = orch_model.Commits.latest()
+    let parent_at = thread_sequence(own)
+    let seen = read_task(s, task_id, false, .Some(STATUS_READ))?
+    let child: str = match seen.child_thread_id { .Some(t) => t.value.clone(), .None => own.clone() }
+    let child_at = thread_sequence(child)
+    let timed_out = false
+    while !ends_task_wait(seen) {
+        let left = deadline - core.now_ms()
+        if left <= 0 || std.tasks.scope_cancelled() {
+            timed_out = true
+            break
+        }
+        committed = orch_model.Commits.wait(committed, std.num.min(left.to_u64(), WAIT_SLICE_MS))
+        let (a, b) = (thread_sequence(own), thread_sequence(child))
+        if a == parent_at && b == child_at { continue }
+        parent_at = a
+        child_at = b
+        seen = read_task(s, task_id, false, .Some(STATUS_READ))?
+    }
+    if task_ended(seen.status) { return seen }
+    let policy: contracts.OrchestrationV2ServerCommand = .DelegatedTaskWakePolicy(contracts.OrchestrationV2CommandDelegatedTaskWakePolicy { command_id: stable_command(s, "delegate-task-wake-policy", key), parent_thread_id: contracts.ThreadId { value: own }, task_id: contracts.NodeId { value: task_id.clone() }, completion_wake: .Always })
+    // A failure leaves the task as it is; the agent can still read it.
+    let _ = (try orch_model.Orchestrator.dispatch(policy)).is_ok()
+    read_task(s, task_id, timed_out, .Some(STATUS_READ))?
+}
+
+// ---- delegating --------------------------------------------------------------------------------
+
+/// The task as its child receives it, with the role the caller asked for.
+pub fn task_prompt(input: contracts.OrchestratorMcpDelegateTaskInput) -> str {
+    match input.role { .None | .Some(.General) => input.task.clone(), .Some(r) => "Act as the ${enum_name(r)} sub-agent for this task.\n\n${input.task}" }
+}
+
+/// The caller's active run, or the last one while its background subagent still works.
+priv fn delegating_run(s: Scope, parent: contracts.OrchestrationV2ThreadProjection, background: bool) -> Option<contracts.OrchestrationV2Run> needs { ThreadNeeds } fails { Refused } {
+    if latest_active_run(parent.runs) is .Some(r) { return .Some(r.clone()) }
+    let .Some(t) = s.thread else { return .None }
+    if !background { return .None }
+    let shell = shell_of(t.thread_id) catch { orch_shell.Failure { .. } => fail failed_shell(t.thread_id) }
+    if shell is .Some(x) && x.active_run_id.is_none() && x.latest_run_id is .Some(id) && is_live_caller(x, t.provider_instance_id) { return orch_core.find_run(service_records(t.thread_id, [.Runs], orch_model.Filter { run_ids: .Some([id.value.clone()]) })?.runs, id.value) }
+    .None
+}
+
+/// A run that may start work, with its root node.
+priv fn owning_run(s: Scope, run: Option<contracts.OrchestrationV2Run>, message: str) -> (contracts.OrchestrationV2Run, contracts.NodeId) fails { Refused } {
+    let instance: str = match s.thread { .Some(t) => t.provider_instance_id.clone(), .None => "" }
+    if run is .Some(r) && r.provider_instance_id.value == instance && r.root_node_id is .Some(n) { return (r.clone(), n.clone()) }
+    fail refuse_with("parent_not_active", message)
+}
+
+/// What `RemoteDelegation` refuses before it reaches the other environment. No environment is linked to
+/// this server yet, so a task that passes ends at the missing link.
+priv fn remote_task_refusal(caller: Caller, input: contracts.OrchestratorMcpDelegateTaskInput, target: contracts.OrchestratorMcpTarget, environment_id: str) -> Refused needs { DelegationNeeds } fails { Refused } {
+    links_must_be_on(caller.scope)?
+    let own = own_thread_id(caller.scope)
+    let parent = match (try orch_model.Records.thread(own, [.Runs], orch_model.Filter { run_statuses: .Some(ACTIVE_RUNS) })) { .Ok(p) => p.clone(), .Err(_) => return refuse_with("thread_not_found", "The calling thread was not found.") }
+    let instance: str = match caller.scope.thread { .Some(t) => t.provider_instance_id.clone(), .None => "" }
+    if !(latest_active_run(parent.runs) is .Some(r) && r.root_node_id.is_some() && r.provider_instance_id.value == instance) { return refuse_with("parent_not_active", "Delegated tasks require an active run owned by this MCP provider session.") }
+    if input.isolation is .Some(.Worktree) { return invalid_request("A task in a linked environment runs in that project's checkout; isolation \"worktree\" is not supported there. Omit isolation, or use t3_thread_launch with environmentId and a worktree workspaceStrategy.") }
+    let inherited = parent.thread.model_selection.clone()
+    if target.driver_kind.is_none() {
+        let elsewhere = target.provider_instance_id is .Some(i) && i != inherited.instance_id
+        if elsewhere && target.model.is_none() { return refuse_with("target_required", "Pass target.model from orchestrator_capabilities with this environmentId.") }
+        if target.project_id.is_none() {
+            let root: Option<str> = match (try orch_model.Records.project(parent.thread.project_id.value)) { .Ok(.Some(p)) => .Some(p.workspace_root.clone()), _ => .None }
+            if !(root is .Some(r) && projects.Identities.resolve(r, false).is_some()) { return refuse_with("target_required", "Pass target.projectId: this thread's project has no repository to match there.") }
+        }
+    }
+    not_linked(caller, environment_id)
+}
+
+priv fn delegate_task(c: ToolCall) -> Outcome needs { DelegationNeeds } fails { Refused } {
+    let input: contracts.OrchestratorMcpDelegateTaskInput = arguments_of(c)?
+    let caller = thread_writer(c.scope)?
+    let s = c.scope.clone()
+    let target: Option<contracts.OrchestratorMcpTarget> = match input.target { .Some(.OrchestratorMcpTarget(t)) => .Some(t.clone()), .None => .None }
+    if target is .Some(t) && t.environment_id is .Some(e) && is_elsewhere(s, .Some(e.value.clone())) {
+        fail remote_task_refusal(caller, input, t, e.value)?
+    }
+    let own = own_thread_id(s)
+    let parent = service_records(own, [.Runs], orch_model.Filter { run_statuses: .Some(ACTIVE_RUNS) })?
+    if target is .Some(t) && t.project_id is .Some(p) && p != parent.thread.project_id { fail invalid_request("A local task runs in this thread's project. Omit target.projectId, or pass target.environmentId to run it in that environment's project.") }
+    let (run, node) = owning_run(s, delegating_run(s, parent, true)?, "Delegated tasks require an active run owned by this MCP provider session.")?
+    let key = request_key(input.client_request_id)
+    let command_id = stable_command(s, "delegate-task", key)
+    let replay = has_receipt(command_id.value)
+    let child = resolve_target(TargetAsk { parent: parent.thread.clone(), target, replay })?
+    let runtime_mode = child_runtime_mode(parent.thread.runtime_mode, input.runtime_mode, child)?
+    let interaction_mode = child_interaction_mode(parent.thread.interaction_mode, input.interaction_mode)?
+    let strategy: Option<contracts.OrchestrationV2ThreadLaunchWorkspaceStrategy> = if input.isolation is .Some(.Worktree) && !replay { .Some(child_worktree(parent.thread)?) } else { .None }
+    if !replay && !orch_threads.provider_instance_enabled(settings_or_empty(), parent.thread.project_id.value, child.selection.instance_id.value) { fail invalid_request("Provider instance \"${child.selection.instance_id.value}\" is disabled for project ${parent.thread.project_id.value}.") }
+    let waits = input.mode is .Some(.Wait)
+    let command: contracts.OrchestrationV2ServerCommand = .DelegatedTaskRequest(contracts.OrchestrationV2CommandDelegatedTaskRequest {
+        created_by: .Agent, creation_source: .Mcp, command_id: command_id.clone(), parent_thread_id: parent.thread.id.clone(), parent_run_id: run.id.clone(), parent_node_id: node,
+        task: task_prompt(input), title: first_line_title(input.title), model_selection: child.selection.clone(), runtime_mode, interaction_mode, workspace_strategy: strategy,
+        // A waiting call delivers the result itself until it gives up and upgrades the wake.
+        completion_wake: .Some(if waits { .SettledOnly } else { .Always }),
+    })
+    let sent = match (try orch_model.Orchestrator.dispatch(command)) { .Ok(d) => d.events.clone(), .Err(e) => fail send_failed("Unable to create delegated task", e) }
+    let task_id: str = ""
+    for e in sent { if task_id.is_empty() && e.event is .SubagentUpdated(x) && x.payload.origin is .AppOwned { task_id = x.payload.id.value.clone() } }
+    if task_id.is_empty() { fail refuse_with("orchestration_error", "Delegated task command did not produce a task projection.") }
+    // The child's first run waits for its checkout, which only this call prepares.
+    for e in sent { if e.event is .RunCreated(x) && x.payload.workspace_preparation.is_some() { orch_threads.ThreadLaunch.prepare_run(command_id.value, x.thread_id.value, x.payload.id.value) } }
+    if waits { return task_answer(await_task(s, task_id, key, wait_milliseconds(input.timeout_ms))?) }
+    task_answer(read_task(s, task_id, false, .Some(STATUS_READ))?)
+}
+
+/// The commit a revision names in this folder's repository.
+priv fn commit_of(cwd: str, revision: str) -> Option<str> needs { vcs.Lines, core.Bus, std.sys.Process, std.sys.Clock } {
+    let .Ok(out) = try vcs.git(vcs.Git { cwd: cwd.clone(), args: ["rev-parse", "--verify", "$revision^{commit}"], allow_fail: true }) else { return .None }
+    if out.code == 0 { .Some(out.stdout.trim()) } else { .None }
+}
+
+priv fn plans_some_repository(project_id: str, chosen: Option<Vec<str>>) needs { folders.Deps } fails { folders.FolderError } { folders.require_some_repository(folders.plan(project_id, chosen)?)? }
+
+/// Where a child with its own checkout starts: at the parent's commit.
+priv fn child_worktree(parent: contracts.OrchestrationV2AppThread) -> contracts.OrchestrationV2ThreadLaunchWorkspaceStrategy needs { DelegationNeeds } fails { Refused } {
+    let project = require_project(parent.project_id.value)?
+    if orch_threads.ThreadLaunch.is_non_git(parent.project_id.value) {
+        // A plain folder has no commit of its own: each repository starts from the parent's branch where
+        // it has it, and `HEAD` leaves it on its default branch.
+        let chosen: Option<Vec<str>> = .None
+        if parent.worktree_path is .Some(path) && (try folders.TaskFolderStore.find(path)) is .Ok(.Some(f)) { chosen = .Some([r.repository_path.clone() for r in f.repositories]) }
+        if (try plans_some_repository(parent.project_id.value, chosen)) is .Err(e) { fail invalid_request("${e.detail} Use isolation \"shared\" to work in the parent's folder.") }
+        let repositories: Option<Vec<contracts.OrchestrationV2ThreadLaunchWorkspaceStrategyWorktreeRepositoriesItem>> = match chosen { .Some(list) => .Some([contracts.OrchestrationV2ThreadLaunchWorkspaceStrategyWorktreeRepositoriesItem { path: p.clone() } for p in list]), .None => .None }
+        return .Worktree(contracts.OrchestrationV2ThreadLaunchWorkspaceStrategyWorktree { base_ref: parent.branch.clone() ?? "HEAD", repositories })
+    }
+    let root: str = project.workspace_root.clone()
+    let .Some(base) = commit_of(parent.worktree_path ?? root, "HEAD") else { fail invalid_request("Unable to resolve the parent checkout commit.") }
+    // The worktree is made from the project's folder, so a parent checkout in another repository would
+    // hand it a commit it cannot find.
+    if parent.worktree_path.is_some() && commit_of(root, base).is_none() { fail invalid_request("Isolation \"worktree\" creates the child checkout in project \"${project.title}\" ($root), which does not contain the parent checkout's commit. Use isolation \"shared\" to work in the parent's checkout.") }
+    // Other repositories in the project can only match a branch name.
+    let from: str = base.clone()
+    if parent.branch is .Some(b) && commit_of(root, "refs/heads/$b") == .Some(base) { from = b.clone() }
+    .Worktree(contracts.OrchestrationV2ThreadLaunchWorkspaceStrategyWorktree { base_ref: from, start_from_origin: .Some(false) })
+}
+
+// ---- cancelling --------------------------------------------------------------------------------
+
+/// Cancelling stops the child and every task under it, each a write to a thread its user may have raised
+/// above the parent since. All are checked before any is stopped.
+priv fn assert_stoppable(parent: contracts.OrchestrationV2AppThread, thread_id: str, seen: Vec<str>) needs { ThreadNeeds } fails { Refused } {
+    if seen.contains(thread_id) { return }
+    let row = match (try orch_model.Records.find_thread(thread_id)) { .Ok(t) => t.clone(), .Err(_) => fail failed_shell(thread_id) }
+    if row is .Some(t) && t.deleted_at.is_none() {
+        if resolve_runtime_mode(parent.runtime_mode, .Some(t.runtime_mode)) is .Err(o) { fail Refused { outcome: o.clone() } }
+        if resolve_interaction_mode(parent.interaction_mode, .Some(t.interaction_mode)) is .Err(o) { fail Refused { outcome: o.clone() } }
+    }
+    let read = try store.read { mut d => app_owned_children(mut d, thread_id)? }
+    let .Ok(children) = read else { fail failed_shell(thread_id) }
+    let path = seen.clone()
+    path.push(thread_id.clone())
+    for child in children { assert_stoppable(parent, child, path)? }
+}
+
+/// `listAppOwnedChildThreadIds`
+priv fn app_owned_children(mut d: db.Db, thread_id: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT DISTINCT child_thread_id FROM orchestration_v2_projection_subagents WHERE thread_id = ? AND origin = 'app_owned' AND child_thread_id IS NOT NULL", [db.text(thread_id)])?
+    [rows.text(i, 0) for i in 0..rows.len()]
+}
+
+priv fn cancel_answer(task_id: str, status: str) -> Outcome { .Value { json: "{\"taskId\":${std.json.encode(task_id)},\"status\":\"$status\"}" } }
+
+priv fn task_cancel(c: ToolCall) -> Outcome needs { ThreadNeeds } fails { Refused } {
+    let input: contracts.OrchestratorMcpTaskCancelInput = arguments_of(c)?
+    let _ = thread_writer(c.scope)?
+    let s = c.scope.clone()
+    let task_id: str = input.task_id.value.clone()
+    let current = read_task(s, task_id, false, .None)?
+    let own = own_thread_id(s)
+    let .Some(child_id) = current.child_thread_id else {
+        // The task runs in a linked environment, which only a link could reach.
+        fail refuse_with("task_not_cancellable", "Unable to stop delegated task $task_id: this server cannot reach linked environments yet.")
+    }
+    let key = request_key(input.client_request_id)
+    let parent = service_records(own, [], orch_model.Filter {})?.thread
+    assert_stoppable(parent, child_id.value, [])?
+    let as_parent = Caller { scope: s.clone(), thread: .Some(parent.clone()), runtime_mode: parent.runtime_mode, interaction_mode: parent.interaction_mode }
+    let task = own_task(s, task_id)?
+    if task_ended(current.status) {
+        // The child can still run work for another turn, so it is stopped either way.
+        stop_task_child(as_parent, task_id, current, child_id, key, input.reason)?
+        let cancelled = cancel_orphan(s, task, key)?
+        dispose_delivery(s, task, key)?
+        return cancel_answer(task_id, if cancelled { "cancelled" } else { enum_name(current.status) })
+    }
+    let runs = service_records(child_id.value, [.Runs], orch_model.Filter {})?.runs
+    let queued = runs.any({ r => r.status is .Queued && (r.delegated_task_id == .Some(input.task_id.clone()) || current.child_run_id == .Some(r.id.clone())) })
+    if !(current.work_state is .WaitingForChildren) && latest_active_run(runs).is_none() && !queued {
+        if cancel_orphan(s, task, key)? { return cancel_answer(task_id, "cancelled") }
+        fail refuse_with("task_not_cancellable", "Delegated task $task_id has no interruptible child run.")
+    }
+    stop_task_child(as_parent, task_id, current, child_id, key, input.reason)?
+    // The child is stopped; a delivery that could not be disposed only wakes the parent once more.
+    let _ = (try dispose_delivery(s, task, key)).is_ok()
+    cancel_answer(task_id, "cancel_requested")
+}
+
+const ABOVE_CANCEL: str = "this thread's; its user changed it while the task was being cancelled."
+
+priv fn stop_task_child(c: Caller, task_id: str, current: contracts.OrchestratorMcpDelegateTaskResult, child: contracts.ThreadId, key: str, why: Option<str>) needs { ThreadNeeds } fails { Refused } {
+    let command_id = stable_command(c.scope, "cancel-task", key)
+    let reason = agent_stop_reason(why)
+    let failed = "Unable to stop delegated task $task_id"
+    let stop: contracts.OrchestrationV2ServerCommand = .ThreadStop(contracts.OrchestrationV2CommandThreadStop { command_id: command_id.clone(), thread_id: child.clone(), stop_delegated_tasks: .Some(false), reason: .Some(reason.clone()) })
+    if send_within(c, stop, ABOVE_CANCEL)? is .Err(e) { fail refuse_with("task_not_cancellable", "$failed: ${dispatch_text(e)}") }
+    if stop_delegated(c, child.value, command_id.value, reason, ABOVE_CANCEL)? is .Some(e) { fail refuse_with("task_not_cancellable", "$failed: ${dispatch_text(e)}") }
+    let own = own_thread_id(c.scope)
+    let p = match (try orch_model.Records.thread(child.value, [.Runs, .Messages], orch_model.Filter { message_roles: .Some(["user"]) })) { .Ok(x) => x.clone(), .Err(_) => fail failed_shell(child.value) }
+    let mine: Set<str> = Set.new()
+    for m in p.messages { if m.sender_thread_id is .Some(t) && t.value == own { let _ = mine.insert(m.id.value.clone()) } }
+    // Stop keeps the queue for Resume; cancelling a task also drops its queued turns and the parent's
+    // follow-ups.
+    for r in p.runs {
+        let ours = (r.delegated_task_id is .Some(t) && t.value == task_id) || current.child_run_id == .Some(r.id.clone()) || mine.contains(r.user_message_id.value)
+        if !(r.status is .Queued) || !ours { continue }
+        let drop: contracts.OrchestrationV2ServerCommand = .QueuedRunCancel(contracts.OrchestrationV2CommandQueuedRunCancel { command_id: stable_command(c.scope, "cancel-task-queued-run:${r.id.value}", key), thread_id: child.clone(), run_id: r.id.clone() })
+        if send_within(c, drop, ABOVE_CANCEL)? is .Err(e) { fail refuse_with("orchestration_error", e.message) }
+    }
+}
+
+/// A follow-up that lost its child run stays running on the parent; stopping it there ends it.
+priv fn cancel_orphan(s: Scope, t: contracts.OrchestrationV2Subagent, key: str) -> bool needs { ThreadNeeds } fails { Refused } {
+    let .Some(run_id) = t.run_id else { return false }
+    if !orch_core.is_work_active(t.status) { return false }
+    let own = own_thread_id(s)
+    let stop: contracts.OrchestrationV2ServerCommand = .SubagentStop(contracts.OrchestrationV2CommandSubagentStop { command_id: stable_command(s, "cancel-task-orphan", key), thread_id: contracts.ThreadId { value: own.clone() }, run_id: run_id.clone(), subagent_id: t.id.clone() })
+    if (try orch_model.Orchestrator.dispatch(stop)) is .Err(e) { fail refuse_with("orchestration_error", e.message) }
+    for x in tasks_of(own, [t.id.value.clone()])? { if x.id == t.id && x.status is .Cancelled { return true } }
+    false
+}
+
+priv fn dispose_delivery(s: Scope, t: contracts.OrchestrationV2Subagent, key: str) needs { ThreadNeeds } fails { Refused } {
+    if t.completion_delivery is .Some(d) && d.state is .Disposed { return }
+    let command: contracts.OrchestrationV2ServerCommand = .DelegatedTaskCompletionDeliveryDispose(contracts.OrchestrationV2CommandDelegatedTaskCompletionDeliveryDispose { command_id: stable_command(s, "cancel-task-completion-delivery", key), parent_thread_id: contracts.ThreadId { value: own_thread_id(s) }, task_id: t.id.clone() })
+    if (try orch_model.Orchestrator.dispatch(command)) is .Err(e) { fail send_failed("Unable to dispose delegated task ${t.id.value} completion delivery", e) }
+}
+
+// ---- new top-level threads ---------------------------------------------------------------------
+
+/// `threadTitle`: the title asked for, else the prompt's first line, cut at 80 UTF-16 units.
+priv fn created_title(parent: str, title: Option<str>, prompt: Option<str>, index: u64) -> str {
+    let detail: str = first_line_title(title) ?? ""
+    if detail.is_empty() && prompt is .Some(p) { detail = contracts.trim_js(js_lines(contracts.trim_js(p))[0]).to_owned() }
+    if detail.is_empty() { return "$parent thread ${index + 1}" }
+    if contracts.len16(detail) <= 80 { return detail }
+    "${cut_text(detail, 0, 77).text}..."
+}
+
+priv fn has_run_created(events: Vec<contracts.OrchestrationV2StoredEvent>) -> bool { events.any({ e => e.event is .RunCreated(_) }) }
+
+/// Makes one thread, starts it when it has a prompt, and records it in the parent's timeline.
+priv fn create_one(s: Scope, parent: contracts.OrchestrationV2AppThread, run: contracts.RunId, node: contracts.NodeId, t: contracts.OrchestratorMcpCreateThreadRequest, key: str, index: u64) -> contracts.OrchestratorMcpCreatedThread needs { DelegationNeeds } fails { Refused } {
+    let n = index + 1
+    let at: str = "$index"
+    let command_id = contracts.CommandId { value: stable_id("command", s, ["create-thread", key.clone(), at.clone()]) }
+    let thread_id: str = stable_id("thread", s, [key.clone(), at.clone()])
+    let id = contracts.ThreadId { value: thread_id.clone() }
+    let replay = has_receipt(command_id.value)
+    let asked = t.target.clone()
+    if replay && stored_thread(thread_id)? is .Some(made) {
+        let again = asked ?? contracts.OrchestratorMcpTarget {}
+        again.provider_instance_id = .Some(made.model_selection.instance_id.clone())
+        asked = .Some(again)
+    }
+    let target = resolve_target(TargetAsk { parent: parent.clone(), target: asked, replay })?
+    let runtime_mode = child_runtime_mode(parent.runtime_mode, t.runtime_mode, target)?
+    let interaction_mode = child_interaction_mode(parent.interaction_mode, t.interaction_mode)?
+    let instance: str = target.selection.instance_id.value.clone()
+    if !replay && !orch_threads.provider_instance_enabled(settings_or_empty(), parent.project_id.value, instance) { fail invalid_request("Provider instance \"$instance\" is disabled for project ${parent.project_id.value}.") }
+    let message_id = contracts.MessageId { value: stable_id("message", s, [key.clone(), at.clone()]) }
+    let named = t.title is .Some(x) && !contracts.trim_js(x).is_empty()
+    let create: contracts.OrchestrationV2ServerCommand = .ThreadCreate(contracts.OrchestrationV2CommandThreadCreate {
+        created_by: .Agent, creation_source: .Mcp, command_id, thread_id: id.clone(), project_id: parent.project_id.clone(), title: created_title(parent.title, t.title, t.prompt, index), title_renamed: if named { .Some(true) } else { .None },
+        model_selection: target.selection.clone(), runtime_mode, interaction_mode, branch: parent.branch.clone(), worktree_path: parent.worktree_path.clone(), tool_overrides: parent.tool_overrides.clone(), link_origin: parent.link_origin.clone(),
+        initial_message: match t.prompt { .Some(text) => .Some(contracts.OrchestrationV2CommandThreadCreateInitialMessage { message_id: message_id.clone(), text: text.clone(), attachments: [], sender_thread_id: .Some(parent.id.clone()) }), .None => .None },
+    })
+    let made = match (try orch_model.Orchestrator.dispatch(create)) { .Ok(d) => d.events.clone(), .Err(e) => fail send_failed("Unable to create thread $n", e) }
+    // A receipt can appear after the target was resolved, so the stored thread names its model.
+    let selection = (stored_thread(thread_id)? ?? fail failed_shell(thread_id)).model_selection
+    if t.prompt is .Some(text) && !has_run_created(made) {
+        let now = stored_thread(parent.id.value)? ?? fail read_failure(parent.id.value)
+        let as_parent = Caller { scope: s.clone(), thread: .Some(now.clone()), runtime_mode: now.runtime_mode, interaction_mode: now.interaction_mode }
+        let start: contracts.OrchestrationV2ServerCommand = .MessageDispatch(contracts.OrchestrationV2CommandMessageDispatch {
+            created_by: .Agent, creation_source: .Mcp, sender_thread_id: .Some(parent.id.clone()), command_id: contracts.CommandId { value: stable_id("command", s, ["dispatch-thread", key.clone(), at.clone()]) }, thread_id: id.clone(), message_id, text: text.clone(), attachments: [],
+            model_selection: .Some(selection.clone()), dispatch_mode: .StartImmediately(contracts.OrchestrationV2CommandMessageDispatchDispatchModeStartImmediately {}),
+        })
+        if send_within(as_parent, start, "this thread's.")? is .Err(e) { fail send_failed("Unable to start thread $n", e) }
+    }
+    let p = service_records(thread_id, [.Runs], orch_model.Filter {})?
+    let last: Option<contracts.OrchestrationV2Run> = if p.runs.is_empty() { .None } else { .Some(p.runs[p.runs.len() - 1].clone()) }
+    let record: contracts.OrchestrationV2ServerCommand = .ThreadCreatedRecord(contracts.OrchestrationV2CommandThreadCreatedRecord { command_id: contracts.CommandId { value: stable_id("command", s, ["record-created-thread", key.clone(), at]) }, parent_thread_id: parent.id.clone(), parent_run_id: run.clone(), parent_node_id: node.clone(), target_thread_id: id.clone(), target_run_id: match last { .Some(r) => .Some(r.id.clone()), .None => .None } })
+    if (try orch_model.Orchestrator.dispatch(record)) is .Err(e) { fail send_failed("Unable to record thread $n in the parent timeline", e) }
+    contracts.OrchestratorMcpCreatedThread {
+        thread_id: id, link: .Some(format_thread_link(s.environment_id, thread_id, p.thread.title)), run_id: match last { .Some(r) => .Some(r.id.clone()), .None => .None },
+        status: match last { .Some(r) => created_status(r.status), .None => .Idle }, title: p.thread.title.clone(), created_by: p.thread.created_by, creation_source: p.thread.creation_source,
+        provider_instance_id: selection.instance_id.clone(), model: selection.model.clone(),
+    }
+}
+
+priv fn created_status(s: contracts.OrchestrationV2RunStatus) -> contracts.OrchestratorMcpCreatedThreadStatus {
+    match s {
+        .Preparing => .Preparing
+        .Queued => .Queued
+        .Starting => .Starting
+        .Running => .Running
+        .Waiting => .Waiting
+        .Completed => .Completed
+        .Interrupted => .Interrupted
+        .Failed => .Failed
+        .Cancelled => .Cancelled
+        .RolledBack => .RolledBack
+    }
+}
+
+priv fn create_threads(c: ToolCall) -> Outcome needs { DelegationNeeds } fails { Refused } {
+    let input: contracts.OrchestratorMcpCreateThreadsInput = arguments_of(c)?
+    let _ = thread_writer(c.scope)?
+    let s = c.scope.clone()
+    let parent = service_records(own_thread_id(s), [.Runs], orch_model.Filter { run_statuses: .Some(ACTIVE_RUNS) })?
+    let (run, node) = owning_run(s, latest_active_run(parent.runs), "Thread creation requires an active run owned by this MCP provider session.")?
+    let key = request_key(input.client_request_id)
+    let made: Vec<contracts.OrchestratorMcpCreatedThread> = []
+    for i in 0..input.threads.len() { made.push(create_one(s, parent.thread, run.id, node, input.threads[i], key, i)?) }
+    .Value { json: contracts.encode(contracts.OrchestratorMcpCreateThreadsResult { threads: made }) }
+}

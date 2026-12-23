@@ -1,0 +1,122 @@
+/// The attachment toolkit (`toolkits/attachment/handlers.ts`, `PendingUploadOwners.ts`): staging an
+/// upload, dropping it, and sending uploads to a thread.
+///
+/// Covers [[UploadOwners]].
+namespace mcp
+
+/// An upload is swept a day after it completes, at most one URL lifetime after it was issued.
+const OWNER_TTL_MS: i64 = 86_400_000 + assets.UPLOAD_TTL_MS
+
+priv struct UploadOwner { owner: str, issued_at: i64 }
+
+/// Who staged each pending upload: only they may discard it.
+pub shareable service UploadOwners {
+    fn record(id: str, owner: str, now_ms: i64)
+    fn owns(id: str, owner: str) -> bool
+    fn forget(id: str)
+}
+
+priv fn no_uploads() -> std.sync.Shared<std.sync.Mutex<Map<str, UploadOwner>>> { std.sync.Shared.new_mutex<Map<str, UploadOwner>>(Map.new()) }
+
+priv fn record_upload(mut m: Map<str, UploadOwner>, id: str, owner: str, now_ms: i64) {
+    let old: Vec<str> = []
+    m.for_each({ k, v => if now_ms - v.issued_at > OWNER_TTL_MS { old.push(k.clone()) } })
+    for k in old { let _ = m.remove(k) }
+    m.insert(id.clone(), UploadOwner { owner: owner.clone(), issued_at: now_ms })
+}
+
+pub layer UploadOwners.Live: UploadOwners {
+    let held: std.sync.Shared<std.sync.Mutex<Map<str, UploadOwner>>> = no_uploads()
+    fn record(id: str, owner: str, now_ms: i64) { std.sync.Shared.with_mutex(held, { mut m => record_upload(mut m, id, owner, now_ms) }) }
+    fn owns(id: str, owner: str) -> bool { std.sync.Shared.with_mutex(held, { mut m => m.get_view(id) is .Some(x) && x.owner == owner }) }
+    fn forget(id: str) { std.sync.Shared.with_mutex(held, { mut m => { let _ = m.remove(id) } }) }
+}
+
+priv fn upload_owner(s: Scope) -> str { match s.thread { .Some(t) => t.thread_id.clone(), .None => s.request_namespace.clone() } }
+
+/// Linked callers may stage the uploads their own sends need.
+priv fn prepare_upload(c: ToolCall) -> Outcome needs { UploadOwners, assets.Signer, ThreadNeeds } fails { Refused } {
+    let _ = thread_writer(c.scope)?
+    let input: contracts.AttachmentCreateUploadUrlInput = contracts.decode<contracts.AttachmentCreateUploadUrlInput>(std.json.encode(value_at(raw_arguments(c), "upload"))) catch { contracts.DecodeError { .. } => fail Refused { outcome: .Internal } }
+    let issued = assets.issue_upload(input) catch { assets.KeyError {} => fail unavailable_now() }
+    UploadOwners.record(issued.attachment_id, upload_owner(c.scope), core.now_ms())
+    let answer = contracts.encode(issued)
+    if c.scope.origin.is_empty() { return .Value { json: answer } }
+    .Value { json: "${answer[0..answer.len() - 1]},\"uploadUrl\":${std.json.encode("${c.scope.origin}${issued.relative_url}")}}" }
+}
+
+priv fn discard_upload(c: ToolCall) -> Outcome needs { UploadOwners, core.Config, ThreadNeeds } fails { Refused } {
+    let _ = thread_writer(c.scope)?
+    let id: str = text_argument(raw_arguments(c), "attachmentId") ?? ""
+    if !UploadOwners.owns(id, upload_owner(c.scope)) { fail invalid_request("Only the caller that prepared a pending upload can discard it.") }
+    assets.delete_pending(core.Config.paths().attachments_dir, id)
+    UploadOwners.forget(id)
+    .Value { json: "{}" }
+}
+
+priv fn attachment_id_of(a: contracts.ChatAttachment) -> str { match a { .Image(i) => i.id.clone(), .File(f) => f.id.clone(), .ChatUnknownAttachment(_) => "" } }
+
+const MAX_FILES: u64 = 100
+const MAX_IMAGE_BYTES: i64 = 83_886_080
+
+/// `getProviderAttachmentLimitError`
+priv fn attachment_limit(all: Vec<contracts.ChatAttachment>) -> Option<str> {
+    if all.len() > MAX_FILES { return .Some("You can attach up to $MAX_FILES files per message or question response.") }
+    let bytes: i64 = 0
+    for a in all {
+        match a {
+            .Image(i) => bytes += i.size_bytes
+            .File(f) => {
+                let kind = lower_text(f.mime_type)
+                if kind == "image/gif" || kind == "image/jpeg" || kind == "image/png" || kind == "image/webp" { bytes += f.size_bytes }
+            }
+            _ => {}
+        }
+    }
+    if bytes > MAX_IMAGE_BYTES { .Some("Images can total up to 80 MiB per message or question response. Use smaller images or send fewer at once.") } else { .None }
+}
+
+/// The attachments as the target thread stored them. An uploaded one goes as given: claiming it checks it
+/// against the file.
+priv fn known_attachments(asked: Vec<contracts.ChatAttachment>, p: contracts.OrchestrationV2ThreadProjection) -> Vec<contracts.ChatAttachment> fails { Refused } {
+    let out: Vec<contracts.ChatAttachment> = []
+    for a in asked {
+        let id = attachment_id_of(a)
+        if assets.is_pending_id(id) {
+            out.push(a.clone())
+            continue
+        }
+        let found: Option<contracts.ChatAttachment> = .None
+        for m in p.messages { for x in m.attachments { if attachment_id_of(x) == id { found = .Some(x.clone()) } } }
+        out.push(found ?? fail invalid_request("Attachments must be pending uploads or already belong to the target thread."))
+    }
+    out
+}
+
+/// Document text is not extracted from a claimed file yet, so an agent reads the file itself.
+priv fn send_attachments(c: ToolCall) -> Outcome needs { core.Config, SendNeeds } fails { Refused } {
+    let args = raw_arguments(c)
+    let named = text_argument(args, "threadId")
+    let caller = threads_writer(c.scope, [named.clone()])?
+    let p = target_thread(caller, named, [.Messages], orch_model.Filter {})?
+    if p.thread.archived_at.is_some() { fail invalid_request("Unarchive the target thread before sending attachments.") }
+    let asked: Vec<contracts.ChatAttachment> = contracts.decode<Vec<contracts.ChatAttachment>>(std.json.encode(value_at(args, "attachments"))) catch { contracts.DecodeError { .. } => fail Refused { outcome: .Internal } }
+    let attachments = known_attachments(asked, p)?
+    if attachment_limit(attachments) is .Some(why) { fail refuse_with("orchestration_error", why) }
+    let thread_id: str = p.thread.id.value.clone()
+    let command_id = fresh_command()
+    let claimed = assets.claim_pending(core.Config.paths().attachments_dir, thread_id, attachments) catch { assets.ClaimError { message } => fail refuse_with("orchestration_error", message) }
+    let sent = try send_to_thread(caller, SendAsk {
+        thread_id: thread_id.clone(), project_id: p.thread.project_id.value.clone(), command_id: command_id.clone(), message_id: command_id.value.clone(), text: text_argument(args, "message") ?? "", attachments: claimed.attachments.clone(),
+        sender_thread_id: match caller.thread { .Some(t) => .Some(t.id.clone()), .None => .None },
+    }, "Unable to send to thread $thread_id")
+    match sent {
+        .Ok(s) => .Value { json: "{\"threadId\":${std.json.encode(thread_id)},\"messageId\":${contracts.encode(command_id)},\"runId\":${contracts.encode(s.run.id)},\"status\":${contracts.encode(s.run.status)}}" }
+        .Err(e) => {
+            // Copies made for a message nobody took must not stay. One that was stored keeps them.
+            let taken = match (try orch_model.Records.thread(thread_id, [.Messages], orch_model.Filter { message_ids: .Some([command_id.value.clone()]) })) { .Ok(x) => !x.messages.is_empty(), .Err(_) => true }
+            if !taken { assets.release_claims(claimed.paths) }
+            fail Refused { outcome: e.outcome.clone() }
+        }
+    }
+}

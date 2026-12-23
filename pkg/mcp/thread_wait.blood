@@ -1,0 +1,376 @@
+/// Waiting for a thread's run: `waitForThread` and `settleAfterRun` of `ThreadManagementService.ts`,
+/// and `t3_thread_wait`.
+///
+/// A wait looks again only when its own thread committed something, so a busy server costs it one
+/// indexed read per commit. It runs on a waiting thread ([[Waiting]]); settling later has one loop for
+/// every thread.
+///
+/// Covers [[WaitAsk]], [[Waited]], [[wait_for_run]], [[restart_pending]], [[SettleRequest]],
+/// [[SettleLater]], [[settle_when_done]].
+namespace mcp
+
+pub const DEFAULT_WAIT_MS: f64 = 30000.0
+/// Common MCP clients give up on a call after a minute.
+pub const MAX_WAIT_MS: f64 = 45000.0
+/// How soon a wait notices that the server stops.
+const WAIT_SLICE_MS: u64 = 250
+
+pub const RUNNING_TASK_NEXT: str = "Completion wakes this thread. Do not wait on it or poll it. Continue other work, and end your turn when none is left."
+
+pub struct WaitAsk {
+    pub thread_id: str,
+    pub project_id: str,
+    pub run_id: Option<str> = .None,
+    /// Also until the thread's own delegated work settled: an ended run still owes the thread's answer
+    /// while a child or a background task will wake it.
+    pub until_settled: bool = false,
+    /// Also until the run has the result it was asked for.
+    pub until_output: bool = false,
+}
+
+pub struct Waited {
+    pub run: Option<contracts.OrchestrationV2Run> = .None,
+    pub timed_out: bool = false,
+    pub result_run: Option<contracts.OrchestrationV2Run> = .None,
+}
+
+pub bundle WaitNeeds = { orch_model.Records, orch_model.Commits, store.Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+
+pub fn wait_milliseconds(asked: Option<f64>) -> i64 { std.num.min(MAX_WAIT_MS, std.num.max(1.0, asked ?? DEFAULT_WAIT_MS)).to_i64() }
+
+/// `getProjectThreadRecords`, with its two failures.
+pub fn project_thread(ask: WaitAsk, fields: Vec<orch_model.Field>, filter: orch_model.Filter) -> contracts.OrchestrationV2ThreadProjection needs { orch_model.Records } fails { Refused } {
+    match (try orch_model.Records.thread(ask.thread_id, fields, filter)) {
+        .Ok(p) => {
+            if p.thread.deleted_at.is_some() || p.thread.project_id.value != ask.project_id { fail refuse_with("thread_not_found", "Thread ${ask.thread_id} was not found in project ${ask.project_id}.") }
+            p.clone()
+        }
+        .Err(_) => fail refuse_with("orchestration_error", "Unable to load thread ${ask.thread_id} in project ${ask.project_id}.")
+    }
+}
+
+/// A run cancelled before it started whose message an earlier, longer-lived run took over.
+priv fn outlived_before_start(r: contracts.OrchestrationV2Run, runs: Vec<contracts.OrchestrationV2Run>) -> bool {
+    if !(r.status is .Cancelled) || r.started_at.is_some() { return false }
+    let .Some(at) = r.completed_at else { return false }
+    for e in runs {
+        if e.ordinal < r.ordinal && !(e.status is .Queued) && (match e.completed_at { .Some(done) => done.epoch_ms >= at.epoch_ms, .None => true }) { return true }
+    }
+    false
+}
+
+/// `latestUnheldRun`
+pub fn latest_unheld_run(runs: Vec<contracts.OrchestrationV2Run>, through: i64) -> Option<contracts.OrchestrationV2Run> {
+    let within: Vec<contracts.OrchestrationV2Run> = [r.clone() for r in runs if r.ordinal <= through]
+    let at: Option<u64> = .None
+    for i in 0..within.len() {
+        if orch_core.is_held(within[i]) || outlived_before_start(within[i], within) { continue }
+        if at is .Some(j) && within[i].ordinal <= within[j].ordinal { continue }
+        at = .Some(i)
+    }
+    match at { .Some(i) => .Some(within[i].clone()), .None => .None }
+}
+
+const NEWEST: i64 = 9007199254740991
+
+/// `latestRestartContinuation`: a restart cuts a run and goes on with it as a new one.
+priv fn continued_run(runs: Vec<contracts.OrchestrationV2Run>, run: contracts.OrchestrationV2Run) -> contracts.OrchestrationV2Run {
+    let current = run.clone()
+    for _hop in 0..runs.len() {
+        let next: Option<u64> = .None
+        for i in 0..runs.len() { if next.is_none() && runs[i].restart_continuation_of_run_id == .Some(current.id.clone()) { next = .Some(i) } }
+        match next { .Some(i) => current = runs[i].clone(), .None => break }
+    }
+    current
+}
+
+/// Whether a run cut by a restart still waits for its continuation to be started or declined.
+pub fn restart_pending(run_id: str) -> bool needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    let id: str = "effect:restart-continuation:$run_id"
+    let read = try store.read { mut d => orch_core.effect(mut d, id)? }
+    read is .Ok(.Some(e)) && e.status is .Pending | .Running
+}
+
+priv struct Seen {
+    run: contracts.OrchestrationV2Run,
+    target: str,
+    pending: bool,
+    settled: bool,
+    result_run: Option<contracts.OrchestrationV2Run> = .None,
+}
+
+priv fn read_runs(ask: WaitAsk) -> Vec<contracts.OrchestrationV2Run> needs { orch_model.Records } fails { Refused } {
+    let filter = match ask.run_id { .Some(id) => orch_model.Filter { run_ids: .Some([id.clone()]), include_restart_continuations: true }, .None => orch_model.Filter {} }
+    project_thread(ask, [.Runs], filter)?.runs
+}
+
+/// Where the awaited run stands. A run nobody named may be cancelled in the queue while its message goes
+/// to an earlier one, which then is the one to wait for.
+priv fn look(ask: WaitAsk, target: str) -> Seen needs { orch_model.Records, store.Store, std.sys.Fs, std.sys.Clock } fails { Refused } {
+    let runs = read_runs(ask)?
+    let found = orch_core.find_run(runs, target) ?? fail refuse_with("run_not_found", "Run $target does not belong to thread ${ask.thread_id}.")
+    let current = if ask.run_id.is_none() && found.status is .Cancelled { latest_unheld_run(runs, found.ordinal) ?? found } else { found }
+    let run = continued_run(runs, current)
+    let ended = is_terminal_status(run.status)
+    let pending = ended && restart_pending(run.id.value)
+    let owes = ask.until_output && run.status is .Completed && run.output_schema.is_some() && run.output.is_none()
+    let out = Seen { run: run.clone(), target: current.id.value.clone(), pending, settled: ended && !pending && !owes }
+    if out.settled && ask.until_settled {
+        out.result_run = settled_answer(ask)?
+        out.settled = out.result_run.is_some()
+    }
+    out
+}
+
+/// The run with the thread's final answer, once nothing it delegated will wake it again.
+priv fn settled_answer(ask: WaitAsk) -> Option<contracts.OrchestrationV2Run> needs { orch_model.Records, store.Store, std.sys.Fs, std.sys.Clock } fails { Refused } {
+    let p = project_thread(ask, [.Runs, .Messages, .Subagents, .ProviderThreads], orch_model.Filter { message_roles: .Some(["user"]), monitor_notifications_only: true })?
+    let progress = orch_core.task_progress(p, false)
+    // Rolled back past all its work, with nothing left running, the thread has no answer to wait for.
+    if progress.result_run.is_none() && !p.runs.any({ r => !is_terminal_status(r.status) }) {
+        let at: Option<u64> = .None
+        for i in 0..p.runs.len() { if !(at is .Some(j) && p.runs[i].ordinal <= p.runs[j].ordinal) { at = .Some(i) } }
+        return match at { .Some(i) => .Some(p.runs[i].clone()), .None => .None }
+    }
+    if !(progress.state is .ResultAvailable) { return .None }
+    match (try orch_core.delegated_result_pending(ask.thread_id, .None)) {
+        .Ok(owed) => if owed { .None } else { progress.result_run.clone() }
+        .Err(_) => fail refuse_with("orchestration_error", "Unable to load thread ${ask.thread_id} in project ${ask.project_id}.")
+    }
+}
+
+/// The newest committed event of a thread.
+pub fn thread_sequence(thread_id: str) -> i64 needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    let read = try store.read { mut d => orch_read.latest_agent_sequence(mut d, thread_id)? }
+    match read { .Ok(n) => n, .Err(_) => 0 }
+}
+
+pub fn wait_for_run(ask: WaitAsk, timeout_ms: i64) -> Waited needs { WaitNeeds } fails { Refused } {
+    let deadline = core.now_ms() + timeout_ms
+    // Read before the runs, so an update in between is noticed.
+    let committed = orch_model.Commits.latest()
+    let sequence = thread_sequence(ask.thread_id)
+    let first = read_runs(ask)?
+    let selected: Option<contracts.OrchestrationV2Run> = match ask.run_id {
+        .Some(id) => .Some(orch_core.find_run(first, id) ?? fail refuse_with("run_not_found", "Run $id does not belong to thread ${ask.thread_id}."))
+        .None => latest_unheld_run(first, NEWEST)
+    }
+    let .Some(start) = selected else { return Waited {} }
+    let seen = look(ask, start.id.value)?
+    while !seen.settled {
+        let left = deadline - core.now_ms()
+        if left <= 0 || std.tasks.scope_cancelled() { break }
+        committed = orch_model.Commits.wait(committed, std.num.min(left.to_u64(), WAIT_SLICE_MS))
+        let now = thread_sequence(ask.thread_id)
+        // A declined continuation commits no event.
+        if now == sequence && !seen.pending { continue }
+        sequence = now
+        seen = look(ask, seen.target)?
+    }
+    // The run may have ended just as the time ran out, so the last look decides.
+    if !seen.settled { seen = look(ask, seen.target)? }
+    Waited { run: .Some(seen.run.clone()), timed_out: !seen.settled, result_run: seen.result_run.clone() }
+}
+
+// ---- settle when the turn ends -----------------------------------------------------------------
+
+const SETTLE_WAIT_MS: i64 = 86_400_000
+
+@derive(Eq, Show)
+pub struct SettleRequest {
+    pub thread_id: str,
+    pub run_id: str,
+    pub requested_at: i64,
+    /// The run it asked in completed, so only what follows it can stop the settle.
+    pub ended: bool = false,
+    /// The thread's newest event when this was last looked at.
+    pub sequence: i64 = -1,
+}
+
+/// Settles agents asked for from inside their own turn. A restart forgets them, as TypeScript's does.
+pub shareable service SettleLater {
+    fn add(r: SettleRequest)
+    fn all() -> Vec<SettleRequest>
+    /// Replaces the entry for the same run, or drops it with `.None`.
+    fn put(run_id: str, r: Option<SettleRequest>)
+}
+
+priv fn no_settles() -> std.sync.Shared<std.sync.Mutex<Vec<SettleRequest>>> { std.sync.Shared.new_mutex<Vec<SettleRequest>>([]) }
+
+pub layer SettleLater.Live: SettleLater {
+    let held: std.sync.Shared<std.sync.Mutex<Vec<SettleRequest>>> = no_settles()
+    fn add(r: SettleRequest) { std.sync.Shared.with_mutex(held, { mut h => h.push(r.clone()) }) }
+    fn all() -> Vec<SettleRequest> { std.sync.Shared.with_mutex(held, { mut h => h.clone() }) }
+    fn put(run_id: str, r: Option<SettleRequest>) {
+        std.sync.Shared.with_mutex(held, { mut h =>
+            h.retain { x => x.run_id != run_id }
+            if r is .Some(x) { h.push(x.clone()) }
+        })
+    }
+}
+
+pub fn settle_when_done(r: SettleRequest) needs { SettleLater } { SettleLater.add(r) }
+
+pub layer SettleLater.Loops: core.Loops needs { core.Loops, SettleLater, orch_model.Orchestrator, orch_model.Records, store.Store, std.sys.Fs, std.sys.Clock } {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: "mcp.settle", every_ms: 500 })
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) {
+        match name {
+            "mcp.settle" => settle_due()
+            _ => core.Loops.run(name, arg)
+        }
+    }
+}
+
+priv fn settle_due() needs { SettleLater, orch_model.Orchestrator, orch_model.Records, store.Store, std.sys.Fs, std.sys.Clock } {
+    for r in SettleLater.all() {
+        if core.now_ms() - r.requested_at > SETTLE_WAIT_MS {
+            SettleLater.put(r.run_id, .None)
+            continue
+        }
+        let sequence = thread_sequence(r.thread_id)
+        if sequence == r.sequence { continue }
+        let step = try settle_step(r, sequence)
+        match step {
+            .Ok(next) => SettleLater.put(r.run_id, next)
+            .Err(_) => SettleLater.put(r.run_id, .None)
+        }
+    }
+}
+
+priv fn is_automatic(m: contracts.OrchestrationV2ConversationMessage) -> bool { m.role is .User && (m.notification.is_some() || m.delegated_completion.is_some()) }
+
+/// One look at a pending settle. `.None` when it is over, settled or not: a new user turn or an
+/// unsuccessful ending leaves the thread active.
+priv fn settle_step(r: SettleRequest, sequence: i64) -> Option<SettleRequest> needs { orch_model.Orchestrator, orch_model.Records, store.Store, std.sys.Fs, std.sys.Clock } fails { Refused } {
+    let .Some(thread) = stored_thread(r.thread_id)? else { return .None }
+    let ask = WaitAsk { thread_id: r.thread_id.clone(), project_id: thread.project_id.value.clone(), run_id: .Some(r.run_id.clone()) }
+    let seen = look(ask, r.run_id)?
+    let again = SettleRequest { sequence, ..r.clone() }
+    if !seen.settled {
+        // Its continuation is decided outside the event log.
+        if seen.pending { again.sequence = -1 }
+        return .Some(again)
+    }
+    if !(seen.run.status is .Completed) { return .None }
+    let run = seen.run.clone()
+    if !r.ended {
+        // A message steered into this run and read after the request supersedes it.
+        let p = project_thread(ask, [.TurnItems], orch_model.Filter { turn_item_run_ids: .Some([.Some(run.id.value.clone())]), turn_item_types: .Some(["user_message"]) })?
+        for i in p.turn_items { if i is .UserMessage(m) && m.input_intent is .Steer | .PromotedQueuedToSteer && m.completed_at is .Some(at) && at.epoch_ms >= r.requested_at { return .None } }
+        again.ended = true
+    }
+    let p = project_thread(ask, [.Runs], orch_model.Filter {})?
+    // Settling ends every watch; one started after asking to settle must outlive it.
+    for l in orch_core.pull_requests_of(p.thread) { if l.watch is .Some(w) && (core.parse_iso(w.started_at) ?? 0) >= r.requested_at { return .None } }
+    let later: Vec<contracts.OrchestrationV2Run> = [x.clone() for x in p.runs if x.ordinal > run.ordinal]
+    let cancelled: Vec<str> = [x.user_message_id.value.clone() for x in later if x.status is .Cancelled]
+    // Send now cancels a queued run and moves its message into the running turn.
+    let steered: Set<str> = Set.new()
+    if !cancelled.is_empty() { for m in project_thread(ask, [.Messages], orch_model.Filter { message_ids: .Some(cancelled) })?.messages { if m.run_id == .Some(run.id.clone()) { let _ = steered.insert(m.id.value.clone()) } } }
+    let following: Vec<contracts.OrchestrationV2Run> = [x.clone() for x in later if !(x.status is .Cancelled) || !steered.contains(x.user_message_id.value)]
+    if !following.is_empty() {
+        let messages = project_thread(ask, [.Messages], orch_model.Filter { message_run_ids: .Some([x.id.value.clone() for x in following]), message_roles: .Some(["user"]) })?.messages
+        let automatic: Set<str> = Set.new()
+        for m in messages { if is_automatic(m) { let _ = automatic.insert(m.id.value.clone()) } else { return .None } }
+        for x in following { if !automatic.contains(x.user_message_id.value) { return .None } }
+        for x in following { if !(x.status is .Queued) && !is_terminal_status(x.status) { return .Some(again) } }
+        // A wake cancelled before it started did nothing: its result was already read in the turn.
+        for x in following { if !(x.status is .Queued | .Completed) && !orch_core.cancelled_before_start(x) { return .None } }
+    }
+    let newest: Option<u64> = .None
+    for i in 0..p.runs.len() { if !(newest is .Some(j) && p.runs[i].ordinal <= p.runs[j].ordinal) { newest = .Some(i) } }
+    let .Some(at) = newest else { return .None }
+    let command: contracts.OrchestrationV2ServerCommand = .ThreadSettle(contracts.OrchestrationV2CommandThreadSettle {
+        command_id: contracts.CommandId { value: "server:settle-after-run:${r.run_id}:$sequence" },
+        thread_id: contracts.ThreadId { value: r.thread_id.clone() },
+        expected_latest_run_id: .Some(p.runs[at].id.clone()),
+    })
+    match (try orch_model.Orchestrator.dispatch(command)) {
+        .Ok(_) => .None
+        // A notification can start between the read and the guarded command.
+        .Err(e) => if e.tag is .Dispatch | .CommandPreviouslyRejected { .Some(again) } else { .None }
+    }
+}
+
+// ---- the tool ----------------------------------------------------------------------------------
+
+pub fn shown_status(s: contracts.OrchestrationV2RunStatus) -> contracts.OrchestratorMcpThreadStatus {
+    match s {
+        .Preparing => .Preparing
+        .Queued => .Queued
+        .Starting => .Starting
+        .Running => .Running
+        .Waiting => .Waiting
+        .Completed => .Completed
+        .Interrupted => .Interrupted
+        .Failed => .Failed
+        .Cancelled => .Cancelled
+        .RolledBack => .RolledBack
+    }
+}
+
+priv fn thread_wait(c: ToolCall) -> Outcome needs { WaitNeeds } fails { Refused } {
+    let input: contracts.OrchestratorMcpThreadWaitInput = arguments_of(c)?
+    read_here(c, match input.environment_id { .Some(e) => .Some(e.value.clone()), .None => .None })?
+    let caller = service_caller(c.scope)?
+    let thread_id: str = input.thread_id.value.clone()
+    let target = service_target(caller, thread_id)?
+    let ask = WaitAsk { thread_id: thread_id.clone(), project_id: target.project_id.value.clone(), run_id: match input.run_id { .Some(r) => .Some(r.value.clone()), .None => .None }, until_settled: input.until_delegated_work_settled ?? false, until_output: input.until_output ?? false }
+    let waited = wait_for_run(ask, wait_milliseconds(input.timeout_ms))?
+    let status: contracts.OrchestratorMcpThreadStatus = match waited.run { .Some(r) => shown_status(orch_core.run_outcome(r)), .None => .Idle }
+    // A task's first run has no task id; the child's untagged runs go on with that task until it has
+    // a result.
+    let tagged: Option<str> = match waited.run { .Some(r) => match r.delegated_task_id { .Some(t) => .Some(t.value.clone()), .None => .None }, .None => .None }
+    let task_id: Option<str> = if tagged.is_some() { tagged.clone() } else if target.forked_from is .Some(.Node(n)) { .Some(n.node_id.value.clone()) } else { .None }
+    let wakes = false
+    if waited.timed_out && !(status is .Waiting) && caller.thread is .Some(own) && task_id is .Some(task) {
+        for t in tasks_of(own.id.value, [task.clone()])? {
+            if t.id.value == task && t.origin is .AppOwned && t.child_thread_id == .Some(input.thread_id.clone()) && !(t.completion_delivery is .Some(d) && d.state is .Disposed) && (tagged.is_some() || t.result.is_none()) { wakes = true }
+        }
+        // A child waiting on a question or an approval needs an answer, not a wake.
+        if wakes {
+            let p = service_records(thread_id, [.RuntimeRequests], orch_model.Filter {})?
+            for r in p.runtime_requests { if r.status is .Pending && r.response_capability is .Live(_) { wakes = false } }
+        }
+    }
+    .Value { json: contracts.encode(contracts.OrchestratorMcpThreadWaitResult {
+        thread_id: input.thread_id.clone(),
+        run_id: match waited.run { .Some(r) => .Some(r.id.clone()), .None => .None },
+        status,
+        timed_out: waited.timed_out,
+        next: if wakes { .Some(RUNNING_TASK_NEXT) } else { .None },
+        result_run: match waited.result_run { .Some(r) => .Some(contracts.OrchestratorMcpThreadWaitResultResultRun { run_id: r.id.clone(), status: orch_core.run_outcome(r) }), .None => .None },
+        output: match waited.run { .Some(r) => match r.output { .Some(o) => .Some(o.value.clone()), .None => .None }, .None => .None },
+    }) }
+}
+
+// ---- the orchestrator service's own reads ------------------------------------------------------
+
+pub fn read_failure(thread_id: str) -> Refused { refuse_with("orchestration_error", "Unable to read thread $thread_id: Failed to load orchestration projection for thread $thread_id.") }
+
+/// `loadCaller` of `OrchestratorMcpService`: a thread it cannot read says so.
+pub fn service_caller(s: Scope) -> Caller needs { orch_model.Records } fails { Refused } {
+    let .Some(t) = s.thread else { return known_caller(s)? }
+    let row = match (try orch_model.Records.find_thread(t.thread_id)) { .Ok(.Some(x)) => x.clone(), _ => fail read_failure(t.thread_id) }
+    Caller { scope: s.clone(), thread: .Some(row.clone()), runtime_mode: row.runtime_mode, interaction_mode: row.interaction_mode }
+}
+
+/// `loadTargetThread`, and the caller's own thread as it was read.
+pub fn service_target(c: Caller, thread_id: str) -> contracts.OrchestrationV2AppThread needs { orch_model.Records } fails { Refused } {
+    if c.thread is .Some(own) && own.id.value == thread_id { return own.clone() }
+    let found = match (try orch_model.Records.find_thread(thread_id)) { .Ok(x) => x.clone(), .Err(_) => fail refuse_with("orchestration_error", "Failed to load orchestration projection for thread $thread_id.") }
+    if found is .Some(t) && t.deleted_at.is_none() { return t.clone() }
+    fail thread_not_found(c.scope, thread_id, "Thread $thread_id was not found.")
+}
+
+pub fn service_records(thread_id: str, fields: Vec<orch_model.Field>, filter: orch_model.Filter) -> contracts.OrchestrationV2ThreadProjection needs { orch_model.Records } fails { Refused } {
+    match (try orch_model.Records.thread(thread_id, fields, filter)) { .Ok(p) => p.clone(), .Err(_) => fail read_failure(thread_id) }
+}
+
+/// Only the tasks named: a dispatcher's thread holds thousands, each with its whole prompt.
+pub fn tasks_of(thread_id: str, task_ids: Vec<str>) -> Vec<contracts.OrchestrationV2Subagent> needs { orch_model.Records } fails { Refused } {
+    service_records(thread_id, [.Subagents], orch_model.Filter { subagent_ids: .Some(task_ids.clone()) })?.subagents
+}

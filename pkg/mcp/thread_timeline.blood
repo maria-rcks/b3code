@@ -1,0 +1,218 @@
+/// A thread's timeline as readers see it: which rows show, in which order, across the threads a fork
+/// inherits from (`readTimelineIndex` and `getTimelinePage` of `ProjectionStore.ts`,
+/// `shared/orchestrationV2Timeline.ts`).
+///
+/// The index holds a row's identity and what decides whether it shows; payloads are read for the page
+/// alone. TypeScript also reads a window of a thread without the index; the answers are the same.
+///
+/// Covers [[TimelineAsk]], [[TimelineRow]], [[TimelinePage]], [[timeline_page]].
+namespace mcp
+
+pub struct TimelineAsk {
+    pub after: Option<i64> = .None,
+    /// Reads the newest rows before this position.
+    pub before: Option<i64> = .None,
+    pub limit: u64,
+    /// Every row, not only messages and plans.
+    pub activity: bool = false,
+    pub item_id: Option<str> = .None,
+}
+
+pub struct TimelineRow {
+    pub position: i64,
+    pub visibility: contracts.OrchestrationV2ProjectedTurnItemVisibility,
+    pub source_thread_id: str,
+    pub item: contracts.OrchestrationV2TurnItem,
+}
+
+pub struct TimelinePage {
+    pub rows: Vec<TimelineRow>,
+    pub total: i64,
+    pub has_more: bool,
+    pub has_earlier: bool,
+}
+
+priv struct IndexRow {
+    id: str,
+    thread_id: str,
+    run_id: Option<str>,
+    node_id: Option<str>,
+    kind: str,
+    cancelled: bool,
+    queued_turn: bool,
+    visibility: contracts.OrchestrationV2ProjectedTurnItemVisibility = .Local,
+    /// A fork's marker, which no table holds.
+    synthetic: Option<contracts.OrchestrationV2TurnItem> = .None,
+}
+
+priv struct IndexRun { id: str, status: str, started: bool, ordinal: i64 }
+priv struct IndexAttempt { run_id: str, root_node_id: str, status: str }
+
+/// What hides rows: rolled back runs, input held in the queue, and the stop a plain steer left behind.
+priv struct Hiding {
+    runs: Map<str, str>,
+    superseded: Set<str>,
+    interrupted: Set<str>,
+}
+
+priv fn hiding_of(runs: Vec<IndexRun>, attempts: Vec<IndexAttempt>, items: Vec<IndexRow>) -> Hiding {
+    let h = Hiding { runs: Map.new(), superseded: Set.new(), interrupted: Set.new() }
+    for r in runs { if r.status == "rolled_back" || r.status == "queued" || (r.status == "cancelled" && !r.started) { h.runs.insert(r.id.clone(), r.status.clone()) } }
+    for a in attempts { if a.status == "superseded" { let _ = h.superseded.insert("${a.run_id}\u{0}${a.root_node_id}") } }
+    if h.superseded.len() > 0 { for i in items { if i.kind == "run_interrupt_request" && !i.cancelled { let _ = h.interrupted.insert(i.run_id.clone() ?? "") } } }
+    h
+}
+
+priv fn row_shows(h: Hiding, i: IndexRow) -> bool {
+    let .Some(run) = i.run_id else { return true }
+    if h.runs.get_view(run) is .Some(status) {
+        if status == "rolled_back" { return false }
+        if i.queued_turn && i.kind == "user_message" { return false }
+    }
+    !(i.kind == "run_interrupt_result" && i.node_id is .Some(node) && h.superseded.contains("$run\u{0}$node") && !h.interrupted.contains(run))
+}
+
+priv struct TimelineIndex {
+    thread: contracts.OrchestrationV2AppThread,
+    runs: Vec<IndexRun>,
+    attempts: Vec<IndexAttempt>,
+    local: Vec<IndexRow>,
+    visible: Vec<IndexRow>,
+}
+
+priv fn inherited_fork(t: contracts.OrchestrationV2AppThread) -> Option<(str, str)> {
+    // A side chat shows only its own rows.
+    if t.forked_from is .Some(.Run(f)) && t.lineage.side_chat != .Some(true) { return .Some((f.thread_id.value.clone(), f.run_id.value.clone())) }
+    .None
+}
+
+priv fn read_index_runs(mut d: db.Db, thread_id: str) -> Vec<IndexRun> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT run_id, status, json_extract(payload_json, '$$.startedAt') IS NOT NULL, ordinal FROM orchestration_v2_projection_runs WHERE thread_id = ? ORDER BY ordinal ASC, run_id ASC", [db.text(thread_id)])?
+    [IndexRun { id: rows.text(i, 0), status: rows.text(i, 1), started: rows.int(i, 2) == 1, ordinal: rows.int(i, 3) } for i in 0..rows.len()]
+}
+
+priv fn read_index_attempts(mut d: db.Db, thread_id: str) -> Vec<IndexAttempt> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT run_id, root_node_id, status FROM orchestration_v2_projection_run_attempts WHERE thread_id = ? AND status IN ('superseded', 'cancelled')", [db.text(thread_id)])?
+    [IndexAttempt { run_id: rows.text(i, 0), root_node_id: rows.opt_text(i, 1) ?? "", status: rows.text(i, 2) } for i in 0..rows.len()]
+}
+
+/// The runs a fork inherits: recorded when it was made, else worked out from its source.
+priv fn fork_source_runs(mut d: db.Db, thread_id: str) -> Set<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT value FROM json_each((SELECT COALESCE(fork.fork_run_ids_json, (SELECT json_group_array(run.run_id) FROM orchestration_v2_projection_runs AS run WHERE run.thread_id = json_extract(fork.payload_json, '$$.forkedFrom.threadId') AND run.ordinal <= (SELECT ordinal FROM orchestration_v2_projection_runs WHERE run_id = json_extract(fork.payload_json, '$$.forkedFrom.runId')) AND NOT COALESCE(run.status = 'rolled_back' AND julianday(run.completed_at) < julianday(fork.created_at), 0))) FROM orchestration_v2_projection_threads AS fork WHERE fork.thread_id = ?))", [db.text(thread_id)])?
+    let out: Set<str> = Set.new()
+    for i in 0..rows.len() { let _ = out.insert(rows.text(i, 0)) }
+    out
+}
+
+/// The rows a fork shows of its source: those through the run it forked from, however the source was
+/// rewound since.
+priv fn inherited_rows(mut d: db.Db, thread_id: str, source: TimelineIndex, run_id: str) -> Vec<IndexRow> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let last: Option<i64> = .None
+    for r in source.runs { if r.id == run_id { last = .Some(r.ordinal) } }
+    let .Some(through) = last else { return [] }
+    let members = fork_source_runs(mut d, thread_id)?
+    let ordinals: Map<str, i64> = Map.new()
+    for r in source.runs { if members.contains(r.id) { ordinals.insert(r.id.clone(), r.ordinal) } }
+    // A run rewound after the fork still counts as delivered, unless it was cancelled in the queue.
+    let cancelled: Set<str> = Set.new()
+    for a in source.attempts { if a.status == "cancelled" { let _ = cancelled.insert(a.run_id.clone()) } }
+    let runs: Vec<IndexRun> = []
+    for r in source.runs {
+        if r.status != "rolled_back" {
+            runs.push(r.clone())
+        } else if cancelled.contains(r.id) {
+            runs.push(IndexRun { status: "cancelled", ..r.clone() })
+        }
+    }
+    let h = hiding_of(runs, source.attempts, source.local)
+    let imported = source.thread.history_origin is .Some(.V1Import)
+    let out: Vec<IndexRow> = []
+    for i in source.visible { if i.thread_id != source.thread.id.value || i.kind == "fork" { out.push(IndexRow { visibility: .Inherited, ..i.clone() }) } }
+    for i in source.local {
+        let kept = match i.run_id { .Some(run) => (ordinals.get_cloned(run) ?? through + 1) <= through, .None => imported }
+        if kept && row_shows(h, i) { out.push(IndexRow { visibility: .Inherited, ..i.clone() }) }
+    }
+    out
+}
+
+priv fn fork_marker(t: contracts.OrchestrationV2AppThread, source: str, run: str) -> IndexRow {
+    let id: str = "turn-item:fork:${t.id.value}"
+    let item: contracts.OrchestrationV2TurnItem = .Fork(contracts.OrchestrationV2TurnItemFork {
+        id: contracts.TurnItemId { value: id.clone() }, thread_id: t.id.clone(), run_id: .None, node_id: .None, provider_thread_id: .None, provider_turn_id: .None, native_item_ref: .None, parent_item_id: .None,
+        ordinal: 0, status: .Completed, title: .Some("Forked from conversation"), started_at: .None, completed_at: .Some(t.created_at), updated_at: t.created_at,
+        source: .Run(contracts.OrchestrationV2AppThreadForkedFromRun { thread_id: contracts.ThreadId { value: source.clone() }, run_id: contracts.RunId { value: run.clone() } }), target_thread_id: t.id.clone(),
+    })
+    IndexRow { id, thread_id: source.clone(), run_id: .None, node_id: .None, kind: "fork", cancelled: false, queued_turn: false, visibility: .Synthetic, synthetic: .Some(item) }
+}
+
+priv fn timeline_index(mut d: db.Db, thread_id: str, seen: Vec<str>) -> Option<TimelineIndex> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let .Some(thread) = orch_core.find_thread(mut d, thread_id)? else { return .None }
+    let runs = read_index_runs(mut d, thread_id)?
+    let attempts = read_index_attempts(mut d, thread_id)?
+    let rows = db.query(mut d, "SELECT item.turn_item_id, item.run_id, item.node_id, item.type, item.status = 'cancelled', CASE WHEN item.type = 'user_message' THEN json_extract(item.payload_json, '$$.inputIntent') = 'queued_turn' ELSE 0 END FROM orchestration_v2_projection_turn_items AS item WHERE item.thread_id = ? ORDER BY item.ordinal ASC, item.turn_item_id ASC", [db.text(thread_id)])?
+    let local: Vec<IndexRow> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { local.push(IndexRow { id: rows.text(i, 0), thread_id: thread_id.clone(), run_id: rows.opt_text(i, 1), node_id: rows.opt_text(i, 2), kind: rows.text(i, 3), cancelled: rows.int(i, 4) == 1, queued_turn: rows.int(i, 5) == 1 }) }
+    let h = hiding_of(runs, attempts, local)
+    let own: Vec<IndexRow> = [i.clone() for i in local if row_shows(h, i)]
+    let out = TimelineIndex { thread: thread.clone(), runs, attempts, local, visible: [] }
+    let .Some(fork) = inherited_fork(thread) else {
+        out.visible = own
+        return .Some(out)
+    }
+    if seen.contains(fork.0) {
+        out.visible = own
+        return .Some(out)
+    }
+    let path = seen.clone()
+    path.push(thread_id.clone())
+    let visible: Vec<IndexRow> = []
+    if timeline_index(mut d, fork.0, path)? is .Some(source) { visible = inherited_rows(mut d, thread_id, source, fork.1)? }
+    visible.push(fork_marker(thread, fork.0, fork.1))
+    for i in own { visible.push(i.clone()) }
+    out.visible = visible
+    .Some(out)
+}
+
+priv fn is_message_row(kind: str) -> bool { kind == "user_message" || kind == "assistant_message" || kind == "proposed_plan" }
+
+/// `.None` when the thread does not exist.
+pub fn timeline_page(mut d: db.Db, thread_id: str, ask: TimelineAsk) -> Option<TimelinePage> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    db.begin(mut d)?
+    defer end_timeline(mut d)
+    let .Some(index) = timeline_index(mut d, thread_id, [])? else { return .None }
+    let in_view: Vec<i64> = []
+    for i in 0..index.visible.len() {
+        let wanted = match ask.item_id { .Some(id) => index.visible[i].id == id, .None => ask.activity || is_message_row(index.visible[i].kind) }
+        if wanted { in_view.push(i.to_i64()) }
+    }
+    let after = ask.after ?? -1
+    let matching: Vec<i64> = [p for p in in_view if ask.item_id.is_some() || (p > after && !(ask.before is .Some(b) && p >= b))]
+    let from: u64 = if ask.before.is_some() && matching.len() > ask.limit { matching.len() - ask.limit } else { 0 }
+    let to = std.num.min(from + ask.limit, matching.len())
+    let page: Vec<i64> = [matching[i] for i in from..to]
+    let start: i64 = if page.is_empty() { after + 1 } else { page[0] }
+    let ids: Vec<str> = []
+    for p in page { if index.visible[p.to_u64()].synthetic.is_none() { ids.push(index.visible[p.to_u64()].id.clone()) } }
+    let payloads: Map<str, contracts.OrchestrationV2TurnItem> = Map.new()
+    if !ids.is_empty() {
+        let found: Vec<contracts.OrchestrationV2TurnItem> = orch_core.decode_all(db.query(mut d, "SELECT item.payload_json FROM json_each(?) AS wanted CROSS JOIN orchestration_v2_projection_turn_items AS item ON item.turn_item_id = wanted.value", [orch_core.id_list(ids)])?, "turn item")?
+        for x in found { payloads.insert(orch_model.item_id(x), x.clone()) }
+    }
+    let rows: Vec<TimelineRow> = []
+    for p in page {
+        let i = index.visible[p.to_u64()].clone()
+        let item: contracts.OrchestrationV2TurnItem = if i.synthetic is .Some(x) { x.clone() } else { payloads.get_cloned(i.id) ?? fail db.SqlError { code: 0, message: "Timeline item disappeared during snapshot" } }
+        rows.push(TimelineRow { position: p, visibility: i.visibility, source_thread_id: i.thread_id.clone(), item })
+    }
+    let last_in_view: i64 = if in_view.is_empty() { -1 } else { in_view[in_view.len() - 1] }
+    let first_in_view: i64 = if in_view.is_empty() { start } else { in_view[0] }
+    .Some(TimelinePage {
+        rows,
+        total: index.visible.len().to_i64(),
+        has_more: match ask.before { .Some(b) => last_in_view >= b, .None => matching.len() > page.len() },
+        has_earlier: first_in_view < start,
+    })
+}
+
+/// A read snapshot has nothing to lose, whatever ending it says.
+priv fn end_timeline(mut d: db.Db) needs { std.sys.Fs } { let _ = try db.rollback(mut d) }

@@ -1,0 +1,306 @@
+/// `t3_thread_send`, `t3_thread_interrupt` and `t3_thread_update` (`sendToThread` and
+/// `interruptThread` of `ThreadManagementService.ts` with their `OrchestratorMcpService.ts` halves,
+/// `ThreadMetadataMcpService.ts`).
+///
+/// Covers [[SendAsk]], [[Sent]], [[send_to_thread]], [[stop_delegated]].
+namespace mcp
+
+pub bundle SendNeeds = { settings.Settings, folders.Deps, ThreadNeeds }
+
+priv fn environment_of(e: Option<contracts.EnvironmentId>) -> Option<str> { match e { .Some(x) => .Some(x.value.clone()), .None => .None } }
+
+// ---- rename ------------------------------------------------------------------------------------
+
+priv fn thread_update(c: ToolCall) -> Outcome needs { ThreadNeeds } fails { Refused } {
+    write_here(c, text_argument(raw_arguments(c), "environmentId"))?
+    let input: contracts.ThreadMetadataMcpUpdateInput = arguments_of(c)?
+    let named: Option<str> = match input.thread_id { .Some(t) => .Some(t.value.clone()), .None => .None }
+    let caller = threads_writer(c.scope, [named.clone()])?
+    let thread_id = meant_thread(caller, named)?
+    let found = match (try orch_model.Records.find_thread(thread_id)) { .Ok(t) => t.clone(), .Err(_) => fail refuse_with("orchestration_error", "Unable to locate thread $thread_id: Failed to load orchestration projection for thread $thread_id.") }
+    if !(found is .Some(t) && t.deleted_at.is_none()) { fail thread_not_found(c.scope, thread_id, "Thread $thread_id was not found.") }
+    let action = enum_name(input.action)
+    let command_id = contracts.CommandId { value: stable_id("command", c.scope, ["thread-update", thread_id.clone(), action.clone(), request_key(input.client_request_id)]) }
+    let command = contracts.OrchestrationV2CommandThreadMetadataUpdate { command_id: command_id.clone(), thread_id: contracts.ThreadId { value: thread_id.clone() } }
+    if input.action is .Rename { command.title = match first_line_title(input.title) { .Some(t) => .Some(t.clone()), .None => input.title.clone() } } else { command.regenerate_title = .Some(true) }
+    let sent = match send_within(caller, .ThreadMetadataUpdate(command), ABOVE_CALLER)? {
+        .Ok(d) => d.clone()
+        .Err(e) => fail refuse_with("orchestration_error", "Unable to $action for thread $thread_id: ${e.message}")
+    }
+    // A retry may find its events compacted away; then the thread itself answers.
+    let after: Option<contracts.OrchestrationV2AppThread> = .None
+    for e in sent.events { if after.is_none() && e.event is .ThreadArchived(x) && x.type_ is .ThreadMetadataUpdated { after = .Some(x.payload.clone()) } }
+    if after.is_none() { after = stored_thread(thread_id)? }
+    let .Some(t) = after else { fail refuse_with("orchestration_error", "Thread $thread_id metadata update completed without a resultant state.") }
+    .Value { json: contracts.encode(contracts.ThreadMetadataMcpUpdateResult { thread_id: t.id.clone(), action: input.action, command_id, sequence: sent.sequence, title: t.title.clone(), title_regeneration: shown_regeneration(t), linked_pull_request: t.linked_pull_request ?? .None, updated_at: iso_text(t.updated_at) }) }
+}
+
+// ---- send --------------------------------------------------------------------------------------
+
+pub struct SendAsk {
+    pub thread_id: str,
+    pub project_id: str,
+    pub command_id: contracts.CommandId,
+    pub message_id: str,
+    pub text: str,
+    pub attachments: Vec<contracts.ChatAttachment> = [],
+    /// `auto`, `queue`, `steer` or `restart`.
+    pub mode: str = "auto",
+    pub fresh_context: bool = false,
+    pub output_schema: Option<Map<str, contracts.Json>> = .None,
+    pub sender_thread_id: Option<contracts.ThreadId> = .None,
+    pub linked_sender: Option<contracts.OrchestrationV2LinkedSender> = .None,
+}
+
+pub struct Sent {
+    pub run: contracts.OrchestrationV2Run,
+    pub delivery: contracts.OrchestratorMcpThreadSendResultDelivery,
+    pub attachments: Vec<contracts.ChatAttachment>,
+}
+
+priv fn steerable_run(p: contracts.OrchestrationV2ThreadProjection) -> Option<contracts.OrchestrationV2Run> {
+    let at: Option<u64> = .None
+    for i in 0..p.runs.len() {
+        let r = p.runs[i].clone()
+        if !(r.status is .Running) || r.active_attempt_id.is_none() || !p.provider_turns.any({ t => t.run_attempt_id == r.active_attempt_id && t.status is .Running }) { continue }
+        if at is .Some(j) && r.ordinal <= p.runs[j].ordinal { continue }
+        at = .Some(i)
+    }
+    match at { .Some(i) => .Some(p.runs[i].clone()), .None => .None }
+}
+
+/// The dispatch failed: `said` starts the sentence an agent reads.
+priv fn send_failed(said: str, e: orch_model.DispatchError) -> Refused { refuse_with("orchestration_error", "$said: ${dispatch_text(e)}") }
+
+/// `sendToThread`: starts, queues, steers or restarts, as the thread's state and `mode` say, then reads
+/// back the run that took the message.
+pub fn send_to_thread(c: Caller, ask: SendAsk, said: str) -> Sent needs { SendNeeds } fails { Refused } {
+    let at = WaitAsk { thread_id: ask.thread_id.clone(), project_id: ask.project_id.clone() }
+    let target = project_thread(at, [.Runs, .ProviderTurns], orch_model.Filter {})?
+    if target.thread.archived_at.is_some() { fail refuse_with("thread_not_sendable", "Thread ${ask.thread_id} is archived and cannot receive messages.") }
+    if ask.output_schema is .Some(schema) && orch_core.output_request_problem(schema, ask.text, ask.attachments.len()) is .Some(why) { fail invalid_request(why) }
+    let running = steerable_run(target)
+    // A fresh send, or one that asks for a result, never joins a running turn.
+    let new_turn = ask.fresh_context || ask.output_schema.is_some()
+    let mode: str = if new_turn && (ask.mode == "steer" || ask.mode == "restart") { "queue" } else { ask.mode.clone() }
+    let explicit = mode == "steer" || mode == "restart"
+    let replay = has_receipt(ask.command_id.value)
+    // A receipt outlives the turn it steered; the command then checks and repeats it.
+    if explicit && running.is_none() && !replay { fail refuse_with("thread_not_sendable", "Thread ${ask.thread_id} has no running turn that can be ${if mode == "steer" { "steered" } else { "restarted" }}. Send with mode: \"auto\" or \"queue\" to start a new turn there.") }
+    let dispatch_mode: contracts.OrchestrationV2CommandMessageDispatchDispatchMode = .StartImmediately(contracts.OrchestrationV2CommandMessageDispatchDispatchModeStartImmediately {})
+    let steers = false
+    if !new_turn && (explicit || mode == "auto") && running is .Some(r) {
+        if mode == "restart" {
+            dispatch_mode = .RestartActive(contracts.OrchestrationV2CommandMessageDispatchDispatchModeRestartActive { target_run_id: r.id.clone() })
+        } else {
+            dispatch_mode = .SteerActive(contracts.OrchestrationV2CommandMessageDispatchDispatchModeSteerActive { target_run_id: r.id.clone() })
+            steers = true
+        }
+    } else if mode == "queue" || (new_turn && running.is_some()) {
+        dispatch_mode = .QueueAfterActive(contracts.OrchestrationV2CommandMessageDispatchDispatchModeQueueAfterActive {})
+    }
+    // Starting would fail on its own after the send reported success. A live steer needs no workspace.
+    if !steers && !replay && target.thread.worktree_path.is_some() {
+        let fenced = target.thread.link_origin is .Some(o) && !o.adopted && !(o.access is .Some(.FullAccess))
+        let place = folders.ThreadPlace { project_id: ask.project_id.clone(), worktree_path: target.thread.worktree_path.clone(), branch: target.thread.branch.clone(), link_fenced: fenced }
+        if (try folders.restore(place)) is .Err(e) { fail refuse_with("thread_not_sendable", "Couldn't recreate the missing workspace of thread ${ask.thread_id}, so the message was not sent. ${e.message()}") }
+    }
+    let instance: str = target.thread.model_selection.instance_id.value.clone()
+    if !replay && !orch_threads.provider_instance_enabled(settings_or_empty(), ask.project_id, instance) { fail invalid_request("Provider instance \"$instance\" is disabled for project ${ask.project_id}.") }
+    let command: contracts.OrchestrationV2ServerCommand = .MessageDispatch(contracts.OrchestrationV2CommandMessageDispatch {
+        created_by: .Agent, creation_source: .Mcp, sender_thread_id: ask.sender_thread_id.clone(), linked_sender: ask.linked_sender.clone(),
+        fresh_context: if ask.fresh_context { .Some(true) } else { .None }, output_schema: ask.output_schema.clone(),
+        command_id: ask.command_id.clone(), thread_id: contracts.ThreadId { value: ask.thread_id.clone() }, message_id: contracts.MessageId { value: ask.message_id.clone() },
+        text: ask.text.clone(), attachments: ask.attachments.clone(), dispatch_mode,
+        delivery_intent: if mode == "auto" { .Some(.Auto) } else { .None }, explicit_queue: mode == "queue",
+    })
+    let sent = match send_within(c, command, ABOVE_CALLER)? { .Ok(d) => d.clone(), .Err(e) => fail send_failed(said, e) }
+    let after = project_thread(at, [.Runs, .Messages, .TurnItems], orch_model.Filter { message_ids: .Some([ask.message_id.clone()]), turn_item_types: .Some(["user_message"]) })?
+    let lost = refuse_with("orchestration_error", "Message ${ask.message_id} was accepted on thread ${ask.thread_id} without a durable run projection.")
+    let message = orch_core.find_message(after.messages, ask.message_id) ?? fail lost
+    let run_id: str = match message.run_id { .Some(r) => r.value.clone(), .None => fail lost }
+    let run = orch_core.find_run(after.runs, run_id) ?? fail lost
+    let intent: Option<contracts.OrchestrationV2UserMessageInputIntent> = .None
+    for i in after.turn_items { if intent.is_none() && i is .UserMessage(m) && m.message_id.value == ask.message_id { intent = .Some(m.input_intent) } }
+    if intent.is_none() && !(run.status is .Queued) { fail lost }
+    // A provider without interrupt-and-restart stops the turn and runs the restart as the next one. Read
+    // from this command's own events, so a repeat agrees.
+    let restarted = false
+    if mode == "restart" { for e in sent.events { if e.event is .TurnItemUpdated(x) && x.payload is .RunInterruptRequest(q) && q.run_id != .Some(run.id.clone()) { restarted = true } } }
+    let delivery: contracts.OrchestratorMcpThreadSendResultDelivery = if restarted { .Restarted } else {
+        match intent { .None | .Some(.QueuedTurn) => .Queued, .Some(.TurnStart) => .Started, .Some(_) => if mode == "restart" { .Restarted } else { .Steered } }
+    }
+    Sent { run: run.clone(), delivery, attachments: message.attachments.clone() }
+}
+
+priv fn thread_send(c: ToolCall) -> Outcome needs { SendNeeds } fails { Refused } {
+    let input: contracts.OrchestratorMcpThreadSendInput = arguments_of(c)?
+    write_here(c, environment_of(input.environment_id))?
+    let thread_id: str = input.thread_id.value.clone()
+    let caller = threads_writer(c.scope, [.Some(thread_id.clone())])?
+    let target = service_target(caller, thread_id)?
+    pass(assert_target_within_limits(caller, target))?
+    let key = request_key(input.client_request_id)
+    let message_id = stable_id("message", c.scope, ["thread-send", key.clone()])
+    let sent = send_to_thread(caller, SendAsk {
+        thread_id: thread_id.clone(), project_id: target.project_id.value.clone(), command_id: stable_command(c.scope, "thread-send", key), message_id: message_id.clone(), text: input.message.clone(),
+        mode: match input.mode { .Some(m) => enum_name(m), .None => "auto" }, fresh_context: input.fresh_context ?? false, output_schema: input.output_schema.clone(),
+        sender_thread_id: match caller.thread { .Some(t) => .Some(t.id.clone()), .None => .None },
+        // A linked environment's agent has no thread here; the link names it.
+        linked_sender: match c.scope.client { .Some(x) => x.sender.clone(), .None => .None },
+    }, "Unable to send to thread $thread_id")?
+    .Value { json: contracts.encode(contracts.OrchestratorMcpThreadSendResult {
+        thread_id: input.thread_id.clone(), link: .Some(thread_link_for(c.scope, thread_id, target.title)), message_id: contracts.MessageId { value: message_id },
+        run_id: sent.run.id.clone(), task_id: sent.run.delegated_task_id.clone(), status: sent.run.status, delivery: sent.delivery,
+    }) }
+}
+
+// ---- interrupt and stop ------------------------------------------------------------------------
+
+/// Without a reason, a stop reads as the user's.
+pub fn agent_stop_reason(reason: Option<str>) -> str { match reason { .Some(r) => "Stopped by an agent: $r", .None => "Stopped by an agent" } }
+
+priv fn interrupt_answer(thread_id: str, run_id: Option<contracts.RunId>, status: str) -> Outcome {
+    let run: str = match run_id { .Some(r) => contracts.encode(r), .None => "null" }
+    .Value { json: "{\"threadId\":${std.json.encode(thread_id)},\"runId\":$run,\"status\":\"$status\"}" }
+}
+
+priv fn thread_interrupt(c: ToolCall) -> Outcome needs { ThreadNeeds } fails { Refused } {
+    let input: contracts.OrchestratorMcpThreadInterruptInput = arguments_of(c)?
+    write_here(c, environment_of(input.environment_id))?
+    let thread_id: str = input.thread_id.value.clone()
+    let caller = threads_writer(c.scope, [.Some(thread_id.clone())])?
+    let target = service_target(caller, thread_id)?
+    pass(assert_target_within_limits(caller, target))?
+    let key = request_key(input.client_request_id)
+    let reason = agent_stop_reason(input.reason)
+    if input.stop == .Some(true) { return thread_stop(caller, thread_id, key, reason)? }
+    let p = project_thread(WaitAsk { thread_id: thread_id.clone(), project_id: target.project_id.value.clone() }, [.Runs], orch_model.Filter {})?
+    let command_id = stable_command(c.scope, "thread-interrupt", key)
+    let id = contracts.ThreadId { value: thread_id.clone() }
+    let named: Option<contracts.OrchestrationV2Run> = .None
+    if input.run_id is .Some(r) {
+        let run = orch_core.find_run(p.runs, r.value) ?? fail refuse_with("run_not_found", "Run ${r.value} does not belong to thread $thread_id.")
+        if is_terminal_status(run.status) { return interrupt_answer(thread_id, .Some(run.id.clone()), enum_name(run.status)) }
+        if run.status is .Queued {
+            interrupted_by(caller, thread_id, .QueuedRunCancel(contracts.OrchestrationV2CommandQueuedRunCancel { command_id, thread_id: id, run_id: run.id.clone() }))?
+            return interrupt_answer(thread_id, .Some(run.id.clone()), "interrupt_requested")
+        }
+        named = .Some(run)
+    }
+    let not_interruptible = refuse_with("thread_not_interruptible", "Run ${match named { .Some(r) => r.id.value.clone(), .None => "" }} is not currently interruptible.")
+    let .Some(active) = latest_active_run(p.runs) else {
+        if named.is_none() { return interrupt_answer(thread_id, .None, "no_active_run") }
+        fail not_interruptible
+    }
+    if named is .Some(r) && r.id != active.id { fail not_interruptible }
+    interrupted_by(caller, thread_id, .RunInterrupt(contracts.OrchestrationV2CommandRunInterrupt { command_id, thread_id: id, run_id: active.id.clone(), reason: .Some(reason) }))?
+    interrupt_answer(thread_id, .Some(active.id.clone()), "interrupt_requested")
+}
+
+priv fn interrupted_by(c: Caller, thread_id: str, command: contracts.OrchestrationV2ServerCommand) needs { orch_model.Orchestrator, orch_model.Records } fails { Refused } {
+    if send_within(c, command, ABOVE_CALLER)? is .Err(e) { fail send_failed("Unable to interrupt thread $thread_id", e) }
+}
+
+/// Stops the thread and every task under it.
+priv fn thread_stop(c: Caller, thread_id: str, key: str, reason: str) -> Outcome needs { ThreadNeeds } fails { Refused } {
+    let command_id = stable_command(c.scope, "thread-stop", key)
+    let above: str = "this caller's."
+    let stopped = match send_within(c, .ThreadStop(contracts.OrchestrationV2CommandThreadStop { command_id: command_id.clone(), thread_id: contracts.ThreadId { value: thread_id.clone() }, stop_delegated_tasks: .Some(false), reason: .Some(reason.clone()) }), above)? {
+        .Ok(d) => d.clone()
+        // The cause is the server's to log; the caller learns only that the stop failed.
+        .Err(_) => fail refuse_with("orchestration_error", "Unable to stop thread $thread_id.")
+    }
+    if stop_delegated(c, thread_id, command_id.value, reason, above)?.is_some() { fail refuse_with("orchestration_error", "Unable to stop thread $thread_id.") }
+    // The run this stop interrupted, from its own events: a stop also holds queued runs and marks runs it
+    // could not interrupt, and neither is that run.
+    let run: Option<contracts.RunId> = .None
+    for e in stopped.events {
+        if run.is_some() { break }
+        match e.event {
+            .RunUpdated(x) => if x.payload.status is .Interrupted { run = x.run_id.clone() }
+            .TurnItemUpdated(x) => if x.payload is .RunInterruptRequest(q) && q.provider_turn_id.is_some() { run = x.run_id.clone() }
+            _ => {}
+        }
+    }
+    let status: str = if run.is_none() { "no_active_run" } else { "interrupt_requested" }
+    interrupt_answer(thread_id, run, status)
+}
+
+/// `childNeedsStop`: what `thread.stop` would change in a child. A clause missing here leaves that work
+/// running.
+priv fn child_needs_stop(p: contracts.OrchestrationV2ThreadProjection, shell: Option<contracts.OrchestrationV2ThreadShell>) -> bool {
+    if p.thread.deleted_at.is_some() { return false }
+    for r in p.runs { if r.status is .Preparing | .Starting | .Running | .Queued || (r.delegated_completion is .Some(d) && d.delivery.is_some()) { return true } }
+    let latest: Option<contracts.OrchestrationV2Run> = .None
+    for r in p.runs { if !(r.status is .Queued) { latest = .Some(r.clone()) } }
+    let recovery: Option<contracts.OrchestrationV2LimitRecovery> = p.thread.limit_recovery ?? .None
+    if latest is .Some(r) {
+        if r.status is .Cancelled { return true }
+        let waits = match recovery { .Some(x) => x.run_id == r.id && !x.auto_resume, .None => false }
+        if r.status is .Failed && (r.restart_continuation_of_run_id.is_some() || !waits) { return true }
+    }
+    if recovery is .Some(x) && x.auto_resume { return true }
+    for l in p.thread.pull_requests ?? [] { if l.watch.is_some() { return true } }
+    if shell is .Some(s) && !s.pending_background_tasks.is_empty() { return true }
+    for i in p.turn_items { if i is .LinkRequest(x) && x.link_status is .Pending { return true } }
+    for t in p.subagents {
+        let active = orch_core.is_work_active(t.status)
+        if t.origin is .ProviderNative && t.run_id.is_some() && active { return true }
+        let owed = t.run_id.is_some() && !(t.completion_delivery is .Some(d) && d.state is .Acknowledged | .Delivered | .Disposed)
+        if t.origin is .AppOwned && (active || owed) { return true }
+    }
+    false
+}
+
+/// `stopDelegatedTasks`: walks every task under a thread and stops the work it finds, going on past a
+/// failure. Answers the first failure.
+pub fn stop_delegated(c: Caller, thread_id: str, command_id: str, reason: str, above: str) -> Option<orch_model.DispatchError> needs { ThreadNeeds } fails { Refused } {
+    let first: Option<orch_model.DispatchError> = .None
+    let p = match (try orch_model.Records.thread(thread_id, [.Subagents], orch_model.Filter {})) { .Ok(x) => x.clone(), .Err(_) => return .Some(unread(thread_id)) }
+    let active: Set<str> = Set.new()
+    for t in p.subagents { if t.origin is .AppOwned && t.child_thread_id is .Some(child) && orch_core.is_work_active(t.status) { let _ = active.insert(child.value.clone()) } }
+    let walked: Set<str> = Set.new()
+    for t in p.subagents {
+        if !(t.origin is .AppOwned) { continue }
+        let parent = contracts.ThreadId { value: thread_id.clone() }
+        let stop_id = contracts.CommandId { value: "$command_id:stop:${t.id.value}" }
+        let .Some(child) = t.child_thread_id else {
+            // A task in a linked environment ends here; one with its result keeps it, but its thread there
+            // may run follow-up work.
+            if t.remote_child.is_none() { continue }
+            let command: contracts.OrchestrationV2ServerCommand = if t.result.is_none() {
+                .DelegatedTaskRemoteComplete(contracts.OrchestrationV2InternalCommandDelegatedTaskRemoteComplete { command_id: stop_id, parent_thread_id: parent, task_id: t.id.clone(), status: .Interrupted, result: "Stopped with its parent: $reason" })
+            } else {
+                .DelegatedTaskRemoteStop(contracts.OrchestrationV2InternalCommandDelegatedTaskRemoteStop { command_id: stop_id, parent_thread_id: parent, task_id: t.id.clone() })
+            }
+            if send_within(c, command, above)? is .Err(e) && first.is_none() { first = .Some(e.clone()) }
+            continue
+        }
+        // Follow-up tasks reuse a child thread; its subtree is walked once.
+        if !walked.insert(child.value.clone()) { continue }
+        let stops = active.contains(child.value)
+        let has_children = true
+        if !stops {
+            let read = try orch_model.Records.thread(child.value, [.Runs, .ProviderThreads, .TurnItems, .Subagents], orch_model.Filter { turn_item_types: .Some(["command_execution", "dynamic_tool", "subagent", "link_request"]), turn_item_statuses: .Some(["pending", "running", "waiting"]) })
+            let .Ok(x) = read else {
+                if first.is_none() { first = .Some(unread(child.value)) }
+                continue
+            }
+            let shell: Option<contracts.OrchestrationV2ThreadShell> = shell_of(child.value) catch { orch_shell.Failure { .. } => .None }
+            stops = child_needs_stop(x, shell)
+            has_children = x.subagents.any({ s => s.origin is .AppOwned })
+        }
+        if stops {
+            let sent = send_within(c, .ThreadStop(contracts.OrchestrationV2CommandThreadStop { command_id: contracts.CommandId { value: "$command_id:stop:${child.value}" }, thread_id: child.clone(), stop_delegated_tasks: .Some(false), reason: .Some(reason.clone()) }), above)?
+            if sent is .Err(e) {
+                if first.is_none() { first = .Some(e.clone()) }
+                continue
+            }
+        }
+        if has_children && stop_delegated(c, child.value, command_id, reason, above)? is .Some(e) && first.is_none() { first = .Some(e.clone()) }
+    }
+    first
+}
+
+priv fn unread(thread_id: str) -> orch_model.DispatchError { orch_model.DispatchError { tag: .Projection, command_id: "", message: "Failed to load orchestration projection for thread $thread_id." } }
