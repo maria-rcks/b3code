@@ -175,7 +175,10 @@ export const start = async (t: Target, apiPort: number, options: StartOptions = 
     if (exit === undefined) {
       child.kill("SIGTERM");
       for (let i = 0; i < 1000 && exit === undefined; i++) await sleep(10);
-      if (exit === undefined) child.kill("SIGKILL");
+      if (exit === undefined) {
+        console.error(`${t.name} did not stop within 10 s of SIGTERM and was killed`);
+        child.kill("SIGKILL");
+      }
     }
     for (const kid of kids) {
       try {
