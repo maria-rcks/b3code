@@ -357,9 +357,11 @@ Gaps in what is ported:
 ## device
 
 - **No simulators or emulators.** The whole host layer (`LocalDeviceHost`, `SshDeviceHost`, `EasDeviceHost`,
-  `SimlockDeviceHost`, `DeviceService`, `DeviceHubOperations`, `DeviceActions`, the agent-device shim and toolchain,
+  `DeviceService`, `DeviceHubOperations`, `DeviceActions`, the agent-device shim and toolchain,
   about 9,000 lines) is not ported. The state says support is off with no available platform, turning it on answers
   `DeviceHostUnavailableError`, and `testHost`, `easAccount` and `simlockIdentity` fail saying so.
+- **Simlock hosts** (`pkg/device/simlock_host.blood`) are ported but not wired in: `Devices` does not call them and
+  `SimlockTools`, which installs agent-device, has only its `None` layer. Errors carry the reason and no nested `cause`.
 - **Device hub proxy** (`/api/device-hub/*`, HTTP and WebSocket) is not registered: there is no hub to proxy to.
 
 ## html_render
