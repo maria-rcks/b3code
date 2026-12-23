@@ -1,0 +1,199 @@
+/// The billed usage of every Cursor account this server has a key for (`CursorUsageAccounts.ts`):
+/// what is cached, what must be reread, and what a usage scan reports. `Accounts` is the state;
+/// `refresh` does the network work, so run it on a loop and `scan` stays quick.
+namespace provider_cursor;
+
+struct Failure {
+    at: i64
+    error: str
+}
+
+pub struct Accounts {
+    caches: Map<str, AccountCache> = Map.new()
+    /// Failed reads share the cache's lifetime, so a broken account is not asked again and again.
+    failures: Map<str, Failure> = Map.new()
+    /// The widest range the next read asks for, narrowed after failures until the cache is complete.
+    spans: Map<str, i64> = Map.new()
+    /// The cache file no longer matches.
+    pub dirty: bool = false
+}
+
+pub fn credential_key(api_key: str) -> str { "api-key:${sha256_hex(api_key)}" }
+
+pub fn Accounts.load(contents: str) -> Accounts {
+    let document = try { std.json.Value.parse(contents)? } catch { std.json.Bad { .. } => null() }
+    Accounts { caches: decode_caches(document) }
+}
+
+/// The cache file's new contents, marking it written.
+pub fn Accounts.save(mut a: Accounts) -> str {
+    a.dirty = false
+    encode_caches(a.caches)
+}
+
+/// Whether `api_key`'s account needs a read before its records are current.
+pub fn Accounts.is_stale(a: Accounts, api_key: str, now: i64, retention: i64) -> bool {
+    let key = credential_key(api_key)
+    if a.failures.get_view(key) is .Some(f) { if now - f.at < ACCOUNT_TTL_MS { return false } }
+    if a.caches.get_view(key) is .Some(c) { !c.is_fresh(now, retention) } else { true }
+}
+
+/// One step of a refresh: what to read next, or `.None` when the cache reaches the retention start.
+struct Refresh {
+    key: str
+    now: i64
+    retention: i64
+    span: Option<i64>
+    checked: bool = false
+    /// Widen after each success, so a span narrowed by old failures recovers in a few reads.
+    widening: bool = true
+    widened: bool = false
+}
+
+pub fn Accounts.begin(a: Accounts, api_key: str, now: i64, retention: i64) -> Refresh {
+    let key = credential_key(api_key)
+    Refresh { span: a.spans.lookup(key), key, now, retention }
+}
+
+pub fn Accounts.next_range(a: Accounts, r: Refresh) -> FetchRange { fetch_range(a.caches.lookup(r.key), r.retention, r.now, r.span) }
+
+/// Takes in one read. True when the refresh is over.
+pub fn Accounts.absorb(mut a: Accounts, mut r: Refresh, range: FetchRange, read: AccountRead) -> bool {
+    let base = a.caches.lookup(r.key)
+    if !r.checked && !read.account.is_empty() {
+        if base is .Some(b) {
+            // The key now belongs to another account.
+            if b.account != read.account {
+                let _ = a.caches.shift_remove(r.key)
+                a.dirty = true
+                r.checked = true
+                return false
+            }
+        }
+    }
+    r.checked = true
+    if !read.error.is_empty() || read.account.is_empty() {
+        // A large account's history can outlast the deadlines; try a narrower range next.
+        let span = std.num.max<i64>(MIN_SPAN_MS, (range.until - range.since) / 2)
+        r.span = .Some(span)
+        a.spans.insert(r.key.clone(), span)
+        if r.widened {
+            // The span before widening just worked, so go on with it instead of failing.
+            r.widened = false
+            r.widening = false
+            return false
+        }
+        a.failures.insert(r.key.clone(), Failure { at: r.now, error: if read.error.is_empty() { READ_FAILED } else { read.error.clone() } })
+        return true
+    }
+    let merged = merge_fetch(base, read.account, range, read.records, r.now, r.retention)
+    let done = merged.cache.since <= r.retention && merged.cache.until >= r.now
+    if merged.changed { a.dirty = true }
+    a.caches.insert(r.key.clone(), merged.cache.clone())
+    let _ = a.failures.shift_remove(r.key)
+    if done {
+        let _ = a.spans.shift_remove(r.key)
+        return true
+    }
+    r.widened = r.widening && r.span.is_some()
+    if r.widened {
+        if r.span is .Some(s) {
+            r.span = .Some(s * 2)
+            a.spans.insert(r.key.clone(), s * 2)
+        }
+    }
+    false
+}
+
+/// Reads until the account's history is complete or a read fails.
+pub fn Accounts.refresh(mut a: Accounts, api_key: str, now: i64, retention: i64) needs { http.Client } {
+    let r = a.begin(api_key, now, retention)
+    loop {
+        let range = a.next_range(r)
+        if a.absorb(mut r, range, read_account_usage(api_key, range.since, range.until)) { return }
+    }
+}
+
+/// What a scan reports about one account. `status` is "ok", "partial", or "" without any records.
+pub struct AccountScan {
+    pub dir: str
+    pub account: str = ""
+    pub status: str = ""
+    pub message: str = ""
+    pub refreshing: bool = false
+    pub records: Vec<UsageRecord> = []
+}
+
+fn Accounts.scan_one(a: Accounts, api_key: str, window: i64, refreshing: bool) -> AccountScan {
+    let key = credential_key(api_key)
+    let message: str = if refreshing { "" } else if a.failures.get_view(key) is .Some(f) { f.error.clone() } else { "" }
+    let .Some(c) = a.caches.get_view(key) else {
+        return AccountScan { dir: "cursor-account", refreshing, message: if refreshing { "" } else if message.is_empty() { READ_FAILED } else { message } }
+    }
+    let records: Vec<UsageRecord> = []
+    for r in c.records { if r.timestamp_ms >= window { records.push(r.clone()) } }
+    // The account's own key names the source, so two servers never count one history twice.
+    AccountScan { dir: "cursor-account:${c.account}", account: c.account.clone(), status: if message.is_empty() { "ok" } else { "partial" }, message, refreshing, records }
+}
+
+fn AccountScan.rank(s: AccountScan) -> u64 { if s.status == "ok" { 2 } else if s.refreshing { 1 } else { 0 } }
+
+/// One result per account for `api_keys`. `refreshing` names the keys whose read is still running.
+pub fn Accounts.scan(a: Accounts, api_keys: Vec<str>, window: i64, refreshing: Vec<str>) -> Vec<AccountScan> {
+    let out: Vec<AccountScan> = []
+    let asked: Vec<str> = []
+    for key in api_keys {
+        if asked.contains(key) { continue }
+        asked.push(key.clone())
+        let found = a.scan_one(key, window, refreshing.contains(key))
+        let known = false
+        for i in 0..out.len() {
+            if out[i].dir != found.dir { continue }
+            known = true
+            // Two keys of one account share its history; a current read wins.
+            if found.rank() > out[i].rank() { out[i] = found.clone() }
+        }
+        if !known { out.push(found) }
+    }
+    out
+}
+
+fn answered(account: str, records: Vec<UsageRecord>) -> AccountRead { AccountRead { account: account.clone(), records: records.clone() } }
+
+test "a failed wide read narrows, recovers by widening and finishes" {
+    let day: i64 = 86_400_000
+    let a = Accounts {}
+    let r = a.begin("k", 8 * day, 0)
+    let first = a.next_range(r)
+    assert first.since == 0 && first.until == 8 * day
+    assert a.absorb(mut r, first, AccountRead { error: READ_FAILED })
+    assert !a.is_stale("k", 8 * day, 0) && a.is_stale("k", 8 * day + ACCOUNT_TTL_MS, 0)
+    let again = a.begin("k", 8 * day, 0)
+    let half = a.next_range(again)
+    assert half.since == 4 * day
+    assert !a.absorb(mut again, half, answered("acct", [at_ms(5 * day)]))
+    let rest = a.next_range(again)
+    assert rest.since == 0 && rest.until == 4 * day
+    assert a.absorb(mut again, rest, answered("acct", [at_ms(day)])) && a.dirty
+    let scan = a.scan(["k"], 2 * day, [])
+    assert scan.len() == 1 && scan[0].status == "ok" && scan[0].dir == "cursor-account:acct" && scan[0].records.len() == 1
+    let copy = Accounts.load(a.save())
+    assert !a.dirty && copy.scan(["k"], 0, [])[0].records.len() == 2
+}
+
+test "a key that moved to another account starts over, and one account is counted once" {
+    let a = Accounts {}
+    let r = a.begin("k", 100, 0)
+    let whole_range = a.next_range(r)
+    assert a.absorb(mut r, whole_range, answered("one", [at_ms(50)]))
+    let s = a.begin("k", 200_000, 0)
+    let next = a.next_range(s)
+    assert !a.absorb(mut s, next, answered("two", []))
+    let fresh = a.next_range(s)
+    assert fresh.since == 0 && a.absorb(mut s, fresh, answered("two", [at_ms(60)]))
+    let t = a.begin("other", 200_000, 0)
+    assert a.absorb(mut t, fresh, answered("two", [at_ms(60)]))
+    assert a.scan(["k", "other"], 0, []).len() == 1
+    let waiting = a.scan(["new"], 0, ["new"])
+    assert waiting[0].refreshing && waiting[0].message.is_empty() && a.scan(["new"], 0, [])[0].message == READ_FAILED
+}
