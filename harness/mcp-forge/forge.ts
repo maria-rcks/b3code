@@ -31,7 +31,7 @@ text = swap(text, `        default:\n          return undefined;`, `        defa
           for (const [key, value] of Object.entries(extra)) data[\`\${prefix}\${key}\`] = value;
           break;
         }`);
-text = swap(text, `      if (body === undefined) {`, `      const more: any = body === undefined ? extraRest(request.method, url.pathname.slice("/api/v3/".length), url.searchParams, pullRequests) : undefined;
+text = swap(text, `      if (body === undefined) {`, `      const more: any = body === undefined ? extraRest(request.method, url.pathname.slice("/api/v3/".length), url.searchParams, pullRequests, request.method === "POST" ? yield* request.json.pipe(Effect.orElseSucceed(() => undefined)) : undefined) : undefined;
       if (more !== undefined) {
         response = typeof more.text === "string" ? HttpServerResponse.text(more.text) : HttpServerResponse.jsonUnsafe(more, { status: request.method === "POST" ? 201 : 200 });
       } else if (body === undefined) {`);

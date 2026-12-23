@@ -23,6 +23,23 @@
 - **Log lines** name fiber 2 always, and an error's JavaScript stack and `[cause]` block are not printed.
 - **Automatic port under WSL** does not ask Windows which ports it uses.
 - **Command wording** assumes a standalone program: a copy started by `npx`, `pnpm dlx` or `bunx` is not recognized.
+- **`__claude-history` and `__speech-worker`** are refused. They are helpers the TypeScript server starts for itself (the Claude
+  SDK's history functions, a speech model in a worker process); this server does not start them.
+- **`__speech-worker --help`** prints help; the TypeScript CLI run from source fails on it.
+
+## service, update and storage (cli, lifecycle, service, storage)
+
+A native binary is not an npm package, so what "a release" is differs:
+
+- An update downloads `<base>/v<version>/t3-<version>-<platform>.tar.gz`, checks it against that release's `SHA256SUMS` and
+  unpacks one executable, `t3`, into `runtime/versions/<version>/`. That is the layout of the TypeScript project's own
+  standalone archives, and the default base is that project's GitHub releases. **No native releases are published**, so an
+  update from the default base installs the TypeScript server. Until native archives exist, set `T3CODE_RELEASE_BASE_URL`
+  to where they are. Needs a release job that builds and uploads them.
+- The version of a track is still looked up in the npm registry (`t3@latest`, `t3@nightly`), which names TypeScript releases.
+- `t3 install` puts the running standalone binary on PATH as TypeScript does. There is no offer to install on a first run:
+  that belongs to `npx`, `pnpm dlx` and `bunx`.
+- macOS and Windows: the service commands, the launcher and reclaim were only run on Linux.
 
 ## agentproc
 
@@ -33,32 +50,22 @@
 
 ## provider_claude
 
-The adapter reproduces the TypeScript event stream for the 37 recorded Claude transcripts, and 187 of the 196 cases of
-`ClaudeAdapterV2.test.ts` and `ClaudeAgentSdkQueryRunner.test.ts`: `pkg/provider_claude/testdata/adapter_cases.tsv` names the test for each case,
-or why there is none. Not ported:
+The adapter reproduces the TypeScript event stream for the 37 recorded Claude transcripts, and covers 176 of the 182 cases of
+`ClaudeAdapterV2.test.ts` and 13 of the 14 of `ClaudeAgentSdkQueryRunner.test.ts`: `pkg/provider_claude/testdata/adapter_cases.tsv`
+names the test for each case, or why there is none. What differs:
 
-- Typed entities: events are `std.json.Value` records with the wire field names, checked against the `contracts` types as they are published.
-- Continuation turns: `SessionWorld.offer_wake` declines, so what Claude does by itself when background work ends stays buffered and is
-  not shown. Needs a way for a session to start a run in the orchestrator, which must also say when such a run was cancelled before it started.
-- A wake that a Monitor event starts is offered like any other: it is not tagged as a monitor update, and a later wake buffered behind it
-  is shown by the same run. Needs the start of each such wake to be remembered with the buffer.
 - MCP: T3's own elicitations (`findApprovalRequest`, `answerApprovalRequests`) are shown as any server's, with "Always allow this session", because `pkg/mcp` asks
   none yet. An app tool that finishes between turns, before its continuation turn starts, keeps a plain row. `${NAME}` references read the server's environment, not the login shell's.
 - While a transcript is waited for (at most 500 ms, only when an agent ended before its last lines were flushed) the session thread
   takes no operations. TypeScript holds the CLI's messages for as long, but answers other calls.
 - A turn can start Claude while `server.updateProvider` replaces it: `providers.Maintenance` keeps only two updates apart. Needs a lock that starting turns share.
-- Usage limits Claude streams during a turn (`rate_limit_event`) make notices, but do not update the published usage: `rate_limit_update` has no caller.
 - Native protocol logs (`providerEventLoggers`), and with them the logged `--settings` key names.
 - A stalled start is tried a second time, as in TypeScript, but the turn is already running then: it ends as failed instead of not starting.
-
-Around the adapter (catalog, homes, skills, status, limits, resets, transcripts):
-
+- A Claude too old for a catalog model keeps the first wording of the upgrade message once the newest version is known:
+  `scope_upgrade_message` has no caller, because `providers.Drivers` has no step after the version advisory is filled.
+- The context window shown before a session opens comes from the bundled models, not the fetched manifest. Turns use the fetched one.
 - Finding Claude behind Windows launcher shims (npm, pnpm, WinGet). `agentproc` does not run on Windows; the lookup needs
   Windows path rules and `PATHEXT`.
-- Update commands. `maintenance.blood` has Claude's part: npm and mise names, native install paths, update channel and the native
-  feed. Working out who owns an install (npm, Homebrew, mise, pnpm, bun, MacPorts, Nix) is `maintenanceResolver.ts`, shared by all
-  drivers and not ported, so nobody fills `versionAdvisory` and `scope_upgrade_message` has no caller yet. Nor does anybody
-  fill `compatibilityAdvisory`. Both are the only differences from the TypeScript server's status for the same CLI.
 - With gateway model discovery on, a status check takes the discovery grace (3 s by default) longer: the CLI is kept alive before
   the answer is returned, where TypeScript returns first and stops the CLI later. Needs a background task that owns the process.
 - Model routes compare the user, project, local and managed settings files. The agent SDK also reads managed settings from macOS
@@ -66,8 +73,6 @@ Around the adapter (catalog, homes, skills, status, limits, resets, transcripts)
   folder, so they matter only when they override a project's model settings.
 - Plugin names compare lowercased but without Unicode NFC, which Blood has no function for. Skill names with letters outside ASCII
   sort by byte, not by `localeCompare`.
-- The model manifest's fetch, disk cache and schema belong to the providers package; `resolve_catalog` takes its
-  `providers.claudeAgent` value and falls back to the bundled models.
 
 ## provider_codex and codex_session
 
@@ -130,8 +135,6 @@ fails with the runner error `worker.launch` / `CursorSdkUnavailable` and the ins
 
 Also missing or different:
 
-- The registry does not list the package: add `provider_cursor.Live` before `providers.Live`, and
-  `provider_cursor.Cursor.Adapters` to the adapter chain once the server has one.
 - Wakes for finished background commands are produced (`Out.Wake`) but dropped by `Cursor.Adapters`: `SessionHost` has no
   way in for a continuation request.
 - User-configured MCP servers do not reach the turn: `mcp.Credentials` gives T3's own server only. The adapter passes on
@@ -171,8 +174,7 @@ outcome is not compared: `SessionHost` cannot cancel an operation. Not ported or
   operations back.
 - **MCP credentials** are issued by `Pi.Host` with default capabilities. The TypeScript session manager decides about
   browser tools and subagents; pass its credential in through `OpenSession` when it exists.
-- **Text generation** (`generate_for`) and **workspace commands** (`workspace_commands`) have no caller yet: prompts, JSON
-  replies and the per-folder snapshot belong to `text_generation` and `providers`.
+- **Workspace commands** (`workspace_commands`) have no caller yet: the per-folder snapshot belongs to `providers`.
 - **Compatibility policy and updates.** No check refuses a Pi version the policy rates broken, and there is no version
   advisory or `pi update --self` / npm / mise maintenance: `providers` has no such services yet.
 - **Port discovery** is not told that an agent runs (`trackAgent`).
@@ -207,8 +209,6 @@ OpenCode 2 instances are passed down the chain; `provider_opencode2` answers for
   per-project snapshots, republishes a catalog that OpenCode fills after startup, and keeps the last good one when a check fails.
 - **Updates.** The card has no update advice or command (`openCodeUpdateFor`: native installer, npm, bun, Homebrew paths), so
   `server.updateProvider` cannot update OpenCode.
-- **Text generation has no caller.** `generate_for` runs a prompt on a real server; the package that builds prompts and decodes the
-  JSON reply (`git_actions.TextGen`) still answers "not available". Only 1.x is covered.
 - **Error text.** The cause of a failed resume inside `ensureThread` is one flat string instead of nested causes.
 - **Whitespace.** Trims cover the characters of JavaScript's `trim` that OpenCode output was seen to hold, not all of Unicode's.
 
@@ -226,8 +226,6 @@ by order. Missing:
 - **Status, updates and the model list in Settings.** `providers.Drivers` has no layer for OpenCode 2: `load_catalog`,
   `read_usage_limits` and `Generation` answer its questions, but nothing builds the `ServerProvider` from them, watches the catalog
   or reads per-folder models. OpenCode 1 and 2 are one driver, so `provider_opencode`'s layer is the place to call them.
-- **Text generation has no caller.** `generate_text` and `generate_json` run a prompt; the prompts and clean-up of titles, commit
-  messages and pull requests belong to `text_generation`.
 - **Continuation runs.** When OpenCode starts a turn by itself to report background work, `Host.offer_continuation` only logs it:
   `orch_run` has no request for one. The request is complete.
 - **Results T3's own tools kept.** OpenCode's code mode hides what `send_to_user` and `html_render` returned; TypeScript takes them
@@ -264,8 +262,7 @@ contract round trip is `providerThread.contextUsage.updatedAt`: the TypeScript a
   Usage history (transcripts, Muse's home) is in `pkg/usage`.
 - **Updates.** `update_plan` says how the official launcher updates itself, but `server.updateProvider` has no runner. Installs
   owned by mise are not recognized: they get Meta's release channel instead of mise's answer, and no update command.
-- **Text generation** is `generate_json(prompt, schema, selection)`. The prompts and clean-up of commit messages, titles, branches
-  and pull requests are shared by all providers and belong to `text_generation`. A request cannot be cancelled before its 3 minutes.
+- **A text generation request** (`generate_json`) cannot be cancelled before its 3 minutes.
 - **systemd scopes** (`AgentScope`): not used. `agentproc` stops the process group and the jobs it saw leave it.
 - **AppImage variables** (`stripAppImageRuntimeEnv`) are passed on to Muse.
 - **The provider event log** is off: `Config.log_native` emits the records, nobody writes them.
@@ -326,8 +323,7 @@ Ported and wired: checkpoints of a thread's folder and of every tracked reposito
 events, diffs and the folders after a rewind; both servers can take over each other's kept index.
 `harness/checkpoint-turns.ts` compares what a client reads after Replay turns. Also `agentSessions.scan` and `import`
 (`compare-sessions.ts`, parity); the V1 thread importer at startup, in the background, before commands and before
-history reads (`tools/legacyproof`, `harness/legacy.ts`); its registry lines wait in STATUS.md for `weave`.
-Written but nothing calls it yet: the title failure text.
+history reads (`tools/legacyproof`, `harness/legacy.ts`).
 
 Not ported. Nothing below is blocked by a missing interface; it is unwritten. In the order to do it:
 
@@ -358,12 +354,26 @@ Gaps there:
   by capability, so that refusal has no run.
 - `provider_replay` differs from the ACP adapter in item ids, tool output, plan status and turn token usage; a new
   session in the same agent process also goes on in its recorded turns instead of starting over.
+- After a turn's checkpoint Blood stores no `checkpoint.capture` command receipt; TypeScript does. Claude sessions also
+  report `provider-session.updated` once less on a turn after a switch or fork.
+- `contracts` leaves out `opens` on a thread where TypeScript writes `null`.
 - `contracts` writes `null` for a provider thread's unset `contextUsage`, `nativeMetadata`, `goal` and an empty
   `pendingBackgroundTasks`.
 
-4. **Pull request** sync and watch reactors and `ThreadPullRequestService.ts`, `NotificationMailbox.ts`,
-   `DelegatedTaskQuestionReactor.ts`, `delegated-tasks.stop`, `WorktreeBranchSync.ts`,
-   **title generation** (`thread-title.generate`).
+Pull request discovery, sync and watch, delegated task questions and stops, worktree branch sync and thread titles
+are in (`orch_threads.Background`); the notification mailbox's two rules live in `orch_core`. `harness/reactors/run.ts`
+runs them on both servers against one fake GitHub and model API and compares the rows and the servers' own commands;
+`tools/reactorproof/run.sh` compares the watch and shell command rules on random input.
+
+Gaps there:
+
+- The branch's pull request is looked up by the saved upstream branch name alone. TypeScript also tries fork owner
+  selectors, refuses a branch tracked by several remotes, rechecks the remotes' identity during the lookup and looks
+  for merged pull requests in the head repository.
+- A title's linked pull request and issue lookups have no 3 second limit of their own.
+- Watch end metrics (minutes quiet, wakes, reads) are not logged; only the reason.
+- Host change feeds (`changeRequestEvents`) and the branch of a repository tracked inside a workspace are linked by
+  code no comparison runs: the fake GitHub has neither.
 
 Gaps in what is ported:
 
@@ -417,51 +427,61 @@ Gaps in what is ported:
 
 ## preview
 
-- **No server-side browser** (`ServerBrowser`, `ServerBrowserPage`, `ServerBrowserContexts`, `ServerBrowserStream`,
-  `SessionControl`, about 9,000 lines). A `runtime: "server"` tab opens and reports `LoadFailed`, and
-  `/api/preview-stream/*` is not registered. To write it: a long-lived CDP session on `html_render/chrome.blood`'s
-  transport, then screencast frames over a `web.Sockets` route.
-- **Automation, recordings, browser artifacts** (`PreviewAutomationBroker`, `DesktopBrowserChannel`) sit on that
-  browser: the broker's only client is the server browser, and the desktop app reaches it over `--bootstrap-fd`
-  descriptors, which `serve` does not accept. No RPC carries automation.
+The server's own browser is `pkg/server_browser`. Differences:
+
+- A client's browser profiles stay listed after it disconnects; TypeScript drops that client's report.
+- The desktop app is told of turns by looking at the runs twice a second (`desktop.blood`), where
+  TypeScript is told by the run itself. It was driven with a stand-in desktop around the app's real
+  `CdpRelay.ts` (`tools/server-browser/desktop.mjs`), not with the Electron app.
+- The browser download and its setup diagnosis were run on Linux only; of the diagnosis only a missing
+  sandbox is recognized, not missing libraries or running as root.
+- Chrome is not started through `processes.AgentScope`.
+- Terminal attribution of local servers needs the terminal package to call `preview.Ports.register_terminal`.
 - **Local servers** are found on Linux only (`/proc`); Stop signals each process of the job rather than its group.
-- **Preview tabs** are not closed when their thread is deleted.
 
 ## vcs and git_actions
 
-- **Text generation.** `git_actions.TextGen` fails until `text_generation` provides it, so commits and pull requests made
-  without a typed message answer a `TextGenerationError`.
-- **GitHub pull requests.** `forge_github` has no `forge.Sources` or `forge.Drivers` layer yet, so for a GitHub remote
-  `git.resolvePullRequest`, `git.preparePullRequestThread`, the pull request step of a stacked action and the status
-  badge answer as an unsupported host, and a self-hosted server is not recognised. The `git_actions` side is tested
-  against a scripted host.
-- **`create_pull_request`** is `git_actions.create_pull_request`; the MCP tool does not call it yet. Private pull
-  requests, labels, push-hook approval and drafting an already open one are not ported.
-- **Status pull request** is cached per branch (1 minute, 5 with none). The TypeScript server's longer rules about
-  merged and closed pull requests, `shippedByMergedPr` and `refsRevision` are not ported.
+`harness/runs/textgen.ts` runs commits, pull requests, thread preparation and the agent's `pull_request_create` through
+both servers against a fake GitHub.
+
+- **Push hooks.** `pull_request_create` cannot ask a client to approve a repository's `pre-push` hook, so below full access
+  it refuses such a repository. It needs `McpClientInput` and the approved-hooks guard of `GitVcsDriver` (`RepositoryHooks`).
+- **Private pull requests** are ported but only the refusal is proved: no fake of a host that has them is wired.
+- **Status pull request** is cached per branch (1 minute open, 5 otherwise). Head owners are not compared, so a fork that
+  reuses a branch name can show its pull request; TypeScript's `matchesBranchHeadContext` is not ported.
 - **Worktree removal** is `git worktree remove` and its own refusals. Annexed worktrees and links git leaves behind are
   not handled.
 - **Copy-on-write worktree seeding** (`fastWorktreeCheckout`) is macOS only in the TypeScript server (`clonefile`
   through FFI). Not ported.
 - **Status reads** run the git CLI, so `core.fsmonitor`, filters and ignore rules behave as git's do. `pkg/git`'s status
   was not used. Only the checked-out branch is read from `.git` directly.
-- **Commit conflict check** looks for both marker lines anywhere in an unmerged file, not only the lines
-  `git diff --check` reports.
+- **Conflict markers** are read from the working file, not through `working-tree-encoding` or clean filters.
 - **Ref lists** are kept until a ref or worktree file changes, so a branch made outside the server shows at once;
   the TypeScript server can serve its old list for up to two minutes.
+
+## text_generation
+
+`tools/textgen` holds the prompt extractor and the differentials; `harness/runs/textgen.ts` compares both servers.
+
+- **A model API request** cannot be cancelled before its time limit, and neither can a CLI run whose caller went away.
+- **Cursor, Pi, Muse and OpenCode** generate through their own packages' one-shot calls; those four are not covered by a
+  run on both servers.
 
 ## provider_acp_registry
 
 `tools/acp-registry-proof/run.ts` runs the same calls through both servers and compares answers, files, stored rows and sign-in states: groups `catalog`, `status`, `sessions` and `account`.
 
-- **Turns** are `provider_acp`'s. `agents.blood`, `forms.blood` and `subagents.blood` hold the per-agent rules its flavor needs, `Coordinator` takes what running sessions report (`publish_commands`, `publish_configuration`, `open_url_auth`), and `Catalog.resolve` gives the launch. Nothing calls these yet.
+- **Turns** run on `provider_acp` with `flavor.blood`'s per-agent rules; see that section for what no agent has yet. A
+  local or registry agent was only run as the scripted `harness/acp/agent.mjs` and the 12 recorded registry scenarios.
 - **A client of its own.** `AgentLink` speaks ACP 1 and 2 for work outside turns, because `effect_acp` was not on main. Answers are read leniently where the TypeScript client checks them against the schema.
+- **The first status check is inline.** TypeScript publishes "Checking ..." and probes in the background, so for the first
+  second or two after boot it refuses `server.importAcpRegistrySession` as unsupported while this server already imports.
+  That is the one row of `server.*AcpRegistry*` parity that can differ, and it passes once TypeScript has probed.
 - **Version 1 sign-out** sends `logout`. The TypeScript server sends version 2's `auth/logout` to every agent: `AcpSessionRuntime.ts` builds the request before `initialize` has told the version.
 - **Import** reads the history with `AgentLink`, not through `orch_threads.NativeHistory`, which needs the adapter. It writes under no thread lock: a rename in the milliseconds between reading the thread and marking it imported is lost.
 - **Session closing** before a sign-in or provider change asks `orch_run.Engine` and waits at most 10 s.
 - **Terminal answers.** `provider.auth.respond` returns once the text is queued, so a write that fails shows as the sign-in's failure, not as the call's.
 - **Refreshing models** (`refreshModels`) does not drop the remembered probe: `providers.Drivers` has no such call.
-- **Text generation** goes through `text_generation_agents.Runners.Acp`, which the server does not list yet.
 - **`cause`** is left out of errors.
 - **Archives are read more strictly than `tar` and `unzip` do.** A tar entry with an absolute path, a link that leaves the folder, a device or a sparse file refuses the whole archive; the TypeScript server refuses unsafe names only. Zip archives over 1 GB and encrypted or non-deflate entries are refused. ZIP archives are read into memory, tar archives stream.
 - **`.tar.bz2`** runs `tar`, as the TypeScript server does for every format: Blood has no bzip2 decoder.
@@ -496,17 +516,15 @@ Expo account or Simlock gateway.
 - The viewport-height and local-image scans walk the tags instead of running TypeScript's regular expressions:
   a length spelled with CSS escapes is missed, and image paths in HTML character references are not decoded.
 - Published renders are not recorded for recovery (`McpProviderSessions.recordHtmlRender`).
-- The browser is an installed Chrome or Chromium, or `T3CODE_PREVIEW_BROWSER`; none is downloaded.
-- One browser per call, not limited to two at once.
+- Publishing measures heights with a browser that is already there; previewing downloads the pinned one,
+  as TypeScript does.
 
 ## mcp
 
 - **Tools.** All have handlers; [MCP.md](MCP.md) says which answers are compared and which differ.
 - **MCP events** (milestones, workflow events, webhooks with their pinned client) and
   `subscriptions/listen` are not ported and not advertised.
-- **`pull_request_create`** cannot ask a client to approve push hooks: below full access it refuses a
-  repository with a `pre-push` hook. Labels and `private` are not passed on (the answer says labels were
-  not added). It needs `git_actions.create_pull_request` to take them and `McpClientInput`.
+- **`pull_request_create`** cannot ask a client to approve push hooks (see "vcs and git_actions").
 - **`t3_thread_launch`** does not move an outside client's default model to the fallback model when the
   default's usage is spent, and does not release claimed attachments when the launch is refused.
 - **`t3_thread_import`** refuses a handoff that carries a git bundle (`HandoffImport` is not ported).
@@ -538,13 +556,30 @@ Expo account or Simlock gateway.
 - **Writes** refuse anything that is not a regular file; the TypeScript server would block on a FIFO.
 - **Passive refresh** after a turn: `workspace.refresh(cwd, true)` is exported; orch-run has to call it.
 
+## provider_acp, provider_kiro, provider_fx
+
+Proved by the recorded replay scenarios (17 Kiro, 11 fx, 12 registry) giving the TypeScript adapter's events, and by
+`harness/runs/acp.ts` through `server.main` with a scripted agent (status, skills, reply, approval, stop, resume after a
+restart, crash). No real Kiro, fx or registry agent was run. Missing from the shared adapter:
+
+- **Work after the prompt ends**: background work, the deferred finalize and post-settle hold, continuation and wake
+  turns (`HasBackgroundWork` always answers no), and agents that report their own working state (claude-acp).
+- **Per-agent extensions**: Mistral Vibe's `_session/retrying` rows, Copilot's subagent finishing and foreground work,
+  Kimi's prompt outcome, subagents that outlive their parent, and `promptInactivityTimeout`.
+- **MCP over ACP** (`mcpOverAcpBridge`) and recovering MCP tool results from T3's own server.
+- **Steering a prompt** (fx) emits no `steer.updated` events.
+- **Attachments** have no extracted text path, and a session adopted late by `session/load` is not handled.
+- **Native protocol logs** and usage history are not written. Windows launchers are not ported.
+- **fx status** probes its backends one after another, and its update ownership does not know macOS older than 24,
+  where TypeScript offers no update.
+
 ## providers (settings, secrets, providers, provider_replay)
 
 - **Provider drivers.** The registry only lists what a `providers.Drivers` layer answers; any other instance shows as
   unavailable ("Driver 'x' is not registered in this build."). Cursor, OpenCode, Pi, Muse, Antigravity, Kiro,
   fx and ACP status probes are those packages' to add (docs/PROVIDERS.md).
 - **Maintenance.** `server.updateProvider` and version advisories cover codex, Claude, OpenCode and Pi. Missing: T3's
-  managed Codex and Antigravity updates, the winget and Chocolatey rules (Windows), fx/muse advisories, one shared
+  managed Codex and Antigravity updates, the winget and Chocolatey rules (Windows), muse advisories, one shared
   `npm outdated` run for several packages, live progress lines and draining running turns before an update
   (`ProviderInstallationGate`, needs orch-run).
 - **Sign-in.** `providers.AuthFlows` is the state machine drivers build on; only Cursor signs in today (its own).
@@ -555,11 +590,11 @@ Expo account or Simlock gateway.
   install was driven through the built binary or compared with TypeScript.
 - **Usage limits.** Reset-time fallbacks from hubs and live updates from running turns are not ported.
 - **Model manifest.** Claude's adapter block is checked by its driver only, which falls back to the bundled copy.
-- **Known wire differences.** Codex status has no `auth.canLogout` (Codex sign-out is not ported), an invalid
-  settings patch dies with other wording than TypeScript's schema error, and Replay (dev) accepts an unknown model
-  where TypeScript fails to open the session.
-- **Workspace snapshots.** `refreshProviders` with a `cwd` scans Claude, Codex and Pi the same as TypeScript over real
-  folder trees (`harness/workspace-scan.ts`). Missing: OpenCode, Antigravity, Cursor, fx and managed Codex scans,
+- **Known wire differences.** An invalid settings patch is worded as TypeScript's schema error for booleans, strings,
+  numbers and instance ids, not for enums or nested unions. Replay (dev) accepts an unknown model where TypeScript fails
+  to open the session, and stores no `thread.metadata-updated` when a launched thread learns its branch (orchestration).
+- **Workspace snapshots.** `refreshProviders` with a `cwd` scans Claude, Codex, Cursor and Pi over real folder trees; Claude, Codex and Pi
+  give the same answers as TypeScript, Cursor the same skills (`harness/workspace-scan.ts`). Missing: OpenCode and managed Codex scans (fx lists its skills),
   per-folder models and options, `providerCatalogsOnDemand`, rescans a session asks for itself, the git-root scan
   directory of a deleted worktree, and dropping the entry from other on-demand clients' config stream.
 - **Document text** (`pkg/document_text`) covers docx, pptx, xlsx and ipynb, on claim only (not at upload, guest shares
@@ -821,8 +856,7 @@ made-up credentials, the TypeScript token helper and `proper-lockfile`. No real 
 
 - **Sessions in the orchestrator.** Changing an account stops the sessions that hold a lease (`Runtime.open`, or `Accounts.enter`). Sessions
   known only to the orchestrator (`ProviderAuthService.stopSessions`) need a layer over `Sessions.Stopper`; `Sessions.LeasesOnly` stops none.
-- **A managed instance's turns** go through `Runtime` (`codex_session`), tried only with no real account. Its text generation and skills per
-  folder are missing.
+- **A managed instance's turns** go through `Runtime` (`codex_session`), tried only with no real account. Its skills per folder are missing.
 - **Product analytics** go to `Analytics.None`. The events and counts are built and wait for the package that sends them.
 - **Settings changes during a sign-in.** TypeScript ends a sign-in when its instance is rebuilt; here it runs to its end or five minutes.
 - **Windows** is not covered: named pipes for the token listener, `codex.exe`, `.cmd` shims, and `tar.exe`. macOS is written but was not run.
@@ -850,9 +884,6 @@ made-up credentials, the TypeScript token helper and `proper-lockfile`. No real 
 - **Downloads** do not fetch the Silero helper file, which only the engine reads. At most four requests wait for one download; a fifth
   is told `speech_busy`, because each holds one of the eight HTTP workers. Model files, `.verified` marks and partial files are the
   TypeScript server's, so either server resumes and uses what the other downloaded.
-- **Transcript cleanup** (`/api/voice/post-process`) builds the prompt and applies aliases, but `speech.Writer` has no implementation
-  until `text_generation` exists: a non-empty transcript answers 500 with a `detail` saying so. Wire a `Writer` layer that runs
-  `generateTranscriptionPostProcessing` with `resolveSpeechPostProcessingModelSelection`, in place of `Writer.None`.
 - **Cloud requests** go over IPv4, TLS 1.3 and HTTP/1.1 only, without a proxy, because that is what `pkg/http`'s client does. A client
   that hangs up does not stop its upload; the two-minute limit does.
 ## orch_core: effect worker
@@ -972,15 +1003,11 @@ and a whole setup compared with the running TypeScript server (`testdata/walk.ts
 account were never used: `testdata/bin/agy` stands in for them. There are no Antigravity replay fixtures in the
 TypeScript testkit to run. What is missing:
 
-- **Chat.** No thread can run on Antigravity: `pkg/provider_acp`, the shared ACP adapter, does not exist yet. What its
-  flavor needs is here: `traits`, `widen_capabilities`, `launch`, `SignIn.admit` and `leave`, `await_mcp_servers`,
-  `normalize_session_update`, `ReadRepair`, `StepPlans`, `SteerBoundary`, `normalize_tool_call`, `subagent_update`,
-  `ask_question_form`, `watch_prompt`, the child work readers and `plan_model_selection`. A session must report to
-  `Accounts` and stop when the feed it got from `SignIn.admit` is cancelled, or sign-out waits for it in vain.
-- **Text generation** (`AntigravityTextGeneration.ts`): titles, commit messages and pull request texts. The status says
-  `supportsTextGeneration: false`, where TypeScript says true once `agy` is installed.
-- **Skills** (`Drivers/AntigravitySkills.ts`) are not listed, and `workspaceSnapshots` stays empty, so the composer offers
-  no Antigravity skills and only the commands of the last session.
+- **Turns** run on `provider_acp` (`acp.blood`). `AntigravityAdapterV2.test.ts` has not been ported scenario for scenario.
+  What its turns still lack: work that goes on after the prompt ends (background commands, daemons, swarm workers, the
+  post-settle hold, `t3_background_wait`), live subagent transcripts, recovering T3 tool results agy omits (and with it
+  `html_render` pages from a summary), steering a running prompt at a safe boundary (`SteerBoundary` is ported but not
+  called), goals, embedded-resource attachments, and the instance's default model.
 - **Usage history** (`Drivers/antigravityUsageReader.ts`) is not read for the usage page.
 - **Refreshing models by hand** (`server.refreshProviders` with `refreshModels`) checks the status only. Models are read
   after sign-in and after an installation.
@@ -990,6 +1017,7 @@ TypeScript testkit to run. What is missing:
 - **Windows**: links into the profile (TypeScript uses junctions and copies), the browser helper, private folders and the
   `.exe` layout. `launch` answers a `SetupFault` there, because its helper is `/bin/sh`.
 - **After sign-out** the limits disappear at once. TypeScript shows the old account's until its next health check.
+- **Skill names** are ordered as `localeCompare` orders ASCII only.
 - **Sorting** subagents with the same start by name compares digits as numbers and letters by code point, not by locale.
 - **Times without an offset** in the agent's records count as unreadable; JavaScript reads them as local time.
 ## telemetry
@@ -1127,8 +1155,6 @@ Missing or different:
   is taken from `/etc/passwd`, so on macOS without `SHELL` it is zsh.
 - **Publish** does not fetch before it pushes and does not apply the policy that limits a repository's push hooks
   (`RepositoryHooks`).
-- **`git_actions.hosted`** still recognizes hosts with its own rules, so a self-hosted server known only through a sign-in is not
-  found there. It should call `forge.Registry`.
 - **Lower case** is Unicode's one-to-one mapping: `İ` in a repository name lowers to `i`, in JavaScript to `i` and a combining dot.
 - Windows paths and shells are not handled.
 

@@ -3,12 +3,16 @@ import { randomUUID } from "node:crypto";
 
 import { now } from "./clock.ts";
 import { exchange, Rpc } from "./rpc.ts";
+import { RunFailed } from "./explain.ts";
+import { PROVIDERS } from "./providers.ts";
 import { CLAUDE_MODEL, type Server } from "./server.ts";
 
 export const TERMINAL_RUN = new Set(["completed", "failed", "interrupted", "cancelled", "rolled_back"]);
 /** PROVIDER=codex runs a script against Codex and the fake Responses API (`codexEnv`). */
 export const CODEX = process.env.PROVIDER === "codex";
-export const modelSelection = CODEX ? { instanceId: "codex", model: "gpt-5.4" } : { instanceId: "claudeAgent", model: CLAUDE_MODEL };
+/** PROVIDER=opencode|pi|replay: `lib/providers.ts`. */
+export const provider = PROVIDERS[process.env.PROVIDER ?? ""];
+export const modelSelection = provider ? provider.modelSelection : CODEX ? { instanceId: "codex", model: "gpt-5.4" } : { instanceId: "claudeAgent", model: CLAUDE_MODEL };
 
 export const createProject = async (rpc: Rpc, workspaceRoot: string, projectId: string = randomUUID()) => {
   await rpc.call("projects.mutate", {
@@ -109,7 +113,7 @@ export const watchThread = async (rpc: Rpc, threadId: string) => {
           "the run never ended",
         );
       const run = runs.get(messageId)!;
-      if (run.status !== "completed") throw new Error(`run ended ${run.status}`);
+      if (run.status !== "completed") throw new RunFailed(run.status, threadId);
       return run.at;
     },
     async wordAt(index: number, ms = 60_000) {

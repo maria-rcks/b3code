@@ -221,7 +221,7 @@ try {
   diff(ts, blood, "");
   if (verbose) console.log(JSON.stringify(ts, null, 1));
 
-  const jobs = (await api.log()).filter((e: any) => e.prompt).map((e: any) => e.prompt.replace(/\/tmp\/t3h-\w+/g, "<root>"));
+  const jobs = (await api.log()).filter((e: any) => e.prompt && !e.agent).map((e: any) => e.prompt.replace(/\/tmp\/t3h-\w+/g, "<root>"));
   const distinct = new Set(jobs);
   console.log(`title jobs: ${jobs.length}, distinct prompts: ${distinct.size}`);
   if (jobs.length !== 2 || distinct.size !== 1) failures.push("title prompts differ between the servers");

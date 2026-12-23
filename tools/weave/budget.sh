@@ -12,7 +12,7 @@ MAX_KB=${MAX_KB:-12000000} MAX_S=${MAX_S:-150} MAX_BYTES=${MAX_BYTES:-75000000} 
 WANT="want 6 GB and 60 s"
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
-node tools/weave/gen.mjs --check
+node tools/weave/gen.mjs --check || exit 1
 # The VM service is sometimes out of reach for a minute; that says nothing about the budget.
 until boat ssh "$vm" true >/dev/null 2>&1; do
   (( ++tries < 10 )) || { echo "cannot reach $vm" >&2; exit 2; }

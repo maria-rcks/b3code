@@ -7,6 +7,14 @@ import * as path from "node:path";
 import * as readline from "node:readline";
 
 if (process.argv.includes("--version")) { console.log("scripted-acp 1.0.0"); process.exit(0); }
+// The commands a status check runs: `kiro-cli whoami` and `chat --list-models`, `fx status` and `fx models`.
+const answers = {
+  whoami: { accountType: "Social", email: "harness@example.test" },
+  chat: { models: [{ model_id: "auto", model_name: "Auto" }, { model_id: "claude-sonnet-5", model_name: "Claude Sonnet 5" }], default_model: "auto" },
+  status: { auth: "fx login", model: "scripted", modes: [{ id: "ask" }, { id: "full-access" }] },
+  models: { ids: ["scripted"] },
+};
+if (process.argv[2] in answers) { console.log(JSON.stringify(answers[process.argv[2]])); process.exit(0); }
 const store = path.join(process.cwd(), "..", "acp-agent-state.json");
 const state = () => { try { return JSON.parse(fs.readFileSync(store, "utf8")); } catch { return { next: 1, sessions: {} }; } };
 const save = (s) => fs.writeFileSync(store, JSON.stringify(s));
@@ -59,6 +67,8 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   if (method === undefined) return asked.get(id)?.(result);
   if (method === "initialize")
     return send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } }, authMethods: [] } });
+  if (method === "_kiro/config/template")
+    return send({ id, result: { configOptions: [{ id: "mode", type: "select", currentValue: "one", options: ["one", "two"].map((value) => ({ value, name: value })) }] } });
   if (method === "session/new") {
     const s = state();
     const sessionId = `scripted-${s.next++}`;

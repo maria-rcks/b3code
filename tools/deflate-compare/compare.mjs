@@ -1,4 +1,4 @@
-// node compare.mjs <deflate-compare binary> [messages.json]: sizes and time of one connection's messages against
+// node compare.mjs <deflate-compare binary> [messages.json] [folder of files]: sizes and time of one connection's messages against
 // zlib at its defaults, which is what `ws` uses, and both ways across: each side restores what the other wrote.
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -6,7 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as zlib from "node:zlib";
 
-const [binary, source] = process.argv.slice(2);
+const [binary, source, folder] = process.argv.slice(2);
 const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "deflate-")), "in");
 const frame = (list) =>
   Buffer.concat(list.flatMap((b) => [Buffer.from(Uint32Array.of(b.length).buffer), b]));
@@ -47,8 +47,21 @@ const same = (a, b, what) => {
   if (a.length !== b.length || a.some((x, i) => !x.equals(b[i]))) throw new Error(`${what} differ`);
 };
 
+const bodies = (name, list) => {
+  const from = performance.now();
+  const theirs = list.map((b) =>
+    zlib.brotliCompressSync(b, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4, [zlib.constants.BROTLI_PARAM_SIZE_HINT]: b.length } }),
+  );
+  const us = Math.round((performance.now() - from) * 1000);
+  const ours = run(list, "brotli");
+  same(ours.list.map((b) => zlib.brotliDecompressSync(b)), list, `${name}: brotli`);
+  const sum = (l) => l.reduce((s, b) => s + b.length, 0);
+  console.log(`brotli ${name.padEnd(28)} ${String(list.length).padStart(5)} ${String(sum(list)).padStart(9)} B  theirs ${String(sum(theirs)).padStart(8)} B ${String(us).padStart(8)} us  ours ${String(sum(ours.list)).padStart(8)} B ${String(ours.us).padStart(8)} us`);
+};
+
 const messages = async (name, texts) => {
   const list = texts.map((t) => Buffer.from(t));
+  bodies(name, list);
   const from = performance.now();
   const theirs = (await through(zlib.createDeflateRaw(), list)).map((b) => b.subarray(0, -4));
   const zlibUs = Math.round((performance.now() - from) * 1000);
@@ -78,3 +91,8 @@ await messages("one byte repeated", ["x".repeat(400_000), "x".repeat(300), "x"])
 await messages("random text", Array.from({ length: 40 }, () => Array.from({ length: 1 + random() * 9000 }, word).join(" ")));
 await messages("small updates", Array.from({ length: 800 }, (_, i) => `{"_tag":"Chunk","requestId":"7","values":[{"sequence":${i},"id":"${word()}-${word()}","text":"${word()} ${word()}"}]}`));
 await messages("window edges", Array.from({ length: 60 }, (_, i) => word() + "q".repeat(32_700 + i * 3) + word()));
+if (folder)
+  for (const end of [".js", ".css", ".wasm", ".html", ".json", ".svg"]) {
+    const files = fs.readdirSync(folder, { recursive: true }).filter((f) => f.endsWith(end));
+    if (files.length) bodies(end, files.map((f) => fs.readFileSync(path.join(folder, f))));
+  }

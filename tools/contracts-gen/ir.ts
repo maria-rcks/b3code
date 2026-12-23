@@ -1,6 +1,8 @@
 // Effect Schema AST -> a small codec IR. Reads `Schema.toCodecJson(schema).ast`, the form the
 // server's RPC layer and JSON persistence use.
-export type Check =
+/** `say`: what Effect says was expected when the check refuses a value. */
+export type Check = { say?: string } & CheckKind;
+type CheckKind =
   | { c: "minLen" | "maxLen" | "minProps" | "maxProps"; n: number }
   | { c: "gt" | "gte" | "lt" | "lte"; n: number }
   | { c: "pattern"; source: string; flags: string }
@@ -10,6 +12,8 @@ export type Check =
 export type Field = {
   wire: string;
   ir: IR;
+  /** The decoded object may lack the key, so TypeScript's constructors leave it out. */
+  optional: boolean;
   /** Key may be absent on the wire. */
   absent: boolean;
   /** `null` also means absent (`Schema.optional` in the JSON codec). */
@@ -44,7 +48,7 @@ export type IR =
   | { k: "record"; key: IR; value: IR; checks: Check[] }
   /** `rest`: the value of an index signature beside the properties. */
   | { k: "struct"; fields: Field[]; checks: Check[]; rest?: IR }
-  | { k: "union"; members: IR[]; checks: Check[] }
+  | { k: "union"; members: IR[]; checks: Check[]; say?: string }
   | { k: "jsonString"; inner: IR }
   /** Hand-written JSON-to-JSON step around a generated codec (legacy wire shapes). */
   /** `wire` is decoded and written again first, when the rewrite's output is read by the decoded type. */
@@ -53,6 +57,15 @@ export type IR =
   | { k: "ref"; to?: IR };
 
 const memo = new Map<any, IR>();
+
+/** Not enumerable: helpers are named after their node's JSON, which wording does not change. */
+const say = <T extends { say?: string }>(node: T, text: string): T => Object.defineProperty(node, "say", { value: text });
+
+/** `getExpected` of Effect's internal/schema/annotations.ts. */
+const expectedOf = (ast: any): string => {
+  const own = (ast.checks ? ast.checks.at(-1).annotations : ast.annotations)?.identifier;
+  return typeof own === "string" ? own : ast.getExpected(expectedOf);
+};
 
 /** Custom `Schema.makeFilter` functions, recognised by a fragment of their source. */
 const customChecks: Array<[string, string]> = [
@@ -111,6 +124,11 @@ function checksOf(ast: any, path: string): Check[] {
   const out: Check[] = [];
   const one = (c: any) => {
     if (c._tag === "FilterGroup") return c.checks.forEach(one);
+    const from = out.length;
+    convert(c);
+    for (const made of out.slice(from)) if (typeof c.annotations?.expected === "string") say(made, c.annotations.expected);
+  };
+  const convert = (c: any) => {
     const rep = c.annotations?.representation;
     const p = rep?.payload;
     switch (rep?.id?.replace("effect/schema/", "")) {
@@ -532,7 +550,7 @@ function buildBase(ast: any, path: string): IR {
         const lits = members.map((m) => deref(m) as Extract<IR, { k: "lit" }>);
         inner = { k: "lit", values: lits.flatMap((l) => l.values), wire: lits.flatMap((l) => l.wire) };
       } else if (members.length === 1 && uchecks.length === 0) inner = members[0]!;
-      else inner = { k: "union", members, checks: uchecks };
+      else inner = say({ k: "union", members, checks: uchecks } as Extract<IR, { k: "union" }>, expectedOf(ast));
       if (nil && members.length > 0) inner = { k: "nullable", inner };
       return undef ? { k: "maybe", inner } : inner;
     }
@@ -555,7 +573,7 @@ function field(p: any, path: string): Field {
   let encoded = p.type;
   while (encoded.encoding) encoded = encoded.encoding.at(-1).to;
   let ir = build(p.type, path);
-  const out: Field = { wire: String(p.name), ir, absent: !!encoded.context?.isOptional, nullAbsent: false };
+  const out: Field = { wire: String(p.name), ir, optional: !!p.type.context?.isOptional, absent: !!encoded.context?.isOptional, nullAbsent: false };
   let d = deref(ir);
   while (d.k === "maybe") {
     out.nullAbsent = true;

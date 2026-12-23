@@ -1,5 +1,5 @@
 // The skills and commands `server.refreshProviders` finds for a directory, over real folder trees,
-// from both servers: Claude, Codex and Pi.
+// from both servers: Claude, Codex, Cursor and Pi.
 //   harness/run.sh <vm> 'T3_BLOOD=<binary> node workspace-scan.ts'
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -31,6 +31,7 @@ file("project/.agents/skills/delta/SKILL.md", skill("delta", "Codex project skil
 file("project/.codex/skills/epsilon/SKILL.md", skill("epsilon", "Codex folder skill"));
 file("project/.pi/skills/zeta/SKILL.md", skill("zeta", "Pi project skill"));
 file("project/.pi/prompts/review.md", "---\ndescription: Review it\n---\nReview $1\n");
+file("project/.cursor/skills/eta/SKILL.md", skill("eta", "Cursor project skill"));
 fs.mkdirSync(path.join(root, "project/.git"), { recursive: true });
 file("project/.git/HEAD", "ref: refs/heads/main\n");
 
@@ -39,6 +40,7 @@ const settings = {
     claudeAgent: { driver: "claudeAgent", config: { homePath: path.join(root, "claude-home") } },
     codex: { driver: "codex", config: { homePath: path.join(root, "codex-home") } },
     pi: { driver: "pi", enabled: true },
+    cursor: { driver: "cursor", enabled: true },
   },
 };
 
@@ -48,7 +50,7 @@ for (const name of ["ts-src", "blood"]) {
   const { rpc } = await session(server);
   await rpc.call("server.refreshProviders", { omitProviders: true });
   found[name] = {};
-  for (const instanceId of ["claudeAgent", "codex", "pi"]) {
+  for (const instanceId of ["claudeAgent", "codex", "pi", "cursor"]) {
     const out = await rpc.call("server.refreshProviders", {
       instanceId,
       cwd: path.join(root, "project"),

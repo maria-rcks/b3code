@@ -3,7 +3,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { build, setNoneOption, setRunSync, unknownFilters, type IR } from "./ir.ts";
+import { build, deref, setNoneOption, setRunSync, unknownFilters, type IR } from "./ir.ts";
 import { Emitter, lit, pascal, snake } from "./emit.ts";
 
 const [t3, repo] = process.argv.slice(2) as [string, string];
@@ -64,8 +64,7 @@ for (const [file, moduleName, only] of sources) {
       continue;
     }
     const type = emitter.root(name, ir, moduleName, false);
-    // The corpus loads modules from packages/contracts/src only.
-    if (type && !only) manifest.push({ key: name, module: path.basename(file), export: name, type });
+    if (type) manifest.push({ key: name, module: only ? path.relative(t3, file) : path.basename(file), export: name, type });
   }
 }
 
@@ -75,7 +74,7 @@ if (skipped.length) console.log(skipped.join("\n"));
 
 const { RPC_REQUIRED_SCOPES } = await load(path.join(t3, "apps/server/src/auth/RpcAuthorization.ts"));
 const rpcs = [...(index.WsRpcGroup as any).requests.values()] as any[];
-type RpcRow = { method: string; variant: string; scope: string; stream: boolean; payload: string; success: string; error: string };
+type RpcRow = { empty: boolean; method: string; variant: string; scope: string; stream: boolean; payload: string; success: string; error: string };
 const rows: RpcRow[] = [];
 const variantNames = new Set<string>();
 for (const rpc of rpcs) {
@@ -102,6 +101,7 @@ for (const rpc of rpcs) {
     scope,
     stream: isStream,
     payload: named(rpc.payloadSchema, "payload"),
+    empty: deref(build(codec(rpc.payloadSchema), `rpc ${rpc._tag} payload`)).k === "empty",
     success: named(success, "success"),
     error: named(error, "error"),
   });
@@ -183,6 +183,14 @@ const rpc = [
   "pub fn contracts.RpcMethod.is_stream(m: contracts.RpcMethod) -> bool {",
   "    match m {",
   ...rows.map((r) => `        .${r.variant} => ${r.stream},`),
+  "    }",
+  "}",
+  "",
+  "/// Whether the payload is `Schema.Struct({})`, which every value but `null` fits.",
+  "pub fn contracts.RpcMethod.takes_empty(m: contracts.RpcMethod) -> bool {",
+  "    match m {",
+  `        ${rows.filter((r) => r.empty).map((r) => `.${r.variant}`).join(" | ")} => true,`,
+  "        _ => false,",
   "    }",
   "}",
   "",

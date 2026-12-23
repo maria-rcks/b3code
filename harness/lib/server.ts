@@ -94,6 +94,8 @@ export interface Server {
   readyMs: number;
   credential: string;
   output: () => string;
+  /** Everything it printed. */
+  logFile: string;
   stop: () => Promise<void>;
 }
 
@@ -105,6 +107,8 @@ export interface StartOptions {
   /** Wait for the pairing token; a warm restart only needs HTTP. */
   waitForToken?: boolean;
   setupProject?: (project: string) => void;
+  /** Before the first start: files of the agents' own. */
+  setupHome?: (home: string, project: string) => void;
 }
 
 export const CLAUDE_MODEL = "claude-haiku-4-5";
@@ -120,6 +124,7 @@ export const start = async (t: Target, apiPort: number, options: StartOptions = 
     fs.mkdirSync(home, { recursive: true });
     makeRepo(project);
     options.setupProject?.(project);
+    options.setupHome?.(home, project);
     fs.writeFileSync(
       path.join(baseDir, "userdata/settings.json"),
       JSON.stringify(
@@ -159,7 +164,9 @@ export const start = async (t: Target, apiPort: number, options: StartOptions = 
   let out = "";
   let readyMs = -1;
   let credential = "";
+  const logFile = path.join(root, "server.log");
   const collect = (chunk: Buffer) => {
+    fs.appendFileSync(logFile, chunk);
     out = (out + chunk.toString()).slice(-20_000);
     const match = /^Token: (\S+)$/m.exec(out);
     if (match && !credential) {
@@ -228,6 +235,7 @@ export const start = async (t: Target, apiPort: number, options: StartOptions = 
     readyMs,
     credential,
     output: () => out,
+    logFile,
     stop,
   };
 };
