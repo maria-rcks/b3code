@@ -1,0 +1,374 @@
+/// `ClaudeTextGeneration.ts`: one `claude -p` run with a JSON schema.
+///
+/// Covers [[Runners.Claude]], [[claude_settings]], [[investigation_settings]].
+namespace text_generation
+
+const INVESTIGATION_TOOLS: str = "Read,Grep,Glob,Bash"
+const INVESTIGATION_ALLOWED: str = "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*)"
+const INVESTIGATION_DENIED: str = "Bash(git * --output*),Bash(git * -o *)"
+const NO_PERSISTENCE: str = "--no-session-persistence"
+const NO_PERSISTENCE_REJECTED: str = "error: unknown option '--no-session-persistence'"
+
+/// `claude_settings` of the instance, with the defaults of a config that does not decode.
+pub fn claude_config(at: orch_model.Instance) -> contracts.ClaudeSettings {
+    let decoded: Result<contracts.ClaudeSettings, contracts.DecodeError> = try contracts.decode<contracts.ClaudeSettings>(at.config_json)
+    match decoded {
+        .Ok(c) => c.clone(),
+        .Err(_) => contracts.ClaudeSettings { enabled: true, binary_path: "claude", home_path: "", custom_models: [], launch_args: "", auto_compact_window: "", idle_compaction: .Default },
+    }
+}
+
+/// `deepMerge`: objects merge member by member, everything else is replaced.
+fn deep_merge(base: std.json.Value, over: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = over else { return over.clone() }
+    if !base.is_object() { return over.clone() }
+    let out: std.json.Value = base.clone()
+    for i in 0..keys.len() {
+        let key: str = keys.get(i).clone()
+        let value: std.json.Value = values.get(i).clone()
+        let merged = if value.is_object() { deep_merge(provider_claude.get(out, key), value) } else { value }
+        out = provider_claude.with(out, key, merged)
+    }
+    out
+}
+
+fn deny_rules(source: std.json.Value, mut deny: Vec<std.json.Value>) {
+    let list = provider_claude.get(provider_claude.get(source, "permissions"), "deny")
+    for rule in provider_claude.items(list) {
+        let text = std.json.encode(rule)
+        if !deny.any({ d => std.json.encode(d) == text }) { deny.push(rule.clone()) }
+    }
+}
+
+/// The user's settings and the launch argument's as Claude Code would merge them, keeping from
+/// `permissions` only the deny rules: allow rules would approve calls beyond the investigation's own.
+pub fn investigation_settings(user: std.json.Value, launch: std.json.Value) -> std.json.Value {
+    let base = if user.is_object() { user.clone() } else { provider_claude.obj().done() }
+    let merged = if launch.is_object() { deep_merge(base, launch) } else { base }
+    let out = provider_claude.without(merged, "permissions")
+    let deny: Vec<std.json.Value> = []
+    deny_rules(user, mut deny)
+    deny_rules(launch, mut deny)
+    if deny.is_empty() { return out }
+    let permissions = provider_claude.obj()
+    permissions.v("deny", provider_claude.list(deny))
+    provider_claude.with(out, "permissions", permissions.done())
+}
+
+/// What a selection asks of a model, as the CLI takes it.
+pub struct ClaudeRun {
+    pub model: str,
+    /// `--effort`, "" for none.
+    pub effort: str = "",
+    pub thinking: Option<bool> = .None,
+    pub fast_mode: bool = false,
+    pub ultracode: Option<bool> = .None,
+}
+
+fn chosen_bool(selection: contracts.ModelSelection, id: str) -> Option<bool> { option_bool(selection, id) }
+
+pub fn claude_run(catalog: provider_claude.ClaudeCatalog, selection: contracts.ModelSelection) -> ClaudeRun {
+    let resolved = contracts.ModelSelection { instance_id: selection.instance_id.clone(), model: provider_claude.model_slug(catalog, selection.model), options: selection.options.clone() }
+    let compiled = provider_claude.compile_selection(catalog, resolved)
+    let out = ClaudeRun { model: compiled.api_model.clone(), effort: compiled.effort.clone(), ultracode: compiled.ultracode }
+    let caps = provider_claude.model_capabilities(catalog, resolved.model)
+    for d in caps.option_descriptors ?? [] {
+        let .Boolean(b) = d else { continue }
+        // Only a chosen value; otherwise Claude Code's own default applies, as in chat turns.
+        if b.id == "thinking" { out.thinking = chosen_bool(resolved, "thinking") }
+        if b.id == "fastMode" { out.fast_mode = chosen_bool(resolved, "fastMode") ?? b.current_value ?? false }
+    }
+    out
+}
+
+/// The `--settings` value of a run that does not investigate.
+pub fn claude_settings(launch: std.json.Value, run: ClaudeRun) -> std.json.Value {
+    let out = if launch.is_object() { launch.clone() } else { provider_claude.obj().done() }
+    out = provider_claude.with(out, "disableAllHooks", .Bool(true))
+    if run.thinking is .Some(v) { out = provider_claude.with(out, "alwaysThinkingEnabled", .Bool(v)) }
+    if run.fast_mode { out = provider_claude.with(out, "fastMode", .Bool(true)) }
+    if run.ultracode is .Some(v) { out = provider_claude.with(out, "ultracode", .Bool(v)) }
+    out
+}
+
+fn starts(bytes: [u8], at: u64, want: [u8]) -> bool {
+    if bytes.len() < at + want.len() { return false }
+    for i in 0..want.len() { if bytes[at + i] != want[i] { return false } }
+    true
+}
+
+fn image_mime_of(bytes: [u8]) -> Option<str> {
+    let png: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    let jpeg: [u8; 3] = [0xff, 0xd8, 0xff]
+    if starts(bytes, 0, png) { return .Some("image/png") }
+    if starts(bytes, 0, jpeg) { return .Some("image/jpeg") }
+    if starts(bytes, 0, "GIF87a") || starts(bytes, 0, "GIF89a") { return .Some("image/gif") }
+    if starts(bytes, 0, "RIFF") && starts(bytes, 8, "WEBP") { return .Some("image/webp") }
+    .None
+}
+
+/// The image attachments as Messages API content blocks, each preceded by a comma.
+fn image_blocks(attachments: Vec<contracts.ChatAttachment>) -> str needs { core.Config, std.sys.Fs } {
+    let out: str = ""
+    let dir: str = core.Config.paths().attachments_dir.clone()
+    for a in attachments {
+        let .Image(image) = a else { continue }
+        let .Some(path) = assets.attachment_path(dir, a) else { continue }
+        let read: Option<Vec<u8>> = try std.sys.Fs.read(path)
+        let .Some(bytes) = read else { continue }
+        let mime: str = image_mime_of(bytes) ?? image.mime_type.clone()
+        out.push(",{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":${js_string(mime)},\"data\":\"${std.enc.base64_str(bytes, .Standard)}\"}}")
+    }
+    out
+}
+
+/// What the CLI's error result says, from a JSON reply or the last of a stream that has one.
+fn error_result(stdout: str) -> Option<str> {
+    let .Ok(parsed) = try std.json.decode<std.json.Value>(stdout) else { return .None }
+    let messages: Vec<std.json.Value> = if parsed is .List(_) { provider_claude.items(parsed) } else { [parsed.clone()] }
+    let found: Option<str> = .None
+    for m in messages {
+        if !provider_claude.flag(m, "is_error") { continue }
+        let text: str = ""
+        if provider_claude.string_at(m, "result") is .Some(r) {
+            text = r
+        } else {
+            let errors: Vec<str> = []
+            for e in provider_claude.items(provider_claude.get(m, "errors")) {
+                let line: str = e.as_str() ?? ""
+                if !line.starts_with("[ede_diagnostic]") { errors.push(line) }
+            }
+            text = std.text.join(errors, "\n")
+        }
+        text = jstext.trim(text)
+        if !text.is_empty() { found = .Some(text) }
+    }
+    found
+}
+
+/// The structured output of the reply's envelope: the object itself, or the last result message.
+fn structured_output(stdout: str, ask: Ask) -> str fails { Fault } {
+    let .Ok(parsed) = try std.json.decode<std.json.Value>(stdout) else { fail ask.fault("Claude CLI returned unexpected output format.") }
+    let envelope: std.json.Value = .Null
+    if parsed is .Object { .. } && parsed.get_view("structured_output").is_some() {
+        envelope = parsed
+    } else if parsed is .List(_) {
+        for m in provider_claude.items(parsed) {
+            if provider_claude.text(m, "type").is_empty() { fail ask.fault("Claude CLI returned unexpected output format.") }
+            if provider_claude.text(m, "type") == "result" { envelope = m.clone() }
+        }
+    } else {
+        fail ask.fault("Claude CLI returned unexpected output format.")
+    }
+    let .Some(output) = envelope.get_view("structured_output") else { fail ask.fault("Claude returned invalid structured output.") }
+    let json = std.json.encode(output.to_owned())
+    if !conforms(json, ask.schema) { fail ask.fault("Claude returned invalid structured output.") }
+    json
+}
+
+/// The stream's last line, which is its result message.
+fn last_line(text: str) -> str {
+    let trimmed = jstext.trim(text)
+    let lines = trimmed.split("\n")
+    lines.get_cloned(lines.len() - 1) ?? ""
+}
+
+priv struct Invocation {
+    program: str,
+    args: Vec<str>,
+    env: Vec<str>,
+    cwd: str,
+    stdin: str,
+    stream_json: bool,
+    timeout_ms: u64,
+}
+
+priv struct Exited { code: u64, stdout: str, stderr: str }
+
+fn invoke(i: Invocation, ask: Ask) -> Exited needs { core.Bus, std.sys.Process, std.sys.Clock } fails { Fault } {
+    let ran = try core.run(core.Cmd {
+        program: i.program.clone(), args: i.args.clone(), cwd: i.cwd.clone(), env: .Some(i.env.clone()), stdin: i.stdin.clone(), timeout_ms: i.timeout_ms,
+    })
+    match ran {
+        .Ok(r) => {
+            let out = stdout_text(r)
+            Exited { code: r.code, stdout: if i.stream_json { last_line(out) } else { out }, stderr: r.stderr.clone() }
+        }
+        .Err(e) => match e {
+            .TimedOut => fail ask.fault("Claude CLI request timed out."),
+            .Spawn { .. } => fail ask.fault("Claude CLI (`claude`) is required but not available on PATH."),
+            .Cancelled => fail ask.fault("Failed to read Claude CLI exit code"),
+            .Io { .. } => fail ask.fault("Failed to collect process output"),
+        }
+    }
+}
+
+/// One attempt, retried without the flag older CLIs reject.
+fn attempt(i: Invocation, ask: Ask) -> Exited needs { core.Bus, std.sys.Process, std.sys.Clock } fails { Fault } {
+    let first = invoke(i, ask)?
+    if first.code == 0 || !first.stderr.contains(NO_PERSISTENCE_REJECTED) { return first }
+    invoke(Invocation { args: [a.clone() for a in i.args if a != NO_PERSISTENCE], program: i.program.clone(), env: i.env.clone(), cwd: i.cwd.clone(), stdin: i.stdin.clone(), stream_json: i.stream_json, timeout_ms: i.timeout_ms }, ask)?
+}
+
+/// Only a rejection of images as such marks a model text-only, not a size or count limit.
+fn rejects_images(output: str) -> bool {
+    for line in std.text.ascii_lower_str(output).split("\n") {
+        let image: Option<u64> = (try line.find("image")).ok()
+        if image is .Some(at) {
+            let after: str = line[at..line.len()].clone()
+            if after.contains("not support") || after.contains("unsupported") { return true }
+        }
+        for words in ["not support", "unsupported"] {
+            if (try line.find(words)).ok() is .Some(at) && line[at..line.len()].contains("image") { return true }
+        }
+    }
+    false
+}
+
+priv struct Plan {
+    args_head: Vec<str>,
+    args_tail: Vec<str>,
+    program: str,
+    env: Vec<str>,
+    cwd: str,
+    model: str,
+    prompt: str,
+    /// The stream-json message carrying images, or "".
+    image_stdin: str,
+    timeout_ms: u64,
+}
+
+fn invocation(p: Plan, images: bool) -> Invocation {
+    let streaming = images && !p.image_stdin.is_empty()
+    let args: Vec<str> = ["-p"]
+    let format: Vec<str> = if streaming { ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"] } else { ["--output-format", "json"] }
+    for a in format { args.push(a.clone()) }
+    for a in p.args_head { args.push(a.clone()) }
+    for a in p.args_tail { args.push(a.clone()) }
+    Invocation {
+        program: p.program.clone(), args, env: p.env.clone(), cwd: p.cwd.clone(), stream_json: streaming, timeout_ms: p.timeout_ms,
+        stdin: if streaming { p.image_stdin.clone() } else { p.prompt.clone() },
+    }
+}
+
+/// A file only this user can read, in a folder of its own: the user's settings can hold credentials.
+fn private_settings(temp: str, body: str, ask: Ask) -> str needs { std.sys.Fs, std.sys.Random } fails { Fault } {
+    let dir = std.path.join(temp, "t3code-claude-settings-${core.random_hex(8)}")
+    let file = std.path.join(dir, "settings.json")
+    let made = try {
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        std.sys.write_text(file, body)?
+    }
+    if made.is_err() { fail ask.fault("Failed to write Claude CLI settings") }
+    file
+}
+
+fn remove_private(path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let _ = try std.sys.Fs.remove_tree(std.path.parent(path) ?? "")
+}
+
+fn home_of(env: agentproc.Env) -> str { env.get("HOME") ?? "/" }
+
+fn run_claude(at: orch_model.Instance, ask: Ask, mut text_only: std.Set<str>) -> str needs { core.Config, core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Fault } {
+    let settings = claude_config(at)
+    let base = server_env()
+    let machine = provider_claude.Machine { platform: provider_claude.host_platform(), home: home_of(base), cwd: core.Config.info().cwd.clone(), env: base }
+    let variables: Vec<contracts.ProviderInstanceEnvironmentVariable> = [contracts.ProviderInstanceEnvironmentVariable { name: v.0.clone(), value: .Str(v.1.clone()), sensitive: true } for v in at.environment]
+    let env = provider_claude.home_environment(machine, settings.home_path, provider_claude.process_environment(machine, settings, variables))
+    // One fixed folder for titles: Claude Code keeps a ~/.claude/projects entry for every cwd.
+    let cwd: str = ask.cwd.clone()
+    if ask.operation == "generateThreadTitle" {
+        cwd = std.path.join(std.path.join(core.Config.paths().caches_dir, "provider-status"), "claude-title")
+        if (try std.sys.Fs.make_dir_all(cwd)) is .Err(_) { fail ask.fault("Failed to create title directory") }
+    }
+    let catalog = provider_claude.scope_catalog(provider_claude.bundled_catalog(core.now_ms()), settings.custom_models)
+    let run = claude_run(catalog, ask.selection)
+    let launch_cwd: str = if ask.investigates() { ask.investigate_in.clone() } else { ask.cwd.clone() }
+    let launch_args = provider_claude.parse_launch_args(settings.launch_args)
+    let launch = try { provider_claude.launch_settings(launch_args, launch_cwd, machine.home)? } catch { provider_claude.LaunchError { message } => fail ask.fault(message) }
+    let combined = if ask.investigates() {
+        investigation_settings(provider_claude.user_settings(machine, settings.home_path, cwd, env) ?? .Null, launch)
+    } else {
+        launch
+    }
+    let settings_json = std.json.encode(claude_settings(combined, run))
+    let settings_file: str = if ask.investigates() { private_settings(env.get("TMPDIR") ?? "/tmp", settings_json, ask)? } else { "" }
+    defer remove_private(settings_file)
+
+    let blocks: str = if text_only.contains(run.model) { "" } else { image_blocks(ask.attachments) }
+    let image_stdin: str = if blocks.is_empty() { "" } else {
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${js_string(ask.prompt)}}$blocks]}}\n"
+    }
+    let head: Vec<str> = ["--json-schema", ask.schema.clone(), "--model", run.model.clone()]
+    if !run.effort.is_empty() {
+        head.push("--effort")
+        head.push(run.effort.clone())
+    }
+    head.push("--settings")
+    head.push(if settings_file.is_empty() { settings_json.clone() } else { settings_file.clone() })
+    let tail: Vec<str> = []
+    if ask.investigates() {
+        for a in ["--tools", INVESTIGATION_TOOLS, "--allowedTools", INVESTIGATION_ALLOWED, "--disallowedTools", INVESTIGATION_DENIED, "--setting-sources", ""] { tail.push(a.clone()) }
+    } else {
+        tail.push("--tools")
+        tail.push("")
+    }
+    tail.push("--disable-slash-commands")
+    tail.push(NO_PERSISTENCE.clone())
+    // managed-mcp.json already isolates servers and makes Claude reject this flag.
+    if !provider_claude.has_managed_mcp(machine) { tail.push("--strict-mcp-config") }
+    tail.push("--permission-mode")
+    tail.push("dontAsk")
+    let binary: str = if settings.binary_path.is_empty() { "claude" } else { settings.binary_path.clone() }
+    let plan = Plan {
+        args_head: head, args_tail: tail, env: env_lines(env), cwd: cwd.clone(), model: run.model.clone(), prompt: ask.prompt.clone(),
+        image_stdin, timeout_ms: ask.timeout_ms(),
+        program: provider_claude.program_path(binary, env, cwd) ?? binary,
+    }
+
+    let result = attempt(invocation(plan, true), ask)?
+    // Text-only models behind Anthropic-compatible endpoints reject image blocks.
+    if result.code != 0 && !plan.image_stdin.is_empty() {
+        let failure = "${result.stdout}\n${result.stderr}"
+        result = attempt(invocation(plan, false), ask)?
+        if result.code == 0 && rejects_images(failure) { let _ = text_only.insert(plan.model.clone()) }
+    }
+    if result.code != 0 {
+        let stderr = jstext.trim(result.stderr)
+        let stdout = jstext.trim(result.stdout)
+        let detail: str = error_result(stdout) ?? (if !stderr.is_empty() { stderr } else { stdout })
+        fail ask.fault(if detail.is_empty() { "Claude CLI command failed with code ${result.code}." } else { "Claude CLI command failed: $detail" })
+    }
+    structured_output(result.stdout, ask)?
+}
+
+fn no_models() -> std.sync.Shared<std.sync.Mutex<std.Set<str>>> { std.sync.Shared.new_mutex<std.Set<str>>(std.Set.new<str>()) }
+
+fn known_text_only(all: view std.sync.Shared<std.sync.Mutex<std.Set<str>>>) -> std.Set<str> {
+    std.sync.Shared.with_mutex(all) { s =>
+        let out: std.Set<str> = std.Set.new<str>()
+        for m in s.items_view() { let _ = out.insert(m.clone()) }
+        out
+    }
+}
+
+fn remember_text_only(all: view std.sync.Shared<std.sync.Mutex<std.Set<str>>>, found: std.Set<str>) {
+    std.sync.Shared.with_mutex(all) { mut s => for m in found.items_view() { let _ = s.insert(m.clone()) } }
+}
+
+pub layer Runners.Claude: Runners needs { Runners, core.Config, core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    /// Models that failed with images and then worked without; later runs skip the image attempt.
+    let text_only: std.sync.Shared<std.sync.Mutex<std.Set<str>>> = no_models()
+
+    fn run(at: orch_model.Instance, ask: Ask) -> str fails { Fault } {
+        if at.driver != "claudeAgent" { return Runners.run(at, ask)? }
+        let seen = known_text_only(text_only)
+        let answer = try run_claude(at, ask, mut seen)
+        remember_text_only(text_only, seen)
+        match answer {
+            .Ok(json) => json.clone(),
+            .Err(f) => fail f.clone(),
+        }
+    }
+}
