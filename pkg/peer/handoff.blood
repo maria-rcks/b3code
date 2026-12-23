@@ -1,0 +1,635 @@
+/// Moves a thread to a linked environment with its conversation and git work (`ThreadHandoff.ts`).
+/// One copy stays live: this one takes no turns while moving and only reads once moved; a failed move
+/// releases it. A move accepted mid-turn waits for the turn to end, and a message before then cancels it.
+///
+/// Covers [[HandoffError]], [[Handoffs]], [[Handoffs.Live]], [[Handoffs.Loops]], [[imported_messages]].
+namespace peer
+
+priv const DEFAULT_CONTINUATION: str = "This thread was just moved here from another machine, with its conversation and its uncommitted work. Continue where it left off."
+priv const CONVERSATION_ONLY: str = "This thread was moved here with its conversation. Continue where it left off."
+priv const STILL_FENCED: str = "This thread arrived over a limited link. Its user here makes it a normal thread before it can move on."
+priv const SUBAGENTS_STILL_WORK: str = "Background subagents are still working in this thread. Move it once they finish, or stop them."
+priv const FOLLOW_LOOP: str = "peer.handoffs"
+priv const RETRY_MS: i64 = 30_000
+priv const MESSAGE_LIMIT: u64 = 2000
+priv const MESSAGE_BYTES: u64 = 4_194_304
+priv const TEXT_LIMIT: u64 = 200_000
+
+pub struct HandoffError { pub reason: contracts.ThreadHandoffErrorReason, pub message: str }
+
+pub fn HandoffError.wire(e: HandoffError) -> contracts.ThreadHandoffError { contracts.ThreadHandoffError { reason: e.reason, message: e.message.clone() } }
+
+pub shareable service Handoffs {
+    /// Where the thread can go: linked environments with a project of its repository.
+    fn options(thread_id: str) -> Vec<contracts.ThreadHandoffOptionsSuccessOptionsItem> fails { HandoffError }
+    /// Moves the thread for its user. With a request card it accepts that request, and while the
+    /// asking turn still runs the thread moves once it ends.
+    fn start(input: contracts.ThreadHandoffStartPayload) -> contracts.OrchestrationV2ThreadHandoff fails { HandoffError }
+    /// Declines a request, or cancels a move still waiting for its turn to end.
+    fn cancel(thread_id: str, turn_item_id: Option<str>) fails { HandoffError }
+    /// Makes a thread that was moved here an ordinary thread of this environment.
+    fn adopt(thread_id: str) fails { HandoffError }
+    /// Settles moves as turns end, until the server stops.
+    fn follow()
+}
+
+pub bundle HandoffNeeds = {
+    Links, Peer, orch_model.Records, orch_model.Orchestrator, orch_model.Commits, projects.Projects, projects.Identities, remote.Net,
+    store.Store, core.Config, core.Bus, core.Identity, std.Log, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+}
+
+/// Moves being sent, and moves whose import may or may not have arrived.
+priv struct Moving { sending: Vec<str> = [], recovering: Vec<str> = [] }
+
+priv fn nothing_moving() -> std.sync.Shared<std.sync.Mutex<Moving>> { std.sync.Shared.new_mutex<Moving>(Moving {}) }
+
+priv fn without(mut xs: Vec<str>, x: str) {
+    let kept: Vec<str> = [v.clone() for v in xs if v != x]
+    xs.clear()
+    for v in kept { xs.push(v.clone()) }
+}
+
+pub layer Handoffs.Live: Handoffs needs { HandoffNeeds } {
+    let moving: std.sync.Shared<std.sync.Mutex<Moving>> = nothing_moving()
+
+    fn options(thread_id: str) -> Vec<contracts.ThreadHandoffOptionsSuccessOptionsItem> fails { HandoffError } { destinations(thread_id)? }
+    fn start(input: contracts.ThreadHandoffStartPayload) -> contracts.OrchestrationV2ThreadHandoff fails { HandoffError } { start_move(moving, input)? }
+    fn cancel(thread_id: str, turn_item_id: Option<str>) fails { HandoffError } { cancel_move(thread_id, turn_item_id.clone())? }
+    fn adopt(thread_id: str) fails { HandoffError } { adopt_thread(thread_id)? }
+    fn follow() { follow_moves(moving) }
+}
+
+pub layer Handoffs.Loops: core.Loops needs { core.Loops, Handoffs } {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: FOLLOW_LOOP })
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) {
+        match name {
+            "peer.handoffs" => Handoffs.follow()
+            _ => core.Loops.run(name, arg)
+        }
+    }
+}
+
+priv fn fault(reason: contracts.ThreadHandoffErrorReason, message: str) -> HandoffError { HandoffError { reason, message: message.clone() } }
+priv fn not_found() -> HandoffError { fault(.NotFound, "The thread was not found.") }
+
+priv fn records(thread_id: str, fields: Vec<orch_model.Field>, filter: orch_model.Filter) -> contracts.OrchestrationV2ThreadProjection needs { orch_model.Records } fails { HandoffError } {
+    let read = try orch_model.Records.thread(thread_id, fields.clone(), filter.clone())
+    let p: contracts.OrchestrationV2ThreadProjection = match move read { .Ok(p) => move p, .Err(_) => fail not_found() }
+    p
+}
+
+priv fn thread_of(thread_id: str) -> contracts.OrchestrationV2AppThread needs { orch_model.Records } fails { HandoffError } {
+    records(thread_id, [], orch_model.Filter {})?.thread.clone()
+}
+
+priv fn fenced(t: contracts.OrchestrationV2AppThread) -> bool {
+    match t.link_origin { .Some(o) => !o.adopted && !(o.access is .Some(.FullAccess)), .None => false }
+}
+
+priv fn state_of(h: Option<contracts.OrchestrationV2ThreadHandoff>) -> str {
+    match h { .Some(.Pending(_)) => "pending", .Some(.Departing(_)) => "departing", .Some(.Departed(_)) => "departed", .Some(.Failed(_)) => "failed", .None => "" }
+}
+
+priv fn refuse_move(t: contracts.OrchestrationV2AppThread) fails { HandoffError } {
+    if t.archived_at.is_some() { fail fault(.Refused, "Unarchive the thread to move it.") }
+    // Moving on over a broader link would shed the limit this thread arrived with.
+    if fenced(t) { fail fault(.Refused, STILL_FENCED) }
+    let state = state_of(t.handoff.clone())
+    if state == "pending" || state == "departing" || state == "departed" { fail fault(.Refused, "This thread's move is already $state.") }
+}
+
+priv struct Update {
+    thread_id: str,
+    expected: str = "",
+    handoff: Option<contracts.OrchestrationV2ThreadHandoff> = .None,
+    step: str,
+    /// The id of the move a clear ends.
+    clearing: str = "clear",
+    accept: Option<str> = .None,
+}
+
+priv fn move_id(h: contracts.OrchestrationV2ThreadHandoff) -> str {
+    match h { .Pending(x) => x.handoff_id.clone(), .Departing(x) => x.handoff_id.clone(), .Departed(x) => x.handoff_id.clone(), .Failed(x) => x.handoff_id.clone() }
+}
+
+priv fn send_command(json: str) -> Result<(), str> needs { orch_model.Orchestrator } {
+    let .Ok(command) = try contracts.decode<contracts.OrchestrationV2ServerCommand>(std.bytes.of_str(json).view_of()) else { return .Err("The move could not be recorded.") }
+    match (try orch_model.Orchestrator.dispatch(command)) { .Ok(_) => .Ok(()), .Err(e) => .Err(e.message.clone()) }
+}
+
+priv fn set_handoff(u: Update) needs { orch_model.Orchestrator } fails { HandoffError } {
+    let id: str = match u.handoff { .Some(h) => move_id(h), .None => u.clearing.clone() }
+    let expected: str = if u.expected.is_empty() { "null" } else { std.json.encode(u.expected) }
+    let handoff: str = match u.handoff { .Some(h) => contracts.encode(h), .None => "null" }
+    let accept: str = match u.accept { .Some(a) => ",\"acceptRequestId\":${std.json.encode(a)}", .None => "" }
+    let json: str = "{\"type\":\"thread.handoff.update\",\"commandId\":${std.json.encode("command:handoff:${u.thread_id}:$id:${u.step}")},\"threadId\":${std.json.encode(u.thread_id)},\"expected\":$expected,\"handoff\":$handoff$accept}"
+    if send_command(json) is .Err(why) { fail fault(.Refused, why) }
+}
+
+priv fn cards(thread_id: str) -> Vec<contracts.OrchestrationV2TurnItemHandoffRequest> needs { orch_model.Records } fails { HandoffError } {
+    let p = records(thread_id, [.TurnItems], orch_model.Filter { turn_item_types: .Some(["handoff_request"]), message_roles: .Some([]) })?
+    let out: Vec<contracts.OrchestrationV2TurnItemHandoffRequest> = []
+    for item in p.turn_items {
+        if item is .HandoffRequest(card) && card.run_id.is_some() && card.node_id.is_some() { out.push(card.clone()) }
+    }
+    out
+}
+
+priv fn status_text(s: contracts.OrchestrationV2HandoffRequestStatus) -> str {
+    let quoted = contracts.encode(s)
+    quoted[1..quoted.len() - 1].clone()
+}
+
+priv fn record_card(card: contracts.OrchestrationV2TurnItemHandoffRequest, status: str) needs { orch_model.Orchestrator } fails { HandoffError } {
+    let .Some(run) = card.run_id else { return }
+    let .Some(node) = card.node_id else { return }
+    let json: str = "{\"type\":\"handoff_request.record\",\"commandId\":${std.json.encode("handoff-request:${card.id.value}:$status")},\"threadId\":${std.json.encode(card.thread_id.value)},\"runId\":${std.json.encode(run.value)},\"nodeId\":${std.json.encode(node.value)},\"turnItemId\":${std.json.encode(card.id.value)},\"handoffStatus\":\"$status\""
+    if card.environment_id is .Some(e) { json.push(",\"environmentId\":${std.json.encode(e.value)}") }
+    if card.label is .Some(l) { json.push(",\"label\":${std.json.encode(l)}") }
+    if card.project_id is .Some(p) { json.push(",\"projectId\":${std.json.encode(p.value)}") }
+    if card.continuation_prompt is .Some(c) { json.push(",\"continuationPrompt\":${std.json.encode(c)}") }
+    json.push("}")
+    if send_command(json) is .Err(why) { fail fault(.Refused, why) }
+}
+
+/// Ends requests still open, which a move by other means replaces.
+priv fn close_open_cards(thread_id: str) needs { orch_model.Records, orch_model.Orchestrator } {
+    let .Ok(all) = try cards(thread_id) else { return }
+    for card in all {
+        if status_text(card.handoff_status) == "pending" { let _ = try record_card(card, "cancelled") }
+    }
+}
+
+priv fn limits_of(t: contracts.OrchestrationV2AppThread, runtime: str) -> Limits {
+    let quoted = contracts.encode(t.interaction_mode)
+    Limits { runtime_mode: runtime.clone(), interaction_mode: quoted[1..quoted.len() - 1].clone() }
+}
+
+priv fn runtime_text(m: contracts.RuntimeMode) -> str {
+    let quoted = contracts.encode(m)
+    quoted[1..quoted.len() - 1].clone()
+}
+
+priv fn member_of(v: std.json.Value, key: str) -> std.json.Value {
+    let .Object { keys, values } = v else { return .Null }
+    for i in 0..keys.len() { if keys[i] == key { return values[i].clone() } }
+    .Null
+}
+
+priv fn string_of(v: std.json.Value, key: str) -> str { match member_of(v, key) { .Str { value } => value.clone(), _ => "" } }
+
+priv fn ask_peer_tool(environment_id: str, tool: str, args: str, limits: Limits) -> std.json.Value needs { Peer } fails { CallFailure } {
+    let text = Peer.call(environment_id, tool, args, limits)?
+    let .Ok(value) = try std.json.decode<std.json.Value>(text) else {
+        fail CallFailure { code: "orchestration_error", message: "The linked environment's answer did not match this version. Update both environments." }
+    }
+    value
+}
+
+priv struct Choice { id: str, title: str, root: str }
+
+/// The projects there with this repository, a page at a time.
+priv fn matching_projects(environment_id: str, key: str, limits: Limits) -> Vec<Choice> needs { Peer } fails { CallFailure } {
+    let out: Vec<Choice> = []
+    let seen: Vec<str> = []
+    let cursor: i64 = 0
+    loop {
+        let page = ask_peer_tool(environment_id, "t3_project_list", "{\"limit\":100,\"cursor\":$cursor}", limits)?
+        if member_of(page, "projects") is .List { items } {
+            for i in 0..items.len() {
+                let id = string_of(items[i], "id")
+                if string_of(member_of(items[i], "repositoryIdentity"), "canonicalKey") == key && !seen.contains(id) {
+                    seen.push(id.clone())
+                    out.push(Choice { id, title: string_of(items[i], "title"), root: string_of(items[i], "workspaceRoot") })
+                }
+            }
+        }
+        let next = member_of(page, "nextCursor")
+        let .Number { value: _ } = next else { break }
+        let .Ok(n) = try std.json.Cursor.new(std.json.encode(next)).as_i64() else { break }
+        // A page that does not move on would be asked for ever.
+        if n <= cursor { break }
+        cursor = n
+    }
+    out
+}
+
+/// The thread's repository, as both sides name it.
+priv fn repository_key(project_id: str) -> Option<str> needs { projects.Projects, projects.Identities } {
+    let found: Option<contracts.Project> = projects.Projects.get(project_id, false) catch { _ => .None }
+    let .Some(p) = found else { return .None }
+    // The project's own identity reads blank while its cache is cold.
+    match projects.Identities.resolve(p.workspace_root, false) { .Some(i) => .Some(i.canonical_key.clone()), .None => .None }
+}
+
+priv struct Match { project_id: Option<str> = .None, reason: Option<str> = .None, choices: Vec<Choice> = [] }
+
+priv fn inspect_project(environment_id: str, project_id: str, limits: Limits) -> Match needs { Peer, projects.Projects, projects.Identities } fails { CallFailure } {
+    let .Some(key) = repository_key(project_id) else { return Match { reason: .Some("Choose the destination project for this thread.") } }
+    let found = matching_projects(environment_id, key, limits)?
+    if found.len() == 1 { return Match { project_id: .Some(found[0].id.clone()) } }
+    if found.is_empty() { return Match { reason: .Some("No project there has this repository ($key). Add it there first.") } }
+    let titles: Vec<str> = [c.title.clone() for c in found]
+    Match { reason: .Some("Several projects there have this repository; pick one: ${std.text.join(titles, ", ")}."), choices: found.clone() }
+}
+
+priv fn option_of(environment_id: contracts.EnvironmentId, label: str, m: Match) -> contracts.ThreadHandoffOptionsSuccessOptionsItem {
+    let choices: Vec<contracts.ThreadHandoffOptionsSuccessOptionsItemProjectChoicesItem> = [
+        contracts.ThreadHandoffOptionsSuccessOptionsItemProjectChoicesItem { id: contracts.ProjectId { value: c.id.clone() }, title: c.title.clone(), workspace_root: c.root.clone() } for c in m.choices
+    ]
+    contracts.ThreadHandoffOptionsSuccessOptionsItem {
+        environment_id: environment_id.clone(),
+        label: label.clone(),
+        project_id: match m.project_id { .Some(p) => .Some(contracts.ProjectId { value: p.clone() }), .None => .None },
+        reason: m.reason.clone(),
+        project_selection_required: if m.project_id.is_some() { .None } else { .Some(true) },
+        project_choices: if choices.is_empty() { .None } else { .Some(choices) },
+    }
+}
+
+priv fn cannot(environment_id: contracts.EnvironmentId, label: str, why: str) -> contracts.ThreadHandoffOptionsSuccessOptionsItem {
+    contracts.ThreadHandoffOptionsSuccessOptionsItem { environment_id: environment_id.clone(), label: label.clone(), project_id: .None, reason: .Some(why.clone()) }
+}
+
+priv fn destinations(thread_id: str) -> Vec<contracts.ThreadHandoffOptionsSuccessOptionsItem> needs { HandoffNeeds } fails { HandoffError } {
+    let t = thread_of(thread_id)?
+    let listed: Vec<contracts.PeerLinkSummary> = match move (try Links.list()) { .Ok(l) => move l, .Err(e) => fail fault(.Failed, e.message) }
+    let limits = limits_of(t, runtime_text(t.runtime_mode))
+    let out: Vec<contracts.ThreadHandoffOptionsSuccessOptionsItem> = []
+    for link in listed {
+        if !(link.status is .Reachable) || link.access is .ReadOnly {
+            let why: str = if link.status is .Expired { "The link expired." } else if !(link.status is .Reachable) { "Not answering right now." } else { "This link is read-only, so nothing can be moved over it." }
+            out.push(cannot(link.environment_id, link.label, why))
+            continue
+        }
+        match (try inspect_project(link.environment_id.value, t.project_id.value, limits)) {
+            .Ok(m) => out.push(option_of(link.environment_id, link.label, m))
+            .Err(e) => out.push(cannot(link.environment_id, link.label, e.message))
+        }
+    }
+    out
+}
+
+priv fn live(s: contracts.OrchestrationV2RunStatus) -> bool { s is .Running | .Starting | .Waiting | .Preparing }
+
+/// Background subagents outlive their turn and still change the checkout a move would pack.
+priv fn shell_row(mut d: db.Db, id: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError, contracts.DecodeError } {
+    let rows = orch_shell.shells_json(mut d, [id.clone()])?
+    if rows.is_empty() { "" } else { rows[0].1.clone() }
+}
+
+priv fn subagents_work(thread_id: str) -> bool needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    let read: Option<str> = try store.read { mut d => shell_row(mut d, thread_id)? }
+    let .Some(json) = read else { return false }
+    let .Ok(shell) = try contracts.decode<contracts.OrchestrationV2ThreadShell>(std.bytes.of_str(json).view_of()) else { return false }
+    let out: bool = false
+    for task in shell.pending_background_tasks {
+        if contracts.encode(task).contains("\"kind\":\"subagent\"") { out = true }
+    }
+    out
+}
+
+priv fn start_move(moving: std.sync.Shared<std.sync.Mutex<Moving>>, input: contracts.ThreadHandoffStartPayload) -> contracts.OrchestrationV2ThreadHandoff needs { HandoffNeeds } fails { HandoffError } {
+    let thread_id: str = input.thread_id.value.clone()
+    let p = records(thread_id, [.Runs], orch_model.Filter {})?
+    let t = p.thread.clone()
+    refuse_move(t)?
+    let current = state_of(t.handoff.clone())
+    let request: Option<contracts.OrchestrationV2TurnItemHandoffRequest> = .None
+    if input.turn_item_id is .Some(item) {
+        for card in cards(thread_id)? { if card.id.value == item.value { request = .Some(card.clone()) } }
+        let open = match request { .Some(card) => status_text(card.handoff_status) == "pending", .None => false }
+        if !open { fail fault(.Refused, "This request to move the thread was already answered.") }
+    }
+    let environment_id: str = input.environment_id.value.clone()
+    let found: Vec<contracts.PeerLinkSummary> = Links.list() catch { _ => [] }
+    let label: Option<str> = .None
+    let access: contracts.AuthMcpClientAccess = .ReadOnly
+    for link in found {
+        if link.environment_id.value == environment_id {
+            label = .Some(link.label.clone())
+            access = link.access
+        }
+    }
+    let .Some(name) = label else { fail fault(.Refused, "That environment is not linked.") }
+    // The project the agent named holds only for the machine it suggested.
+    let hint: Option<str> = match input.project_id {
+        .Some(x) => .Some(x.value.clone()),
+        .None => match request {
+            .Some(card) => match (card.environment_id, card.project_id) {
+                (.Some(e), .Some(x)) => if e.value == environment_id { .Some(x.value.clone()) } else { .None }
+                _ => .None
+            }
+            .None => .None,
+        },
+    }
+    // Resolved once and kept, so a restart mid-move lands in the same project.
+    let project_id: str = match hint {
+        .Some(x) => x.clone(),
+        .None => match (try inspect_project(environment_id, t.project_id.value, limits_of(t, runtime_text(t.runtime_mode)))) {
+            .Ok(m) => match m.project_id { .Some(id) => id.clone(), .None => fail fault(.ProjectRequired, m.reason.clone() ?? "Choose the destination project for this thread.") }
+            .Err(e) => fail fault(.Failed, e.message),
+        },
+    }
+    let handoff_id: str = core.random_hex(16)
+    let prompt: Option<str> = match request { .Some(card) => card.continuation_prompt.clone(), .None => .None }
+    let accept: Option<str> = match request { .Some(card) => .Some(card.id.value.clone()), .None => .None }
+    let busy = p.runs.any({ r => live(r.status) || r.status is .Queued })
+    if busy {
+        // The agent that asked is still in its turn; anything else the user stops first.
+        if request.is_none() { fail fault(.Refused, "The thread is running a turn. Stop it, then move it.") }
+        let pending: contracts.OrchestrationV2ThreadHandoff = .Pending(contracts.OrchestrationV2ThreadHandoffPending {
+            handoff_id: handoff_id.clone(), environment_id: input.environment_id.clone(), label: name.clone(), project_id: .Some(contracts.ProjectId { value: project_id.clone() }),
+            continuation_prompt: prompt, accepted_at: .Some(core.now_iso()),
+        })
+        set_handoff(Update { thread_id: thread_id.clone(), expected: current, handoff: .Some(pending), step: "pending", accept })?
+        // The turn may have ended while the other machine was asked about its projects.
+        settle(moving, thread_id)
+        let .Some(now) = thread_of(thread_id)?.handoff.clone() else { fail fault(.Refused, "A message sent in the meantime keeps this thread here.") }
+        return now.clone()
+    }
+    if subagents_work(thread_id) { fail fault(.Refused, SUBAGENTS_STILL_WORK) }
+    let departing: contracts.OrchestrationV2ThreadHandoff = .Departing(contracts.OrchestrationV2ThreadHandoffDeparting {
+        handoff_id: handoff_id.clone(), environment_id: input.environment_id.clone(), label: name.clone(), project_id: .Some(contracts.ProjectId { value: project_id.clone() }),
+        continuation_prompt: prompt,
+    })
+    set_handoff(Update { thread_id: thread_id.clone(), expected: current, handoff: .Some(departing.clone()), step: "departing", accept })?
+    if request.is_none() { close_open_cards(thread_id) }
+    let done = depart(moving, thread_id)?
+    match done { .Some(h) => h.clone(), .None => departing }
+}
+
+/// The conversation as the thread there will see it: newest first until it is full.
+pub fn imported_messages(all: Vec<contracts.OrchestrationV2ConversationMessage>) -> str {
+    let kept: Vec<str> = []
+    let bytes: u64 = 0
+    let from: u64 = if all.len() > MESSAGE_LIMIT { all.len() - MESSAGE_LIMIT } else { 0 }
+    for k in 0..all.len() - from {
+        let m: view contracts.OrchestrationV2ConversationMessage = all[all.len() - 1 - k]
+        if m.streaming || m.notification.is_some() || m.delegated_completion.is_some() || m.text.trim().is_empty() { continue }
+        let role: str = if m.role is .User { "user" } else { "assistant" }
+        let text: str = m.text[0..m.text.floor_char_boundary(TEXT_LIMIT)].clone()
+        let item: str = "{\"role\":\"$role\",\"text\":${std.json.encode(text)},\"createdAt\":\"${core.iso(m.created_at.epoch_ms)}\"}"
+        bytes += item.len() + 1
+        if bytes > MESSAGE_BYTES { break }
+        kept.push(item)
+    }
+    let out: str = "["
+    for i in 0..kept.len() {
+        if i > 0 { out.push(",") }
+        out.push(kept[kept.len() - 1 - i])
+    }
+    out.push("]")
+    out
+}
+
+priv fn conversation(thread_id: str) -> str needs { orch_model.Records } fails { HandoffError } {
+    let read = try orch_model.Records.thread(thread_id, [.Messages], orch_model.Filter { message_roles: .Some(["user", "assistant"]) })
+    let p: contracts.OrchestrationV2ThreadProjection = match move read { .Ok(p) => move p, .Err(_) => fail fault(.Failed, "The conversation could not be read.") }
+    imported_messages(p.messages)
+}
+
+/// The thread's mode there: its own, lowered to the most its link allows. The other environment refuses
+/// a broader one outright, which would fail the whole move.
+priv fn mode_within_link(environment_id: str, mode: contracts.RuntimeMode) -> str needs { Links } {
+    let link: Option<contracts.PeerLink> = Links.get(environment_id) catch { _ => .None }
+    let .Some(l) = link else { return runtime_text(mode) }
+    let rank: u64 = match mode { .ApprovalRequired => 0, .AutoAcceptEdits => 1, .Auto => 2, .FullAccess => 3 }
+    let most: u64 = match l.access { .ReadOnly => 3, .ApprovalRequired => 0, .AutoAcceptEdits => 1, .Auto => 2, .FullAccess => 3 }
+    if rank <= most { runtime_text(mode) } else { auth.access_name(l.access) }
+}
+
+/// Uploads the bundle there through its signed upload route.
+priv fn upload(environment_id: str, packed: handoff_git.Package, limits: Limits) -> str needs { Peer, Links, remote.Net, std.sys.Fs } fails { HandoffError } {
+    let args: str = "{\"upload\":{\"type\":\"file\",\"name\":\"${packed.snapshot[0..std.num.min(packed.snapshot.len(), 12)]}.bundle\",\"mimeType\":\"application/x-git-bundle\",\"sizeBytes\":${packed.bundle_bytes}}}"
+    let prepared: std.json.Value = match move (try ask_peer_tool(environment_id, "t3_attachment_prepare_upload", args, limits)) {
+        .Ok(v) => move v,
+        .Err(e) => fail fault(.Failed, e.message),
+    }
+    let resolved: Resolved = match move (try Links.resolve(environment_id)) { .Ok(r) => move r, .Err(e) => fail fault(.Failed, e.message) }
+    let .Ok(bytes) = try std.sys.Fs.read(packed.bundle_path) else { fail fault(.Failed, "The bundle could not be read.") }
+    let sent = try remote.Net.send(remote.Ask {
+        method: "POST", url: "${resolved.url}${string_of(prepared, "relativeUrl")}", content_type: "application/x-git-bundle", bytes: bytes.clone(),
+        timeout_ms: 300_000, loopback: is_plain(resolved.url),
+    })
+    let got: remote.Got = match move sent { .Ok(g) => g, .Err(_) => fail fault(.Failed, "The linked environment stopped answering mid-upload.") }
+    if got.status != 204 {
+        // The route answers a refusal with its reason as text.
+        let detail: str = got.text().trim()
+        let tail: str = if detail.is_empty() { "." } else { ": ${detail[0..detail.floor_char_boundary(300)]}" }
+        fail fault(.Failed, "The linked environment refused the upload (HTTP ${got.status})$tail")
+    }
+    string_of(prepared, "attachmentId")
+}
+
+priv struct Arrived { thread_id: str }
+
+/// Packs and uploads, then returns the import's arguments.
+priv fn prepare_import(t: contracts.OrchestrationV2AppThread, h: contracts.OrchestrationV2ThreadHandoffDeparting, temp: str) -> str needs { HandoffNeeds } fails { HandoffError } {
+    let environment_id: str = h.environment_id.value.clone()
+    let limits = limits_of(t, mode_within_link(environment_id, t.runtime_mode))
+    let project_id: str = match h.project_id {
+        .Some(p) => p.value.clone(),
+        .None => fail fault(.ProjectRequired, "Choose the destination project for this thread."),
+    }
+    let project: Option<contracts.Project> = projects.Projects.get(t.project_id.value, false) catch { _ => .None }
+    let cwd: Option<str> = match t.worktree_path { .Some(w) => .Some(w.clone()), .None => match project { .Some(p) => .Some(p.workspace_root.clone()), .None => .None } }
+    let packed: Option<handoff_git.Package> = .None
+    if cwd is .Some(dir) {
+        match (try handoff_git.pack(dir, h.handoff_id, temp)) {
+            .Ok(made) => packed = .Some(made.clone())
+            // A thread outside git moves with its conversation only.
+            .Err(.NotARepository { .. }) => {}
+            .Err(e) => fail fault(.Refused, e.message())
+        }
+    }
+    let bundle: str = match packed {
+        .None => "",
+        .Some(made) => {
+            let attachment = upload(environment_id, made, limits)?
+            let branch: str = match made.branch { .Some(b) => std.json.encode(b), .None => "null" }
+            ",\"bundle\":{\"attachmentId\":${std.json.encode(attachment)},\"branch\":$branch,\"tip\":\"${made.tip}\",\"snapshot\":\"${made.snapshot}\"}"
+        }
+    }
+    let prompt: str = h.continuation_prompt.clone() ?? (if packed.is_none() { CONVERSATION_ONLY } else { DEFAULT_CONTINUATION })
+    let interaction = limits.interaction_mode.clone()
+    "{\"source\":{\"environmentId\":${std.json.encode(core.Identity.environment_id())},\"threadId\":${std.json.encode(t.id.value)},\"handoffId\":${std.json.encode(h.handoff_id)}},\"projectId\":${std.json.encode(project_id)},\"title\":${std.json.encode(t.title)},\"modelSelection\":${contracts.encode(t.model_selection)},\"runtimeMode\":\"${limits.runtime_mode}\",\"interactionMode\":\"$interaction\",\"messages\":${conversation(t.id.value)?},\"continuationPrompt\":${std.json.encode(prompt)}$bundle}"
+}
+
+priv struct Failure { error: HandoffError, uncertain: bool }
+
+/// Sends the thread and marks it departed. `.Err` with `uncertain` leaves it departing, to be asked again.
+priv fn send_thread(moving: std.sync.Shared<std.sync.Mutex<Moving>>, t: contracts.OrchestrationV2AppThread, h: contracts.OrchestrationV2ThreadHandoffDeparting, temp: str) -> Result<Arrived, Failure> needs { HandoffNeeds } {
+    let confirming = h.confirming_import
+    let args: str = match (try prepare_import(t, h, temp)) { .Ok(a) => a.clone(), .Err(e) => return .Err(Failure { error: e.clone(), uncertain: confirming }) }
+    let environment_id: str = h.environment_id.value.clone()
+    let limits = limits_of(t, mode_within_link(environment_id, t.runtime_mode))
+    // Persist the fence before sending an import whose reply may be lost.
+    if !confirming {
+        let marked = h.clone()
+        marked.confirming_import = true
+        let done = try set_handoff(Update { thread_id: t.id.value.clone(), expected: "departing", handoff: .Some(.Departing(marked)), step: "confirming-import" })
+        if done is .Err(e) { return .Err(Failure { error: e.clone(), uncertain: false }) }
+        std.sync.Shared.with_mutex(moving, { mut m => m.recovering.push(t.id.value.clone()) })
+    }
+    let first = try ask_peer_tool(environment_id, "t3_thread_import", args, limits)
+    let reply: std.json.Value = match move first {
+        .Ok(v) => move v,
+        .Err(e) => {
+            if e.code != "orchestration_error" { return .Err(Failure { error: fault(.Failed, e.message), uncertain: confirming }) }
+            match move (try ask_peer_tool(environment_id, "t3_thread_import", args, limits)) {
+                .Ok(v) => move v,
+                .Err(_) => return .Err(Failure { error: fault(.Failed, e.message), uncertain: true }),
+            }
+        }
+    }
+    .Ok(Arrived { thread_id: string_of(reply, "threadId") })
+}
+
+priv fn depart_once(moving: std.sync.Shared<std.sync.Mutex<Moving>>, t: contracts.OrchestrationV2AppThread, h: contracts.OrchestrationV2ThreadHandoffDeparting) -> contracts.OrchestrationV2ThreadHandoff needs { HandoffNeeds } fails { HandoffError } {
+    let thread_id: str = t.id.value.clone()
+    if h.confirming_import { std.sync.Shared.with_mutex(moving, { mut m => if !m.recovering.contains(thread_id) { m.recovering.push(thread_id.clone()) } }) }
+    let temp: str = std.path.join(core.Config.paths().state_dir, "handoff-${h.handoff_id}")
+    if (try std.sys.Fs.make_dir_all(temp)) is .Err(_) { fail fault(.Failed, "No temp space for the move.") }
+    let sent = send_thread(moving, t, h, temp)
+    let _ = try std.sys.Fs.remove("$temp/${h.handoff_id}.bundle")
+    let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str(temp))
+    match sent {
+        .Err(f) => {
+            if f.uncertain { fail f.error.clone() }
+            let failed: contracts.OrchestrationV2ThreadHandoff = .Failed(contracts.OrchestrationV2ThreadHandoffFailed {
+                handoff_id: h.handoff_id.clone(), environment_id: h.environment_id.clone(), label: h.label.clone(), last_error: f.error.message.clone(),
+            })
+            set_handoff(Update { thread_id: thread_id.clone(), expected: "departing", handoff: .Some(failed), step: "failed" })?
+            std.sync.Shared.with_mutex(moving, { mut m => without(mut m.recovering, thread_id) })
+            fail f.error.clone()
+        }
+        .Ok(arrived) => {
+            let departed: contracts.OrchestrationV2ThreadHandoff = .Departed(contracts.OrchestrationV2ThreadHandoffDeparted {
+                handoff_id: h.handoff_id.clone(), environment_id: h.environment_id.clone(), label: h.label.clone(), thread_id: contracts.ThreadId { value: arrived.thread_id.clone() },
+            })
+            set_handoff(Update { thread_id: thread_id.clone(), expected: "departing", handoff: .Some(departed.clone()), step: "departed" })?
+            std.sync.Shared.with_mutex(moving, { mut m => without(mut m.recovering, thread_id) })
+            departed
+        }
+    }
+}
+
+/// Sends a departing thread, once at a time: a turn ending mid-move would otherwise send it twice.
+priv fn depart(moving: std.sync.Shared<std.sync.Mutex<Moving>>, thread_id: str) -> Option<contracts.OrchestrationV2ThreadHandoff> needs { HandoffNeeds } fails { HandoffError } {
+    let t = thread_of(thread_id)?
+    let current: Option<contracts.OrchestrationV2ThreadHandoff> = t.handoff.clone()
+    let .Some(.Departing(h)) = current else {
+        std.sync.Shared.with_mutex(moving, { mut m => without(mut m.recovering, thread_id) })
+        return current.clone()
+    }
+    let id: str = h.handoff_id.clone()
+    let taken = std.sync.Shared.with_mutex(moving, { mut m => {
+        if m.sending.contains(id) { false } else {
+            m.sending.push(id.clone())
+            true
+        }
+    } })
+    if !taken { return .None }
+    let done = try depart_once(moving, t, h)
+    std.sync.Shared.with_mutex(moving, { mut m => without(mut m.sending, id) })
+    match done { .Ok(x) => .Some(x.clone()), .Err(e) => fail e.clone() }
+}
+
+/// A pending move whose turn ended departs; one a restart cut short is settled.
+priv fn settle(moving: std.sync.Shared<std.sync.Mutex<Moving>>, thread_id: str) needs { HandoffNeeds } {
+    if (try settle_move(moving, thread_id)) is .Err(e) { std.Log.warn("could not settle a thread move", [std.log.Field.Str("threadId", thread_id), std.log.Field.Str("error", e.message)]) }
+}
+
+priv fn settle_move(moving: std.sync.Shared<std.sync.Mutex<Moving>>, thread_id: str) needs { HandoffNeeds } fails { HandoffError } {
+    // Every ended turn settles its thread; read history only when a move is pending.
+    let current: Option<contracts.OrchestrationV2ThreadHandoff> = thread_of(thread_id)?.handoff.clone()
+    if current is .None { return }
+    if current is .Some(.Pending(h)) {
+        let p = records(thread_id, [.Runs, .Messages], orch_model.Filter { message_roles: .Some(["user"]) })?
+        if p.runs.any({ r => live(r.status) }) { return }
+        // Someone wrote after the user accepted, steered into the turn or queued after it: new
+        // instructions win.
+        let asked: i64 = match h.accepted_at { .Some(at) => core.parse_iso(at) catch { _ => 0 }, .None => if p.runs.is_empty() { 0 } else { p.runs[p.runs.len() - 1].requested_at.epoch_ms } }
+        let written = asked > 0 && p.messages.any({ m => m.created_at.epoch_ms > asked })
+        if written || p.runs.any({ r => r.status is .Queued }) {
+            set_handoff(Update { thread_id: thread_id.clone(), expected: "pending", step: "cancel-by-user", clearing: h.handoff_id.clone() })?
+            return
+        }
+        if subagents_work(thread_id) {
+            let failed: contracts.OrchestrationV2ThreadHandoff = .Failed(contracts.OrchestrationV2ThreadHandoffFailed {
+                handoff_id: h.handoff_id.clone(), environment_id: h.environment_id.clone(), label: h.label.clone(), last_error: SUBAGENTS_STILL_WORK,
+            })
+            set_handoff(Update { thread_id: thread_id.clone(), expected: "pending", handoff: .Some(failed), step: "failed" })?
+            return
+        }
+        let departing: contracts.OrchestrationV2ThreadHandoff = .Departing(contracts.OrchestrationV2ThreadHandoffDeparting {
+            handoff_id: h.handoff_id.clone(), environment_id: h.environment_id.clone(), label: h.label.clone(), project_id: h.project_id.clone(),
+            continuation_prompt: h.continuation_prompt.clone(),
+        })
+        set_handoff(Update { thread_id: thread_id.clone(), expected: "pending", handoff: .Some(departing), step: "departing" })?
+    }
+    let _ = depart(moving, thread_id)?
+}
+
+priv fn cancel_move(thread_id: str, turn_item_id: Option<str>) needs { HandoffNeeds } fails { HandoffError } {
+    if turn_item_id is .Some(item) {
+        for card in cards(thread_id)? {
+            if card.id.value == item && status_text(card.handoff_status) == "pending" {
+                record_card(card, "declined")?
+                return
+            }
+        }
+        fail fault(.Refused, "This request to move the thread was already answered.")
+    }
+    let current: Option<contracts.OrchestrationV2ThreadHandoff> = thread_of(thread_id)?.handoff.clone()
+    let .Some(.Pending(h)) = current else { fail fault(.Refused, "This thread has no move to cancel.") }
+    set_handoff(Update { thread_id: thread_id.clone(), expected: "pending", step: "cancel", clearing: h.handoff_id.clone() })?
+}
+
+priv fn adopt_thread(thread_id: str) needs { HandoffNeeds } fails { HandoffError } {
+    let t = thread_of(thread_id)?
+    if !thread_id.starts_with("thread:import:") || t.link_origin.is_none() { fail fault(.Refused, "This thread was not moved here from a linked environment.") }
+    let json: str = "{\"type\":\"thread.link-origin.adopt\",\"commandId\":${std.json.encode("command:handoff:$thread_id:adopt")},\"threadId\":${std.json.encode(thread_id)}}"
+    if send_command(json) is .Err(why) { fail fault(.Refused, why) }
+}
+
+priv fn moving_threads(mut d: db.Db) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT thread_id FROM orchestration_v2_projection_threads WHERE json_extract(payload_json, '$.handoff.state') IN ('pending', 'departing')", [])?
+    [rows.text(i, 0) for i in 0..rows.len()]
+}
+
+priv fn ended_turn(e: contracts.OrchestrationV2DomainEvent) -> Option<str> {
+    let .RunUpdated(x) = e else { return .None }
+    if x.payload.status is .Completed | .Failed | .Cancelled | .Interrupted | .RolledBack { .Some(x.payload.thread_id.value.clone()) } else { .None }
+}
+
+priv fn follow_moves(moving: std.sync.Shared<std.sync.Mutex<Moving>>) needs { HandoffNeeds } {
+    let seen: i64 = orch_model.Commits.wait(0, 0)
+    // Moves a restart cut short, or that waited for a turn that ended meanwhile.
+    let found = try store.read { mut d => moving_threads(mut d)? }
+    if found is .Ok(ids) { for id in ids { settle(moving, id) } }
+    let retried: i64 = core.now_ms()
+    loop {
+        let head = orch_model.Commits.wait(seen, 1000)
+        if std.tasks.scope_cancelled() { return }
+        while head > seen {
+            let read = try orch_model.Records.events(.None, seen, 500)
+            let events: Vec<contracts.OrchestrationV2StoredEvent> = match move read { .Ok(e) => move e, .Err(_) => break }
+            if events.is_empty() {
+                seen = head
+                break
+            }
+            for e in events { if ended_turn(e.event) is .Some(id) { settle(moving, id) } }
+            seen = events[events.len() - 1].sequence
+        }
+        if core.now_ms() - retried >= RETRY_MS {
+            retried = core.now_ms()
+            let again: Vec<str> = std.sync.Shared.with_mutex(moving, { mut m => m.recovering.clone() })
+            for id in again { settle(moving, id) }
+        }
+    }
+}
