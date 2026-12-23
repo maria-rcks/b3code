@@ -3,7 +3,8 @@
 // trim.py and ts-debug-route.py.
 //
 //   node tools/server-browser/e2e.mjs --ts http://127.0.0.1:4811 --blood http://127.0.0.1:4810 \
-//     [--only <substring>] [--verbose] [--out <dir>]
+//     [--only <substring>] [--verbose] [--out <dir>] [--clicks <n>]
+// With --clicks it times n clicks on each server in turn instead, on a page that stands still.
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as crypto from "node:crypto";
@@ -46,6 +47,31 @@ const post = (base, body) =>
     request.on("error", reject);
     request.end(data);
   });
+
+if (option("clicks")) {
+  const url = `${pages.origin ?? pages.url ?? pages.base}`;
+  const times = new Map(servers.map(([name]) => [name, []]));
+  const ask = (name, base, operation, input) =>
+    post(base, { threadId: `clicks-${name}-${process.pid}`, agent: "agent-1", operation, input, timeoutMs: 15000 });
+  for (const [name, base] of servers) {
+    const opened = await ask(name, base, "open", { url });
+    if (!opened.ok) throw new Error(`${name}: ${JSON.stringify(opened)}`);
+  }
+  for (let i = 0; i < Number(option("clicks")) + 3; i++) {
+    for (const [name, base] of servers) {
+      const started = performance.now();
+      const clicked = await ask(name, base, "click", { locator: "text=Send" });
+      if (!clicked.ok) throw new Error(`${name}: ${JSON.stringify(clicked)}`);
+      if (i >= 3) times.get(name).push(performance.now() - started);
+    }
+  }
+  for (const [name, all] of times) {
+    all.sort((a, b) => a - b);
+    const at = (part) => all[Math.min(all.length - 1, Math.floor(all.length * part))].toFixed(1);
+    console.log(`${name}: click median ${at(0.5)} ms, p10 ${at(0.1)}, p90 ${at(0.9)}, n ${all.length}`);
+  }
+  process.exit(0);
+}
 
 /** Drops what legitimately differs between two runs. */
 const normalizer = () => {
