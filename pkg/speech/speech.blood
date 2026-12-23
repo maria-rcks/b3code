@@ -1,0 +1,253 @@
+/// The model catalog, downloads and voice settings (`SpeechService.ts`) without the native engine.
+///
+/// The TypeScript server transcribes locally with transcribe.cpp, a C++ library it loads through
+/// koffi in a child copy of itself. That is not linked here, so the status says local transcription is
+/// unavailable and preparing, transcribing and streaming fail with the contract's
+/// `speech_unavailable`. Model files still work, because both servers share the folder.
+///
+/// Covers [[Error]], [[Source]], [[Source.Live]], [[Speech]], [[Speech.Live]], [[Speech.Loops]], [[DOWNLOAD_LOOP]], [[Live]].
+namespace speech
+
+const UNAVAILABLE: str = "local voice transcription is not available on this server; cloud transcription is"
+pub const DOWNLOAD_LOOP: str = "speech.download"
+/// Requests that may wait for one download. Each holds an HTTP worker, of which there are eight.
+const MAX_WAITING: u64 = 4
+
+@derive(Eq, Show)
+pub enum Error {
+    Unavailable,
+    Busy,
+    ModelNotFound,
+    Operation { operation: str, detail: str },
+}
+
+@derive(Copy, Eq, Show)
+pub struct Downloaded { pub cancelled: bool }
+
+pub shareable service Speech {
+    fn status() -> contracts.EnvironmentSpeechStatus fails { Error }
+    fn models(benchmarks: bool) -> Vec<contracts.EnvironmentSpeechModel> fails { Error }
+    /// Waits for the download to end. It goes on when the request that asked goes away.
+    fn download(id: str) -> Downloaded fails { Error }
+    /// Runs download `n`; called by the download loop only.
+    fn run_download(n: u64)
+    fn cancel_download(id: str)
+    fn select(id: str) fails { Error }
+    fn remove(id: str) fails { Error }
+    /// Uses catalog files already on this machine, from a file or folder path.
+    fn link(source: str) fails { Error }
+    fn prepare() fails { Error }
+    fn unload() fails { Error }
+    fn transcribe(recording: Recording) -> str fails { Error }
+    fn set_acceleration(value: contracts.SpeechAcceleration) -> contracts.EnvironmentSpeechStatus fails { Error }
+    fn set_unload_timeout(value: contracts.SpeechModelUnloadTimeout) -> contracts.EnvironmentSpeechStatus fails { Error }
+}
+
+pub struct Catalog { pub files: Vec<ModelFile>, pub models: Vec<contracts.EnvironmentSpeechModel> }
+
+/// Which models there are and the host they come from. Tests name their own.
+pub shareable service Source {
+    fn catalog() -> Catalog
+    fn host() -> str
+}
+pub layer Source.Live: Source {
+    fn catalog() -> Catalog { Catalog { files: catalog_files(), models: catalog_models() } }
+    fn host() -> str { "https://huggingface.co" }
+}
+
+priv fn Catalog.file(c: Catalog, id: str) -> ModelFile fails { Error } {
+    for f in c.files { if f.id == id { return f.clone() } }
+    fail .ModelNotFound
+}
+
+priv fn setting_failed(operation: str, e: SettingsError) -> Error { .Operation { operation: operation.clone(), detail: e.operation.clone() } }
+priv fn file_failed(operation: str, e: FileError) -> Error { .Operation { operation: operation.clone(), detail: "$e" } }
+
+priv fn load_catalog() -> Catalog needs { Source } { Source.catalog() }
+
+priv fn no_waiting() -> std.sync.Shared<std.sync.Mutex<u64>> { std.sync.Shared.new_mutex<u64>(0) }
+
+/// The user's home, where other apps keep the same files.
+priv fn shelf_at() -> Shelf needs { Source, core.Config, std.sys.Fs } {
+    let s = Shelf { dir: std.path.join(core.Config.paths().state_dir, "speech/models"), home: core.Config.env("HOME") ?? "/", host: Source.host() }
+    // The server owns the state folder, so no download can be running yet.
+    s.sweep()
+    s
+}
+
+pub layer Speech.Live: Speech
+    needs { Source, Voice, Board, core.Config, core.Spawner, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.Log } {
+    let catalog: Catalog = load_catalog()
+    let shelf: Shelf = shelf_at()
+    let waiting: std.sync.Shared<std.sync.Mutex<u64>> = no_waiting()
+
+    fn status() -> contracts.EnvironmentSpeechStatus fails { Error } {
+        // A settings file that cannot be read is reported here as it is on the TypeScript server.
+        let _ = Voice.read() catch { e => fail setting_failed("status", e) }
+        unavailable()
+    }
+
+    fn models(benchmarks: bool) -> Vec<contracts.EnvironmentSpeechModel> fails { Error } { list_models(catalog, shelf, benchmarks)? }
+
+    fn download(id: str) -> Downloaded fails { Error } {
+        let _ = catalog.file(id)?
+        if !(std.sync.Shared.with_mutex(waiting) { mut w => if w < MAX_WAITING { w += 1; true } else { false } }) { fail .Busy }
+        let outcome = join_download(id)
+        std.sync.Shared.with_mutex(waiting) { mut w => w -= 1 }
+        match outcome? {
+            .Done => Downloaded { cancelled: false }
+            .Cancelled => Downloaded { cancelled: true }
+            .Failed => fail .Operation { operation: "model download", detail: "see the log" }
+        }
+    }
+
+    fn run_download(n: u64) {
+        let .Some(now) = Board.transfer() else { return }
+        let .Some(stop) = Board.stopper(n) else { return }
+        let outcome = run_transfer(catalog, shelf, now.id, stop.token())
+        std.tasks.CancelSource.close(move stop)
+        Board.end(n, outcome)
+    }
+
+    fn cancel_download(id: str) { if Board.cancel(id) is .Some(n) { let _ = wait_for(n) } }
+
+    fn select(id: str) fails { Error } {
+        if !Board.claim(.Some(id.clone())) { fail .Busy }
+        defer Board.release()
+        if !shelf.is_ready(catalog.file(id)?) { fail .ModelNotFound }
+        Voice.write(.Model { id: id.clone() }) catch { e => fail setting_failed("model selection", e) }
+    }
+
+    fn remove(id: str) fails { Error } {
+        if !Board.claim(.None) { fail .Busy }
+        defer Board.release()
+        let prefs = Voice.read() catch { e => fail setting_failed("model removal", e) }
+        let file = catalog.file(id)?
+        shelf.remove(file) catch { e => fail file_failed("model removal", e) }
+        if selected(catalog, prefs.model_id) != id { return }
+        for f in catalog.files {
+            if f.id != id && shelf.is_ready(f) {
+                return Voice.write(.Model { id: f.id.clone() }) catch { e => fail setting_failed("model removal", e) }
+            }
+        }
+    }
+
+    fn link(source: str) fails { Error } {
+        let prefs = Voice.read() catch { e => fail setting_failed("model linking", e) }
+        if !Board.claim(.None) { fail .Busy }
+        let found = try shelf.link(catalog.files, source)
+        Board.release()
+        let linked = match found { .Ok(ids) => ids.clone(), .Err(e) => fail file_failed("model linking", e) }
+        if linked.is_empty() { fail .ModelNotFound }
+        if !shelf.is_ready(catalog.file(selected(catalog, prefs.model_id))?) {
+            Voice.write(.Model { id: linked[0].clone() }) catch { e => fail setting_failed("model linking", e) }
+        }
+    }
+
+    fn prepare() fails { Error } { fail .Unavailable }
+    /// Nothing is ever loaded, so there is nothing to wait for either.
+    fn unload() fails { Error } {}
+    fn transcribe(_recording: Recording) -> str fails { Error } { fail .Unavailable }
+
+    fn set_acceleration(value: contracts.SpeechAcceleration) -> contracts.EnvironmentSpeechStatus fails { Error } {
+        Voice.write(.Acceleration { value: value.clone() }) catch { e => fail setting_failed("acceleration update", e) }
+        unavailable()
+    }
+    fn set_unload_timeout(value: contracts.SpeechModelUnloadTimeout) -> contracts.EnvironmentSpeechStatus fails { Error } {
+        Voice.write(.UnloadTimeout { value }) catch { e => fail setting_failed("model unload timeout update", e) }
+        unavailable()
+    }
+}
+
+priv fn unavailable() -> contracts.EnvironmentSpeechStatus { .False(contracts.EnvironmentSpeechStatusFalse { reason: UNAVAILABLE }) }
+
+/// The chosen model, or the default when the catalog no longer has it.
+priv fn selected(c: Catalog, id: str) -> str {
+    for f in c.files { if f.id == id { return id.clone() } }
+    if c.files.is_empty() { return "" }
+    for f in c.files { if f.id == DEFAULT_MODEL { return f.id.clone() } }
+    c.files[0].id.clone()
+}
+
+priv fn list_models(c: Catalog, shelf: Shelf, benchmarks: bool) -> Vec<contracts.EnvironmentSpeechModel> needs { Voice, Board, std.sys.Fs } fails { Error } {
+    let prefs = Voice.read() catch { e => fail setting_failed("model listing", e) }
+    let chosen = selected(c, prefs.model_id)
+    let moving = Board.transfer()
+    let out: Vec<contracts.EnvironmentSpeechModel> = []
+    for i in 0..c.models.len() {
+        let m = c.models[i].clone()
+        let ready = shelf.is_ready(c.files[i])
+        if !benchmarks { m.benchmark = .None }
+        m.active = ready && m.id == chosen
+        m.state = if ready { .Installed } else { .Downloadable }
+        if moving is .Some(t) && t.id == m.id {
+            m.state = if t.verifying { .Verifying } else { .Downloading }
+            m.downloaded = .Some(t.downloaded.to_f64())
+        }
+        if ready { m.linked_from = shelf.linked_from(c.files[i]) }
+        out.push(move m)
+    }
+    out
+}
+
+/// Starts the download of `id`, or finds the one under way, and waits for it.
+priv fn join_download(id: str) -> Result<Outcome, Error> needs { Board, core.Spawner, std.tasks.Tasks } {
+    match Board.begin(id) {
+        .Busy => .Err(.Busy)
+        .Joined(n) => .Ok(wait_for(n))
+        .Started(n) => {
+            core.Spawner.start(DOWNLOAD_LOOP, "$n")
+            .Ok(wait_for(n))
+        }
+    }
+}
+
+/// Waits for download `n` to end; a server that shuts down counts as cancelled.
+priv fn wait_for(n: u64) -> Outcome needs { Board, std.tasks.Tasks } {
+    while true {
+        if Board.outcome(n) is .Some(o) { return o }
+        if (try std.tasks.sleep(std.time.millis(25))).is_err() { return .Cancelled }
+    }
+    .Cancelled
+}
+
+priv fn run_transfer(c: Catalog, shelf: Shelf, id: str, stop: std.tasks.CancelToken) -> Outcome
+    needs { Board, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.Log } {
+    let .Ok(file) = try c.file(id) else { return .Failed }
+    let got = provide { http.DnsLookup, http.tls.Live } { try shelf.fetch(file, stop) }
+    match got {
+        .Ok(_) => .Done
+        .Err(.Cancelled) => .Cancelled
+        .Err(e) => {
+            let why: str = "$e"
+            std.Log.warn("a speech model download failed", [std.log.Field.Str("model", id), std.log.Field.Str("error", why)])
+            .Failed
+        }
+    }
+}
+
+pub layer Speech.Loops: core.Loops needs { core.Loops, Speech } {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: DOWNLOAD_LOOP, on_demand: true })
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) {
+        if name == DOWNLOAD_LOOP { Speech.run_download(std.num.parse_u64(arg) ?? 0) } else { core.Loops.run(name, arg) }
+    }
+}
+
+/// Cloud transcription works here; the local engine does not, and clients hide what is not named.
+pub layer Speech.Contrib: environment.Contrib needs { environment.Contrib } {
+    fn config(ask: environment.ConfigAsk, mut out: contracts.ServerConfig) { environment.Contrib.config(ask, mut out) }
+    fn topics(ask: environment.ConfigAsk, mut out: Vec<str>) { environment.Contrib.topics(ask, mut out) }
+    fn capabilities(mut out: contracts.ExecutionEnvironmentCapabilities) {
+        out.voice_transcription = .Some(false)
+        out.cloud_voice_transcription = .Some(true)
+        environment.Contrib.capabilities(mut out)
+    }
+}
+
+pub bundle Live = {
+    Voice.Live, Upstream.Live, Board.Live, Writer.None, Cloud.Live,
+    Source.Live, Speech.Live, Cleanup.Live, Speech.Http, Speech.Loops, Speech.Contrib,
+}

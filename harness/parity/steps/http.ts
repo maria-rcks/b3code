@@ -82,8 +82,49 @@ export const httpGroups: Group[] = [
       await t.http("HTTP GET /api/orchestration/threads/:threadId/history", "GET", `${base}/history?cursor=nope`, at);
       await t.http("HTTP GET /api/projects", "GET", "/api/projects", { token: t.token, ignore: ["createdAt", "updatedAt", "snapshotSequence"], sort: true });
       await t.http("HTTP POST /api/projects/mutate", "POST", "/api/projects/mutate", { token: t.token, json: { type: "project.delete", commandId: "http-1", projectId: "nope" } });
-      await t.http("HTTP GET /api/voice/cloud/keys", "GET", "/api/voice/cloud/keys", { token: t.token });
-      await t.http("HTTP POST /api/voice/cloud/:provider/key", "POST", "/api/voice/cloud/openai/key", { token: t.token, json: { key: null } });
+    },
+  },
+  {
+    // What leaves the machine (transcription, downloads) is compared by harness/speech/run.sh instead.
+    name: "voice",
+    async run(t) {
+      const at = { token: t.token };
+      const audio = { ...at, headers: { "content-type": "application/octet-stream" } };
+      const get = (path: string, options: object = {}) => t.http(`HTTP GET /api/voice${path.split("?")[0]}`, "GET", `/api/voice${path}`, { ...at, ...options });
+      const post = (route: string, path: string, options: object = {}) => t.http(`HTTP POST /api/voice${route}`, "POST", `/api/voice${path}`, { ...at, ...options });
+      await get("/cloud/keys");
+      await get("/cloud/keys", { token: "nope", label: "bad session" });
+      await post("/cloud/:provider/key", "/cloud/openai/key", { json: { key: "sk-parity" } });
+      await get("/cloud/keys", { label: "with one" });
+      await post("/cloud/:provider/key", "/cloud/openai/key", { json: { key: "op://a/b" }, label: "address of a secret" });
+      await post("/cloud/:provider/key", "/cloud/openai/key", { json: { key: null }, label: "forget" });
+      await post("/cloud/:provider/key", "/cloud/nobody/key", { json: { key: "k" }, label: "unknown provider" });
+      await post("/cloud/:provider/transcribe", "/cloud/openai/transcribe", { ...audio, body: new Uint8Array(3), label: "bad recording" });
+      const options = new TextEncoder().encode(
+        JSON.stringify({ speechLanguage: "en", speechTranslateToEnglish: false, speechCustomWords: [], speechRemoveFillerWords: true }),
+      );
+      const recording = Buffer.concat([Buffer.from(new Uint32Array([options.length]).buffer), options, Buffer.alloc(64)]);
+      await post("/cloud/:provider/transcribe", "/cloud/openai/transcribe", { ...audio, body: recording, label: "no key" });
+      await get("/models");
+      await get("/models?benchmarks=1", { label: "benchmarks" });
+      const model = "handy-computer/moonshine-tiny-gguf";
+      for (const route of ["select", "cancel", "remove"]) await post(`/models/${route}`, `/models/${route}`, { json: { modelId: model } });
+      await post("/models/select", "/models/select", { json: { modelId: "nope" }, label: "unknown" });
+      await post("/models/link", "/models/link", { json: { path: t.path("nowhere") } });
+      await post("/models/download", "/models/download", { json: { modelId: "nope" }, label: "unknown" });
+      await post("/models/unload", "/models/unload");
+      // These describe or use the local engine.
+      await get("/status", { shape: true });
+      await post("/models/prepare", "/models/prepare");
+      await post("/transcribe", "/transcribe", { ...audio, body: recording });
+      await post("/transcribe", "/transcribe", { ...audio, body: new Uint8Array(3), label: "bad recording" });
+      await post("/acceleration", "/acceleration", { json: { acceleration: "cpu" }, shape: true });
+      await post("/acceleration", "/acceleration", { json: { acceleration: "fast" }, label: "bad" });
+      await post("/model-unload-timeout", "/model-unload-timeout", { json: { timeout: "never" }, shape: true });
+      const draft = { text: "", selection: { start: 0, end: 0 } };
+      const cleanup = { speechCustomWords: [], speechPostProcessingPrompt: { mode: "default", customInstructions: "" } };
+      await post("/post-process", "/post-process", { json: { options: cleanup, transcript: "", draft }, label: "nothing said" });
+      await t.http("HTTP GET /ws/voice", "GET", "/ws/voice", { token: "nope", label: "bad session" });
     },
   },
   {

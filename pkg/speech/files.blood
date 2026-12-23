@@ -1,0 +1,352 @@
+/// The model files on disk (`SpeechModelStore.ts`), in the folder and with the marks the TypeScript
+/// server uses, so either server finds what the other downloaded.
+///
+/// A file is trusted once its SHA-256 matched, for as long as its size, time, device and inode stay
+/// the same; `<file>.verified` records them.
+///
+/// Covers [[ModelFile]], [[catalog_files]], [[catalog_models]], [[FileError]], [[Shelf]], [[Shelf.sweep]], [[Shelf.path]],
+/// [[Shelf.is_ready]], [[Shelf.installed]], [[Shelf.linked_from]], [[Shelf.link]], [[Shelf.remove]], [[Shelf.fetch]].
+namespace speech
+
+@derive(std.Json, Eq, Show)
+pub struct ModelFile { pub id: str, pub filename: str, pub revision: str, pub size: u64, pub sha256: str }
+
+pub fn catalog_files() -> Vec<ModelFile> { std.json.decode<Vec<ModelFile>>(CATALOG) ?? [] }
+pub fn catalog_models() -> Vec<contracts.EnvironmentSpeechModel> { contracts.decode<Vec<contracts.EnvironmentSpeechModel>>(CATALOG) ?? [] }
+
+@derive(Eq, Show)
+pub enum FileError {
+    Cancelled,
+    /// The host answered with this status.
+    Status { status: u16 },
+    Range,
+    Size,
+    Verification,
+    Transport { detail: str },
+    Disk { path: str },
+}
+
+const ATTEMPTS: u64 = 3
+const LINK_DEPTH: u64 = 5
+const LINK_ENTRIES: u64 = 5_000
+const READ_BYTES: u64 = 1_048_576
+const MAX_REDIRECTS: u64 = 20
+
+/// Where models live and come from. `host` is `https://huggingface.co` outside tests.
+pub struct Shelf { pub dir: str, pub home: str, pub host: str }
+
+priv fn disk(e: std.sys.IoError) -> FileError { .Disk { path: e.path.clone() } }
+
+/// Removes partial files older versions named after a random id: they are never resumed.
+pub fn Shelf.sweep(s: Shelf) needs { std.sys.Fs } {
+    if (try std.sys.Fs.list(s.dir)) is .Ok(entries) {
+        for e in entries {
+            if is_orphan(e.name) { drop_file(std.path.join(s.dir, e.name)) }
+        }
+    }
+}
+
+/// `*.gguf.<uuid v4>.part`
+priv fn is_orphan(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    if low.len() < 47 || !low.ends_with(".part") { return false }
+    let id = low[low.len() - 41..low.len() - 5]
+    if !low[0..low.len() - 41].ends_with(".gguf.") { return false }
+    for i in 0..36 {
+        let c = id.byte(i)
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (c == '-') || (!dash && !std.text.is_ascii_hexdigit(c)) { return false }
+    }
+    id.byte(14) == '4' && (id.byte(19) == '8' || id.byte(19) == '9' || id.byte(19) == 'a' || id.byte(19) == 'b')
+}
+
+pub fn Shelf.path(s: Shelf, m: ModelFile) -> str { std.path.join(s.dir, m.filename) }
+
+/// Follows links: a linked model is as good as its target.
+priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() }
+
+priv fn expected(m: ModelFile, path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let .Some(st) = stat_of(path) else { return .None }
+    if st.kind is .File && st.len == m.size { .Some(st) } else { .None }
+}
+
+/// `Stats.mtime.getTime()`: Node adds seconds and nanoseconds as doubles, then rounds.
+priv fn node_ms(ns: i64) -> i64 {
+    let ms = ((ns / 1_000_000_000) * 1000).to_f64() + (ns % 1_000_000_000).to_f64() / 1_000_000.0
+    std.f64.floor(ms + 0.5).to_i64()
+}
+
+/// The text of `<file>.verified`.
+priv fn identity(m: ModelFile, st: std.sys.Stat) -> str { "${m.sha256}:${st.len}:${node_ms(st.modified.ns)}:${st.dev}:${st.inode}" }
+
+priv fn stopped(stop: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    std.tasks.scope_cancelled() || (stop is .Some(t) && t.is_cancelled())
+}
+
+priv fn digest_matches(m: ModelFile, path: str, stop: Option<std.tasks.CancelToken>) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { FileError } {
+    let hash = std.crypto.Sha256.new()
+    let read = try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let block = std.bytes.Bytes.with_capacity(READ_BYTES)
+        while std.sys.Fs.read_some_max(fd, mut block, READ_BYTES)? > 0 {
+            if stopped(stop) { fail FileError.Cancelled }
+            hash.update(block)
+            block.clear()
+        }
+    } catch {
+        std.sys.IoError { .. } => { return false }
+        e => fail e
+    }
+    read
+    let sum: [u8; 32] = [0; 32]
+    hash.finish_into(mut sum)
+    core.hex(sum) == m.sha256
+}
+
+priv fn read_note(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text
+}
+
+/// A leftover that stays is found and replaced later, so failing to remove it changes nothing.
+priv fn drop_file(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+/// Without its note a file is hashed again next time, nothing worse.
+priv fn note(path: str, text: str) needs { std.sys.Fs } {
+    drop_file(path)
+    let _ = try core.secret_write(path, text)
+}
+
+/// `announce` says so on the board before hashing.
+priv fn verified(s: Shelf, m: ModelFile, stop: Option<std.tasks.CancelToken>, announce: bool = false) -> bool needs { std.sys.Fs, std.tasks.Tasks, Board } fails { FileError } {
+    let path = s.path(m)
+    let .Some(st) = expected(m, path) else { return false }
+    let mark = identity(m, st)
+    if Board.is_corrupt(path, mark) { return false }
+    let recorded = "$path.verified"
+    if read_note(recorded) == .Some(mark.clone()) { return true }
+    if announce { Board.verifying() }
+    let valid = digest_matches(m, path, stop)?
+    if !valid { Board.mark_corrupt(path, mark) }
+    let .Some(now) = expected(m, path) else { return false }
+    if !valid || identity(m, now) != mark { return false }
+    note(recorded, mark)
+    true
+}
+
+/// A size check cheap enough for status polls; it never hashes.
+pub fn Shelf.is_ready(s: Shelf, m: ModelFile) -> bool needs { std.sys.Fs, Board } {
+    let path = s.path(m)
+    let .Some(st) = expected(m, path) else { return false }
+    !Board.is_corrupt(path, identity(m, st))
+}
+
+/// The installed file once its digest was checked, hashing it on first use.
+pub fn Shelf.installed(s: Shelf, m: ModelFile) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks, Board } {
+    if (try verified(s, m, .None)) == .Ok(true) { .Some(s.path(m)) } else { .None }
+}
+
+/// The file outside this folder that a linked model points at.
+pub fn Shelf.linked_from(s: Shelf, m: ModelFile) -> Option<str> needs { std.sys.Fs } {
+    let path = s.path(m)
+    if (try std.sys.Fs.read_link(path)) is .Ok(target) { return .Some(target.clone()) }
+    read_note("$path.source")
+}
+
+/// Removes our file or link; a linked file itself stays.
+pub fn Shelf.remove(s: Shelf, m: ModelFile) needs { std.sys.Fs } fails { FileError } {
+    let path = s.path(m)
+    for end in ["", ".verified", ".source", ".part"] {
+        match (try std.sys.Fs.remove("$path$end")) {
+            .Ok(_) => {}
+            .Err(e) => if !(e.kind is .NotFound) { fail disk(e) }
+        }
+    }
+}
+
+/// `path` with `~` as the home folder, made absolute.
+priv fn absolute(home: str, path: str) -> str {
+    let full = if path == "~" { home.clone() } else if path.starts_with("~/") || path.starts_with("~\\") { std.path.join(home, path[2..path.len()].clone()) } else { path.clone() }
+    if full.starts_with("/") { std.path.normalize(full) } else { full }
+}
+
+priv struct Found { path: str, size: u64 }
+priv struct Visit { path: str, depth: u64 }
+
+priv fn files_under(root: str) -> Vec<Found> needs { std.sys.Fs } {
+    let out: Vec<Found> = []
+    let pending: Vec<Visit> = [Visit { path: root.clone(), depth: LINK_DEPTH }]
+    let visited: u64 = 0
+    while visited < LINK_ENTRIES {
+        let .Ok(v) = try pending.pop() else { break }
+        visited += 1
+        let .Some(st) = stat_of(v.path) else { continue }
+        if st.kind is .File { out.push(Found { path: v.path.clone(), size: st.len }) }
+        if !(st.kind is .Dir) || v.depth == 0 { continue }
+        let .Ok(entries) = try std.sys.Fs.list(v.path) else { continue }
+        for e in entries { pending.push(Visit { path: std.path.join(v.path, e.name), depth: v.depth - 1 }) }
+    }
+    out
+}
+
+priv fn real_path(path: str) -> Option<str> needs { std.sys.Fs } { if stat_of(path).is_none() { .None } else { (try std.sys.Fs.resolve(path)).ok() } }
+
+/// Installs catalog files already on this machine as links, never copies. `source` is a file or a
+/// folder to search; returns the ids it installed.
+pub fn Shelf.link(s: Shelf, models: Vec<ModelFile>, source: str, stop: Option<std.tasks.CancelToken> = .None) -> Vec<str> needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, Board } fails { FileError } {
+    let literal = absolute(s.home, source)
+    // A pasted path often carries stray edge whitespace; a name that really has it wins.
+    let root = if stat_of(literal).is_some() || js_trim(source) == source { literal } else { absolute(s.home, js_trim(source)) }
+    make_dir(s.dir)?
+    let linked: Vec<str> = []
+    for f in files_under(root) {
+        for m in models {
+            if m.size != f.size || linked.contains(m.id) { continue }
+            let final_path = s.path(m)
+            // Pointing at our own folder must not replace a file with a link to itself.
+            if real_path(f.path) == real_path(final_path) { continue }
+            if verified(s, m, stop)? { continue }
+            if link_one(m, f.path, final_path, stop)? { linked.push(m.id.clone()) }
+        }
+    }
+    linked
+}
+
+priv fn link_one(m: ModelFile, from: str, final_path: str, stop: Option<std.tasks.CancelToken>) -> bool needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { FileError } {
+    let .Some(hashed) = expected(m, from) else { return false }
+    if !digest_matches(m, from, stop)? { return false }
+    // Staged then renamed, so a failed link never removes the file already installed.
+    let staged = "$final_path.${core.uuid()}.part"
+    let soft = (try std.sys.Fs.symlink(from, staged)).is_ok()
+    if !soft { std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(staged)) catch { e => fail disk(e) } }
+    let mark = identity(m, hashed)
+    if !(expected(m, staged) is .Some(now) && identity(m, now) == mark) {
+        drop_file(staged)
+        return false
+    }
+    std.sys.Fs.rename(staged, final_path) catch { e => fail disk(e) }
+    // A hard link cannot be read back, so its origin is recorded beside it.
+    if soft { drop_file("$final_path.source") } else { note("$final_path.source", from) }
+    note("$final_path.verified", mark)
+    true
+}
+
+priv fn make_dir(path: str) needs { std.sys.Fs } fails { FileError } { std.sys.Fs.make_dir_all(path) catch { e => fail disk(e) } }
+
+/// Where the Hugging Face cache and Handy keep these same files.
+priv fn known_copies(home: str, m: ModelFile) -> Vec<str> {
+    let out: Vec<str> = ["$home/.cache/huggingface/hub/models--${m.id.replace("/", "--")}/snapshots/${m.revision}/${m.filename}"]
+    let apps: Vec<str> = if std.os.target() is .MacOs { ["$home/Library/Application Support"] } else { ["$home/.local/share", "$home/.config"] }
+    for a in apps { out.push("$a/com.pais.handy/models/${m.filename}") }
+    out
+}
+
+/// Makes the model available: what is installed, else a copy another app holds, else a download that
+/// resumes where an earlier one stopped.
+pub fn Shelf.fetch(s: Shelf, m: ModelFile, stop: std.tasks.CancelToken) needs { Board, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } fails { FileError } {
+    let final_path = s.path(m)
+    make_dir(s.dir)?
+    if verified(s, m, .Some(stop), true)? { return }
+    for copy in known_copies(s.home, m) {
+        match (try s.link([m.clone()], copy, .Some(stop))) {
+            .Ok(ids) => if !ids.is_empty() { return }
+            .Err(.Cancelled) => fail .Cancelled
+            .Err(_) => {}
+        }
+    }
+    // A fixed name lets a later download, or one after a restart, resume the bytes received.
+    let part = "$final_path.part"
+    match (try receive(s.host, m, part, stop)) {
+        .Ok(_) => {}
+        .Err(e) => {
+            // Bytes that do not match the catalog are discarded; an error status keeps them.
+            if e is .Range | .Size | .Verification { drop_file(part) }
+            fail e.clone()
+        }
+    }
+    std.sys.Fs.rename(part, final_path) catch { e => fail disk(e) }
+    drop_file("$final_path.source")
+    // The rename changes the file's metadata, so the mark is of the final file.
+    if stat_of(final_path) is .Some(st) { note("$final_path.verified", identity(m, st)) }
+}
+
+priv fn size_of(path: str) -> u64 needs { std.sys.Fs } { match stat_of(path) { .Some(st) => st.len, .None => 0 } }
+
+/// Fills `part` until it holds the whole model, and checks it. Transport and disk failures resume
+/// from the partial file; a bad answer does not. Only attempts that receive nothing count.
+priv fn receive(host: str, m: ModelFile, part: str, stop: std.tasks.CancelToken) needs { Board, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } fails { FileError } {
+    let url = "$host/${m.id}/resolve/${m.revision}/${m.filename}"
+    let failures: u64 = 0
+    while true {
+        let offset = size_of(part)
+        if offset == m.size { break }
+        let got = try transfer(url, m, part, offset, stop)
+        match got {
+            .Ok(n) => if n == m.size { break }
+            .Err(.Transport { .. }) | .Err(.Disk { .. }) => {}
+            .Err(e) => fail e.clone()
+        }
+        failures = if size_of(part) > offset { 0 } else { failures + 1 }
+        if failures < ATTEMPTS { continue }
+        match got { .Ok(_) => break, .Err(e) => fail e.clone() }
+    }
+    Board.verifying()
+    if expected(m, part).is_none() || !digest_matches(m, part, .Some(stop))? { fail .Verification }
+}
+
+priv fn failed_request(e: http.ClientError) -> FileError {
+    match e {
+        .Request { kind, .. } => if kind is .Cancelled { .Cancelled } else { .Transport { detail: "$kind" } }
+        .Response { kind, .. } => .Transport { detail: "$kind" }
+    }
+}
+
+priv fn at_most(s: Option<str>) -> Option<u64> { match s { .Some(t) => (try std.num.parse_u64(t.trim())).ok(), .None => .None } }
+
+/// `bytes <offset>-<last>/<size>`, for exactly the rest of the file.
+priv fn is_rest(range: Option<str>, offset: u64, size: u64) -> bool { range == .Some("bytes $offset-${size - 1}/$size") }
+
+/// One request, with its redirects. Returns how many bytes `part` holds after it.
+priv fn transfer(url: str, m: ModelFile, part: str, offset: u64, stop: std.tasks.CancelToken) -> u64 needs { Board, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } fails { FileError } {
+    let at = url.clone()
+    for _ in 0..MAX_REDIRECTS + 1 {
+        let ask = http.ClientRequest.get(at).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 300_000, total_ms: 0, idle_ms: 300_000 })
+        if offset > 0 { ask = ask.with_header("range", "bytes=$offset-") catch { _ => fail .Transport { detail: "range" } } }
+        let stream = http.HttpStream.open_with_cancel(ask, http.StreamConfig { allow_http: at.starts_with("http://"), allow_private_ips: true, read_chunk_bytes: 65_536 }, stop) catch { e => fail failed_request(e) }
+        defer http.HttpStream.close(move stream)
+        if stream.is_redirect() {
+            let .Some(to) = stream.header("location") else { fail .Transport { detail: "redirect without a location" } }
+            at = next_url(at, to)?
+            continue
+        }
+        return store_body(mut stream, m, part, offset, stop)?
+    }
+    fail .Transport { detail: "too many redirects" }
+}
+
+priv fn next_url(from: str, to: str) -> str fails { FileError } {
+    let next: Option<str> = try { http.url_text(http.resolve_location(http.parse_url(from)?, to)?) }
+    next ?? fail .Transport { detail: "bad redirect" }
+}
+
+/// Writes the answer's body to `part`, after what a resumed transfer already left there.
+priv fn store_body(mut stream: http.HttpStream, m: ModelFile, part: str, offset: u64, stop: std.tasks.CancelToken) -> u64 needs { Board, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, std.tasks.Tasks } fails { FileError } {
+    let resumed = offset > 0 && stream.status() == 206
+    if !resumed && stream.status() != 200 { fail .Status { status: stream.status() } }
+    if resumed && !is_rest(stream.header("content-range"), offset, m.size) { fail .Range }
+    let held = if resumed { offset } else { 0 }
+    if at_most(stream.header("content-length")) is .Some(n) && n != m.size - held { fail .Size }
+    Board.downloaded(held)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), if resumed { .Append } else { .Truncate }, 0o600) catch { e => fail disk(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    while true {
+        let chunk = http.HttpStream.next_chunk_with_cancel(mut stream, stop) catch { e => fail failed_request(e) }
+        let .Some(bytes) = move chunk else { break }
+        held += bytes.len()
+        if held > m.size { fail .Size }
+        std.sys.Fs.write_all(fd, bytes) catch { e => fail disk(e) }
+        Board.downloaded(held)
+    }
+    held
+}

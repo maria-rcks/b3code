@@ -239,6 +239,8 @@ export class Side {
     const headers: Record<string, string> = {};
     for (const key of ["content-type", "cache-control", "location", "www-authenticate", "access-control-allow-origin", "content-disposition", "x-content-type-options", "content-security-policy", "set-cookie"])
       if (response.headers[key] !== undefined) headers[key] = response.headers[key]!;
+    // `pkg/http` writes a content type on every answer; without a body it says nothing.
+    if (response.body === "") delete headers["content-type"];
     // Cookie names carry the port and values are random.
     if (headers["set-cookie"])
       headers["set-cookie"] = headers["set-cookie"].replace(/=[^;]+/, "=<v>").replace(/(Expires|Max-Age)=[^;]+/gi, "$1=<t>").replace(/_\d+=/, "_<port>=");

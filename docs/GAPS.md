@@ -733,3 +733,26 @@ made-up credentials, the TypeScript token helper and `proper-lockfile`. No real 
 - **Redirects of form posts** to the sign-in service are refused, where `fetch` would follow them with the code or refresh token in the body.
 - **Endpoints** are cached for ten minutes, as the keys are; TypeScript keeps them as long as the instance lives.
 - **Downloads** were not tried against GitHub. Certificates need TLS 1.3 on every host, because `pkg/tls` has nothing older.
+
+## speech
+
+- **Local transcription.** The TypeScript server starts a copy of itself (`__speech-worker`) that loads transcribe.cpp 0.4.1, a C++
+  library on ggml, through koffi: the `transcribe-cpp` npm package plus one of `@transcribe-cpp/<platform>` with `libtranscribe`, the
+  ggml CPU variants and Vulkan, Metal or CUDA. It also runs the Silero voice detector with the same library. That is an in-process
+  native library, not a program to start, so it is not linked. `/api/voice/status` says unsupported, `voiceTranscription` is
+  advertised as false, and `models/prepare` and `/api/voice/transcribe` answer `speech_unavailable`. What it would take: a `t3-blood
+  __speech-worker` mode that opens the library with Blood's FFI (the npm binding declares 131 C functions, plus struct
+  layouts), a pipe protocol to it, killing it on cancel as TypeScript does, shipping the per-platform libraries, and porting
+  `audio.ts` (silence planning), acceleration choice, the retry on CPU, idle unloading and GPU discovery.
+- **Live transcription** (`/ws/voice`) only exists for the local engine. After the same sign-in checks it answers 501 instead of
+  upgrading. Clients open it only when the status says a model can stream.
+- **Fuzzy matching of dictionary terms** (`Corrector` with terms, `normalize_words`) is ported and checked, but only local transcription
+  uses it. Cloud transcripts get exact aliases, as in TypeScript.
+- **Downloads** do not fetch the Silero helper file, which only the engine reads. At most four requests wait for one download; a fifth
+  is told `speech_busy`, because each holds one of the eight HTTP workers. Model files, `.verified` marks and partial files are the
+  TypeScript server's, so either server resumes and uses what the other downloaded.
+- **Transcript cleanup** (`/api/voice/post-process`) builds the prompt and applies aliases, but `speech.Writer` has no implementation
+  until `text_generation` exists: a non-empty transcript answers 500 with a `detail` saying so. Wire a `Writer` layer that runs
+  `generateTranscriptionPostProcessing` with `resolveSpeechPostProcessingModelSelection`, in place of `Writer.None`.
+- **Cloud requests** go over IPv4, TLS 1.3 and HTTP/1.1 only, without a proxy, because that is what `pkg/http`'s client does. A client
+  that hangs up does not stop its upload; the two-minute limit does.
