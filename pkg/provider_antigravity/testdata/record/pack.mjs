@@ -12,10 +12,10 @@ for (const file of fs.readdirSync(from).toSorted()) {
 const ordered = new Set(["stateful", "outcomefs"]);
 for (const [group, all] of groups) {
   let lines = ordered.has(group) ? all : [...new Set(all)];
-  // A case that read the recording machine's own environment proves nothing elsewhere.
-  lines = lines.filter((line) => !(line.includes('"fn":"buildAntigravityAcpSpawnInput"') && JSON.parse(line).args[0].baseEnv === undefined));
+  // A case that was given the test runner's own environment proves nothing elsewhere.
+  lines = lines.filter((line) => !/"(VITEST|GIT_CONFIG_COUNT)":/.test(line));
   const text = lines.join("\n") + "\n";
-  if (/ASCII_TOKEN|GIT_CONFIG_KEY_/.test(text)) throw new Error(`${group} recorded this machine's environment`);
+  if (/_TOKEN\\?":|\\?"PWD\\?":/.test(text)) throw new Error(`${group} recorded this machine's environment`);
   fs.writeFileSync(path.join(to, `${group}.ndjson.gz`), zlib.gzipSync(text, { level: 9 }));
   console.log(group, lines.length, text.length);
 }
