@@ -1,0 +1,511 @@
+/// Installing binary distributions: download, check, unpack into a scratch folder, then rename into
+/// `tools/<agent>/<version>/<platform>`, so an install is either whole or absent.
+///
+/// Covers [[install_binary]], [[inspect_binary]], [[uninstall_agent]], [[managed_directories]].
+namespace provider_acp_registry
+
+const MAX_ARCHIVE_BYTES: u64 = 1_073_741_824
+/// What an archive may hold once unpacked.
+const MAX_UNPACKED_BYTES: u64 = 8_589_934_592
+const MAX_LISTING_BYTES: u64 = 67_108_864
+const ARCHIVE_TIMEOUT_MS: u64 = 1_200_000
+const LOCK_TRIES: u64 = 300
+const LOCK_STALE_MS: i64 = 300_000
+const COPY_BYTES: u64 = 1_048_576
+
+@derive(Copy, Eq)
+priv enum ArchiveKind { Raw, TarBz2, TarGz, Zip }
+
+priv fn archive_kind(url: str) -> ArchiveKind {
+    let path: str = match (try std.url.parse(url)) { .Ok(u) => std.text.ascii_lower_str(u.path), .Err(_) => "" }
+    if path.ends_with(".tar.gz") || path.ends_with(".tgz") { return .TarGz }
+    if path.ends_with(".tar.bz2") || path.ends_with(".tbz2") { return .TarBz2 }
+    if path.ends_with(".zip") { return .Zip }
+    .Raw
+}
+
+/// `encodeURIComponent` of a version, whose only reserved character is `+`.
+fn agent_root(agent: Agent) -> str needs { Setup } {
+    std.path.join(std.path.join(Setup.options().tools_dir, agent.id), agent.version.replace("+", "%2B"))
+}
+
+priv fn invalid(detail: str) -> CatalogError { CatalogError { reason: .ArchiveInvalid, detail: detail.clone() } }
+
+/// Where a binary is, or will be, installed.
+priv struct Place { root: str, program: str, parts: Vec<str> }
+
+priv fn place_of(agent: Agent, p: Platform) -> Option<Place> needs { Setup } {
+    let parts = command_segments(p.binary.cmd)?
+    let root = std.path.join(agent_root(agent), p.target)
+    .Some(Place { program: std.path.join(root, std.text.join(parts, "/")), root, parts })
+}
+
+@derive(Copy, Eq)
+enum BinaryState { Ready, Unprepared, Unsafe }
+
+/// Any installed version keeps an agent ready; starting it installs the current one.
+fn inspect_binary(agent: Agent, p: Platform) -> BinaryState needs { Setup, std.sys.Fs } fails { CatalogError } {
+    let .Some(place) = place_of(agent, p) else { return .Unsafe }
+    if !on_disk(place.program) { return if has_any_version(agent.id) { .Ready } else { .Unprepared } }
+    let _ = check_program(place.root, place.program, false) catch { CheckError { why } => fail (why ?? install_failed("Could not validate cached ACP Registry agent ${agent.id}.")) }
+    .Ready
+}
+
+priv fn has_any_version(agent_id: str) -> bool needs { Setup, std.sys.Fs } {
+    let o = Setup.options()
+    let root = std.path.join(o.tools_dir, agent_id)
+    for version in names_in(root) {
+        for t in target_candidates(o.machine.target()) { if on_disk(std.path.join(std.path.join(root, version), t)) { return true } }
+    }
+    false
+}
+
+/// `why` is `.None` when the disk failed rather than the check.
+priv struct CheckError { why: Option<CatalogError> }
+
+/// The program's real path, once it is a regular executable file inside `root`.
+priv fn check_program(root: str, program: str, make_executable: bool) -> str needs { std.sys.Fs } fails { CheckError } {
+    let (Some(real_root), Some(real)) = (real_path(root), real_path(program)) else { fail CheckError { why: .None } }
+    if !real.starts_with("$real_root/") { fail CheckError { why: .Some(invalid("ACP Registry archive command resolves outside its installation directory.")) } }
+    // Changing the mode follows links, so it waits until the real path is known to be inside.
+    if make_executable && (try set_mode(real, 0o755)) is .Err(_) { fail CheckError { why: .None } }
+    let st = match (try std.sys.Fs.stat(real)) { .Ok(s) => s, .Err(_) => fail CheckError { why: .None } }
+    if !(st.kind is .File) || (st.mode & 0o111) == 0 { fail CheckError { why: .Some(invalid("ACP Registry archive command is not a regular executable file.")) } }
+    real
+}
+
+fn set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+/// Installs one platform's download and returns the program's path. The caller holds the agent's
+/// permit; the lock file keeps other servers on this folder out.
+fn install_binary(agent: Agent, p: Platform) -> str needs { Setup, CatalogHost } fails { CatalogError } {
+    let .Some(place) = place_of(agent, p) else { fail invalid("ACP Registry agent ${agent.id} declares an unsafe command path '${p.binary.cmd}'.") }
+    if on_disk(place.program) {
+        return check_program(place.root, place.program, false) catch { CheckError { why } => fail (why ?? install_failed("Could not validate cached ACP Registry agent ${agent.id}.")) }
+    }
+    if (try std.sys.Fs.make_dir_all(parent_of(place.root))) is .Err(_) { fail install_failed("Could not create ACP Registry cache for ${agent.id}.") }
+    let lock = "${place.root}.lock"
+    take_lock(lock, agent.id)?
+    defer drop_file(lock)
+    if on_disk(place.program) { return checked(agent, place.root, place.program, false)? }
+    let made = try make_temp_dir(parent_of(place.root), ".${agent.id}-install-")
+    let scratch: str = match made { .Ok(d) => d.clone(), .Err(_) => fail broken(agent) }
+    defer drop_tree(scratch)
+    unpack_into(agent, p.binary, place, scratch)?
+    let tree = std.path.join(scratch, "extracted")
+    let staged = std.path.join(tree, std.text.join(place.parts, "/"))
+    if !on_disk(staged) { fail invalid("ACP Registry archive for ${agent.id} did not contain '${p.binary.cmd}'.") }
+    let _ = checked(agent, tree, staged, true)?
+    let swapped = try {
+        remove_all(place.root)?
+        std.sys.Fs.rename(tree, place.root)?
+    }
+    if swapped is .Err(_) { fail broken(agent) }
+    checked(agent, place.root, place.program, false)?
+}
+
+priv fn broken(agent: Agent) -> CatalogError { install_failed("Could not install ACP Registry agent ${agent.id}.") }
+
+priv fn checked(agent: Agent, root: str, program: str, make_executable: bool) -> str needs { std.sys.Fs } fails { CatalogError } {
+    check_program(root, program, make_executable) catch { CheckError { why } => fail (why ?? broken(agent)) }
+}
+
+priv fn drop_file(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+priv fn drop_tree(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+
+/// A lock older than five minutes belongs to a server that died.
+priv fn take_lock(lock: str, agent_id: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { CatalogError } {
+    for _try in 0..LOCK_TRIES {
+        match (try std.sys.Fs.open(lock, .CreateNew)) {
+            .Ok(fd) => {
+                std.sys.close_quiet(move fd)
+                return
+            }
+            .Err(e) => if !(e.kind is .Exists) { fail install_failed("Could not acquire install lock for ACP Registry agent $agent_id.") }
+        }
+        if (try std.sys.Fs.stat(lock)) is .Ok(st) && core.now_ms() - st.modified.ns / 1_000_000 > LOCK_STALE_MS {
+            drop_file(lock)
+            continue
+        }
+        if (try std.tasks.sleep(std.time.millis(100))) is .Err(_) { fail install_failed("The server is stopping.") }
+    }
+    fail install_failed("Timed out waiting for ACP Registry install lock $lock.")
+}
+
+/// Downloads to `scratch` and unpacks into `scratch/extracted`.
+priv fn unpack_into(agent: Agent, b: BinaryTarget, place: Place, scratch: str) needs { Setup, CatalogHost } fails { CatalogError } {
+    let tree = std.path.join(scratch, "extracted")
+    if (try std.sys.Fs.make_dir_all(tree)) is .Err(_) { fail broken(agent) }
+    let archive = std.path.join(scratch, "agent.download")
+    let sum = download(agent, b.archive, archive)?
+    if b.sha256 is .Some(want) && sum != std.text.ascii_lower_str(want) {
+        fail CatalogError { reason: .ChecksumMismatch, detail: "ACP Registry agent ${agent.id} download did not match its declared SHA-256." }
+    }
+    match archive_kind(b.archive) {
+        .Raw => {
+            let to = std.path.join(tree, std.text.join(place.parts, "/"))
+            let moved = try {
+                std.sys.Fs.make_dir_all(parent_of(to))?
+                std.sys.Fs.rename(archive, to)?
+            }
+            if moved is .Err(_) { fail broken(agent) }
+        }
+        .TarGz => unpack_tar_gz(archive, tree) catch { Unpack { unsafe_path } => fail unpack_error(agent, unsafe_path) }
+        .Zip => unpack_zip(archive, tree) catch { Unpack { unsafe_path } => fail unpack_error(agent, unsafe_path) }
+        .TarBz2 => unpack_tar_bz2(agent, archive, tree)?
+    }
+}
+
+/// `unsafe_path` is set when an entry would land outside the folder; otherwise the archive is damaged
+/// or the disk failed.
+@derive(Copy)
+struct Unpack { unsafe_path: bool }
+
+priv fn unpack_error(agent: Agent, unsafe_path: bool) -> CatalogError {
+    if unsafe_path { invalid("ACP Registry agent ${agent.id} archive contains an unsafe path.") } else { broken(agent) }
+}
+
+/// Streams the download to `to` and returns its SHA-256.
+priv fn download(agent: Agent, url: str, to: str) -> str needs { forge.Net, std.sys.Fs } fails { CatalogError } {
+    let name = "${agent.id} ${agent.version}"
+    let got = try forge.Net.send(forge.HttpRequest { url: url.clone(), timeout_ms: ARCHIVE_TIMEOUT_MS, max_bytes: MAX_ARCHIVE_BYTES, save_to: to.clone() })
+    let why: str = match got {
+        .Ok(r) => {
+            if r.truncated { fail invalid("ACP Registry agent ${agent.id} archive exceeds $MAX_ARCHIVE_BYTES bytes.") }
+            if r.status >= 200 && r.status < 300 { "" } else { "Could not download" }
+        }
+        .Err(.TimedOut) => "Timed out downloading"
+        .Err(.Protocol { .. }) => "Could not save"
+        .Err(_) => "Could not download"
+    }
+    if !why.is_empty() { fail CatalogError { reason: .DownloadFailed, detail: "$why ACP Registry agent $name." } }
+    match (try hash_file(to)) { .Ok(sum) => sum.clone(), .Err(_) => fail CatalogError { reason: .DownloadFailed, detail: "Could not save ACP Registry agent $name." } }
+}
+
+priv fn hash_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.close_quiet(move fd)
+    let hash = std.crypto.Sha256.new()
+    let part = std.bytes.Bytes.new()
+    while std.sys.Fs.read_some(fd, mut part)? > 0 {
+        hash.update(part)
+        part.clear()
+    }
+    let digest: [u8; 32] = [0; 32]
+    hash.finish_into(mut digest)
+    std.enc.hex_str(digest)
+}
+
+// ---- archives
+
+/// Links and hard links are checked by the reader; regular files are written as they stream.
+priv fn unpack_tar_gz(archive: str, tree: str) needs { std.sys.Fs } fails { Unpack } {
+    let unzip = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: MAX_UNPACKED_BYTES })
+    let reader = tar.Reader.with_options(tar.Options { fold_ascii_case: false })
+    let opened = try std.sys.Fs.open(archive, .Read)
+    let fd: std.os.Fd = match move opened { .Ok(f) => move f, .Err(_) => fail Unpack { unsafe_path: false } }
+    defer std.sys.close_quiet(move fd)
+    let sink = TarSink { tree: tree.clone(), mask: mode_mask(tree) }
+    let raw = std.bytes.Bytes.new()
+    let plain: Vec<u8> = []
+    loop {
+        raw.clear()
+        let n = std.sys.Fs.read_some(fd, mut raw) catch { _ => fail Unpack { unsafe_path: false } }
+        if n == 0 { break }
+        let more = unzip.push_bounded(raw, COPY_BYTES, mut plain) catch { _ => fail Unpack { unsafe_path: false } }
+        let made = more.1
+        while made > 0 {
+            reader.push(plain)
+            plain.clear()
+            drain_tar(mut reader, mut sink)?
+            let again = unzip.push_bounded(b"", COPY_BYTES, mut plain) catch { _ => fail Unpack { unsafe_path: false } }
+            made = again.1
+        }
+    }
+    let _ = unzip.finish(mut plain) catch { _ => fail Unpack { unsafe_path: false } }
+    reader.push(plain)
+    reader.finish()
+    drain_tar(mut reader, mut sink)?
+    reader.expect_end() catch { _ => fail Unpack { unsafe_path: false } }
+}
+
+/// The file being written: its path, mode, and the bytes waiting to go out.
+priv struct TarSink { tree: str, mask: u32, path: str = "", mode: u32 = 0, held: std.bytes.Bytes = std.bytes.Bytes.new(), open: bool = false }
+
+/// The permissions this process may give a file: `tar` and `unzip` honor the umask, never set-user-id.
+priv fn mode_mask(dir: str) -> u32 needs { std.sys.Fs } {
+    let probe = std.path.join(dir, ".mode")
+    let st = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(probe), .CreateNew, 0o777)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.stat_fd(fd)?
+    }
+    drop_file(probe)
+    match st { .Ok(s) => s.mode.to_u32() & 0o777, .Err(_) => 0o755 }
+}
+
+priv fn drain_tar(mut r: tar.Reader, mut sink: TarSink) needs { std.sys.Fs } fails { Unpack } {
+    loop {
+        match (try r.next()) {
+            .Err(e) => fail Unpack { unsafe_path: e is .PathRejected { .. } | .LinkRejected { .. } }
+            .Ok(.NeedMore) | .Ok(.End) => return
+            .Ok(.Entry { header }) => begin_entry(header, mut sink) catch { std.sys.IoError { .. } => fail Unpack { unsafe_path: false } }
+            .Ok(.Data { at, len }) => {
+                sink.held.push_bytes(r.buffer()[at..at + len])
+                if sink.held.len() >= COPY_BYTES { flush_entry(mut sink) catch { std.sys.IoError { .. } => fail Unpack { unsafe_path: false } } }
+            }
+            .Ok(.EntryEnd) => end_entry(mut sink) catch { std.sys.IoError { .. } => fail Unpack { unsafe_path: false } }
+        }
+    }
+}
+
+priv fn begin_entry(h: tar.Header, mut sink: TarSink) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(sink.tree, h.path)
+    if h.kind is .Directory {
+        std.sys.Fs.make_dir_all(path)?
+        return
+    }
+    std.sys.Fs.make_dir_all(parent_of(path))?
+    let _ = try std.sys.Fs.remove(path)
+    match h.kind {
+        .Symlink => std.sys.Fs.symlink(h.link, path)?
+        .Hardlink => std.sys.Fs.link_os(std.path.OsPath.from_str(std.path.join(sink.tree, h.link)), std.path.OsPath.from_str(path))?
+        _ => {
+            sink.path = path
+            sink.mode = h.mode & sink.mask
+            sink.open = true
+            let fd = std.sys.Fs.open(sink.path, .CreateNew)?
+            std.sys.close_quiet(move fd)
+        }
+    }
+}
+
+priv fn flush_entry(mut sink: TarSink) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if sink.held.is_empty() { return }
+    let fd = std.sys.Fs.open(sink.path, .Append)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, sink.held)?
+    sink.held.clear()
+}
+
+priv fn end_entry(mut sink: TarSink) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !sink.open { return }
+    flush_entry(mut sink)?
+    set_mode(sink.path, sink.mode)?
+    sink.open = false
+}
+
+/// Reads the whole archive: its directory is at the end. Links are made last, so no file is ever
+/// written through one.
+priv fn unpack_zip(archive: str, tree: str) needs { std.sys.Fs } fails { Unpack } {
+    let limits = zip.Options { max_entries: 1_000_000, max_archive_bytes: MAX_ARCHIVE_BYTES, max_entry_bytes: MAX_UNPACKED_BYTES, max_inflated_bytes: MAX_UNPACKED_BYTES, max_inflate_bytes: MAX_UNPACKED_BYTES }
+    let a = open_zip(archive, limits)?
+    let names = [e.path.clone() for e in a.entries()]
+    for name in names { if name != "./" && command_segments(name).is_none() { fail Unpack { unsafe_path: true } } }
+    let links: Vec<(str, str)> = []
+    let mask = mode_mask(tree)
+    for i in 0..names.len() {
+        let unix = a.entries()[i].external_attrs >> 16
+        let inside = std.text.join(command_segments(names[i]) ?? [], "/")
+        if inside.is_empty() { continue }
+        let path = std.path.join(tree, inside)
+        if names[i].ends_with("/") {
+            std.sys.Fs.make_dir_all(path) catch { _ => fail Unpack { unsafe_path: false } }
+            continue
+        }
+        let data = a.bytes_at(i, limits) catch { _ => fail Unpack { unsafe_path: false } }
+        if (unix & 0o170000) == 0o120000 {
+            let target = (try std.text.from_utf8_slice(data)).ok() ?? "/"
+            if !stays_inside(inside, target) { fail Unpack { unsafe_path: true } }
+            links.push((path, target))
+            continue
+        }
+        let mode: u32 = (if (unix & 0o777) == 0 { 0o666 } else { unix }) & mask
+        write_entry(path, data, mode) catch { std.sys.IoError { .. } => fail Unpack { unsafe_path: false } }
+    }
+    for l in links {
+        let made = try {
+            std.sys.Fs.make_dir_all(parent_of(l.0))?
+            std.sys.Fs.symlink(l.1, l.0)?
+        }
+        if made is .Err(_) { fail Unpack { unsafe_path: false } }
+    }
+}
+
+priv fn open_zip(archive: str, limits: zip.Options) -> zip.Archive needs { std.sys.Fs } fails { Unpack } {
+    let bytes = std.sys.Fs.read(archive) catch { _ => fail Unpack { unsafe_path: false } }
+    zip.Archive.from_bytes_with(bytes, limits) catch { _ => fail Unpack { unsafe_path: false } }
+}
+
+priv fn write_entry(path: str, data: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(parent_of(path))?
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+/// Whether a link at `inside` pointing to `target` stays under the root.
+priv fn stays_inside(inside: str, target: str) -> bool {
+    if target.is_empty() || target.starts_with("/") { return false }
+    let depth: u64 = inside.split("/").len() - 1
+    for part in target.split("/") {
+        if part == ".." {
+            if depth == 0 { return false }
+            depth -= 1
+        } else if !part.is_empty() && part != "." {
+            depth += 1
+        }
+    }
+    true
+}
+
+/// There is no bzip2 decoder in Blood, so this runs `tar` as the TypeScript server does for every
+/// archive.
+priv fn unpack_tar_bz2(agent: Agent, archive: str, tree: str) needs { Setup, CatalogHost } fails { CatalogError } {
+    let env = Setup.options().env
+    let listing = run_tool("tar", ["-tjf", archive.clone()], env, ARCHIVE_TIMEOUT_MS, .ArchiveInvalid, MAX_LISTING_BYTES)?
+    for line in listing.lines() {
+        let name: str = contracts.trim_js(line).to_owned()
+        if !name.is_empty() && name != "./" && command_segments(name).is_none() { fail unpack_error(agent, true) }
+    }
+    let _ = run_tool("tar", ["-xjf", archive.clone(), "-C", tree.clone()], env, ARCHIVE_TIMEOUT_MS, .ArchiveInvalid)?
+}
+
+// ---- uninstall, folders for terminals
+
+fn uninstall_agent(shelf: Shared<Mutex<IndexState>>, agent_id: str) -> contracts.AcpRegistryManagedBinaryUninstallResult needs { Setup, Instances, CatalogHost } fails { CatalogError } {
+    if !is_agent_id(agent_id) { fail install_failed("ACP Registry managed binary uninstall received an invalid agent ID.") }
+    let instances: Map<str, contracts.ProviderInstanceConfig> = match (try Instances.all()) {
+        .Ok(all) => all.clone()
+        .Err(_) => fail install_failed("Could not read provider settings while checking managed ACP binary references.")
+    }
+    enter(shelf, agent_id)?
+    defer leave(shelf, agent_id)
+    let kept = contracts.AcpRegistryManagedBinaryUninstallResult { agent_id: agent_id.clone(), removed: false }
+    if is_referenced(instances, agent_id) {
+        consume_reservation(shelf, agent_id)
+        return kept
+    }
+    if is_reserved(shelf, agent_id) { return kept }
+    let root = std.path.join(Setup.options().tools_dir, agent_id)
+    if !on_disk(root) { return kept }
+    match (try remove_targets(root)) {
+        .Ok(removed) => contracts.AcpRegistryManagedBinaryUninstallResult { agent_id: agent_id.clone(), removed }
+        .Err(_) => fail install_failed("Could not remove managed binaries for ACP Registry agent $agent_id.")
+    }
+}
+
+priv fn is_referenced(instances: Map<str, contracts.ProviderInstanceConfig>, agent_id: str) -> bool {
+    for c in instances.values_view() {
+        if c.driver.value != "acpRegistry" { continue }
+        let .Some(json) = c.config else { continue }
+        let parsed = try std.json.Value.parse(json.text)
+        if parsed is .Ok(v) && text_at(v, "source") != .Some("local") && text_at(v, "agentId") is .Some(id) && contracts.trim_js(id) == agent_id { return true }
+    }
+    false
+}
+
+/// Only downloads go; packages under the same version stay.
+priv fn remove_targets(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let removed = false
+    for version in std.sys.Fs.list(root)? {
+        let folder = std.path.join(root, version.name)
+        for entry in std.sys.Fs.list(folder)? {
+            if !is_target(entry.name) { continue }
+            std.sys.Fs.remove_tree(std.path.join(folder, entry.name))?
+            removed = true
+        }
+        if std.sys.Fs.list(folder)?.is_empty() { std.sys.Fs.remove_tree(folder)? }
+    }
+    if std.sys.Fs.list(root)?.is_empty() { std.sys.Fs.remove_tree(root)? }
+    removed
+}
+
+/// `/^(darwin|linux|windows)-(aarch64|x86_64)(-musl)?$/`.
+priv fn is_target(name: str) -> bool {
+    let base: str = if name.ends_with("-musl") { name[0..name.len() - 5].clone() } else { name.clone() }
+    let parts = base.split("-")
+    parts.len() == 2 && (parts[0] == "darwin" || parts[0] == "linux" || parts[0] == "windows") && (parts[1] == "aarch64" || parts[1] == "x86_64")
+}
+
+/// The folders terminals put on PATH so an installed agent can be run by hand
+/// (`acpRegistryManagedBinaryDirectories`): package commands, then binaries, newest version first.
+pub fn managed_directories() -> Vec<str> needs { Setup, std.sys.Fs } {
+    let o = Setup.options()
+    let out: Vec<str> = []
+    let receipts = std.path.join(registry_dir(), "package-installs")
+    let files = names_in(receipts)
+    files.sort()
+    for f in files {
+        let .Some(text) = read_or_none(std.path.join(receipts, f)) else { continue }
+        let .Some(r) = Receipt.decode(text) else { continue }
+        let bin = "${o.tools_dir}/${r.agent_id}/${r.agent_version.replace("+", "%2B")}/${if r.kind == .Npx { "npm" } else { "python" }}/bin"
+        if r.bin_dir == bin && parent_of(r.program) == bin && on_disk(r.program) && !out.contains(bin) { out.push(bin) }
+    }
+    let index: Option<(Index, u64)> = match read_or_none(std.path.join(registry_dir(), "registry.json")) {
+        .Some(text) => (try Index.decode(text)).ok()
+        .None => .None
+    }
+    let agents = names_in(o.tools_dir)
+    agents.sort()
+    for id in agents {
+        let folder = std.path.join(o.tools_dir, id)
+        let versions = names_in(folder)
+        versions.sort_by { a, b => natural(b, a) }
+        for version in versions {
+            for t in target_candidates(o.machine.target()) {
+                let root = std.path.join(std.path.join(folder, version), t)
+                if !on_disk(root) { continue }
+                let dir = binary_folder(index, id, version, t, root)
+                if on_disk(dir) && !out.contains(dir) { out.push(dir) }
+            }
+        }
+    }
+    out
+}
+
+/// The folder the command is in, when the cached index still describes this version.
+priv fn binary_folder(index: Option<(Index, u64)>, id: str, version: str, target: str, root: str) -> str {
+    let .Some(got) = index else { return root.clone() }
+    let .Some(agent) = got.0.find(id) else { return root.clone() }
+    if agent.version.replace("+", "%2B") != version { return root.clone() }
+    for p in agent.binary {
+        if p.target == target && command_segments(p.binary.cmd) is .Some(parts) && parts.len() > 1 { return parent_of(std.path.join(root, std.text.join(parts, "/"))) }
+    }
+    root.clone()
+}
+
+/// Text order with runs of digits compared as numbers, as `localeCompare` with `numeric` does.
+fn natural(a: str, b: str) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if contracts.is_digit(a.byte(i)) && contracts.is_digit(b.byte(j)) {
+            let (x, i2) = digits(a, i)
+            let (y, j2) = digits(b, j)
+            if x.len() != y.len() { return x.len().cmp(y.len()) }
+            if x != y { return x.cmp(y) }
+            i = i2
+            j = j2
+        } else {
+            if a.byte(i) != b.byte(j) { return a.byte(i).cmp(b.byte(j)) }
+            i += 1
+            j += 1
+        }
+    }
+    (a.len() - i).cmp(b.len() - j)
+}
+
+/// The digits at `from` without leading zeros, and where they end.
+priv fn digits(s: str, from: u64) -> (str, u64) {
+    let start = from
+    let end = from
+    while end < s.len() && contracts.is_digit(s.byte(end)) { end += 1 }
+    while start + 1 < end && s.byte(start) == '0' { start += 1 }
+    (s[start..end].clone(), end)
+}

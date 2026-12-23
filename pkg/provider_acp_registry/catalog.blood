@@ -1,0 +1,536 @@
+/// The ACP Registry catalog: the index with its caches, search, and what an instance's settings mean
+/// on this machine. Installing lives in `install.blood` and `packages.blood`.
+///
+/// Covers [[Catalog]], [[Catalog.Live]], [[CatalogError]], [[Inspection]], [[Launch]], [[Setup]].
+namespace provider_acp_registry
+
+pub const REGISTRY_URL: str = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json"
+const MAX_REGISTRY_BYTES: u64 = 1_048_576
+/// Older clients omit the limit and check answers against 20 agents.
+const DEFAULT_SEARCH_LIMIT: i64 = 20
+/// Searches reuse an index fetched this recently; preparing always fetches the latest.
+const SEARCH_MAX_AGE_MS: i64 = 300_000
+const RESERVATION_MS: i64 = 30_000
+
+/// The package's own failure; [[CatalogError.contract]] is the wire form.
+@derive(Eq, Show)
+pub struct CatalogError { pub reason: contracts.AcpRegistryOperationErrorReason, pub detail: str }
+
+pub fn CatalogError.contract(e: CatalogError) -> contracts.AcpRegistryOperationError {
+    contracts.AcpRegistryOperationError { reason: e.reason, message: e.detail.clone() }
+}
+
+fn install_failed(detail: str) -> CatalogError { CatalogError { reason: .InstallFailed, detail: detail.clone() } }
+
+@derive(Eq, Show)
+pub enum Inspection {
+    Unconfigured
+    NotFound { agent_id: str }
+    Unsupported { agent_id: str, version: str }
+    /// `runner` is empty for a local command.
+    MissingRunner { agent_id: str, version: Option<str>, distribution: Option<Kind>, runner: str }
+    Unprepared { agent_id: str, version: str }
+    /// `distribution` is `.None` for a local command, `version` when nothing pins one.
+    Ready { agent_id: str, version: Option<str>, distribution: Option<Kind>, launch_identity: Option<str>, documentation_url: Option<str> }
+}
+
+/// A command ready to start. Give it back with [[Launch.close]] once the process has ended.
+pub struct Launch {
+    pub agent: Option<Agent> = .None,
+    /// `.None` is a local command.
+    pub distribution: Option<Kind> = .None,
+    pub program: str,
+    pub args: Vec<str> = [],
+    pub cwd: str,
+    pub env: EnvList,
+    /// A temp folder of the process's own.
+    pub temp_dir: Option<str> = .None,
+}
+
+pub fn Launch.close(l: Launch) needs { std.sys.Fs, std.Log } {
+    if l.temp_dir is .Some(dir) {
+        if (try remove_all(dir)) is .Err(_) { std.Log.warn("Could not remove an ACP agent temp directory.") }
+    }
+}
+
+pub struct CatalogOptions {
+    pub cache_dir: str,
+    pub tools_dir: str,
+    /// Holds the temp files of agents that cannot clean up after a kill.
+    pub runtime_temp_dir: Option<str> = .None,
+    pub registry_url: str = REGISTRY_URL,
+    pub machine: Machine,
+    /// The server's environment.
+    pub env: EnvList,
+}
+
+/// Where the catalog keeps things and what machine it is on. Tests provide [[Setup.Of]].
+pub shareable service Setup { fn options() -> CatalogOptions }
+
+pub layer Setup.Of(move given: CatalogOptions): Setup {
+    fn options() -> CatalogOptions { given.clone() }
+}
+
+pub layer Setup.Live: Setup needs { core.Config, std.sys.Fs } {
+    let given: CatalogOptions = options_here()
+    fn options() -> CatalogOptions { given.clone() }
+}
+
+priv fn options_here() -> CatalogOptions needs { core.Config, std.sys.Fs } {
+    let paths = core.Config.paths()
+    CatalogOptions {
+        cache_dir: paths.caches_dir.clone(),
+        tools_dir: std.path.join(paths.base_dir, "tools"),
+        runtime_temp_dir: .Some(std.path.join(std.path.join(paths.state_dir, "antigravity-tmp"), "acp-registry")),
+        machine: Machine.here(),
+        env: EnvList.new(core.Config.environ()),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Refresh {
+    /// Reuse an index fetched this recently.
+    pub max_age_ms: Option<i64> = .None,
+    /// After a failed fetch, wait this long before the next.
+    pub backoff_ms: Option<i64> = .None,
+}
+
+/// The index in memory and how fresh it is.
+struct IndexState {
+    index: Option<Index> = .None,
+    /// Unset while holding a cold disk cache, after a fallback and after `invalidate_index`.
+    fetched_at: Option<i64> = .None,
+    failed_at: Option<i64> = .None,
+    last_failure: Option<CatalogError> = .None,
+    fetches: u64 = 0,
+    attempts: u64 = 0,
+    generation: u64 = 0,
+    /// Prepared binaries no instance refers to yet, with when the claim ends.
+    reserved: Map<str, i64>,
+    /// Who holds a permit: `""` for the index, else an agent whose install is running.
+    busy: Set<str>,
+}
+
+pub shareable service Catalog {
+    fn search(input: contracts.AcpRegistrySearchInput) -> contracts.AcpRegistrySearchResult fails { CatalogError }
+    /// Installs the latest version of an agent.
+    fn prepare(agent_id: str) -> contracts.AcpRegistryPrepareResult fails { CatalogError }
+    /// Whether the index changed.
+    fn refresh_index(how: Refresh) -> bool fails { CatalogError }
+    fn invalidate_index()
+    /// What the settings mean here, without installing anything. `env` defaults to the server's.
+    fn inspect(settings: Settings, env: Option<EnvList>) -> Inspection fails { CatalogError }
+    /// The command to start, installing it when needed.
+    fn resolve(settings: Settings, cwd: str, env: Option<EnvList>) -> Launch fails { CatalogError }
+    /// Removes an agent's downloads unless an instance uses it or it was just prepared.
+    fn uninstall(agent_id: str) -> contracts.AcpRegistryManagedBinaryUninstallResult fails { CatalogError }
+}
+
+pub bundle CatalogHost = { forge.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log, core.Bus }
+
+pub layer Catalog.Live: Catalog needs { Setup, Instances, CatalogHost } {
+    let shelf: std.sync.Shared<std.sync.Mutex<IndexState>> = std.sync.Shared.new_mutex<IndexState>(IndexState { reserved: Map.new(), busy: Set.new() })
+    let _moved: bool = retire_runtime_temp()
+
+    fn search(input: contracts.AcpRegistrySearchInput) -> contracts.AcpRegistrySearchResult fails { CatalogError } { search_index(shelf, input)? }
+    fn prepare(agent_id: str) -> contracts.AcpRegistryPrepareResult fails { CatalogError } { prepare_agent(shelf, agent_id)? }
+    fn refresh_index(how: Refresh) -> bool fails { CatalogError } {
+        if how.max_age_ms is .Some(age) { recent_index(shelf, age, how.backoff_ms)?.1 } else { refresh(shelf, .None, how.backoff_ms, .None)?.1 }
+    }
+    fn invalidate_index() {
+        std.sync.Shared.with_mutex(shelf, { mut s =>
+            s.fetched_at = .None
+            s.failed_at = .None
+            s.last_failure = .None
+            s.generation += 1
+        })
+    }
+    fn inspect(settings: Settings, env: Option<EnvList>) -> Inspection fails { CatalogError } { inspect_settings(shelf, settings, env)? }
+    fn resolve(settings: Settings, cwd: str, env: Option<EnvList>) -> Launch fails { CatalogError } { resolve_settings(shelf, settings, cwd, env)? }
+    fn uninstall(agent_id: str) -> contracts.AcpRegistryManagedBinaryUninstallResult fails { CatalogError } { uninstall_agent(shelf, agent_id)? }
+}
+
+/// Waits for the permit named `who`, so long installs block only operations on the same agent.
+fn enter(shelf: Shared<Mutex<IndexState>>, who: str) needs { std.tasks.Tasks } fails { CatalogError } {
+    loop {
+        if std.sync.Shared.with_mutex(shelf, { mut s => s.busy.insert(who.clone()) }) { return }
+        if (try std.tasks.sleep(std.time.millis(10))) is .Err(_) { fail install_failed("The server is stopping.") }
+    }
+}
+
+fn leave(shelf: Shared<Mutex<IndexState>>, who: str) { std.sync.Shared.with_mutex(shelf, { mut s => { let _ = s.busy.remove(who) } }) }
+
+// ---- the index
+
+priv fn unavailable(detail: str) -> CatalogError { CatalogError { reason: .RegistryUnavailable, detail: detail.clone() } }
+
+fn registry_dir() -> str needs { Setup } { std.path.join(Setup.options().cache_dir, "acp-registry") }
+priv fn index_path() -> str needs { Setup } { std.path.join(registry_dir(), "registry.json") }
+
+priv fn decode_index(text: str) -> Index needs { std.Log } fails { CatalogError } {
+    match (try Index.decode(text)) {
+        .Ok(got) => {
+            if got.1 > 0 { std.Log.warn("ignored invalid ACP Registry entries", [std.log.Field.Uint("discarded", got.1)]) }
+            got.0.clone()
+        }
+        .Err(.Json) => fail unavailable("ACP Registry returned invalid JSON.")
+        .Err(.Shape) => fail unavailable("ACP Registry returned an invalid index.")
+    }
+}
+
+priv fn cached_index() -> Option<Index> needs { Setup, std.sys.Fs, std.Log } {
+    let text = read_or_none(index_path())?
+    (try decode_index(text)).ok()
+}
+
+priv fn fetch_index() -> Index needs { Setup, CatalogHost } fails { CatalogError } {
+    let url = Setup.options().registry_url
+    if !is_https_url(url) { fail unavailable("ACP Registry index URL must use HTTPS.") }
+    let got = try forge.Net.send(forge.HttpRequest { url: url.clone(), max_bytes: MAX_REGISTRY_BYTES })
+    let body: str = match got {
+        .Ok(r) => {
+            if r.status < 200 || r.status > 299 { fail unavailable("Could not fetch ACP Registry index from $url.") }
+            if r.truncated { fail unavailable("ACP Registry index exceeds $MAX_REGISTRY_BYTES bytes.") }
+            match (try r.body.to_str()) { .Ok(text) => text.clone(), .Err(_) => fail unavailable("ACP Registry index is not valid UTF-8.") }
+        }
+        .Err(.TimedOut) => fail unavailable("Timed out fetching ACP Registry index.")
+        .Err(.Protocol { .. }) => fail unavailable("Could not read ACP Registry response body.")
+        .Err(_) => fail unavailable("Could not fetch ACP Registry index from $url.")
+    }
+    let index = decode_index(body)?
+    // A cache that cannot be written costs a fetch after the next start, nothing now.
+    let _ = try write_file(index_path(), body)
+    index
+}
+
+/// Which fetch and attempt a caller had seen, so callers that waited share one answer.
+@derive(Copy)
+priv struct Seen { fetches: u64, attempts: u64 }
+
+/// Whether `at` is less than `within` ago. A clock moved back makes a stamp untrustworthy.
+priv fn is_recent(at: Option<i64>, now: i64, within: i64) -> bool { if at is .Some(t) { now >= t && now - t < within } else { false } }
+
+/// What a caller can use without fetching: an index, or the failure to repeat.
+priv fn reusable(s: IndexState, seen: Seen, now: i64, max_age: Option<i64>, backoff: Option<i64>) -> Option<Result<Index, CatalogError>> {
+    if s.index is .Some(ix) {
+        if max_age is .Some(age) && is_recent(s.fetched_at, now, age) { return .Some(.Ok(ix.clone())) }
+        if s.fetches != seen.fetches || (backoff.is_some() && s.attempts != seen.attempts) { return .Some(.Ok(ix.clone())) }
+    }
+    let .Some(wait) = backoff else { return .None }
+    let waited = s.attempts != seen.attempts
+    if waited || is_recent(s.failed_at, now, wait) {
+        if s.index is .Some(ix) { return .Some(.Ok(ix.clone())) }
+        if s.last_failure is .Some(e) { return .Some(.Err(e.clone())) }
+    }
+    .None
+}
+
+/// The index and whether this call changed it.
+priv fn refresh(shelf: Shared<Mutex<IndexState>>, max_age: Option<i64>, backoff: Option<i64>, seen: Option<Seen>) -> (Index, bool) needs { Setup, CatalogHost } fails { CatalogError } {
+    let at: Seen = match seen { .Some(s) => s, .None => std.sync.Shared.with_mutex(shelf, { mut s => Seen { fetches: s.fetches, attempts: s.attempts } }) }
+    enter(shelf, "")?
+    defer leave(shelf, "")
+    let now = core.now_ms()
+    let ready = std.sync.Shared.with_mutex(shelf, { mut s => reusable(s, at, now, max_age, backoff) })
+    match ready {
+        .Some(.Ok(ix)) => return (ix.clone(), false)
+        .Some(.Err(e)) => fail e.clone()
+        .None => {}
+    }
+    let (before, generation) = std.sync.Shared.with_mutex(shelf, { mut s => (s.index.clone(), s.generation) })
+    let fetched = try fetch_index()
+    let done = core.now_ms()
+    match fetched {
+        .Ok(ix) => {
+            std.sync.Shared.with_mutex(shelf, { mut s => keep_fetched(mut s, ix, generation, done) })
+            (ix.clone(), if before is .Some(old) { old != ix } else { false })
+        }
+        .Err(e) => {
+            // An index in memory beats the disk, so a failed cache write cannot bring back an old one.
+            let fallback: Option<Index> = if before.is_some() { before.clone() } else { cached_index() }
+            std.sync.Shared.with_mutex(shelf, { mut s => keep_failed(mut s, fallback, e, generation, done) })
+            match fallback { .Some(ix) => (ix.clone(), false), .None => fail e.clone() }
+        }
+    }
+}
+
+/// An invalidation while the fetch ran keeps the stamps cleared, so the next caller fetches again.
+priv fn keep_fetched(mut s: IndexState, ix: Index, generation: u64, now: i64) {
+    s.index = .Some(ix.clone())
+    if s.generation != generation { return }
+    s.fetched_at = .Some(now)
+    s.failed_at = .None
+    s.last_failure = .None
+    s.fetches += 1
+    s.attempts += 1
+}
+
+priv fn keep_failed(mut s: IndexState, fallback: Option<Index>, e: CatalogError, generation: u64, now: i64) {
+    if s.index.is_none() { s.index = fallback.clone() }
+    if s.generation != generation { return }
+    s.fetched_at = .None
+    s.failed_at = .Some(now)
+    s.last_failure = .Some(e.clone())
+    s.attempts += 1
+}
+
+fn recent_index(shelf: Shared<Mutex<IndexState>>, max_age: i64, backoff: Option<i64>) -> (Index, bool) needs { Setup, CatalogHost } fails { CatalogError } {
+    let now = core.now_ms()
+    let (ready, seen) = std.sync.Shared.with_mutex(shelf, { mut s => (held_index(s, now, max_age, backoff), Seen { fetches: s.fetches, attempts: s.attempts }) })
+    if ready is .Some(ix) { return (ix.clone(), false) }
+    refresh(shelf, .Some(max_age), backoff, .Some(seen))?
+}
+
+priv fn held_index(s: IndexState, now: i64, max_age: i64, backoff: Option<i64>) -> Option<Index> {
+    let fresh = is_recent(s.fetched_at, now, max_age)
+    let waiting = if backoff is .Some(wait) { is_recent(s.failed_at, now, wait) } else { false }
+    if fresh || waiting { s.index.clone() } else { .None }
+}
+
+/// The index already here, of any age, or else a fetched one.
+priv fn load_index(shelf: Shared<Mutex<IndexState>>) -> Index needs { Setup, CatalogHost } fails { CatalogError } {
+    if std.sync.Shared.with_mutex(shelf, { mut s => s.index.clone() }) is .Some(ix) { return ix.clone() }
+    let .Some(cached) = cached_index() else { return refresh(shelf, .None, .None, .None)?.0 }
+    // A refresh that finished meanwhile wins.
+    std.sync.Shared.with_mutex(shelf, { mut s => adopt(mut s, cached) })
+}
+
+priv fn adopt(mut s: IndexState, cached: Index) -> Index {
+    if s.index is .Some(ix) { return ix.clone() }
+    s.index = .Some(cached.clone())
+    cached.clone()
+}
+
+// ---- search
+
+priv struct Ranked { agent: Agent, kind: Kind, hashed: bool, rank: u64, name: str }
+
+priv fn search_index(shelf: Shared<Mutex<IndexState>>, input: contracts.AcpRegistrySearchInput) -> contracts.AcpRegistrySearchResult needs { Setup, CatalogHost } fails { CatalogError } {
+    let (index, _) = recent_index(shelf, SEARCH_MAX_AGE_MS, .None)?
+    let o = Setup.options()
+    let target = o.machine.target()
+    let has_npm = find_program("npm", o.env).is_some()
+    let has_uv = find_program("uv", o.env).is_some()
+    let found: Vec<Ranked> = []
+    for agent in index.agents {
+        let .Some(d) = resolve_distribution(agent, .Auto, target) else { continue }
+        let .Some(rank) = search_rank(agent, input.query) else { continue }
+        if (d.kind == .Npx && !has_npm) || (d.kind == .Uvx && !has_uv) { continue }
+        let hashed = if d.binary is .Some(b) { b.binary.sha256.is_some() } else { false }
+        found.push(Ranked { agent: agent.clone(), kind: d.kind, hashed, rank, name: std.text.lower(agent.name) })
+    }
+    found.sort_by { a, b => by_rank(a, b) }
+    let limit: u64 = (input.limit ?? DEFAULT_SEARCH_LIMIT).to_u64()
+    found.truncate(std.num.min(limit, found.len()))
+    contracts.AcpRegistrySearchResult { agents: [search_agent(r) for r in found] }
+}
+
+priv fn by_rank(a: Ranked, b: Ranked) -> Ordering {
+    if a.rank != b.rank { return a.rank.cmp(b.rank) }
+    if a.name != b.name { return a.name.cmp(b.name) }
+    a.agent.id.cmp(b.agent.id)
+}
+
+priv fn search_agent(r: Ranked) -> contracts.AcpRegistrySearchAgent {
+    let a = r.agent.clone()
+    contracts.AcpRegistrySearchAgent {
+        id: a.id,
+        name: a.name,
+        version: a.version,
+        description: a.description,
+        authors: a.authors,
+        license: a.license,
+        website: a.website,
+        repository: a.repository,
+        icon: a.icon,
+        distribution: r.kind.contract(),
+        integrity: if r.hashed { .Sha256 } else { .Registry },
+    }
+}
+
+// ---- prepare, inspect, resolve
+
+priv fn find_agent(index: Index, agent_id: str) -> Agent fails { CatalogError } {
+    let id: str = contracts.trim_js(agent_id).to_owned()
+    match index.find(id) {
+        .Some(a) => a.clone()
+        .None => fail CatalogError { reason: .AgentNotFound, detail: "ACP Registry does not contain agent '$id'." }
+    }
+}
+
+priv fn compatible(agent: Agent, want: Preference, overridden: bool) -> Resolved needs { Setup } fails { CatalogError } {
+    let m = Setup.options().machine
+    let target = m.target()
+    match resolve_distribution(agent, want, target, overridden) {
+        .Some(d) => d.clone()
+        .None => fail CatalogError {
+            reason: if target.is_none() { .UnsupportedPlatform } else { .UnsupportedDistribution },
+            detail: "ACP Registry agent ${agent.id} has no ${if want == .Auto { "compatible" } else { want.wire() }} distribution for ${m.platform}-${m.arch}.",
+        }
+    }
+}
+
+priv fn prepare_agent(shelf: Shared<Mutex<IndexState>>, agent_id: str) -> contracts.AcpRegistryPrepareResult needs { Setup, CatalogHost } fails { CatalogError } {
+    let (index, _) = refresh(shelf, .None, .None, .None)?
+    let agent = find_agent(index, agent_id)?
+    let d = compatible(agent, .Auto, false)?
+    enter(shelf, agent.id)?
+    defer leave(shelf, agent.id)
+    // A copy of the agent on PATH may speak a different ACP, so only an explicit override uses one.
+    let _ = install(shelf, agent, d, Setup.options().env)?
+    if d.kind == .Binary { reserve(shelf, agent.id) }
+    contracts.AcpRegistryPrepareResult { agent_id: agent.id.clone(), version: agent.version.clone(), distribution: d.kind.contract() }
+}
+
+/// What to run after an install: the program, and the folder its own tools are in.
+struct Installed { program: str, bin_dir: Option<str> = .None }
+
+/// The caller holds the agent's permit.
+priv fn install(_shelf: Shared<Mutex<IndexState>>, agent: Agent, d: Resolved, env: EnvList) -> Installed needs { Setup, CatalogHost } fails { CatalogError } {
+    match (d.binary, d.package) {
+        (.Some(p), _) => Installed { program: install_binary(agent, p)? }
+        (.None, .Some(spec)) => ensure_package(agent, d.kind, spec, env)?
+        (.None, .None) => fail install_failed("ACP Registry agent ${agent.id} has nothing to install.")
+    }
+}
+
+priv fn reserve(shelf: Shared<Mutex<IndexState>>, agent_id: str) needs { std.sys.Clock } {
+    let now = core.now_ms()
+    std.sync.Shared.with_mutex(shelf, { mut s => { s.reserved.insert(agent_id.clone(), now + RESERVATION_MS) } })
+}
+
+fn consume_reservation(shelf: Shared<Mutex<IndexState>>, agent_id: str) {
+    std.sync.Shared.with_mutex(shelf, { mut s => { let _ = s.reserved.remove(agent_id) } })
+}
+
+fn is_reserved(shelf: Shared<Mutex<IndexState>>, agent_id: str) -> bool needs { std.sys.Clock } {
+    let now = core.now_ms()
+    std.sync.Shared.with_mutex(shelf, { mut s => (s.reserved.lookup(agent_id) ?? 0) > now })
+}
+
+priv fn inspect_local(settings: Settings, env: EnvList) -> Inspection needs { std.sys.Fs } {
+    if settings.command_path.is_empty() { return .Unconfigured }
+    if find_program(settings.command_path, env).is_none() { return .MissingRunner { agent_id: "", version: .None, distribution: .None, runner: "" } }
+    .Ready { agent_id: settings.command_path.clone(), version: .None, distribution: .None, launch_identity: .None, documentation_url: .None }
+}
+
+priv fn inspect_settings(shelf: Shared<Mutex<IndexState>>, settings: Settings, env: Option<EnvList>) -> Inspection needs { Setup, CatalogHost } fails { CatalogError } {
+    let o = Setup.options()
+    let environment: EnvList = match env { .Some(e) => e.clone(), .None => o.env.clone() }
+    if settings.source == .Local { return inspect_local(settings, environment) }
+    let id = settings.agent_id.clone()
+    if id.is_empty() { return .Unconfigured }
+    let index = load_index(shelf)?
+    let .Some(agent) = index.find(id) else { return .NotFound { agent_id: id } }
+    let by_hand = settings.command_path.clone()
+    let .Some(d) = resolve_distribution(agent, settings.distribution, o.machine.target(), !by_hand.is_empty()) else {
+        return .Unsupported { agent_id: id, version: agent.version.clone() }
+    }
+    let docs: Option<str> = if agent.website.is_some() { agent.website.clone() } else { agent.repository.clone() }
+    let pinned: Option<str> = if by_hand.is_empty() { .Some(agent.version.clone()) } else { .None }
+    let ready = Inspection.Ready {
+        agent_id: id.clone(),
+        version: pinned.clone(),
+        distribution: .Some(d.kind),
+        launch_identity: .Some(launch_identity(pinned, d, by_hand)),
+        documentation_url: docs,
+    }
+    if d.binary is .Some(p) && by_hand.is_empty() {
+        enter(shelf, agent.id)?
+        defer leave(shelf, agent.id)
+        consume_reservation(shelf, agent.id)
+        return match inspect_binary(agent, p)? {
+            .Ready => ready
+            .Unprepared => .Unprepared { agent_id: id, version: agent.version.clone() }
+            .Unsafe => .Unsupported { agent_id: id, version: agent.version.clone() }
+        }
+    }
+    let runner: str = if by_hand.is_empty() { d.kind.manager() ?? "" } else { by_hand }
+    if find_program(runner, environment).is_some() { return ready }
+    .MissingRunner { agent_id: id, version: .Some(agent.version.clone()), distribution: .Some(d.kind), runner }
+}
+
+priv fn resolve_local(settings: Settings, cwd: str, env: EnvList) -> Launch needs { std.sys.Fs } fails { CatalogError } {
+    if settings.command_path.is_empty() { fail CatalogError { reason: .AgentNotConfigured, detail: "Local ACP provider requires an executable." } }
+    let .Some(found) = find_program(settings.command_path, env) else {
+        fail CatalogError { reason: .RunnerUnavailable, detail: "Local ACP executable is not available on this environment's PATH." }
+    }
+    // Only the base is made absolute, so symlinks and `..` keep meaning what they mean on disk.
+    let program = if found.starts_with("/") { found.clone() } else { "${real_path(".") ?? "."}/$found" }
+    Launch { program, args: settings.command_args.clone(), cwd: cwd.clone(), env: env.clone() }
+}
+
+priv fn resolve_settings(shelf: Shared<Mutex<IndexState>>, settings: Settings, cwd: str, env: Option<EnvList>) -> Launch needs { Setup, CatalogHost } fails { CatalogError } {
+    let environment: EnvList = match env { .Some(e) => e.clone(), .None => Setup.options().env }
+    if settings.source == .Local { return resolve_local(settings, cwd, environment)? }
+    let index = load_index(shelf)?
+    let first = try resolve_in(shelf, settings, cwd, environment, index)
+    let e: CatalogError = match move first {
+        .Ok(l) => return move l
+        .Err(e) => e.clone()
+    }
+    if e.reason != .DownloadFailed { fail e }
+    // A cached index can pin a version whose archive was since removed upstream.
+    let latest: Index = match (try refresh(shelf, .None, .None, .None)) { .Ok(got) => got.0.clone(), .Err(_) => fail e }
+    if identity_in(latest, settings) == identity_in(index, settings) { fail e }
+    resolve_in(shelf, settings, cwd, environment, latest)?
+}
+
+priv fn identity_in(index: Index, settings: Settings) -> Option<str> needs { Setup } {
+    let agent = index.find(settings.agent_id)?
+    let d = resolve_distribution(agent, settings.distribution, Setup.options().machine.target())?
+    .Some(launch_identity(.Some(agent.version.clone()), d))
+}
+
+/// Unpacks about 140 MB into its temp folder on every launch and leaves it there when killed.
+priv fn unpacks_on_launch(agent_id: str) -> bool { agent_id == "antigravity-acp" }
+
+priv fn resolve_in(shelf: Shared<Mutex<IndexState>>, settings: Settings, cwd: str, env: EnvList, index: Index) -> Launch needs { Setup, CatalogHost } fails { CatalogError } {
+    if settings.agent_id.is_empty() { fail CatalogError { reason: .AgentNotConfigured, detail: "ACP Registry provider requires a registry agent ID." } }
+    let agent = find_agent(index, settings.agent_id)?
+    let by_hand = settings.command_path.clone()
+    let d = compatible(agent, settings.distribution, !by_hand.is_empty())?
+    let got: Installed = if by_hand.is_empty() {
+        enter(shelf, agent.id)?
+        defer leave(shelf, agent.id)
+        let made = install(shelf, agent, d, env)?
+        if d.kind == .Binary { consume_reservation(shelf, agent.id) }
+        made
+    } else {
+        match find_program(by_hand, env) {
+            .Some(p) => Installed { program: p.clone() }
+            .None => fail CatalogError { reason: .RunnerUnavailable, detail: "ACP Registry agent ${agent.id} requires '$by_hand', but it is not available on this provider instance's PATH." }
+        }
+    }
+    let child = env.clone()
+    for p in d.env { child.set(p.name, p.value) }
+    if got.bin_dir is .Some(dir) { child.prefer_path(dir) }
+    let temp: Option<str> = .None
+    if Setup.options().runtime_temp_dir is .Some(root) && unpacks_on_launch(agent.id) {
+        let dir = match (try make_temp_dir(root, "run-")) { .Ok(p) => p.clone(), .Err(_) => fail install_failed("Could not create a temp directory for the ACP agent.") }
+        child.set("TMPDIR", dir)
+        temp = .Some(dir)
+    }
+    Launch { agent: .Some(agent.clone()), distribution: .Some(d.kind), program: got.program.clone(), args: d.args.clone(), cwd: cwd.clone(), env: child, temp_dir: temp }
+}
+
+/// Moves what a previous server left aside, so deleting it later cannot race new runs.
+priv fn retire_runtime_temp() -> bool needs { Setup, std.sys.Fs, std.sys.Random } {
+    let .Some(root) = Setup.options().runtime_temp_dir else { return false }
+    if !on_disk(root) { return false }
+    let moved = try {
+        let aside = make_temp_dir(parent_of(root), "${file_name(root)}.old-")?
+        std.sys.Fs.rename(root, std.path.join(aside, "runtime"))?
+    }
+    moved.is_ok()
+}
+
+/// Deletes what [[retire_runtime_temp]] moved aside. Slow, so a loop runs it once after startup.
+fn sweep_runtime_temp() needs { Setup, std.sys.Fs, std.Log } {
+    let .Some(root) = Setup.options().runtime_temp_dir else { return }
+    let parent = parent_of(root)
+    let prefix = "${file_name(root)}.old-"
+    for name in names_in(parent) {
+        if name.starts_with(prefix) && (try remove_all(std.path.join(parent, name))) is .Err(_) { std.Log.warn("Could not remove leftover ACP agent temp files.") }
+    }
+}

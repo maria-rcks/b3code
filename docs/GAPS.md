@@ -222,3 +222,13 @@ method is registered for any of it, so clients get the "not available" defect:
   was not used. Only the checked-out branch is read from `.git` directly.
 - **Commit conflict check** looks for both marker lines anywhere in an unmerged file, not only the lines
   `git diff --check` reports.
+
+## provider_acp_registry
+
+`tools/acp-registry-proof/run.ts` runs the same calls through both servers against a fake registry and compares answers and files.
+
+- **Archives are read more strictly than `tar` and `unzip` do.** A tar entry with an absolute path, a link that leaves the folder, a device or a sparse file refuses the whole archive; the TypeScript server refuses unsafe names only. Zip archives over 1 GB and encrypted or non-deflate entries are refused. ZIP archives are read into memory, tar archives stream.
+- **`.tar.bz2`** runs `tar`, as the TypeScript server does for every format: Blood has no bzip2 decoder.
+- **Linux and macOS only.** Windows rules (`.cmd` refusal, `PATHEXT`, `%TEMP%`, npm's flat prefix) are not ported; the Blood server has no Windows build.
+- **musl.** The machine counts as glibc when its loader exists, because this binary needs it. The TypeScript server asks Node.
+- **Managed policy.** `server.prepareAcpRegistryAgent` does not check whether an administrator disallows the driver: `policy` is not ported.

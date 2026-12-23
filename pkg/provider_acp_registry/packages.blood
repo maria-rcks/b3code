@@ -1,0 +1,264 @@
+/// Installing `npx` and `uvx` distributions with the user's own npm and uv, each version in a folder
+/// of ours. A receipt per package manager saves asking the manager again on every start.
+///
+/// Covers [[ensure_package]], [[Receipt]], [[run_tool]].
+namespace provider_acp_registry
+
+const MAX_TOOL_OUTPUT: u64 = 1_048_576
+const MAX_MANIFEST_BYTES: u64 = 1_048_576
+/// npm and uv print the error worth reading last.
+const ERROR_TAIL: u64 = 1_000
+const INSTALL_TIMEOUT_MS: u64 = 1_200_000
+const QUERY_TIMEOUT_MS: u64 = 30_000
+
+/// Runs a tool to its end and returns what it printed. Output past `max` fails with `too_long`.
+fn run_tool(program: str, args: Vec<str>, env: EnvList, timeout_ms: u64, too_long: contracts.AcpRegistryOperationErrorReason, max: u64 = MAX_TOOL_OUTPUT) -> str needs { CatalogHost } fails { CatalogError } {
+    let got = try core.run(core.Cmd { program: program.clone(), args: args.clone(), env: .Some(env.lines()), timeout_ms, max_bytes: max })
+    match got {
+        .Err(.TimedOut) => fail install_failed("Timed out running ACP Registry install command '$program'.")
+        .Err(_) => fail install_failed("Could not run ACP Registry install command '$program'.")
+        .Ok(r) => {
+            if r.truncated { fail CatalogError { reason: too_long, detail: "ACP Registry install command '$program' produced more output than expected." } }
+            if r.code != 0 {
+                let why = contracts.trim_js(tail16(r.stderr, ERROR_TAIL)).to_owned()
+                fail install_failed("ACP Registry install command '$program' exited with code ${r.code}: $why")
+            }
+            std.text.from_utf8_lossy(r.stdout.view_of())
+        }
+    }
+}
+
+/// What an earlier install found, kept in `caches/acp-registry/package-installs`. The TypeScript
+/// server reads and writes the same files.
+@derive(Eq, Show)
+pub struct Receipt {
+    pub agent_id: str,
+    pub agent_version: str,
+    pub kind: Kind,
+    pub spec: str,
+    pub manager: str,
+    pub bin_dir: str,
+    pub program: str,
+    pub package_root: Option<str> = .None,
+    pub package_version: Option<str> = .None,
+}
+
+pub fn Receipt.decode(text: str) -> Option<Receipt> {
+    let v = (try std.json.Value.parse(text)).ok()?
+    let agent_id = text_at(v, "agentId")?
+    if !is_agent_id(agent_id) { return .None }
+    let agent_version = bounded_version(text_at(v, "agentVersion"))?
+    let kind: Kind = match text_at(v, "distribution")? { "npx" => .Npx, "uvx" => .Uvx, _ => return .None }
+    let spec = text_at(v, "packageSpec")?
+    let manager = text_at(v, "managerPath")?
+    let bin_dir = text_at(v, "binDirectory")?
+    let program = text_at(v, "executablePath")?
+    .Some(Receipt { agent_id, agent_version, kind, spec, manager, bin_dir, program, package_root: text_at(v, "packageRoot"), package_version: text_at(v, "packageVersion") })
+}
+
+pub fn Receipt.encode(r: Receipt) -> str {
+    let o = std.json.object()
+    o.push("agentId", .Str(r.agent_id.clone()))
+    o.push("agentVersion", .Str(r.agent_version.clone()))
+    o.push("distribution", .Str(r.kind.wire()))
+    o.push("packageSpec", .Str(r.spec.clone()))
+    o.push("managerPath", .Str(r.manager.clone()))
+    o.push("binDirectory", .Str(r.bin_dir.clone()))
+    o.push("executablePath", .Str(r.program.clone()))
+    if r.package_root is .Some(p) { o.push("packageRoot", .Str(p.clone())) }
+    if r.package_version is .Some(p) { o.push("packageVersion", .Str(p.clone())) }
+    o.finish().encode()
+}
+
+/// One package install in progress.
+priv struct Job { agent: Agent, kind: Kind, spec: str, manager: str, root: str, bin: str, env: EnvList }
+
+fn sha_hex(text: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(text)
+    let digest: [u8; 32] = [0; 32]
+    h.finish_into(mut digest)
+    std.enc.hex_str(digest)
+}
+
+priv fn receipt_path(j: Job) -> str needs { Setup } {
+    let sum = sha_hex("${j.kind.wire()}\0${j.manager}")
+    std.path.join(std.path.join(registry_dir(), "package-installs"), "${j.agent.id}-${sum[0..16]}.json")
+}
+
+/// The caller holds the agent's permit.
+fn ensure_package(agent: Agent, kind: Kind, spec: str, env: EnvList) -> Installed needs { Setup, CatalogHost } fails { CatalogError } {
+    let name = kind.manager() ?? ""
+    let .Some(manager) = find_program(name, env) else {
+        fail CatalogError { reason: .RunnerUnavailable, detail: "ACP Registry agent ${agent.id} requires '$name', but it is not available on this environment's PATH." }
+    }
+    let root = std.path.join(agent_root(agent), if kind == .Npx { "npm" } else { "python" })
+    let bin = std.path.join(root, "bin")
+    let own = env.clone()
+    if kind == .Npx {
+        own.set("npm_config_prefix", root)
+    } else {
+        own.set("UV_TOOL_DIR", root)
+        own.set("UV_TOOL_BIN_DIR", bin)
+    }
+    let job = Job { agent: agent.clone(), kind, spec: spec.clone(), manager, root, bin, env: own }
+    let known = read_receipt(job)
+    if known is .Some(r) && kind == .Npx { return installed(r) }
+    if (try std.sys.Fs.make_dir_all(job.root)) is .Err(_) { fail install_failed("Could not create the managed install directory for ${agent.id}.") }
+    if discover(job)? is .Some(r) {
+        if known.is_none() { keep_receipt(job, r)? }
+        return installed(r)
+    }
+    let with_tools = job.env.clone()
+    with_tools.prefer_path(manager_folder(job.manager))
+    let args: Vec<str> = if kind == .Npx { ["install", "--global", spec.clone(), "--prefix", job.root.clone()] } else { ["tool", "install", "--force", spec.clone()] }
+    let _ = run_tool(job.manager, args, with_tools, INSTALL_TIMEOUT_MS, .InstallFailed)?
+    let .Some(r) = discover(job)? else { fail install_failed("ACP Registry installed $spec, but could not resolve its global command.") }
+    keep_receipt(job, r)?
+    installed(r)
+}
+
+priv fn installed(r: Receipt) -> Installed { Installed { program: r.program.clone(), bin_dir: .Some(r.bin_dir.clone()) } }
+
+/// The folder with the manager's own tools: a wrapper link names the toolchain's folder, while
+/// npm's own link points inside npm.
+priv fn manager_folder(manager: str) -> str needs { std.sys.Fs } {
+    let .Ok(link) = try std.sys.Fs.read_link(manager) else { return parent_of(manager) }
+    let target = if link.starts_with("/") { link.clone() } else { std.path.normalize(std.path.join(parent_of(manager), link)) }
+    if file_name(target) == file_name(manager) { parent_of(target) } else { parent_of(manager) }
+}
+
+priv fn read_receipt(j: Job) -> Option<Receipt> needs { Setup, std.sys.Fs } {
+    let r = Receipt.decode(read_or_none(receipt_path(j))?)?
+    let same = r.agent_id == j.agent.id && r.agent_version == j.agent.version && r.kind == j.kind && r.spec == j.spec && r.manager == j.manager
+    if !same || r.bin_dir != j.bin || parent_of(r.program) != j.bin || !on_disk(r.program) { return .None }
+    if j.kind == .Npx {
+        let want = parse_npx(j.spec)
+        let m = Manifest.read(std.path.join(r.package_root.clone()?, "package.json"))?
+        if m.name != want.name || m.version != want.version || r.package_version != .Some(want.version) { return .None }
+    }
+    .Some(r)
+}
+
+priv fn keep_receipt(j: Job, r: Receipt) needs { Setup, std.sys.Fs } fails { CatalogError } {
+    if (try write_file(receipt_path(j), "${r.encode()}\n")) is .Err(_) { fail install_failed("Could not record the globally installed ACP Registry command.") }
+}
+
+/// What a `package.json` says about its commands.
+priv struct Manifest {
+    name: str,
+    version: str,
+    /// The one unnamed command.
+    single: bool = false,
+    bin: Vec<Pair> = [],
+}
+
+priv fn Manifest.read(path: str) -> Option<Manifest> needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.stat(path)).ok()?
+    if st.len > MAX_MANIFEST_BYTES { return .None }
+    let v = (try std.json.Value.parse(read_or_none(path)?)).ok()?
+    let name = text_at(v, "name")?
+    let version = text_at(v, "version")?
+    let bin = v.get_view("bin")?
+    if bin.is_str() { return .Some(Manifest { name, version, single: true }) }
+    let all: Vec<Pair> = []
+    for key in object_keys(bin)? {
+        if !is_command_name(key) { return .None }
+        all.push(Pair { name: key.clone(), value: text_at(bin, key)? })
+    }
+    .Some(Manifest { name, version, bin: all })
+}
+
+/// The command to run: the only one, else the one named after the package or the agent, else any
+/// when all are the same file.
+priv fn Manifest.command(m: Manifest, agent_id: str, package: str) -> Option<str> {
+    let base = file_name(package)
+    if m.single { return .Some(base) }
+    if m.bin.is_empty() { return .None }
+    if m.bin.len() == 1 { return .Some(m.bin[0].name.clone()) }
+    for want in [base, agent_id.clone()] { if m.bin.any({ p => p.name == want }) { return .Some(want.clone()) } }
+    let first = m.bin[0].value.clone()
+    if m.bin.any({ p => p.value != first }) { return .None }
+    let names = [p.name.clone() for p in m.bin]
+    names.sort()
+    .Some(names[0].clone())
+}
+
+/// The installed package as its manager reports it, or `.None` when it is not there.
+priv fn discover(j: Job) -> Option<Receipt> needs { CatalogHost } fails { CatalogError } {
+    if j.kind == .Npx { discover_npm(j)? } else { discover_uv(j)? }
+}
+
+priv fn ask(j: Job, args: Vec<str>) -> str needs { CatalogHost } fails { CatalogError } { run_tool(j.manager, args, j.env, QUERY_TIMEOUT_MS, .InstallFailed)? }
+
+/// The one absolute path a manager printed.
+priv fn ask_path(j: Job, args: Vec<str>) -> str needs { CatalogHost } fails { CatalogError } {
+    let lines: Vec<str> = []
+    for line in ask(j, args)?.lines() {
+        let l: str = contracts.trim_js(line).to_owned()
+        if !l.is_empty() { lines.push(l) }
+    }
+    if lines.len() != 1 || !lines[0].starts_with("/") { fail install_failed("ACP Registry package manager '${j.manager}' returned an invalid global path.") }
+    lines[0].clone()
+}
+
+priv fn same_path(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if std.path.normalize(a) == std.path.normalize(b) { return true }
+    let (Some(x), Some(y)) = (real_path(a), real_path(b)) else { return false }
+    x == y
+}
+
+priv fn discover_npm(j: Job) -> Option<Receipt> needs { CatalogHost } fails { CatalogError } {
+    let want = parse_npx(j.spec)
+    let modules = ask_path(j, ["root", "--global", "--prefix", j.root.clone()])?
+    let prefix = ask_path(j, ["prefix", "--global", "--prefix", j.root.clone()])?
+    if !same_path(prefix, j.root) {
+        fail install_failed("'${j.manager}' reported global prefix $prefix instead of T3's managed prefix ${j.root}. It may be a shim that ignores --prefix; put a real npm first on PATH.")
+    }
+    let package = std.path.join(modules, want.name)
+    let .Some(m) = Manifest.read(std.path.join(package, "package.json")) else { return .None }
+    if m.name != want.name || m.version != want.version { return .None }
+    let .Some(command) = m.command(j.agent.id, want.name) else { return .None }
+    let bin = std.path.join(prefix, "bin")
+    let .Some(program) = find_program(std.path.join(bin, command), j.env) else { return .None }
+    .Some(Receipt { agent_id: j.agent.id.clone(), agent_version: j.agent.version.clone(), kind: .Npx, spec: j.spec.clone(), manager: j.manager.clone(), bin_dir: bin, program, package_root: .Some(package), package_version: .Some(m.version.clone()) })
+}
+
+/// Python package names ignore case and treat runs of `.`, `_` and `-` as one.
+priv fn python_name(s: str) -> str {
+    let out: str = ""
+    let gap = false
+    let low = std.text.ascii_lower_str(s)
+    for i in 0..low.len() {
+        let c = low.byte(i)
+        if c == '.' || c == '_' || c == '-' {
+            if !gap { out.push("-") }
+            gap = true
+        } else {
+            out.push(low[i..i + 1])
+            gap = false
+        }
+    }
+    out
+}
+
+priv fn discover_uv(j: Job) -> Option<Receipt> needs { CatalogHost } fails { CatalogError } {
+    let want = parse_uvx(j.spec)
+    let listed = false
+    for line in ask(j, ["tool", "list"])?.lines() {
+        // `name v1.2.3`, then perhaps more.
+        let parts = line.split(" ")
+        if parts.len() >= 2 && line.is_ascii() && python_name(parts[0]) == python_name(want.name) && contracts.trim_js(parts[1]) == "v${want.version}" { listed = true }
+    }
+    if !listed { return .None }
+    let bin = ask_path(j, ["tool", "dir", "--bin"])?
+    let here = j.env.clone()
+    here.set("PATH", bin)
+    let tried: Vec<str> = [j.agent.id.clone(), want.name.clone(), if want.name.ends_with("-acp") { want.name[0..want.name.len() - 4].clone() } else { want.name.clone() }]
+    for name in tried {
+        if is_command_name(name) && find_program(name, here) is .Some(program) {
+            return .Some(Receipt { agent_id: j.agent.id.clone(), agent_version: j.agent.version.clone(), kind: .Uvx, spec: j.spec.clone(), manager: j.manager.clone(), bin_dir: bin, program: program.clone(), package_version: .Some(want.version.clone()) })
+        }
+    }
+    .None
+}

@@ -58,7 +58,7 @@ export async function startFake(dir) {
     const reply = take("http", { method: req.method, text: url, body: text });
     if (!reply) return void res.writeHead(599).end("no reply for this request");
     if (reply.drop) return void req.socket.destroy();
-    const out = typeof reply.body === "string" ? reply.body : reply.body === undefined ? "" : JSON.stringify(reply.body);
+    const out = typeof reply.body === "string" || Buffer.isBuffer(reply.body) ? reply.body : reply.body === undefined ? "" : JSON.stringify(reply.body);
     const sent = { "content-type": typeof reply.body === "string" ? "text/plain" : "application/json", ...reply.headers, "content-length": Buffer.byteLength(out) };
     res.writeHead(reply.status ?? 200, sent).end(out);
   };
