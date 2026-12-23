@@ -1,0 +1,530 @@
+/// How an agent outside T3 Code signs in to `/mcp`: discovery, dynamic registration, approval by a
+/// browser session or a pairing code, and the token exchange (`McpOAuth.ts`, `mcpOAuthHttp.ts`), with
+/// `POST /api/auth/pairing-token`, which mints the codes.
+///
+/// Covers [[Mcp.OAuthHttp]], [[Codes]], [[Codes.Live]], [[Clients.Sessions]].
+namespace mcp
+
+const SIGNING_SECRET: str = "mcp-oauth-signing-key"
+const CODE_TTL_MS: i64 = 60_000
+const MAX_CLIENT_NAME: u64 = 100
+const MAX_REDIRECTS_REGISTERED: u64 = 10
+const MAX_REDIRECT_LENGTH: u64 = 512
+const PEER_LINK_SOFTWARE: str = "t3code-peer-link"
+
+/// Outside clients, verified against the sessions this server or the TypeScript one issued.
+pub layer Clients.Sessions: Clients needs { auth.McpSessions } {
+    fn authenticate(token: str) -> Option<Client> {
+        let .Ok(s) = try auth.McpSessions.verify(token) else { return .None }
+        let access: str = if s.scopes.contains("orchestration:operate") { if s.ceiling.is_empty() { "approval-required" } else { s.ceiling.clone() } } else { "read-only" }
+        .Some(Client { session_id: s.session_id.clone(), label: s.label.clone(), access, linked: s.peer_link })
+    }
+}
+
+/// A code waiting to be exchanged.
+pub struct IssuedCode {
+    pub client_id: str,
+    pub client_name: str,
+    pub peer_link: bool,
+    pub redirect_uri: str,
+    pub challenge: str,
+    pub resource: str,
+    pub access: str,
+    pub expires_ms: i64,
+}
+
+pub shareable service Codes {
+    fn keep(code: str, pending: IssuedCode)
+    /// A presented code is spent even when a later check fails (RFC 6749 §4.1.2).
+    fn take(code: str) -> Option<IssuedCode>
+}
+
+priv fn no_codes() -> std.sync.Shared<std.sync.Mutex<Map<str, IssuedCode>>> { std.sync.Shared.new_mutex<Map<str, IssuedCode>>(Map.new()) }
+
+priv fn keep_code(mut m: Map<str, IssuedCode>, code: str, pending: IssuedCode, now: i64) {
+    let stale: Vec<str> = []
+    for k in m.keys_view() {
+        if m.lookup(k) is .Some(p) && p.expires_ms <= now { stale.push(k.clone()) }
+    }
+    for k in stale { let _ = m.remove(k) }
+    m.insert(code.clone(), pending.clone())
+}
+
+pub layer Codes.Live: Codes needs { std.sys.Clock } {
+    let codes: std.sync.Shared<std.sync.Mutex<Map<str, IssuedCode>>> = no_codes()
+    fn keep(code: str, pending: IssuedCode) {
+        let now = core.now_ms()
+        std.sync.Shared.with_mutex(codes, { mut m => keep_code(mut m, code, pending, now) })
+    }
+    fn take(code: str) -> Option<IssuedCode> { std.sync.Shared.with_mutex(codes, { mut m => m.remove(code) }) }
+}
+
+priv struct Urls { issuer: str, resource: str }
+
+priv fn urls_of(req: http.Request) -> Urls {
+    let origin = url_origin(req)
+    let issuer: str = if origin.is_empty() { "http://localhost" } else { origin }
+    Urls { issuer: issuer.clone(), resource: "$issuer/mcp" }
+}
+
+priv fn literal_of(s: str) -> str { std.json.encode(s.clone()) }
+
+priv fn list_of(items: Vec<str>) -> str { "[${std.text.join([literal_of(i) for i in items], ",")}]" }
+
+priv fn json_reply(status: u16, body: str) -> http.Response { web.json(status, body) }
+
+priv fn private_reply(status: u16, body: str) -> http.Response {
+    web.json(status, body).with_header("cache-control", "no-store").with_header("pragma", "no-cache")
+}
+
+priv fn oauth_error(error: str, description: str) -> http.Response {
+    json_reply(400, "{\"error\":${literal_of(error)},\"error_description\":${literal_of(description)}}")
+}
+
+priv fn approval_error(message: str) -> http.Response {
+    json_reply(400, "{\"_tag\":\"AuthMcpApprovalError\",\"message\":${literal_of(message)}}")
+}
+
+priv fn resource_metadata(u: Urls) -> str {
+    "{\"resource\":${literal_of(u.resource)},\"authorization_servers\":[${literal_of(u.issuer)}],\"scopes_supported\":[\"orchestration:read\",\"orchestration:operate\"],\"bearer_methods_supported\":[\"header\"],\"resource_name\":\"T3 Code\"}"
+}
+
+priv fn server_metadata(u: Urls) -> str {
+    let base = "${u.issuer}/oauth/mcp"
+    "{\"issuer\":${literal_of(u.issuer)},\"authorization_endpoint\":${literal_of("$base/authorize")},\"token_endpoint\":${literal_of("$base/token")},\"registration_endpoint\":${literal_of("$base/register")},\"revocation_endpoint\":${literal_of("$base/revoke")},\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\"],\"code_challenge_methods_supported\":[\"S256\"],\"token_endpoint_auth_methods_supported\":[\"none\"],\"scopes_supported\":[\"orchestration:read\",\"orchestration:operate\"],\"authorization_response_iss_parameter_supported\":true}"
+}
+
+priv fn signing_key() -> Vec<u8> needs { core.Secrets } {
+    match (try core.Secrets.get_or_create(SIGNING_SECRET, 32)) { .Ok(k) => k.clone(), .Err(_) => [] }
+}
+
+priv fn signature(domain: str, payload: str) -> str needs { core.Secrets } {
+    let key = signing_key()
+    let mac = std.crypto.hmac_sha256(key, "$domain.$payload")
+    std.enc.base64_str(mac, .UrlNoPad)
+}
+
+priv fn same_secret(a: str, b: str) -> bool {
+    let x = std.crypto.sha256(a)
+    let y = std.crypto.sha256(b)
+    let left = std.enc.hex_str(x)
+    let right = std.enc.hex_str(y)
+    left == right
+}
+
+/// A URL an authorization code may be sent to, or `.None`.
+priv fn redirect_url(value: str) -> Option<std.url.Url> {
+    if value.len() > MAX_REDIRECT_LENGTH || value.contains("#") { return .None }
+    let .Ok(u) = try std.url.parse(value) else { return .None }
+    let loopback = u.host == "localhost" || u.host == "127.0.0.1" || u.host == "[::1]"
+    if !(u.scheme == "https" || (u.scheme == "http" && loopback)) { return .None }
+    if !u.username().is_empty() || !u.password().is_empty() { return .None }
+    .Some(u.clone())
+}
+
+priv fn path_and_query(u: std.url.Url) -> str {
+    let href = u.href()
+    let origin = u.origin()
+    if href.starts_with(origin) { href[origin.len()..href.len()].clone() } else { href }
+}
+
+/// Loopback redirects ignore the port (RFC 8252 §7.3); HTTPS ones match exactly.
+pub fn redirect_matches(registered: str, presented: str) -> bool {
+    let .Some(a) = redirect_url(registered) else { return false }
+    let .Some(b) = redirect_url(presented) else { return false }
+    if a.scheme == "https" || b.scheme == "https" { return a.href() == b.href() }
+    a.host == b.host && path_and_query(a) == path_and_query(b)
+}
+
+priv fn same_resource(u: Urls, presented: Option<str>) -> bool {
+    let .Some(value) = presented else { return true }
+    if value.contains("#") { return false }
+    let .Ok(url) = try std.url.parse(value) else { return false }
+    let rest = path_and_query(url)
+    let cut: u64 = rest.find("?") ?? rest.len()
+    let path = rest[0..cut].clone()
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    "${url.origin()}${path[0..end]}" == u.resource
+}
+
+priv struct AgentClient { client_id: str, name: str, redirects: Vec<str>, peer_link: bool }
+
+/// The client id carries what was registered, signed, so registration keeps no state.
+priv fn sign_client(name: str, redirects: Vec<str>, peer_link: bool) -> str needs { core.Secrets } {
+    let peer: str = if peer_link { ",\"p\":1" } else { "" }
+    let payload = "{\"v\":1,\"n\":${literal_of(name)},\"r\":${list_of(redirects)}$peer}"
+    let body = std.enc.base64_str(payload, .UrlNoPad)
+    "$body.${signature("mcp-client-id", body)}"
+}
+
+priv fn parse_client(client_id: str) -> Option<AgentClient> needs { core.Secrets } {
+    let parts = client_id.split(".")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return .None }
+    if !same_secret(signature("mcp-client-id", parts[0]), parts[1]) { return .None }
+    let .Ok(raw) = try std.enc.base64_decode_vec(std.bytes.of_str(parts[0]), .UrlNoPad) else { return .None }
+    let text: str = std.bytes.to_str(raw) ?? return .None
+    let .Ok(v) = try std.json.Value.parse(text) else { return .None }
+    let redirects: Vec<str> = [r.as_str() ?? "" for r in value_list(value_at(v, "r"))]
+    .Some(AgentClient { client_id: client_id.clone(), name: value_at(v, "n").as_str() ?? "", redirects, peer_link: value_at(v, "p").as_u64() == .Some(1) })
+}
+
+priv fn first_units(s: str, n: u64) -> str {
+    let out: str = ""
+    let taken: u64 = 0
+    for c in s.chars() {
+        let width: u64 = if c > 0xFFFF { 2 } else { 1 }
+        if taken + width > n { break }
+        out.push_char(c)
+        taken += width
+    }
+    out
+}
+
+priv fn register_client(req: http.Request) -> http.Response needs { core.Secrets, settings.Settings, std.sys.Clock } {
+    let .Ok(input) = try contracts.decode<contracts.AuthMcpClientRegistration>(req.body_bytes()) else {
+        return oauth_error("invalid_client_metadata", "Invalid client metadata: the body is not client metadata.")
+    }
+    let raw = js_trim(input.client_name ?? "")
+    let name = first_units(if raw.is_empty() { "MCP client" } else { raw }, MAX_CLIENT_NAME)
+    let redirects: Vec<str> = match input.redirect_uris { .Some(r) => r.clone(), .None => [] }
+    if redirects.is_empty() || redirects.len() > MAX_REDIRECTS_REGISTERED {
+        return oauth_error("invalid_redirect_uri", "Register between 1 and $MAX_REDIRECTS_REGISTERED redirect URIs.")
+    }
+    if !redirects.all({ uri => redirect_url(uri).is_some() }) {
+        return oauth_error("invalid_redirect_uri", "Redirect URIs must be https, or http on localhost, 127.0.0.1 or [::1].")
+    }
+    let peer_link = input.software_id == .Some(PEER_LINK_SOFTWARE)
+    if peer_link && !links_enabled() {
+        return oauth_error("invalid_client_metadata", "Linked environments is off on that machine. Turn it on in its Settings → Labs, or without a desktop, set \"linkedEnvironmentsEnabled\": true in userdata/settings.json in its T3 home (~/.t3 by default).")
+    }
+    let client_id = sign_client(name, redirects, peer_link)
+    if redirects.len() > 5 && client_id.len() > 10_240 {
+        return oauth_error("invalid_redirect_uri", "Redirect URIs are too long to fit in an authorization request.")
+    }
+    private_reply(201, "{\"client_id\":${literal_of(client_id)},\"client_name\":${literal_of(name)},\"redirect_uris\":${list_of(redirects)},\"grant_types\":[\"authorization_code\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}")
+}
+
+priv fn links_enabled() -> bool needs { settings.Settings } {
+    match (try settings.Settings.current()) { .Ok(v) => flag_at(v, "linkedEnvironmentsEnabled"), .Err(_) => false }
+}
+
+/// A checked authorization request.
+priv struct Authorization {
+    client: AgentClient,
+    redirect_uri: str,
+    challenge: str,
+    state: Option<str>,
+    resource: str,
+    issuer: str,
+}
+
+/// `page` errors are shown; `redirect` ones go back to the agent through its checked address.
+priv enum Refusal { Page { description: str }, Redirect { to: str } }
+
+priv fn redirect_with(redirect_uri: str, params: Vec<Header>) -> str {
+    let base: str = match (try std.url.parse(redirect_uri)) { .Ok(u) => u.href(), .Err(_) => redirect_uri.clone() }
+    with_params(base, params)
+}
+
+priv fn param(name: str, value: str) -> Header { Header { name: name.clone(), value: value.clone() } }
+
+priv fn valid_challenge(c: str) -> bool {
+    if c.len() != 43 { return false }
+    for i in 0..c.len() {
+        let b = c.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+priv fn validate_authorization(u: Urls, input: contracts.AuthMcpAuthorizationRequest) -> Result<Authorization, Refusal> needs { core.Secrets } {
+    let .Some(client) = parse_client(input.client_id ?? "") else {
+        return .Err(.Page { description: "This sign-in link names an unknown app. Start the sign-in again from it." })
+    }
+    let redirect_uri: str = (input.redirect_uri ?? "").clone()
+    if input.redirect_uri.is_none() || !client.redirects.any({ r => redirect_matches(r, redirect_uri) }) {
+        return .Err(.Page { description: "This sign-in link sends you to an address the app did not register." })
+    }
+    let state = input.state.clone()
+    if input.response_type != .Some("code") { return .Err(refused_with(u, redirect_uri, state, "unsupported_response_type", "Only response_type=code is supported.")) }
+    let challenge: str = (input.code_challenge ?? "").clone()
+    if input.code_challenge_method != .Some("S256") || !valid_challenge(challenge) {
+        return .Err(refused_with(u, redirect_uri, state, "invalid_request", "PKCE with code_challenge_method=S256 is required."))
+    }
+    if !same_resource(u, input.resource) { return .Err(refused_with(u, redirect_uri, state, "invalid_target", "This server only issues tokens for ${u.resource}.")) }
+    .Ok(Authorization { client: move client, redirect_uri, challenge, state, resource: u.resource.clone(), issuer: u.issuer.clone() })
+}
+
+priv fn refused_with(u: Urls, redirect_uri: str, state: Option<str>, error: str, description: str) -> Refusal {
+    let params: Vec<Header> = [param("error", error), param("error_description", description)]
+    if state is .Some(s) { params.push(param("state", s)) }
+    params.push(param("iss", u.issuer))
+    .Redirect { to: redirect_with(redirect_uri, params) }
+}
+
+priv fn escape_html(value: str) -> str {
+    value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+priv const STYLES: str = "\n  :root { color-scheme: light dark; font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif; }\n  body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 32px 16px; background: #f6f7f9; color: #17191f; }\n  main { width: min(100%, 440px); }\n  h1 { margin: 0 0 8px; font-size: 20px; }\n  p { margin: 0 0 12px; line-height: 1.5; color: #4b5060; }\n  @media (prefers-color-scheme: dark) {\n    body { background: #0f1115; color: #e6e8ee; }\n    p { color: #a0a6b4; }\n  }\n"
+
+priv fn error_page(description: str) -> str {
+    let body = "<h1>This sign-in cannot continue</h1>\n    <p>${escape_html(description)}</p>\n    <p>Close this page and start the sign-in again from your agent.</p>"
+    "<!doctype html>\n<html lang=\"en\">\n  <head>\n    <meta charset=\"utf-8\" />\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"color-scheme\" content=\"light dark\" />\n    <title>Sign-in failed</title>\n    <style>$STYLES</style>\n  </head>\n  <body>\n    <main>$body</main>\n  </body>\n</html>"
+}
+
+priv fn found(to: str) -> http.Response {
+    http.Response.empty(302).with_header("location", to).with_header("cache-control", "no-store").with_header("referrer-policy", "no-referrer")
+}
+
+priv fn authorize(req: http.Request) -> http.Response needs { core.Secrets } {
+    let input = contracts.AuthMcpAuthorizationRequest {
+        response_type: web.query(req, "response_type"),
+        client_id: web.query(req, "client_id"),
+        redirect_uri: web.query(req, "redirect_uri"),
+        code_challenge: web.query(req, "code_challenge"),
+        code_challenge_method: web.query(req, "code_challenge_method"),
+        state: web.query(req, "state"),
+        resource: web.query(req, "resource"),
+    }
+    match validate_authorization(urls_of(req), input) {
+        .Ok(_) => found("/connect-agent?${std.bytes.to_str(req.query()) ?? ""}")
+        .Err(.Redirect { to }) => found(to)
+        .Err(.Page { description }) => http.Response.text(400, error_page(description))
+            .with_content_type("text/html; charset=utf-8")
+            .with_header("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+            .with_header("x-frame-options", "DENY")
+            .with_header("cache-control", "no-store")
+            .with_header("referrer-policy", "no-referrer")
+            .with_header("x-content-type-options", "nosniff")
+    }
+}
+
+priv struct Approver { csrf: str, scopes: Vec<str> }
+
+/// A browser session, or another credential, that may approve: it manages access, and may only hand
+/// out scopes it holds.
+priv fn approver(req: http.Request, a: Authorization) -> Option<Approver> needs { auth.Auth, core.Secrets } {
+    let .Ok(session) = try auth.authenticate(req) else { return .None }
+    if !session.has("access:write") || !session.has("orchestration:read") { return .None }
+    let payload = "[${literal_of(session.id)},${literal_of(a.client.client_id)},${literal_of(a.redirect_uri)},${literal_of(a.challenge)}]"
+    .Some(Approver { csrf: signature("mcp-csrf", payload), scopes: session.scopes.clone() })
+}
+
+priv fn redirect_answer(to: str) -> http.Response { private_reply(200, "{\"redirectTo\":${literal_of(to)}}") }
+
+priv fn approval(req: http.Request) -> http.Response needs { auth.Auth, core.Secrets } {
+    let .Ok(input) = try contracts.decode<contracts.AuthMcpAuthorizationRequest>(req.body_bytes()) else { return web.undecodable() }
+    let u = urls_of(req)
+    match validate_authorization(u, input) {
+        .Err(.Page { description }) => approval_error(description)
+        .Err(.Redirect { to }) => redirect_answer(to)
+        .Ok(a) => {
+            let redirect_host: str = match (try std.url.parse(a.redirect_uri)) { .Ok(url) => host_of(url), .Err(_) => "" }
+            let environment_host: str = match (try std.url.parse(u.issuer)) { .Ok(url) => host_of(url), .Err(_) => "" }
+            let session: str = match approver(req, a) {
+                .Some(s) => {
+                    let one_click: Vec<str> = []
+                    for access in ["read-only", "approval-required", "auto-accept-edits", "auto", "full-access"] {
+                        if auth.client_scopes(access).all({ scope => s.scopes.contains(scope) }) { one_click.push(access.clone()) }
+                    }
+                    ",\"csrfToken\":${literal_of(s.csrf)},\"oneClickAccess\":${list_of(one_click)}"
+                }
+                .None => ""
+            }
+            private_reply(200, "{\"clientName\":${literal_of(a.client.name)},\"redirectHost\":${literal_of(redirect_host)},\"environmentHost\":${literal_of(environment_host)}$session}")
+        }
+    }
+}
+
+/// `URL.host`: the host with its non-default port.
+priv fn host_of(u: std.url.Url) -> str {
+    match u.port { .Some(p) => "${u.host}:$p", .None => u.host.clone() }
+}
+
+priv fn decision(req: http.Request) -> http.Response needs { auth.Auth, auth.McpSessions, Codes, core.Secrets, std.Log, std.sys.Clock, std.sys.Random } {
+    let .Ok(input) = try contracts.decode<contracts.AuthMcpApprovalDecisionRequest>(req.body_bytes()) else { return web.undecodable() }
+    let u = urls_of(req)
+    let a = match validate_authorization(u, input.authorization) {
+        .Ok(a) => move a
+        .Err(.Page { description }) => return approval_error(description)
+        .Err(.Redirect { to }) => return redirect_answer(to)
+    }
+    match input.decision {
+        .Deny(_) => {
+            let params: Vec<Header> = [param("error", "access_denied")]
+            if a.state is .Some(s) { params.push(param("state", s)) }
+            params.push(param("iss", a.issuer))
+            redirect_answer(redirect_with(a.redirect_uri, params))
+        }
+        .PairingCode(chosen) => {
+            let code: str = chosen.code.clone()
+            // An approval code is for one app's sign-in, never for linking another environment.
+            if a.client.peer_link && is_approval_code(code) { return approval_error("Linking needs a plain pairing code, not an app approval code.") }
+            match (try auth.McpSessions.approve_with(code, contracts.AuthMcpClientAccess.wire(chosen.access), a.client.peer_link)) {
+                .Ok(access) => approved(a, access)
+                .Err(e) => {
+                    let why: str = match e {
+                        .ScopeNotGranted => "That pairing code does not grant enough access for this choice."
+                        .Internal { .. } => "The code could not be checked. Try again."
+                        _ => "That pairing code is unknown, expired or already used."
+                    }
+                    approval_error(why)
+                }
+            }
+        }
+        .BrowserSession(chosen) => {
+            let access: str = contracts.AuthMcpClientAccess.wire(chosen.access)
+            let allowed: bool = match approver(req, a) {
+                .Some(s) => same_secret(chosen.csrf_token, s.csrf) && auth.client_scopes(access).all({ scope => s.scopes.contains(scope) })
+                .None => false
+            }
+            if allowed { approved(a, access) } else { approval_error("Your session cannot approve this request. Enter a pairing code instead.") }
+        }
+    }
+}
+
+priv fn is_approval_code(code: str) -> bool {
+    let upper = std.text.ascii_upper_str(code.trim())
+    for prefix in ["READ-", "SUPERVISED-", "EDITS-", "AUTO-", "FULL-"] {
+        if upper.starts_with(prefix) && upper.len() == prefix.len() + 12 { return true }
+    }
+    false
+}
+
+priv fn approved(a: Authorization, access: str) -> http.Response needs { Codes, std.Log, std.sys.Clock, std.sys.Random } {
+    let bytes = core.random_bytes(32)
+    let code = std.enc.base64_str(bytes, .UrlNoPad)
+    Codes.keep(code, IssuedCode {
+        client_id: a.client.client_id.clone(),
+        client_name: a.client.name.clone(),
+        peer_link: a.client.peer_link,
+        redirect_uri: a.redirect_uri.clone(),
+        challenge: a.challenge.clone(),
+        resource: a.resource.clone(),
+        access: access.clone(),
+        expires_ms: core.now_ms() + CODE_TTL_MS,
+    })
+    std.Log.info("Approved an MCP client sign-in.", [std.log.Field.Str("client", a.client.name), std.log.Field.Str("access", access)])
+    let params: Vec<Header> = [param("code", code)]
+    if a.state is .Some(s) { params.push(param("state", s)) }
+    params.push(param("iss", a.issuer))
+    redirect_answer(redirect_with(a.redirect_uri, params))
+}
+
+priv fn form_value(pairs: [(str, str)], name: str) -> str { http.Form.get_cloned(pairs, name) ?? "" }
+
+priv fn valid_verifier(v: str) -> bool {
+    if v.len() < 43 || v.len() > 128 { return false }
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~') { return false }
+    }
+    true
+}
+
+priv fn exchange(req: http.Request) -> http.Response needs { auth.McpSessions, Codes, core.Secrets, std.sys.Clock } {
+    let pairs = http.Form.parse(std.bytes.to_str(req.body_bytes()) ?? "")
+    if form_value(pairs, "grant_type") != "authorization_code" { return oauth_error("unsupported_grant_type", "Only authorization_code is supported.") }
+    let redirect_uri = form_value(pairs, "redirect_uri")
+    let client_id = form_value(pairs, "client_id")
+    let code = form_value(pairs, "code")
+    let verifier = form_value(pairs, "code_verifier")
+    if code.is_empty() || redirect_uri.is_empty() || client_id.is_empty() || verifier.is_empty() {
+        return oauth_error("invalid_request", "code, redirect_uri, client_id and code_verifier are required.")
+    }
+    if parse_client(client_id).is_none() { return oauth_error("invalid_client", "The client is unknown.") }
+    let invalid = "The authorization code is invalid or expired."
+    let .Some(pending) = Codes.take(code) else { return oauth_error("invalid_grant", invalid) }
+    let u = urls_of(req)
+    let now = core.now_ms()
+    let resource: Option<str> = match http.Form.get_cloned(pairs, "resource") { .Some(v) => .Some(v.clone()), .None => .None }
+    let digest = std.crypto.sha256(verifier)
+    if pending.expires_ms <= now || pending.client_id != client_id || pending.redirect_uri != redirect_uri || pending.resource != u.resource || !same_resource(u, resource) || !valid_verifier(verifier) || !same_secret(std.enc.base64_str(digest, .UrlNoPad), pending.challenge) {
+        return oauth_error("invalid_grant", invalid)
+    }
+    match (try auth.McpSessions.issue(pending.client_name, pending.access, pending.peer_link, auth.client_info(req))) {
+        .Ok(issued) => private_reply(200, "{\"access_token\":${literal_of(issued.token)},\"token_type\":\"Bearer\",\"expires_in\":${std.num.max((issued.expires_ms - now) / 1000, 0)},\"scope\":${literal_of(std.text.join(auth.client_scopes(pending.access), " "))}}")
+        .Err(_) => oauth_error("invalid_grant", "The session could not be issued.")
+    }
+}
+
+priv fn revoke_token(req: http.Request) -> http.Response needs { auth.McpSessions, std.Log } {
+    let pairs = http.Form.parse(std.bytes.to_str(req.body_bytes()) ?? "")
+    let token = form_value(pairs, "token")
+    // RFC 7009 §2.2: an unknown or already revoked token gets the same answer as a revoked one.
+    if !token.is_empty() && (try auth.McpSessions.revoke(token)) is .Err(_) { std.Log.warn("could not revoke an MCP client session") }
+    http.Response.empty(204).with_header("cache-control", "no-store").with_header("pragma", "no-cache")
+}
+
+/// `POST /api/auth/pairing-token`: a code that pairs a device, or approves one agent at a level.
+priv fn pairing_token(req: http.Request) -> http.Response needs { auth.Auth, auth.McpSessions, policy.Policy, std.Log, std.sys.Random } {
+    let session = match (try auth.require(req, "access:write")) {
+        .Ok(s) => s.clone()
+        .Err(e) => return e.answer.clone()
+    }
+    let body: str = std.bytes.to_str(req.body_bytes()) ?? ""
+    let text: str = if body.trim().is_empty() { "{}" } else { body }
+    let .Ok(_) = try contracts.decode<contracts.AuthCreatePairingCredentialInput>(text) else { return web.undecodable() }
+    let .Ok(input) = try std.json.Value.parse(text) else { return web.undecodable() }
+    let access: str = value_at(input, "access").as_str() ?? ""
+    let peer_link = value_at(input, "purpose").as_str() == .Some("peer-link")
+    let listed = value_at(input, "scopes")
+    let scopes: Vec<str> = if !access.is_empty() {
+        auth.client_scopes(access)
+    } else if listed.is_array() {
+        [s.as_str() ?? "" for s in value_list(listed)]
+    } else {
+        auth.standard_scopes()
+    }
+    let repeated = false
+    for i in 0..scopes.len() { for j in 0..i { if scopes[i] == scopes[j] { repeated = true } } }
+    if scopes.is_empty() || repeated { return web.invalid_request(.InvalidScope) }
+    for scope in scopes { if !session.has(scope) { return web.scope_required(scope) } }
+    if auth.refuse_pairing_link() is .Some(message) {
+        return web.json(403, "{\"_tag\":\"EnvironmentHttpForbiddenError\",\"message\":${literal_of(message)}}")
+    }
+    let label: Option<str> = match value_at(input, "label").as_str() { .Some(l) => if l.trim().is_empty() { .None } else { .Some(l.trim()) }, .None => .None }
+    let subject: str = if peer_link { "peer-link:$access" } else { "" }
+    let approval: str = if peer_link { "" } else { access.clone() }
+    match (try auth.McpSessions.create_link(scopes, label.clone(), subject, approval)) {
+        .Ok(link) => {
+            let shown_label: str = match label { .Some(l) => ",\"label\":${literal_of(l)}", .None => "" }
+            let purpose: str = if peer_link { ",\"purpose\":\"peer-link\"" } else { "" }
+            let level: str = if access.is_empty() { "" } else { ",\"access\":${literal_of(access)}" }
+            web.json(200, "{\"id\":${literal_of(link.id)},\"credential\":${literal_of(link.credential)}$shown_label,\"expiresAt\":\"${core.iso(link.expires_ms)}\"$purpose$level}")
+        }
+        .Err(_) => web.internal_error(.PairingCredentialIssuanceFailed)
+    }
+}
+
+pub layer Mcp.OAuthHttp: web.Routes needs { web.Routes, auth.Auth, auth.McpSessions, Codes, core.Secrets, settings.Settings, policy.Policy, std.Log, std.sys.Clock, std.sys.Random } {
+    fn list(mut out: web.Table) {
+        out.add(.Get, "/.well-known/oauth-protected-resource", "mcp.oauth.resource")
+        out.add(.Get, "/.well-known/oauth-protected-resource/mcp", "mcp.oauth.resource")
+        out.add(.Get, "/.well-known/oauth-authorization-server", "mcp.oauth.server")
+        out.add(.Post, "/oauth/mcp/register", "mcp.oauth.register")
+        out.add(.Get, "/oauth/mcp/authorize", "mcp.oauth.authorize")
+        out.add(.Post, "/oauth/mcp/approval", "mcp.oauth.approval")
+        out.add(.Post, "/oauth/mcp/decision", "mcp.oauth.decision")
+        out.add(.Post, "/oauth/mcp/token", "mcp.oauth.token")
+        out.add(.Post, "/oauth/mcp/revoke", "mcp.oauth.revoke")
+        out.add(.Post, "/api/auth/pairing-token", "mcp.oauth.pairing")
+        web.Routes.list(mut out)
+    }
+    fn handle(name: str, mut req: http.Request) -> http.Outcome {
+        match name {
+            "mcp.oauth.resource" => .Reply(json_reply(200, resource_metadata(urls_of(req))))
+            "mcp.oauth.server" => .Reply(json_reply(200, server_metadata(urls_of(req))))
+            "mcp.oauth.register" => .Reply(register_client(req))
+            "mcp.oauth.authorize" => .Reply(authorize(req))
+            "mcp.oauth.approval" => .Reply(approval(req))
+            "mcp.oauth.decision" => .Reply(decision(req))
+            "mcp.oauth.token" => .Reply(exchange(req))
+            "mcp.oauth.revoke" => .Reply(revoke_token(req))
+            "mcp.oauth.pairing" => .Reply(pairing_token(req))
+            _ => web.Routes.handle(name, mut req)
+        }
+    }
+}
