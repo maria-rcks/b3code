@@ -1,7 +1,8 @@
 // node reads/search.ts <database>... [--time] [--find]: `searchThreads`, and with `--find` `searchThread`
 // and `searchThreadStream`, of both servers on copies of each database. Compares every answer and frame as
 // JSON and by size; `--time` measures p50 and p99 instead. `T3_BLOOD` names the Blood binary, `T3_TS` the
-// TypeScript one. `searchSeed.mjs` makes databases with something to find.
+// TypeScript one. `--moving` leaves sequences out, for a database the servers still write to after they
+// start. `searchSeed.mjs` makes databases with something to find.
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,10 +15,10 @@ import { median, percentile, round } from "../lib/stats.ts";
 
 const args = process.argv.slice(2);
 const files = args.filter((a) => !a.startsWith("--"));
-if (files.length === 0) throw new Error("usage: node reads/search.ts <database>... [--time] [--find]");
+if (files.length === 0) throw new Error("usage: node reads/search.ts <database>... [--time] [--find] [--moving]");
 const env = { T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0" };
 const tsName = process.env.T3_TS ?? "ts-src";
-const time = args.includes("--time"), find = args.includes("--find");
+const time = args.includes("--time"), find = args.includes("--find"), moving = args.includes("--moving");
 
 const databaseOf = (root: string) => path.join(root, "base/userdata/statev2.sqlite");
 const homeFor = (database: string) => {
@@ -30,7 +31,7 @@ const homeFor = (database: string) => {
 };
 
 const canon = (v: any): any =>
-  Array.isArray(v) ? v.map(canon) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])])) : v;
+  Array.isArray(v) ? v.map(canon) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, moving && k === "snapshotSequence" ? 0 : canon(v[k])])) : v;
 const difference = (a: any, b: any, at = ""): string | null => {
   if (JSON.stringify(a) === JSON.stringify(b)) return null;
   if (a && b && typeof a === "object" && typeof b === "object" && Array.isArray(a) === Array.isArray(b))

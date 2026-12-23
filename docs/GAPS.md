@@ -639,17 +639,11 @@ Every operation of the two TypeScript trackers is ported. What differs:
 - Misnested formatting elements stop being reopened after 250,000 copies in one document (`<p><b id=1><p><b id=2>…`),
   where parse5 goes on until memory runs out. Text is not affected.
 - Half of a surrogate pair becomes U+FFFD, since a `str` cannot hold it.
-- links.blood repeats three functions that belong to pkg/file_links. Delete it once that package is on main.
 
 ## chat_md
 
-- paths.blood repeats `absolute_file_path_matches` and the yes or no of `parse_markdown_file_link`. Use those of pkg/file_links
-  and delete it once that package is on main. text.blood has JavaScript's letter case, which jstext will have too.
+Nothing is known to be missing or different.
 
-- **File paths.** `remarkLinkAbsoluteFilePaths` and the "is this a file" question of `resolveCodexFileCitationLink` need
-  `absolute_file_path_matches` and `parse_markdown_file_link` from `file_links`. Until that package is on main, a bare
-  `/tmp/a.ts` in prose stays text, and a citation of a relative path that is no file by its looks lacks the leading `./`.
-- **Letter case.** Identifiers use the simple case mappings of `std`, so `[ẞ]` does not find `[SS]: /url`. `jstext` has the full ones.
 ## orch_output
 
 - **Thread transcript route.** Everything around the read is there (permission, V1 gate, both size checks, missing and deleted

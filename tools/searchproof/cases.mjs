@@ -87,7 +87,7 @@ for (let i = 0; i < Number(process.argv[2] ?? 1000); i++) {
   emit("shown", [linked], withoutWebhookUrlToken(linked.replace(MARKDOWN_LINK, "$2")));
   for (const index of [true, false]) {
     const r = request(q, index);
-    emit("request", [q, String(index)], r && [r.match, r.substrings, r.shortSpellings, r.hitLimit]);
+    emit("request", [q, String(index)], r && [r.match, r.shortSpellings, r.hitLimit]);
   }
   const branch = pick(["", names(), `t3/${names()}`, "t3-abcd1234", `t3code/${names()}`]), prs = Array.from({ length: random(3) }, () => [String(random(30000)), random(2) ? names() : "", `https://github.com/acme/app/pull/${random(30000)}`]);
   const title = random(2) ? holding(q).slice(0, 80) : names(), project = random(5) ? names() : "", environment = random(3) ? "" : names(), typos = random(2) === 1;
