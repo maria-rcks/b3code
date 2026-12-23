@@ -1,0 +1,79 @@
+/// The smaller steps of the reactor: what a thread's own queue owes after a run ended, or when a turn
+/// starts to take steers.
+///
+/// Covers [[release_holds]], [[retry_continuation]], [[deliver_steers]].
+namespace orch_core
+
+/// `releaseUnattendedHolds`. A hold waits for a person to review what they queued. Nobody reviews
+/// messages from agents, the server or scheduled tasks, so a later completed run releases those unless
+/// it was stopped.
+priv fn release_holds(mut d: db.Db, mut p: Plan, thread_id: str, run_id: str) needs { Decides } fails { Refusal, db.SqlError } {
+    let held: Vec<contracts.OrchestrationV2Run> = decode_all(db.query(mut d, "SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ? AND status = 'queued' AND json_extract(payload_json, '$$.queueHeld') IS 1 ORDER BY ordinal ASC", [db.text(thread_id)])?, "run")?
+    if held.is_empty() || stop_completed(mut d, thread_id, run_id)? { return }
+    // Two reads: a run filter on the items would also narrow the runs.
+    let all = thread_records(mut d, p, thread_id, [.Runs, .Messages], orch_model.Filter { message_ids: .Some([r.user_message_id.value.clone() for r in held]) })?
+    // Only the newest run completing shows the thread moved past the hold; a late update to an older run,
+    // overtaken by a failure or Stop, does not.
+    if !(latest_executed_run(all.runs) is .Some(r) && r.id.value == run_id) || worktree_setup_pending(all.thread, all.runs) { return }
+    let now = p.now
+    for r in held {
+        if find_message(all.messages, r.user_message_id.value) is .Some(m) && (!(m.created_by is .User) || m.scheduled_task_id.is_some()) {
+            p.run_updated(Scope { thread_id: r.thread_id.clone(), run_id: .Some(r.id.clone()), provider_instance_id: .Some(r.provider_instance_id.clone()), occurred_at: now }, contracts.OrchestrationV2Run { queue_held: .Some(false), ..r.clone() })
+        }
+    }
+}
+
+priv fn stop_completed(mut d: db.Db, thread_id: str, run_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    !db.query(mut d, "SELECT 1 FROM orchestration_v2_projection_turn_items WHERE thread_id = ? AND run_id = ? AND type = 'run_interrupt_request' AND status = 'completed' LIMIT 1", [db.text(thread_id), db.text(run_id)])?.is_empty()
+}
+
+/// `retryContinuationStart`. Under load a resumed provider can time out before taking the prompt; the
+/// restart still owes the turn, so it starts again after a minute, then after three.
+priv fn retry_continuation(mut d: db.Db, mut p: Plan, thread_id: str, run_id: str) needs { Decides } fails { Refusal, db.SqlError } {
+    if stop_reached_run(mut d, thread_id, run_id)? { return }
+    let .Some(delay) = continuation_retry_delay(mut d, p, thread_id, run_id)? else { return }
+    let .Some(run) = stored_run(mut d, thread_id, run_id)? else { return }
+    // A start retry is not a crash: carry the crash budget forward unchanged.
+    let losses: Option<i64> = .None
+    if run.restart_continuation_of_run_id is .Some(before) && effect(mut d, "effect:restart-continuation:${before.value}")? is .Some(e) && e.request is .ProviderRuntimeContinue(r) { losses = r.process_loss_count }
+    p.effects.push(orch_model.PendingEffect {
+        id: "effect:restart-continuation:$run_id", command_id: "command:restart-continuation-retry:$run_id", thread_id: thread_id.clone(),
+        request: .ProviderRuntimeContinue(contracts.OrchestrationEffectRequestV2ProviderRuntimeContinue { source_run_id: run.id.clone(), process_loss_count: losses }),
+        available_at: .Some(contracts.DateTime { epoch_ms: p.now.epoch_ms + delay }),
+    })
+}
+
+/// `readContinuationStartRetry`: milliseconds until a continuation that failed to start is tried again,
+/// or `.None` to let it fail.
+pub fn continuation_retry_delay(mut d: db.Db, p: Plan, thread_id: str, run_id: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    let failed = thread_records(mut d, p, thread_id, [.TurnItems], orch_model.Filter { turn_item_types: .Some(["error"]), turn_item_run_ids: .Some([Option<str>.Some(run_id.clone())]) })?
+    let all = thread_records(mut d, p, thread_id, [.Runs, .ProviderTurns], orch_model.Filter {})?
+    let .Some(run) = find_run(all.runs, run_id) else { return .None }
+    // These fail the same way however often they start.
+    if root_failure(run, failed.turn_items) is .Some(f) && f.class is .UsageLimit | .PermissionError | .ValidationError { return .None }
+    let starts: i64 = 0
+    let at: Option<contracts.OrchestrationV2Run> = .Some(run.clone())
+    while at is .Some(r) && starts < 3 && failed_before_prompt(r, all.provider_turns) {
+        starts += 1
+        at = match r.restart_continuation_of_run_id { .Some(id) => find_run(all.runs, id.value), .None => .None }
+    }
+    match starts { 1 => .Some(60_000), 2 => .Some(180_000), _ => .None }
+}
+
+/// The provider never accepted this continuation's prompt, so starting it again repeats nothing.
+priv fn failed_before_prompt(r: contracts.OrchestrationV2Run, turns: Vec<contracts.OrchestrationV2ProviderTurn>) -> bool {
+    r.status is .Failed && r.restart_continuation_of_run_id.is_some() && !turns.any({ t => t.run_attempt_id == r.active_attempt_id && !t.prompt_dropped })
+}
+
+/// `deliverDeferredSteers`: messages parked until this run could take them, in queue order.
+priv fn deliver_steers(mut d: db.Db, mut p: Plan, thread_id: str, attempt_id: str) needs { Decides } fails { Refusal, db.SqlError } {
+    let all = thread_records(mut d, p, thread_id, [.Runs], orch_model.Filter { run_statuses: .Some(["queued", "running"]) })?
+    let target: Option<contracts.OrchestrationV2Run> = .None
+    for r in all.runs { if target.is_none() && r.status is .Running && r.active_attempt_id is .Some(a) && a.value == attempt_id { target = .Some(r.clone()) } }
+    let .Some(run) = target else { return }
+    let parked: Vec<contracts.OrchestrationV2Run> = [r.clone() for r in all.runs if r.status is .Queued && r.steer_when_ready_run_id == .Some(run.id.clone())]
+    parked.sort_by { a, b => queue_key(a).cmp(queue_key(b)) }
+    for q in parked {
+        p.commands.push(.QueuedMessagePromoteToSteer(contracts.OrchestrationV2CommandQueuedMessagePromoteToSteer { command_id: contracts.CommandId { value: "command:deferred-steer:${q.id.value}:${run.id.value}:$attempt_id" }, thread_id: run.thread_id.clone(), queued_run_id: q.id.clone(), target_run_id: run.id.clone() }))
+    }
+}

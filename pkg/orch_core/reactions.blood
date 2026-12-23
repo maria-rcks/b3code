@@ -1,0 +1,326 @@
+/// What follows from a run, turn or background task that changed: queues move on, parents hear from
+/// their children, wakes go out. One loop follows the log from where it stood at startup; what an earlier
+/// process left behind is [[Delegations.Live]]'s to recover.
+///
+/// Every reaction is a [[Step]] or a command with a transaction of its own, so a failed one never takes
+/// another with it.
+///
+/// Covers [[Reactor]], [[Reactions.Loops]], [[Delegations.Live]].
+namespace orch_core
+
+/// What a reaction may use.
+pub bundle Reacts = { Lane, orch_model.LiveSessions, store.Store, std.sys.Fs, std.sys.Clock, std.Log }
+
+const FOLLOWED: Vec<str> = ["run.updated", "provider-turn.updated", "provider-thread.updated", "subagent.updated"]
+const PAGE: u64 = 200
+/// How long a parent's update is retried. Startup recovery settles what is still missed after it.
+const RETRY_FOR_MS: i64 = 3_600_000
+
+/// A completed run whose turn-end capture is not stored yet.
+priv struct CaptureWait { thread_id: str, run: contracts.OrchestrationV2Run }
+/// A parent that could not be told about its child.
+priv struct ParentRetry { child_id: str, run_id: Option<str>, due: i64, delay: i64, until: i64 }
+/// A reserved wake, until the parent has it.
+priv struct WakeWatch { thread_id: str, run_id: str, due: i64, tries: i64 }
+
+pub struct Reactor {
+    pub at: i64,
+    /// By provider thread: its background tasks that hold a result back.
+    priv holding: Map<str, Vec<str>> = Map.new(),
+    priv captures: Vec<CaptureWait> = [],
+    priv retries: Vec<ParentRetry> = [],
+    priv wakes: Vec<WakeWatch> = [],
+}
+
+/// Handles every event committed since the last turn, then what is due by now.
+pub fn Reactor.turn(mut r: Reactor) needs { Reacts } {
+    let latest = Lane.latest()
+    while r.at < latest {
+        let after = r.at
+        let page = try store.read { mut d => raw_events(mut d, EventQuery { after, through: latest, event_types: FOLLOWED, limit: PAGE })? }
+        match page {
+            .Ok(all) => {
+                for e in all {
+                    r.at = e.sequence
+                    react(mut r, e.json)
+                }
+                if all.len() < PAGE { r.at = latest }
+            }
+            .Err(e) => {
+                warn_reaction("Failed to read the events to react to", "", database_message(e))
+                return
+            }
+        }
+    }
+    check_captures(mut r)
+    retry_parents(mut r)
+    send_wakes(mut r)
+}
+
+/// Milliseconds until something is due without a new event.
+pub fn Reactor.rest(r: Reactor, longest: i64) -> i64 needs { std.sys.Clock } {
+    let next: i64 = longest
+    let now = core.now_ms()
+    if !r.captures.is_empty() { next = std.num.min(next, 1000) }
+    for x in r.retries { next = std.num.min(next, x.due - now) }
+    for x in r.wakes { next = std.num.min(next, x.due - now) }
+    std.num.max(next, 0)
+}
+
+priv fn warn_reaction(what: str, thread_id: str, why: str) needs { std.Log } { std.Log.warn(what, [std.log.Field.Str("thread", thread_id), std.log.Field.Str("error", why)]) }
+
+/// Runs a step. `false` when it failed, which is logged.
+priv fn step(s: Step, thread_id: str, what: str) -> bool needs { Reacts } {
+    match (try run_reaction(s)) {
+        .Ok(_) => true
+        .Err(e) => {
+            warn_reaction(what, thread_id, e.error.detail)
+            false
+        }
+    }
+}
+
+priv fn react(mut r: Reactor, json: str) needs { Reacts } {
+    let stored: Option<contracts.OrchestrationV2StoredEvent> = try contracts.decode<contracts.OrchestrationV2StoredEvent>(json)
+    let .Some(e) = stored else { return }
+    match e.event {
+        .RunUpdated(x) => {
+            watch_wake(mut r, x.payload)
+            if counts(e.command_id, x.payload) { run_changed(mut r, x.thread_id.value, x.payload, false) }
+        }
+        // The turn takes steers from now on.
+        .ProviderTurnUpdated(x) => if x.payload.status is .Running && x.payload.run_attempt_id is .Some(attempt) && has_queue(x.thread_id.value) {
+            let _ = step(.DeliverSteers { thread_id: x.thread_id.value.clone(), attempt_id: attempt.value.clone() }, x.thread_id.value, "Failed to deliver deferred steering")
+        }
+        // A child whose run ends while its own work goes on has no result yet, and no run update follows
+        // when that work settles.
+        .ProviderThreadUpdated(x) => if task_left(mut r, x.payload) { tell_parent(mut r, x.thread_id.value, .None) }
+        .SubagentUpdated(x) => if !is_work_active(x.payload.status) { tell_parent(mut r, x.thread_id.value, .None) }
+        _ => {}
+    }
+}
+
+/// Run updates that move something. Startup reconciliation repairs runs nobody waits on, except a held
+/// follow-up, whose parent shows it.
+priv fn counts(command_id: Option<contracts.CommandId>, run: contracts.OrchestrationV2Run) -> bool {
+    let follow_up = run.delegated_task_id.is_some()
+    if command_id is .Some(c) && c.value.starts_with("command:runtime-reconcile:") && !(follow_up && is_held(run)) { return false }
+    is_terminal_run(run) || (follow_up && run.status is .Queued | .Starting | .Waiting)
+}
+
+priv fn has_queue(thread_id: str) -> bool needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    let found: Option<bool> = try store.read { mut d => !db.query(mut d, "SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ? AND status = 'queued' LIMIT 1", [db.text(thread_id)])?.is_empty() }
+    found ?? true
+}
+
+/// A task seen holding a result left the roster; that may be one follow-up's.
+priv fn task_left(mut r: Reactor, t: contracts.OrchestrationV2ProviderThread) -> bool {
+    let now: Vec<str> = [orch_model.task_task_id(w) for w in t.pending_background_tasks if background_task_holds(w)]
+    let before = r.holding.remove(t.id.value) ?? []
+    let left = before.any({ id => !now.contains(id) })
+    if !now.is_empty() { r.holding.insert(t.id.value.clone(), now) }
+    left
+}
+
+// ---- a run changed -----------------------------------------------------------------------------
+
+/// `handleRunUpdate`
+priv fn run_changed(mut r: Reactor, thread_id: str, run: contracts.OrchestrationV2Run, after_failed_capture: bool) needs { Reacts } {
+    if is_terminal_run(run) {
+        // A run completes before its turn-end capture. Queued turns advance when the capture commits and
+        // repeats the update; one that fails repeats nothing, so it is watched.
+        let captured: Option<bool> = try store.read { mut d => !awaits_capture(mut d, run)? }
+        if captured ?? true {
+            run_ended(thread_id, run, after_failed_capture)
+        } else if !r.captures.any({ c => c.run.id == run.id }) {
+            r.captures.push(CaptureWait { thread_id: thread_id.clone(), run: run.clone() })
+        }
+    }
+    tell_parent(mut r, thread_id, .Some(run.id.value.clone()))
+}
+
+priv fn run_ended(thread_id: str, run: contracts.OrchestrationV2Run, after_failed_capture: bool) needs { Reacts } {
+    let id = run.id.value.clone()
+    // Before the parent hears of the failure: a pending continuation keeps the task open.
+    if run.status is .Failed && run.restart_continuation_of_run_id.is_some() { let _ = step(.RetryContinuation { thread_id: thread_id.clone(), run_id: id.clone() }, thread_id, "Failed to schedule a restart continuation retry") }
+    let _ = step(.SettleDelivery { thread_id: thread_id.clone(), run_id: id.clone() }, thread_id, "Failed to settle a delegated completion delivery")
+    if !has_queue_or_steers(thread_id) { return }
+    if run.status is .Completed { let _ = step(.ReleaseHolds { thread_id: thread_id.clone(), run_id: id.clone() }, thread_id, "Failed to release held messages") }
+    let _ = step(.RequeueUnreadSteers { thread_id: thread_id.clone() }, thread_id, "Failed to read unread steers")
+    // A newer run that ended since has its own reaction decide on the queue.
+    if after_failed_capture && !is_latest_started(thread_id, id) { return }
+    let failed: Option<str> = if run.status is .Failed { .Some(id.clone()) } else { .None }
+    let _ = step(.StartNextQueued(StartNext { thread_id: thread_id.clone(), ended_run_id: .Some(id), failed_run_id: failed }), thread_id, "Failed to start the next queued run")
+}
+
+/// Most runs end with nothing waiting behind them.
+priv fn has_queue_or_steers(thread_id: str) -> bool needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    let found: Option<bool> = try store.read { mut d => !db.query(mut d, "SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND status = 'queued' UNION ALL SELECT 1 FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 AND type = 'user_message' AND status = 'pending' LIMIT 1", [db.text(thread_id)])?.is_empty() }
+    found ?? true
+}
+
+priv fn is_latest_started(thread_id: str, run_id: str) -> bool needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    let all: Option<Option<contracts.OrchestrationV2ThreadProjection>> = try store.read { mut d => records(mut d, thread_id, [.Runs], orch_model.Filter {})? }
+    (all ?? .None) is .Some(x) && latest_started_run(x.runs) is .Some(l) && l.id.value == run_id
+}
+
+/// `updateDelegatedParentTask`. Only these reactions tell a parent about its child before a restart; a
+/// dropped one leaves its task running.
+priv fn tell_parent(mut r: Reactor, child_id: str, run_id: Option<str>) needs { Reacts } {
+    let parent: Option<Option<str>> = try store.read { mut d => task_parent_thread(mut d, child_id)? }
+    if parent is .Some(.None) { return }
+    if step(.SettleTasks(SettleTasks { child_thread_id: child_id.clone(), sync_run_id: run_id.clone() }), child_id, "Retrying a delegated task update for its parent") { return }
+    let now = core.now_ms()
+    r.retries.push(ParentRetry { child_id: child_id.clone(), run_id: run_id.clone(), due: now + 1000, delay: 1000, until: now + RETRY_FOR_MS })
+}
+
+// ---- what is due -------------------------------------------------------------------------------
+
+/// `reactAfterFailedCapture`
+priv fn check_captures(mut r: Reactor) needs { Reacts } {
+    let waits = std.mem.take(mut r.captures)
+    for w in waits {
+        let status: Option<Option<str>> = try store.read { mut d => db.query(mut d, "SELECT status FROM orchestration_v2_effect_outbox WHERE effect_id = ?", [db.text("effect:checkpoint.capture:${w.run.id.value}")])?.opt_text(0, 0) }
+        match status {
+            .None | .Some(.Some("pending" | "running")) => r.captures.push(CaptureWait { thread_id: w.thread_id.clone(), run: w.run.clone() })
+            .Some(.Some("failed")) => run_changed(mut r, w.thread_id, w.run, true)
+            _ => {}
+        }
+    }
+}
+
+priv fn retry_parents(mut r: Reactor) needs { Reacts } {
+    let now = core.now_ms()
+    let all = std.mem.take(mut r.retries)
+    for x in all {
+        if x.due > now {
+            r.retries.push(ParentRetry { child_id: x.child_id.clone(), run_id: x.run_id.clone(), ..x })
+            continue
+        }
+        // A failed attempt may have stored the result before it sent the wake.
+        let sent = step(.OfferChildCompletions { child_thread_id: x.child_id.clone() }, x.child_id, "Failed to update a delegated task for its parent")
+        if sent && step(.SettleTasks(SettleTasks { child_thread_id: x.child_id.clone(), sync_run_id: x.run_id.clone() }), x.child_id, "Failed to update a delegated task for its parent") { continue }
+        let delay = std.num.min(x.delay * 2, 30_000)
+        if now + delay < x.until { r.retries.push(ParentRetry { child_id: x.child_id.clone(), run_id: x.run_id.clone(), due: now + delay, delay, until: x.until }) }
+    }
+}
+
+/// The step that reserves a wake also sends it; a send that fails is tried again from here, as
+/// `ProviderContinuationService` does.
+priv fn watch_wake(mut r: Reactor, run: contracts.OrchestrationV2Run) needs { std.sys.Clock } {
+    if !(run.delegated_completion is .Some(c) && c.delivery.is_some() && c.disposition is .Open) || r.wakes.any({ w => w.run_id == run.id.value }) { return }
+    r.wakes.push(WakeWatch { thread_id: run.thread_id.value.clone(), run_id: run.id.value.clone(), due: core.now_ms() + 100, tries: 0 })
+}
+
+priv fn send_wakes(mut r: Reactor) needs { Reacts } {
+    let now = core.now_ms()
+    let all = std.mem.take(mut r.wakes)
+    for w in all {
+        if w.due > now {
+            r.wakes.push(WakeWatch { thread_id: w.thread_id.clone(), run_id: w.run_id.clone(), ..w })
+            continue
+        }
+        let owed: Option<bool> = try store.read { mut d => owed_wake(mut d, w.thread_id, w.run_id)?.is_some() }
+        if owed == .Some(false) { continue }
+        let _ = step(.OfferCompletions { thread_id: w.thread_id.clone() }, w.thread_id, "Failed to wake a thread with its delegated results")
+        let delay: i64 = 100 << std.num.min(w.tries, 6)
+        r.wakes.push(WakeWatch { thread_id: w.thread_id.clone(), run_id: w.run_id.clone(), due: now + std.num.min(delay, 5000), tries: w.tries + 1 })
+    }
+}
+
+// ---- the loop ----------------------------------------------------------------------------------
+
+/// Where the log stood when the server put its layers up: nothing committed since is missed, however
+/// late the loop starts.
+pub shareable service Reactions { fn start() -> i64 }
+
+priv fn log_position() -> i64 needs { Lane } { Lane.latest() }
+
+pub layer Reactions.Live: Reactions needs { Lane } {
+    let at: i64 = log_position()
+    fn start() -> i64 { at }
+}
+
+pub layer Reactions.Loops: core.Loops needs { core.Loops, Reactions, Reacts } {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: "orch_core.reactions" })
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) {
+        if name != "orch_core.reactions" { return core.Loops.run(name, arg) }
+        let r = Reactor { at: Reactions.start() }
+        while !std.tasks.scope_cancelled() {
+            r.turn()
+            // Bounded, so a shutdown is noticed.
+            let _ = Lane.wait(r.at, r.rest(500).to_u64())
+        }
+    }
+}
+
+// ---- recovery ----------------------------------------------------------------------------------
+
+/// `getRecoveryThreadIds("subagent-results")`: children whose task ended without its parent hearing of it.
+const ENDED_CHILDREN: str = "SELECT DISTINCT child.thread_id FROM orchestration_v2_projection_threads AS child WHERE CASE WHEN json_valid(child.payload_json) THEN json_extract(child.payload_json, '$$.lineage.relationshipToParent') = 'subagent' AND json_extract(child.payload_json, '$$.lineage.parentThreadId') IS NOT NULL AND json_extract(child.payload_json, '$$.forkedFrom.type') = 'node' ELSE 0 END AND (EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS requested JOIN orchestration_v2_projection_subagents AS task ON task.subagent_id = json_extract(requested.payload_json, '$$.delegatedTaskId') WHERE requested.thread_id = child.thread_id AND requested.status IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back') AND task.child_thread_id = child.thread_id AND json_extract(task.payload_json, '$$.origin') = 'app_owned' AND json_extract(task.payload_json, '$$.result') IS NULL) OR ((SELECT status FROM orchestration_v2_projection_runs WHERE thread_id = child.thread_id AND NOT (status = 'queued' AND json_extract(payload_json, '$$.queueHeld') IS 1) ORDER BY ordinal DESC LIMIT 1) IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back') AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_context_transfers WHERE source_thread_id = child.thread_id AND target_thread_id = json_extract(child.payload_json, '$$.lineage.parentThreadId') AND type = 'subagent_result')))"
+/// `"delegated-completions"`, with the ended runs that answered a wake still open.
+const OPEN_WAKES: str = "SELECT owner.thread_id, ended.run_id FROM orchestration_v2_projection_runs AS owner LEFT JOIN orchestration_v2_projection_runs AS ended ON ended.thread_id = owner.thread_id AND ended.status IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back') AND json_extract(ended.payload_json, '$$.userMessageId') = json_extract(owner.payload_json, '$$.delegatedCompletion.delivery.messageId') WHERE CASE WHEN json_valid(owner.payload_json) THEN json_type(owner.payload_json, '$$.delegatedCompletion.delivery') = 'object' ELSE 0 END ORDER BY owner.thread_id, ended.ordinal"
+/// `"unread-steers"`: recovery leaves a steer the provider had not read pending, and no run update follows.
+const UNREAD_STEERS: str = "SELECT DISTINCT item.thread_id FROM orchestration_v2_projection_turn_items AS item JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id WHERE item.type = 'user_message' AND item.status = 'pending' AND run.status IN ('completed', 'interrupted', 'failed', 'cancelled') AND CASE WHEN json_valid(item.payload_json) THEN json_extract(item.payload_json, '$$.inputIntent') IN ('steer', 'promoted_queued_to_steer') ELSE 0 END"
+
+priv fn recovery_rows(sql: str) -> Vec<(str, Option<str>)> needs { store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    let rows = try store.read { mut d => db.query(mut d, sql, [])? }
+    match rows {
+        .Ok(r) => [(r.text(i, 0), r.opt_text(i, 1)) for i in 0..r.len()]
+        .Err(e) => {
+            warn_reaction("Failed to look for delegated tasks to recover", "", database_message(e))
+            []
+        }
+    }
+}
+
+pub layer Delegations.Live: orch_model.Delegations needs { Reacts } {
+    fn recover_all() {
+        for x in recovery_rows(ENDED_CHILDREN) { let _ = step(.SettleTasks(SettleTasks { child_thread_id: x.0.clone() }), x.0, "Failed to recover an ended delegated task") }
+        let threads: Vec<str> = []
+        for x in recovery_rows(OPEN_WAKES) {
+            if !threads.contains(x.0) { threads.push(x.0.clone()) }
+            if x.1 is .Some(run) { let _ = step(.SettleDelivery { thread_id: x.0.clone(), run_id: run.clone() }, x.0, "Failed to recover a delegated completion delivery") }
+        }
+        for t in threads { let _ = step(.OfferCompletions { thread_id: t.clone() }, t, "Failed to recover a delegated completion delivery") }
+        for x in recovery_rows(UNREAD_STEERS) { let _ = step(.RequeueUnreadSteers { thread_id: x.0.clone() }, x.0, "Failed to requeue an unread steer during recovery") }
+    }
+    fn recover(thread_id: str, source_run_id: Option<str>, completed_run_id: Option<str>) fails { orch_model.DispatchError } { recover_task(thread_id, source_run_id, completed_run_id) catch { Refusal { error, .. } => fail error.clone() } }
+    fn result_pending(child_thread_id: str, task_id: Option<str>) -> bool fails { orch_model.DispatchError } {
+        let p = Plan { now: now() }
+        let answer = try store.read { mut d => pending_answer(mut d, p, child_thread_id, task_id)? }
+        match answer {
+            .Ok(.Some(x)) => x
+            .Ok(.None) => fail p.missing_projection(child_thread_id).error.clone()
+            .Err(e) => fail orch_model.DispatchError { tag: .Projection, command_id: "", message: database_message(e), detail: database_message(e), cause_tag: "SqlError" }
+        }
+    }
+}
+
+priv fn pending_answer(mut d: db.Db, p: Plan, child_id: str, task_id: Option<str>) -> Option<bool> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    .Some(task_result_pending(mut d, p, child_id, task_id)? catch {
+        Refusal { .. } => return .None
+        db.SqlError { code, message } => fail db.SqlError { code, message }
+    })
+}
+
+/// `recoverDelegatedTask`
+priv fn recover_task(thread_id: str, source_run_id: Option<str>, completed_run_id: Option<str>) needs { Reacts } fails { Refusal } {
+    if completed_run_id is .Some(run) {
+        // A prior attempt may have reserved the next wake without sending it.
+        run_reaction(.OfferCompletions { thread_id: thread_id.clone() })?
+        run_reaction(.SettleDelivery { thread_id: thread_id.clone(), run_id: run.clone() })?
+    }
+    let owes: Option<bool> = try store.read { mut d => source_run_id.is_some() || owes_parent(mut d, thread_id)? }
+    if owes == .Some(false) { return }
+    run_reaction(.OfferChildCompletions { child_thread_id: thread_id.clone() })?
+    run_reaction(.SettleTasks(SettleTasks { child_thread_id: thread_id.clone(), settled_continuation_of: source_run_id.clone() }))?
+}
+
+/// `hasPendingDelegatedCompletion`
+priv fn owes_parent(mut d: db.Db, child_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    !db.query(mut d, "SELECT 1 FROM orchestration_v2_projection_subagents AS task LEFT JOIN orchestration_v2_projection_runs AS owner ON owner.run_id = task.run_id WHERE task.child_thread_id = ? AND task.origin = 'app_owned' AND (json_extract(task.payload_json, '$$.result') IS NULL OR (task.completion_delivery_state = 'claimed' AND json_extract(owner.payload_json, '$$.delegatedCompletion.disposition') = 'open' AND json_type(owner.payload_json, '$$.delegatedCompletion.delivery') = 'object')) LIMIT 1", [db.text(child_id)])?.is_empty()
+}
