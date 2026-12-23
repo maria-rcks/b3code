@@ -308,7 +308,7 @@ Ported and wired: checkpoints of a thread's folder and of every tracked reposito
 events, diffs and the folders after a rewind; both servers can take over each other's kept index.
 `harness/checkpoint-turns.ts` compares what a client reads after Replay turns. Also `agentSessions.scan` and `import`
 (`compare-sessions.ts`, parity); the V1 thread importer at startup, in the background, before commands and before
-history reads (`tools/legacyproof`, `harness/legacy.ts`); its registry lines wait in STATUS.md for `weave`.
+history reads (`tools/legacyproof`, `harness/legacy.ts`).
 
 Not ported. Nothing below is blocked by a missing interface; it is unwritten. In the order to do it:
 
@@ -345,9 +345,20 @@ Gaps there:
 - `contracts` writes `null` for a provider thread's unset `contextUsage`, `nativeMetadata`, `goal` and an empty
   `pendingBackgroundTasks`.
 
-4. **Pull request** sync and watch reactors and `ThreadPullRequestService.ts`, `NotificationMailbox.ts`,
-   `DelegatedTaskQuestionReactor.ts`, `delegated-tasks.stop`, `WorktreeBranchSync.ts`,
-   **title generation** (`thread-title.generate`).
+Pull request discovery, sync and watch, delegated task questions and stops, worktree branch sync and thread titles
+are in (`orch_threads.Background`); the notification mailbox's two rules live in `orch_core`. `harness/reactors/run.ts`
+runs them on both servers against one fake GitHub and model API and compares the rows and the servers' own commands;
+`tools/reactorproof/run.sh` compares the watch and shell command rules on random input.
+
+Gaps there:
+
+- The branch's pull request is looked up by the saved upstream branch name alone. TypeScript also tries fork owner
+  selectors, refuses a branch tracked by several remotes, rechecks the remotes' identity during the lookup and looks
+  for merged pull requests in the head repository.
+- A title's linked pull request and issue lookups have no 3 second limit of their own.
+- Watch end metrics (minutes quiet, wakes, reads) are not logged; only the reason.
+- Host change feeds (`changeRequestEvents`) and the branch of a repository tracked inside a workspace are linked by
+  code no comparison runs: the fake GitHub has neither.
 
 Gaps in what is ported:
 
