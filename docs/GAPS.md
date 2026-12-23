@@ -457,9 +457,6 @@ Expo account or Simlock gateway.
 
 `html_render` and `html_preview` work (pkg/html_render, pkg/mcp/html_tools.blood). Differences:
 
-- **A previewed page loads nothing from the network.** TypeScript sends the browser through a SOCKS proxy that
-  refuses private addresses (`htmlRender/publicProxy.ts`); without it, the only safe choice is no network. Porting
-  it is a loop like `preview/tunnel.blood` plus DNS resolution and the address rules.
 - The viewport-height and local-image scans walk the tags instead of running TypeScript's regular expressions:
   a length spelled with CSS escapes is missed, and image paths in HTML character references are not decoded.
 - Published renders are not recorded for recovery (`McpProviderSessions.recordHtmlRender`).
