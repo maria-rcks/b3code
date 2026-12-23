@@ -1,0 +1,406 @@
+/// `subscribeShell`: a snapshot or a replay, then live changes.
+///
+/// Events only wake the stream. A pull reads the log from the stream's own cursor, reduces it to one
+/// change per project and thread, and reads those shells in the same transaction. A slow client
+/// therefore costs a cursor: what it missed is coalesced by the next pull instead of queued, which is
+/// what `bufferLatestLiveStream` does in memory.
+///
+/// Covers [[Streams]], [[Streams.Live]], [[open_shell]], [[pull_shell]].
+namespace orch_shell
+
+/// `Stream.groupedWithin(512, 50 ms)`: changes wait this long for company.
+priv const WINDOW_MS: u64 = 50
+priv const REPLAY_GROUP: u64 = 512
+/// A resend this long after the last one keeps skipped changes from leaving resume cursors behind.
+priv const UNCHANGED_RESEND_MS: i64 = 5_000
+/// Events one pull reads.
+priv const PULL_EVENTS: i64 = 4_096
+
+priv struct Sent { digest: Vec<u8>, at_ms: i64 }
+
+/// The last enrichment frame, while nothing changed the projects since.
+priv struct Enriched { projects: str, roots: Vec<str> }
+
+pub struct State {
+    priv cursor: i64,
+    priv identities: u64,
+    /// Active subagents: their transcript updates do not reach the shell.
+    priv subagents: Set<str>,
+    priv sent: Map<str, Sent>,
+    priv enriched: Option<Enriched>,
+    /// The window opened; the next pull reads.
+    priv armed: bool,
+}
+
+/// Where streams keep their state between pulls. A pull takes it and puts it back, so no lock is
+/// held while it reads.
+pub shareable service Streams {
+    fn put(f: core.Feed, move s: State)
+    fn take(f: core.Feed) -> Option<State>
+    /// The feeds with state, to forget those whose client left.
+    fn feeds() -> Vec<u64>
+}
+
+pub layer Streams.Live: Streams {
+    let all: std.sync.Shared<std.sync.Mutex<Map<u64, State>>> = std.sync.Shared.new_mutex<Map<u64, State>>(Map.new())
+    fn put(f: core.Feed, move s: State) { std.sync.Shared.with_mutex(all, { mut m => m.insert(f.id, move s) }) }
+    fn take(f: core.Feed) -> Option<State> { std.sync.Shared.with_mutex(all, { mut m => m.remove(f.id) }) }
+    fn feeds() -> Vec<u64> { std.sync.Shared.with_mutex(all, { mut m => m.keys() }) }
+}
+
+/// Feeds end without telling their method, so each new stream sweeps out the ended ones.
+priv fn forget_ended() needs { Streams, core.Bus } {
+    for id in Streams.feeds() {
+        let f = core.Feed { id }
+        if core.Bus.is_cancelled(f) { let _ = Streams.take(f) }
+    }
+}
+
+// ---- events ------------------------------------------------------------------------------------
+
+/// The newest event of one project or thread.
+@derive(Eq, Show)
+priv struct Change {
+    sequence: i64,
+    project: bool = false,
+    id: str,
+    deleted: bool = false,
+    /// `acknowledgesCommand`: an optimistic client update waits for this, even when nothing changed.
+    acknowledges: bool = false,
+}
+
+priv fn acknowledges(event_type: str) -> bool {
+    match event_type {
+        "thread.settled" | "thread.unsettled" | "thread.snoozed" | "thread.unsnoozed" | "thread.auto-settle-set" | "thread.pinned" | "thread.unpinned" | "thread.pin-reordered" | "thread.active-reordered" | "thread.model-selection-updated" | "thread.provider-switched" => true
+        _ => false
+    }
+}
+
+/// `isKnownOrchestrationV2EventType` and `ProjectEventType`. A row a newer build wrote is skipped.
+priv fn known(event_type: str) -> bool {
+    match event_type {
+        "project.created" | "project.meta-updated" | "project.deleted" => true
+        "thread.created" | "thread.visit-recorded" | "thread.pull-request-link-updated" => true
+        "run.created" | "run.updated" | "run.background-work-cancelled" | "run.output-submitted" | "run-attempt.created" | "run-attempt.updated" | "node.updated" | "subagent.updated" => true
+        "provider-session.attached" | "provider-session.updated" | "provider-session.detached" | "provider-thread.updated" | "provider-turn.updated" | "runtime-request.updated" => true
+        "message.updated" | "turn-item.updated" | "plan.updated" | "checkpoint-scope.created" | "checkpoint.captured" | "checkpoint.rollback-requested" | "context-handoff.updated" | "context-transfer.created" | "context-transfer.updated" => true
+        // The events that carry the whole thread are one generated enum.
+        _ => (try contracts.decode<contracts.OrchestrationV2DomainEventThreadArchivedType>("\"$event_type\"")).is_ok()
+    }
+}
+
+/// Events after a cursor that reach the shell, and the cursor they end at.
+priv struct Tail { changes: Vec<Change>, through: i64, more: bool }
+
+/// `shouldPublishShellApplicationEvent` over a page of the log. Subagents created on the way join
+/// `subagents`.
+priv fn read_tail(mut d: db.Db, after: i64, through: i64, limit: i64, mut subagents: Set<str>) -> Tail needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, EVENTS_SQL, [db.int(after), db.int(through), db.int(limit)])?
+    let t = Tail { changes: [], through: after, more: rows.len().to_i64() == limit }
+    // Turn items of subagents matter only when they can start or end a wait for the user.
+    let asked: Vec<str> = []
+    let created: Set<str> = Set.new()
+    for i in 0..rows.len() {
+        if rows.text_view(i, 4) == "subagent" { let _ = created.insert(rows.text(i, 2)) }
+        if rows.text_view(i, 3) == "turn-item.updated" && (subagents.contains(rows.text_view(i, 2)) || created.contains(rows.text_view(i, 2))) { asked.push("${rows.int(i, 0)}") }
+    }
+    let waits: Set<i64> = Set.new()
+    if !asked.is_empty() {
+        let list = "[${std.text.join(asked, ",")}]"
+        let hits = db.query(mut d, ITEM_TYPES_SQL, [db.text(list)])?
+        for i in 0..hits.len() { let _ = waits.insert(hits.int(i, 0)) }
+    }
+    for i in 0..rows.len() {
+        let sequence = rows.int(i, 0)
+        t.through = sequence
+        let kind = rows.text(i, 3)
+        if !known(kind) { continue }
+        let id = rows.text(i, 2)
+        if rows.text_view(i, 1) == "project" {
+            t.changes.push(Change { sequence, project: true, id, deleted: kind == "project.deleted" })
+            continue
+        }
+        if kind == "thread.created" && rows.text_view(i, 4) == "subagent" { let _ = subagents.insert(id.clone()) }
+        let transcript = kind == "node.updated" || kind == "provider-turn.updated" || kind == "message.updated" || (kind == "turn-item.updated" && !waits.contains(sequence))
+        if transcript && subagents.contains(id) { continue }
+        t.changes.push(Change { sequence, id, acknowledges: acknowledges(kind) })
+    }
+    t
+}
+
+/// `coalesceShellApplicationEvents`: the newest change per aggregate, in sequence order.
+priv fn coalesce(changes: [Change]) -> Vec<Change> {
+    let at: Map<str, u64> = Map.new()
+    let out: Vec<Change> = []
+    for c in changes {
+        let key: str = if c.project { "p:${c.id}" } else { "t:${c.id}" }
+        let slot = at.ensure(move key, out.len())
+        let n = at.values_view()[slot]
+        let next = c.clone()
+        if n == out.len() {
+            out.push(move next)
+        } else {
+            next.acknowledges = c.acknowledges || out[n].acknowledges
+            out[n] = move next
+        }
+    }
+    out.sort_by { a, b => a.sequence.cmp(b.sequence) }
+    out
+}
+
+/// What a group of changes reads.
+priv struct Group { changes: Vec<Change>, threads: Option<ShellRows>, projects: Vec<Option<db.Rows>> }
+
+priv fn read_group(mut d: db.Db, changes: [Change]) -> Group needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let picked = coalesce(changes)
+    let ids: Vec<str> = []
+    let projects: Vec<Option<db.Rows>> = []
+    for c in picked {
+        if c.project {
+            projects.push(if c.deleted { .None } else { .Some(project_rows(mut d, .One(c.id.clone()))?) })
+        } else {
+            ids.push(c.id.clone())
+        }
+    }
+    Group { threads: if ids.is_empty() { .None } else { .Some(read_shell_rows(mut d, .Ids(move ids))?) }, projects: move projects, changes: move picked }
+}
+
+/// The frames of one group, skipping shells the client already has.
+priv fn frames(g: Group, now: i64, mut sent: Map<str, Sent>, mut enriched: Option<Enriched>) -> Vec<str> needs { Identities } fails { db.SqlError, contracts.DecodeError } {
+    let shells: Vec<contracts.OrchestrationV2ThreadShell> = if g.threads is .Some(rows) { rows.shells()? } else { [] }
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0..shells.len() { by_id.insert(shells[i].id.value.clone(), i) }
+    let out: Vec<str> = []
+    let project: u64 = 0
+    for c in g.changes {
+        if c.project {
+            enriched = .None
+            let found: Vec<contracts.OrchestrationProjectShell> = if g.projects[project] is .Some(rows) { project_shells(rows)? } else { [] }
+            project += 1
+            let _ = enrich(mut found)
+            out.push(if found.is_empty() {
+                contracts.encode<contracts.OrchestrationV2ShellStreamItem>(.ProjectRemoved(contracts.OrchestrationV2ShellStreamItemProjectRemoved { sequence: c.sequence, project_id: contracts.ProjectId { value: c.id.clone() } }))
+            } else {
+                contracts.encode<contracts.OrchestrationV2ShellStreamItem>(.ProjectUpdated(contracts.OrchestrationV2ShellStreamItemProjectUpdated { sequence: c.sequence, project: found[0].clone() }))
+            })
+            continue
+        }
+        let at: Option<u64> = by_id.get_cloned(c.id)
+        let gone = if at is .Some(i) { shells[i].archived_at.is_some() } else { true }
+        if gone {
+            let _ = sent.remove(c.id)
+            out.push(contracts.encode<contracts.OrchestrationV2ShellStreamItem>(.ThreadRemoved(contracts.OrchestrationV2ShellStreamItemThreadRemoved { sequence: c.sequence, location: .Active, thread_id: contracts.ThreadId { value: c.id.clone() } })))
+            continue
+        }
+        let shell = shells[at ?? 0].clone()
+        let digest = content_digest(shell)
+        if !c.acknowledges && sent.get_view(c.id) is .Some(was) && now - was.at_ms < UNCHANGED_RESEND_MS && was.digest == digest { continue }
+        sent.insert(c.id.clone(), Sent { digest, at_ms: now })
+        out.push(contracts.encode<contracts.OrchestrationV2ShellStreamItem>(.ThreadUpdated(contracts.OrchestrationV2ShellStreamItemThreadUpdated { sequence: c.sequence, location: .Active, thread: move shell })))
+    }
+    out
+}
+
+/// Names a shell's content without `updatedAt`, which moves on every event.
+priv fn content_digest(s: contracts.OrchestrationV2ThreadShell) -> Vec<u8> {
+    let still = s.clone()
+    still.updated_at = contracts.DateTime { epoch_ms: 0 }
+    let text: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    contracts.encode_into(still, mut text)
+    let sum: [u8; 32] = std.crypto.sha256(text.view_of())
+    let out: Vec<u8> = Vec.with_capacity(32)
+    for b in sum { out.push(b) }
+    out
+}
+
+// ---- project identities ------------------------------------------------------------------------
+
+/// A snapshot frame that carries only projects whose repository is known, marked with their folders.
+/// `.None` when the client has exactly this one already (`dedupeShellEnrichment`).
+priv fn enrichment_frame(sequence: i64, projects: [contracts.OrchestrationProjectShell], roots: [str], older_settled: Option<contracts.OrchestrationV2OlderSettledThreads>, mut enriched: Option<Enriched>) -> Option<str> {
+    let marked: Vec<str> = []
+    for r in roots { if !marked.contains(r) { marked.push(r.clone()) } }
+    let shown: Vec<contracts.OrchestrationProjectShell> = []
+    for p in projects { if marked.contains(p.workspace_root) { shown.push(p.clone()) } }
+    let text: str = contracts.encode(shown)
+    let same = if enriched is .Some(was) { was.projects == text && was.roots.len() == marked.len() && all_in(marked, was.roots) } else { false }
+    if same { return .None }
+    enriched = .Some(Enriched { projects: move text, roots: marked.clone() })
+    .Some(contracts.encode<contracts.OrchestrationV2ShellStreamItem>(.Snapshot(contracts.OrchestrationV2ShellStreamItemSnapshot {
+        snapshot: contracts.OrchestrationV2ShellSnapshot { schema_version: SCHEMA_VERSION, snapshot_sequence: sequence, threads: [], archived_threads: [], projects: move shown, older_settled: older_settled.clone() },
+        resolved_repository_identity_roots: .Some(move marked),
+    })))
+}
+
+priv fn all_in(xs: Vec<str>, ys: Vec<str>) -> bool {
+    for x in xs { if !ys.contains(x) { return false } }
+    true
+}
+
+/// `resumeIdentityRoots`: a client that names the current identities holds them, but it keeps a
+/// cached one over an absent one, so a folder resolved to none still goes out.
+priv fn resume_roots(projects: [contracts.OrchestrationProjectShell], resolved: Vec<str>, named: Option<str>) -> Vec<str> {
+    if named != .Some(identities_digest(projects)) { return resolved.clone() }
+    let bare: Vec<str> = []
+    for p in projects { if !(p.repository_identity is .Some(.Some(_))) { bare.push(p.workspace_root.clone()) } }
+    let out: Vec<str> = []
+    for r in resolved { if bare.contains(r) { out.push(r.clone()) } }
+    out
+}
+
+priv fn read_projects(mut d: db.Db, roots: Vec<str>) -> (db.Rows, i64) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    (project_rows(mut d, .Roots(roots.clone()))?, orch_read.latest_application_sequence(mut d)?)
+}
+
+/// Folders resolved since the last pull, as one marked frame.
+priv fn refresh_identities(mut s: State) -> Option<str> needs { store.Store, Identities, std.sys.Fs, std.sys.Clock } fails { db.SqlError, contracts.DecodeError } {
+    let changes = Identities.since(s.identities)
+    if changes.is_empty() { return .None }
+    s.identities += changes.len()
+    let roots: Vec<str> = []
+    for c in changes { if !roots.contains(c.0) { roots.push(c.0.clone()) } }
+    let (rows, sequence) = reading { mut d => read_projects(mut d, roots)? }?
+    let projects = project_shells(rows)?
+    for p in mut projects {
+        for i in 0..changes.len() { if changes[i].0 == p.workspace_root { p.repository_identity = .Some(changes[i].1.value.clone()) } }
+    }
+    enrichment_frame(sequence, projects, roots, .None, mut s.enriched)
+}
+
+// ---- the stream --------------------------------------------------------------------------------
+
+/// How a resume is answered.
+priv enum Resume { Refused, Replay { head: i64, groups: Vec<Group>, subagents: Set<str>, projects: db.Rows } }
+
+/// Everything a resume reads, in one snapshot: nothing can be pruned between the check and the read.
+priv fn read_resume(mut d: db.Db, after: i64) -> Resume needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let head = orch_read.latest_application_sequence(mut d)?
+    if !can_resume(mut d, after, head)? { return .Refused }
+    let subagents: Set<str> = Set.new()
+    let rows = db.query(mut d, SUBAGENTS_SQL, [])?
+    for i in 0..rows.len() { let _ = subagents.insert(rows.text(i, 0)) }
+    let groups: Vec<Group> = []
+    if after < head {
+        let tail = read_tail(mut d, after, head, RESUME_MAX_GAP + 1, mut subagents)?
+        let from: u64 = 0
+        while from < tail.changes.len() {
+            let to = std.num.min(from + REPLAY_GROUP, tail.changes.len())
+            groups.push(read_group(mut d, tail.changes.view_of()[from..to])?)
+            from = to
+        }
+    }
+    .Replay { head, groups: move groups, subagents: move subagents, projects: project_rows(mut d, .All)? }
+}
+
+priv fn prepare_failed(f: Failure) -> rpc.Exit { shell_error("Failed to prepare the application shell stream", f) }
+
+/// `OrchestrationV2GetShellSnapshotError`, the one error every shell method has.
+priv fn shell_error(message: str, f: Failure) -> rpc.Exit {
+    let cause: std.bytes.Bytes = std.bytes.Bytes.new()
+    cause.push_str("{\"name\":\"ProjectionStoreReadError\",\"message\":")
+    std.json.push_str(mut cause, f.reason)
+    cause.push_byte('}')
+    rpc.Exit.fail(contracts.OrchestrationV2GetShellSnapshotError { message: message.clone(), cause: .Some(contracts.Json { text: cause.to_str() ?? "null" }) })
+}
+
+priv const SYNCHRONIZED: str = "{\"kind\":\"synchronized\"}"
+priv const SNAPSHOT_REQUIRED: str = "{\"kind\":\"snapshot-required\"}"
+
+pub fn open_shell(c: rpc.Call) -> rpc.Exit needs { Streams, Identities, store.Store, core.Bus, std.sys.Fs, std.sys.Clock } {
+    let input: contracts.OrchestrationV2SubscribeShellInput = try { c.input()? } catch { bad => return bad.exit() }
+    forget_ended()
+    // Watch before reading, or a change in between is lost.
+    core.Bus.watch(c.feed, orch_read.EVENTS_TOPIC)
+    core.Bus.watch(c.feed, IDENTITIES_TOPIC)
+    let identities = Identities.position()
+    let marker = input.request_completion_marker == .Some(true)
+    if input.after_sequence is .Some(after) {
+        let got = try { reading { mut d => read_resume(mut d, after)? }? } catch { e => return prepare_failed(sql_failure(e)) }
+        if got is .Replay { head, groups, subagents, projects } {
+            return try { replay(c, head, groups, subagents, projects, identities, input.known_project_identities, marker)? } catch {
+                db.SqlError { code, message } => prepare_failed(sql_failure(db.SqlError { code, message }))
+                contracts.DecodeError { at, expected } => prepare_failed(row_failure(contracts.DecodeError { at, expected }))
+            }
+        }
+        if input.http_snapshot_fallback {
+            let _ = c.push_json(SNAPSHOT_REQUIRED)
+            return rpc.Exit.void()
+        }
+    }
+    let options = Options { omit_idle_subagents: input.omit_idle_subagents == .Some(true), omit_older_settled: input.omit_older_settled == .Some(true) }
+    let loaded = try { load_snapshot(options)? } catch { f => return prepare_failed(f) }
+    let Snapshot { shell, resolved, subagents } = move loaded
+    let state = State { cursor: shell.snapshot_sequence, identities, subagents: move subagents, sent: Map.new(), enriched: .None, armed: false }
+    let marked: Option<str> = if resolved.is_empty() { .None } else { enrichment_frame(shell.snapshot_sequence, shell.projects, resolved, shell.older_settled, mut state.enriched) }
+    let _ = c.push_json(snapshot_item(shell))
+    if marked is .Some(json) { let _ = c.push_json(json) }
+    if marker { let _ = c.push_json(SYNCHRONIZED) }
+    Streams.put(c.feed, move state)
+    .Open
+}
+
+priv fn snapshot_item(shell: contracts.OrchestrationV2ShellSnapshot) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096 + shell.threads.len() * 2400)
+    out.push_str("{\"kind\":\"snapshot\",\"snapshot\":")
+    contracts.encode_into(shell, mut out)
+    out.push_byte('}')
+    out.to_str() ?? ""
+}
+
+priv fn replay(c: rpc.Call, head: i64, groups: Vec<Group>, subagents: Set<str>, projects: db.Rows, identities: u64, named: Option<str>, marker: bool) -> rpc.Exit needs { Streams, Identities, core.Bus, std.sys.Clock } fails { db.SqlError, contracts.DecodeError } {
+    let state = State { cursor: head, identities, subagents: subagents.clone(), sent: Map.new(), enriched: .None, armed: false }
+    let known_projects = project_shells(projects)?
+    let resolved = enrich(mut known_projects)
+    let roots = resume_roots(known_projects, resolved, named)
+    if !roots.is_empty() && enrichment_frame(head, known_projects, roots, .None, mut state.enriched) is .Some(json) { let _ = c.push_json(json) }
+    // A replayed shell and the live tail are compared apart, as their streams are in TypeScript.
+    let sent: Map<str, Sent> = Map.new()
+    let now = core.now_ms()
+    for g in groups { for json in frames(g, now, mut sent, mut state.enriched)? { let _ = c.push_json(json) } }
+    if marker { let _ = c.push_json(SYNCHRONIZED) }
+    Streams.put(c.feed, move state)
+    .Open
+}
+
+priv fn read_live(mut d: db.Db, after: i64, mut subagents: Set<str>) -> (Tail, Option<Group>) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let tail = read_tail(mut d, after, std.i64.MAX, PULL_EVENTS, mut subagents)?
+    let group: Option<Group> = if tail.changes.is_empty() { .None } else { .Some(read_group(mut d, tail.changes)?) }
+    (move tail, move group)
+}
+
+/// Sends what changed since the cursor.
+priv fn advance(c: rpc.Call, mut s: State) needs { store.Store, Identities, core.Bus, std.sys.Fs, std.sys.Clock } fails { db.SqlError, contracts.DecodeError } {
+    let after = s.cursor
+    let subagents: Set<str> = std.mem.take(mut s.subagents)
+    let (tail, group) = reading { mut d => read_live(mut d, after, mut subagents)? }?
+    s.subagents = move subagents
+    s.cursor = tail.through
+    if group is .Some(g) {
+        for json in frames(g, core.now_ms(), mut s.sent, mut s.enriched)? { let _ = c.push_json(json) }
+    }
+    if refresh_identities(mut s)? is .Some(json) { let _ = c.push_json(json) }
+    if tail.more {
+        s.armed = true
+        core.Bus.again(c.feed)
+    }
+}
+
+/// The first pull after a quiet time opens the window; the one after it sends what gathered.
+pub fn pull_shell(c: rpc.Call) -> rpc.Exit needs { Streams, Identities, store.Store, core.Bus, std.sys.Fs, std.sys.Clock } {
+    let .Some(s) = Streams.take(c.feed) else { return .Open }
+    if !s.armed {
+        s.armed = true
+        core.Bus.rest(c.feed, WINDOW_MS)
+        core.Bus.again(c.feed)
+        Streams.put(c.feed, move s)
+        return .Open
+    }
+    s.armed = false
+    let done: Option<Failure> = try { advance(c, mut s)?; .None } catch {
+        db.SqlError { code, message } => .Some(sql_failure(db.SqlError { code, message }))
+        contracts.DecodeError { at, expected } => .Some(row_failure(contracts.DecodeError { at, expected }))
+    }
+    if done is .Some(f) { return shell_error("Failed while streaming the application shell", f) }
+    if !c.cancelled() { Streams.put(c.feed, move s) }
+    .Open
+}
