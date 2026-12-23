@@ -110,6 +110,8 @@ const runServer = async (server: string, c: Case, scenario: any, input: any) => 
   let at = "";
   try {
     const { rpc } = await session(running);
+    // Which modes fx takes is known from its first check; a turn sent before that is refused once and retried.
+    if (driver === "fx") await sleep(3000);
     const send = (command: any) => rpc.call("orchestration.dispatchCommand", command);
     const existing = all("SELECT project_id FROM projection_projects WHERE deleted_at IS NULL")[0]?.project_id;
     if (existing) await rpc.call("projects.mutate", { type: "project.delete", commandId: "drop-project", projectId: existing }).catch(() => {});
