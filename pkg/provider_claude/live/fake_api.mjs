@@ -56,9 +56,16 @@ http
         sse(res, "content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } });
         sse(res, "content_block_stop", { index: 0 });
       };
+      if (words.includes("[SUGGESTION MODE:")) await text(["run the tests"], 5);
+      // A steer lands beside the running tool's result, wrapped in a reminder.
+      else if (words.includes("SAY_STEERED") || (tool && JSON.stringify(last).includes("SAY_STEERED"))) await text(["Steered."], 5);
+      else
       // Plan mode wants the plan in the file it names before ExitPlanMode.
       if (tool && String(tool.tool_use_id).startsWith("toolu_planfile_")) call("toolu_plan_" + n, "ExitPlanMode", { plan: "# Plan\n\n1. Do the thing." });
       else if (tool) await text(["Tool ", "finished."], 5);
+      else if (words.includes("RUN_LONG")) call("toolu_long_" + n, "Bash", { command: "for i in 1 2 3; do echo line$i; sleep 1; done", description: "Print lines" });
+      else if (words.includes("RUN_BACKGROUND")) call("toolu_bg_" + n, "Bash", { command: "sleep 4; echo background-done", description: "Sleep in the background", run_in_background: true });
+      else if (words.includes("background-done") || words.includes("<task-notification>")) await text(["The background command finished."], 5);
       else if (words.includes("RUN_TOOL")) call("toolu_run_" + n, "Bash", { command: "touch approved.txt && echo approved-run", description: "Write a marker" });
       else if (words.includes("ASK_ME"))
         call("toolu_ask_" + n, "AskUserQuestion", {
