@@ -72,6 +72,47 @@ class World {
     });
     return messageId;
   }
+  /** Kills the server and starts another on the same data. */
+  async crash() {
+    process.kill(this.server.pid, "SIGKILL");
+    await sleep(500);
+    await this.reopen();
+  }
+  /** Stops it as a supervisor does; answers how long that took. */
+  async restart() {
+    const at = Date.now();
+    await this.server.stop();
+    const ms = Date.now() - at;
+    await this.reopen();
+    return ms;
+  }
+  async reopen() {
+    Object.assign(this, await World.open(this.api, this.server.root));
+  }
+  /** Waits until every run but these has ended and nothing new started for a while. */
+  async settled(threadId: string, except: string[] = []) {
+    let quiet = 0;
+    await this.until("the thread is quiet", () => {
+      const open = this.rows("runs", threadId).some((r) => !TERMINAL_RUN.has(r.status) && !except.includes(r.userMessageId));
+      quiet = open ? 0 : quiet + 1;
+      return quiet > 60;
+    });
+  }
+  async afterRestart(threadId: string, first: string) {
+    const run = await this.ended(threadId, first);
+    await this.settled(threadId);
+    const b = await this.send(threadId, "after the restart");
+    expect("next run", (await this.ended(threadId, b)).status, "completed");
+    return `first run ${run.status}; ${this.rows("runs", threadId).length} runs; ${outline(this, threadId)}`;
+  }
+  sessions(threadId: string): any[] {
+    const db = new DatabaseSync(path.join(this.server.baseDir, "userdata/statev2.sqlite"), { readOnly: true });
+    try {
+      return (db.prepare("select s.payload_json p from orchestration_v2_projection_provider_sessions s join orchestration_v2_projection_provider_session_bindings b using (provider_session_id) where b.thread_id = ?").all(threadId) as any[]).map((r) => JSON.parse(r.p));
+    } finally {
+      db.close();
+    }
+  }
   run = (threadId: string, messageId: string) => this.rows("runs", threadId).find((r) => r.userMessageId === messageId);
   reply = (threadId: string) =>
     this.rows("turn_items", threadId)
@@ -181,16 +222,58 @@ const scenarios: Record<string, (w: World) => Promise<string>> = {
     const t = await w.thread();
     const a = await w.send(t, "[[slow:100:50]]");
     await w.streaming(t, "para3");
-    process.kill(w.server.pid, "SIGKILL");
-    await sleep(500);
-    w.rpc.close?.();
-    Object.assign(w, await World.open(w.api, w.server.root));
+    await w.crash();
+    return w.afterRestart(t, a);
+  },
+  async restartStopped(w) {
+    const t = await w.thread();
+    const a = await w.send(t, "[[slow:100:50]]");
+    await w.streaming(t, "para3");
+    const ms = await w.restart();
+    if (ms > 9_000) throw new Error(`it took ${ms} ms to stop`);
+    return w.afterRestart(t, a);
+  },
+  async restartQueued(w) {
+    const t = await w.thread();
+    const a = await w.send(t, "[[slow:100:50]]");
+    const b = await w.send(t, "waiting behind", { type: "queue_after_active" });
+    await w.streaming(t, "para3");
+    await w.crash();
     const run = await w.ended(t, a);
-    await sleep(1500);
-    for (const r of w.rows("runs", t)) if (!TERMINAL_RUN.has(r.status)) await w.until("continued run ends", () => TERMINAL_RUN.has(w.rows("runs", t).find((x) => x.id === r.id).status));
-    const b = await w.send(t, "after the restart");
-    expect("next run", (await w.ended(t, b)).status, "completed");
-    return `first run ${run.status}; ${w.rows("runs", t).length} runs; ${outline(w, t)}`;
+    await w.settled(t, [b]);
+    const held = w.run(t, b);
+    await w.command("queue.resume", { threadId: t });
+    await w.ended(t, b);
+    return `first run ${run.status}; second ${held.status} held ${held.queueHeld}; ${outline(w, t)}`;
+  },
+  async restartApproval(w) {
+    const t = await w.thread("approval-required");
+    const a = await w.send(t, "[[edit-files]]");
+    await w.until("a request", () => w.rows("runtime_requests", t).find((r) => r.status === "pending"));
+    await w.crash();
+    const run = await w.ended(t, a);
+    await w.settled(t);
+    const requests = w.rows("runtime_requests", t).map((r) => `${r.status}/${r.responseCapability.type}`);
+    return `run ${run.status}; request ${requests}; ${w.rows("runs", t).length} runs; ${outline(w, t)}`;
+  },
+  async restartTwice(w) {
+    const t = await w.thread();
+    const a = await w.send(t, "[[slow:100:50]]");
+    await w.streaming(t, "para3");
+    await w.crash();
+    await w.until("the continuation runs", () => w.rows("runs", t).some((r) => r.restartContinuationOfRunId && r.status === "running"));
+    await w.crash();
+    return w.afterRestart(t, a);
+  },
+  async restartIdle(w) {
+    const t = await w.thread();
+    const a = await w.send(t, "hello");
+    await w.ended(t, a);
+    await w.until("the session is stored", () => w.sessions(t).length > 0);
+    await w.crash();
+    const b = await w.send(t, "again");
+    expect("run", (await w.ended(t, b)).status, "completed");
+    return `${w.sessions(t).map((s) => s.status).join(",")}; ${outline(w, t)}`;
   },
 };
 

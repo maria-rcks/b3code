@@ -1,0 +1,487 @@
+/// What a dead or stopping server leaves behind is settled here, before anything new runs: open runs are
+/// cancelled with a notice, prompts nobody accepted wait for a person or are sent again, and the turn that
+/// was cut goes on (ProviderRuntimeRecoveryService.ts).
+///
+/// Covers [[Recovery.Live]], [[reconcile]], [[prepare_for_shutdown]], [[plan_recovery]].
+namespace orch_run
+
+const MAX_RESENDS: u64 = 3
+
+enum Trigger { Startup, Shutdown }
+
+pub bundle Recovering = { orch_core.Lane, orch_model.LiveSessions, orch_model.EventSink, RunSettings, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log }
+
+/// Up once the last process's work is settled; layers above it may start new work.
+pub shareable service Recovery {
+    fn runs_ended() -> u64
+}
+
+pub layer Recovery.Live: Recovery needs { Recovering } {
+    let ended: u64 = recover()
+    defer settle_shutdown()
+
+    fn runs_ended() -> u64 { ended }
+}
+
+priv fn recover() -> u64 needs { Recovering } {
+    let ended = reconcile(.Startup)
+    orch_core.recover_delegated_tasks()
+    ended
+}
+
+priv fn settle_shutdown() needs { Recovering } { let _ = reconcile(.Shutdown) }
+
+struct Settled { ended_runs: u64 = 0, resends: Vec<orch_model.PendingEffect> = [] }
+
+priv fn listed(r: Result<Vec<str>, db.SqlError>) -> Vec<str> needs { std.Log } {
+    match r {
+        .Ok(ids) => ids.clone()
+        .Err(e) => {
+            std.Log.error("could not look for interrupted work", [std.log.Field.Str("cause", e.message)])
+            []
+        }
+    }
+}
+
+/// Settles every thread with open work, then the outbox. One thread that fails does not keep the others.
+fn reconcile(trigger: Trigger) -> u64 needs { Recovering } {
+    let ids: Vec<str> = listed(try recovery_thread_ids())
+    let ended: u64 = 0
+    let resends: Vec<orch_model.PendingEffect> = []
+    // Sessions several threads share stop with the first; the others still count them as alive.
+    let stopped: Map<str, contracts.OrchestrationV2ProviderSession> = Map.new()
+    for id in ids {
+        match (try reconcile_thread(id, trigger, mut stopped)) {
+            .Ok(s) => {
+                ended += s.ended_runs
+                resends.append_cloned(s.resends)
+            }
+            .Err(e) => std.Log.error("could not settle a thread's interrupted work", [std.log.Field.Str("thread", id), std.log.Field.Str("cause", e.message)])
+        }
+    }
+    match (try store.write { mut d => orch_core.reconcile_after_process_loss(mut d)? }) {
+        .Ok(left) => if left.0 + left.1 + ended.to_i64() > 0 { std.Log.info("settled what the server left open", [std.log.Field.Uint("runs", ended), std.log.Field.Int("effects_requeued", left.0), std.log.Field.Int("effects_cancelled", left.1)]) }
+        .Err(e) => std.Log.error("could not settle the outbox", [std.log.Field.Str("cause", e.message)])
+    }
+    // After that, since it cancels every unsettled start. A crash before this leaves the run unstarted, so
+    // the next recovery sends it again.
+    if !resends.is_empty() {
+        let sent = try orch_model.EventSink.write(orch_model.Write { effects: resends })
+        if sent is .Err(e) { std.Log.error("could not send interrupted prompts again", [std.log.Field.Str("cause", e.message)]) }
+    }
+    ended
+}
+
+fn reconcile_thread(id: str, trigger: Trigger, mut stopped: Map<str, contracts.OrchestrationV2ProviderSession>) -> Settled needs { Recovering } fails { db.SqlError } {
+    let now = contracts.DateTime { epoch_ms: core.now_ms() }
+    let word: str = if trigger is .Startup { "startup" } else { "shutdown" }
+    let plan = orch_core.Plan { command_id: "command:runtime-reconcile:$word:$id:${core.iso(now.epoch_ms)}", command_type: "provider-runtime.reconcile", now }
+    let known = stopped.clone()
+    let read: (Option<contracts.OrchestrationV2ThreadProjection>, orch_core.Plan, Settled) = store.read { mut d =>
+        let p = plan.clone()
+        let state = recovery_state(mut d, id)?
+        let out = Settled {}
+        if state is .Some(s) { out = plan_recovery(mut d, mut p, s, trigger, RunSettings.continue_after_restart(s.thread.project_id.value), known)? }
+        (state, p, out)
+    }?
+    let .Some(state) = read.0 else { return Settled {} }
+    for s in state.provider_sessions { if !(s.status is .Stopped | .Error) { let _ = stopped.insert(s.id.value.clone(), s.clone()) } }
+    let p = read.1.clone()
+    let reason = stopped_because(trigger)
+    if p.events.is_empty() {
+        let types: Vec<str> = orch_model.PROCESS_BOUND
+        let _ = store.write { mut d => orch_core.cancel_unsettled(mut d, id, types, reason)? }?
+        return read.2.clone()
+    }
+    let _ = orch_core.Lane.commit(.Command(orch_core.CommandCommit {
+        receipt: orch_core.Receipt { command_id: p.command_id.clone(), aggregate_id: id.clone(), command_type: p.command_type.clone(), accepted_at: core.iso(now.epoch_ms) },
+        events: p.events.clone(), effects: p.effects.clone(), cancel: .Some((orch_model.PROCESS_BOUND, reason)),
+    }))?
+    read.2.clone()
+}
+
+priv fn stopped_because(t: Trigger) -> str { "Cancelled because the server ${if t is .Startup { "restarted" } else { "shut down" }} before the provider work completed." }
+
+/// Work a restart took from each provider thread, and the ids already named.
+struct Losses { by_thread: std.OrderedMap<str, Vec<contracts.OrchestrationV2RestartCancelledBackgroundWork>> = std.OrderedMap.new(), native_ids: Set<str> = Set.new() }
+
+fn Losses.add(mut l: Losses, provider_thread_id: str, w: contracts.OrchestrationV2RestartCancelledBackgroundWork) {
+    let all = l.by_thread.get_cloned(provider_thread_id) ?? []
+    all.push(w.clone())
+    let _ = l.by_thread.insert(provider_thread_id.clone(), all)
+}
+
+fn Losses.item(mut l: Losses, p: contracts.OrchestrationV2ThreadProjection, item: contracts.OrchestrationV2TurnItem) {
+    if !is_background_item(item) { return }
+    let awaiting = awaiting_thread_id(item, p.runs)
+    let own = orch_model.item_provider_thread_id(item)
+    let resume: Option<str> = .None
+    if own != awaiting && own is .Some(o) { for t in p.provider_threads { if t.id.value == o && t.native_thread_ref is .Some(r) { resume = r.native_id.clone() } } }
+    let .Some(work) = cancelled_item_work(item, resume) else { return }
+    let native: Option<str> = match orch_model.item_native_item_ref(item) { .Some(r) => r.native_id.clone(), .None => .None }
+    // The roster lists this shell too, by its own id or the item's: name it once and keep its wait.
+    if item is .CommandExecution(_) && native is .Some(n) {
+        for t in p.provider_threads {
+            if awaiting != .Some(t.id.value.clone()) { continue }
+            for task in t.pending_background_tasks {
+                if orch_model.task_task_id(task) != n && orch_model.task_native_item_id(task) != .Some(n.clone()) { continue }
+                if orch_model.task_awaited(task) { work.awaited = true }
+                let _ = l.native_ids.insert(orch_model.task_task_id(task))
+                break
+            }
+        }
+    }
+    if awaiting is .Some(a) { l.add(a, work) }
+    if native is .Some(n) { let _ = l.native_ids.insert(n.clone()) }
+}
+
+priv fn is_background_item(item: contracts.OrchestrationV2TurnItem) -> bool { item is .CommandExecution(_) | .DynamicTool(_) | .Subagent(_) }
+priv fn is_app_task(s: contracts.OrchestrationV2Subagent) -> bool { s.origin is .AppOwned && (s.child_thread_id.is_some() || s.remote_child.is_some()) }
+priv fn is_open_run(r: contracts.OrchestrationV2Run) -> bool { r.status is .Preparing | .Starting | .Running | .Waiting }
+
+/// `cancelledItem`
+priv fn cancelled_item(item: contracts.OrchestrationV2TurnItem, now: contracts.DateTime) -> contracts.OrchestrationV2TurnItem {
+    let ended = settled(item, .Cancelled, now)
+    if ended is .SecretRequest(s) && s.secret_status is .Pending { return .SecretRequest(contracts.OrchestrationV2TurnItemSecretRequest { secret_status: .Cancelled, ..s.clone() }) }
+    ended
+}
+
+/// Which optional fields recovery's events carry: the run and its provider, and a node where given.
+priv fn run_and(r: contracts.OrchestrationV2Run, node: Option<contracts.NodeId>, now: contracts.DateTime) -> orch_core.Scope {
+    orch_core.Scope { thread_id: r.thread_id.clone(), run_id: .Some(r.id.clone()), node_id: node.clone(), provider_instance_id: .Some(r.provider_instance_id.clone()), occurred_at: now }
+}
+priv fn node_of(item: contracts.OrchestrationV2TurnItem) -> Option<contracts.NodeId> { match orch_model.item_node_id(item) { .Some(n) => .Some(contracts.NodeId { value: n.clone() }), .None => .None } }
+priv fn run_of(item: contracts.OrchestrationV2TurnItem) -> Option<contracts.RunId> { match orch_model.item_run_id(item) { .Some(n) => .Some(contracts.RunId { value: n.clone() }), .None => .None } }
+
+/// `rewindUnacceptedRuns`: a run is marked running before its provider accepts the prompt, so only a
+/// provider turn of one of its attempts proves the prompt arrived. The others count as never started.
+priv fn rewind_unaccepted(mut d: db.Db, p: contracts.OrchestrationV2ThreadProjection) -> contracts.OrchestrationV2ThreadProjection needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let run_of_attempt: Map<str, str> = Map.new()
+    let unaccepted: Set<str> = Set.new()
+    for r in p.runs {
+        if !(r.status is .Running || (r.status is .Starting && r.started_at.is_some())) { continue }
+        if r.active_attempt_id is .Some(a) {
+            let _ = run_of_attempt.insert(a.value.clone(), r.id.value.clone())
+            let _ = unaccepted.insert(r.id.value.clone())
+        }
+    }
+    accept_turns(mut unaccepted, run_of_attempt, p.provider_turns)
+    if unaccepted.is_empty() { return p.clone() }
+    let asked: Vec<str> = []
+    for a in p.attempts { if unaccepted.contains(a.run_id.value) { let _ = run_of_attempt.insert(a.id.value.clone(), a.run_id.value.clone()) } }
+    for (attempt, run) in run_of_attempt.entries() { if unaccepted.contains(run) { asked.push(attempt.clone()) } }
+    // The recovery rows leave out ended turns, such as one a steer replaced.
+    let ended = orch_core.records(mut d, p.thread.id.value, [.ProviderTurns], orch_model.Filter { provider_turn_attempt_ids: .Some(asked) })?
+    if ended is .Some(e) { accept_turns(mut unaccepted, run_of_attempt, e.provider_turns) }
+    let out = p.clone()
+    out.runs = [if unaccepted.contains(r.id.value) { contracts.OrchestrationV2Run { status: .Starting, started_at: .None, ..r.clone() } } else { r.clone() } for r in p.runs]
+    out
+}
+
+priv fn accept_turns(mut unaccepted: Set<str>, run_of_attempt: Map<str, str>, turns: Vec<contracts.OrchestrationV2ProviderTurn>) {
+    for t in turns { if t.run_attempt_id is .Some(a) && run_of_attempt.get_cloned(a.value) is .Some(run) { let _ = unaccepted.remove(run) } }
+}
+
+/// `reconcileProjection`: everything one thread needs, as events and effects in `p`.
+fn plan_recovery(mut d: db.Db, mut p: orch_core.Plan, stored: contracts.OrchestrationV2ThreadProjection, trigger: Trigger, go_on: bool, stopped: Map<str, contracts.OrchestrationV2ProviderSession>) -> Settled needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { db.SqlError } {
+    let now = p.now
+    let all = rewind_unaccepted(mut d, stored)?
+    let thread_id = all.thread.id.clone()
+    let bare = orch_core.Scope { thread_id: thread_id.clone(), occurred_at: now }
+    let losses = Losses {}
+    let out = Settled {}
+
+    let runs: Vec<contracts.OrchestrationV2Run> = []
+    for r in all.runs {
+        if !is_open_run(r) { continue }
+        // Its checkpoint is captured after the restart, which ends the run.
+        if r.status is .Waiting && has_open_capture(mut d, r.id.value)? { continue }
+        runs.push(r.clone())
+    }
+
+    // ---- questions ---------------------------------------------------------------------------
+    let questions: Vec<contracts.OrchestrationV2RuntimeRequest> = []
+    let by_message: Set<str> = Set.new()
+    let expired: Vec<contracts.OrchestrationV2RuntimeRequest> = []
+    for r in all.runtime_requests {
+        if !(r.status is .Pending) { continue }
+        let card = question_card(all.turn_items, r.id.value)
+        let same_node = card is .Some(c) && c.node_id == .Some(r.node_id.clone())
+        // The lost callback cannot resume; a stored question can be answered by a new message.
+        let askable = r.kind is .UserInput && r.response_capability is .Live(_) && same_node && card is .Some(c) && !c.questions.is_empty()
+            && !c.questions.any({ q => contracts.trim_js(q.question).is_empty() }) && !is_native_child(all.thread)
+        if askable { questions.push(r.clone()) }
+        if askable || (r.response_capability is .Message(_) && (!(r.kind is .UserInput) || same_node)) { let _ = by_message.insert(r.node_id.value.clone()) } else { expired.push(r.clone()) }
+    }
+    let task_nodes: Set<str> = Set.new()
+    for s in all.subagents { if is_app_task(s) { let _ = task_nodes.insert(s.id.value.clone()) } }
+    for i in all.turn_items { if i is .Subagent(s) && is_app_task_item(i) { let _ = task_nodes.insert(s.subagent_id.value.clone()) } }
+
+    // ---- prompts nobody accepted ---------------------------------------------------------------
+    let unstarted: Vec<contracts.OrchestrationV2Run> = []
+    for r in runs {
+        if !(r.status is .Starting) || !orch_core.never_started(r) || all.provider_turns.any({ t => t.run_attempt_id == r.active_attempt_id }) { continue }
+        let asks = all.runtime_requests.any({ q => q.status is .Pending && all.nodes.any({ n => n.id == q.node_id && n.run_id == .Some(r.id.clone()) }) })
+        if !asks { unstarted.push(r.clone()) }
+    }
+    let queued: Vec<contracts.OrchestrationV2Run> = [r.clone() for r in all.runs if r.status is .Queued]
+    let messages: Vec<contracts.OrchestrationV2ConversationMessage> = []
+    if !unstarted.is_empty() || !queued.is_empty() {
+        let ids: Vec<str> = [r.user_message_id.value.clone() for r in unstarted]
+        for r in queued { ids.push(r.user_message_id.value.clone()) }
+        let read = orch_core.records(mut d, thread_id.value, [.Messages], orch_model.Filter { message_ids: .Some(ids) })?
+        if read is .Some(x) { messages = x.messages.clone() }
+    }
+    // A person's message waits, held, for them to look at. Nobody reviews an agent's or a schedule's, so
+    // it is sent again.
+    let retryable: Vec<contracts.OrchestrationV2Run> = []
+    let resent: Vec<contracts.OrchestrationV2Run> = []
+    for r in unstarted {
+        let at = messages.find_index { m => m.id == r.user_message_id }
+        let .Some(i) = at else { continue }
+        let m = messages[i].clone()
+        if is_persons(m) {
+            retryable.push(r.clone())
+            continue
+        }
+        if !go_on || m.notification.is_some() || m.delegated_completion.is_some() || (m.scheduled_task_id.is_none() && !(m.creation_source is .Mcp)) { continue }
+        if continuation_blocked(all, r, now, false) || stop_requested(mut d, all.thread, r)? { continue }
+        let command_id = "command:restart-resend:${r.id.value}"
+        let earlier: u64 = 0
+        for e in orch_core.effects_of_command(mut d, command_id)? { if e.attempt_count > 0 { earlier += 1 } }
+        // A prompt whose start keeps crashing the server would otherwise be sent forever.
+        if earlier >= MAX_RESENDS {
+            std.Log.warn("not sending a prompt again that restarts cut too many times", [std.log.Field.Str("thread", thread_id.value), std.log.Field.Str("run", r.id.value)])
+            continue
+        }
+        resent.push(r.clone())
+        out.resends.push(orch_model.PendingEffect { id: "effect:restart-resend:${r.id.value}:${p.command_id}", command_id, thread_id: thread_id.value.clone(), request: .ProviderTurnStart(contracts.OrchestrationEffectRequestV2ProviderTurnStart { run_id: r.id.clone() }) })
+    }
+    for r in resent { p.run_updated(run_and(r, .None, now), r) }
+    let kept: Vec<contracts.OrchestrationV2Run> = retryable.clone()
+    kept.append_cloned(resent)
+    for r in kept {
+        for a in all.attempts { if r.active_attempt_id == .Some(a.id.clone()) && a.status is .Running { p.run_attempt_updated(run_and(r, .Some(a.root_node_id.clone()), now), contracts.OrchestrationV2RunAttempt { status: .Pending, started_at: .None, ..a.clone() }) } }
+        for n in all.nodes { if r.root_node_id == .Some(n.id.clone()) && n.status is .Running { p.node_updated(run_and(r, .Some(n.id.clone()), now), contracts.OrchestrationV2ExecutionNode { status: .Pending, started_at: .None, ..n.clone() }) } }
+    }
+    for item in prompts_of(mut d, thread_id.value, retryable)? {
+        if !messages.any({ m => m.id == item.message_id && is_persons(m) }) { continue }
+        p.turn_item_updated(orch_core.Scope { run_id: item.run_id.clone(), ..bare.clone() }, .UserMessage(contracts.OrchestrationV2TurnItemUserMessage { input_intent: .QueuedTurn, status: .Pending, started_at: .None, completed_at: .None, updated_at: now, ..item.clone() }))
+    }
+    runs = [r.clone() for r in runs if !kept.any({ k => k.id == r.id })]
+
+    // ---- the queue waits for a person ----------------------------------------------------------
+    let held: Vec<contracts.OrchestrationV2Run> = retryable.clone()
+    held.append_cloned(orch_core.delivery_order(queued, messages))
+    for i in 0..held.len() {
+        let r = held[i].clone()
+        if messages.any({ m => m.id == r.user_message_id && orch_core.is_buffered_notification(m) }) {
+            runs.push(r)
+            continue
+        }
+        if orch_core.is_held_run(r) && retryable.is_empty() { continue }
+        let next = contracts.OrchestrationV2Run { status: .Queued, queue_held: .Some(true), ..r.clone() }
+        if !retryable.is_empty() { next.queue_position = .Some(.Some(i.to_i64() + 1)) }
+        p.run_updated(run_and(r, .None, now), next)
+    }
+
+    // ---- resumes after a usage limit that were not sent ----------------------------------------
+    let unsent: Vec<contracts.OrchestrationV2Run> = [r.clone() for r in runs if r.started_at.is_none() && r.usage_limit_continuation_of_run_id.is_some()]
+    let unsent_items: Set<str> = Set.new()
+    if !unsent.is_empty() {
+        // The unsent resume spent the request id; a new one lets the worker send it again.
+        if (all.thread.limit_recovery ?? .None) is .Some(limit) && limit.auto_resume {
+            let t = contracts.OrchestrationV2AppThread { limit_recovery: .Some(.Some(contracts.OrchestrationV2LimitRecovery { request_id: .Some(contracts.CommandId { value: p.command_id.clone() }), ..limit.clone() })), updated_at: now, ..all.thread.clone() }
+            p.thread_changed(bare, .ThreadMetadataUpdated, t)
+        }
+        for item in prompts_of(mut d, thread_id.value, unsent)? {
+            let _ = unsent_items.insert(item.id.value.clone())
+            let next = contracts.OrchestrationV2TurnItemUserMessage { input_intent: .QueuedTurn, updated_at: now, ..item.clone() }
+            if item.status is .Pending | .Running | .Waiting {
+                next.status = .Cancelled
+                next.completed_at = .Some(now)
+            }
+            p.turn_item_updated(orch_core.Scope { run_id: item.run_id.clone(), ..bare.clone() }, .UserMessage(next))
+        }
+    }
+
+    for q in questions { p.runtime_request_updated(orch_core.Scope { node_id: .Some(q.node_id.clone()), ..bare.clone() }, contracts.OrchestrationV2RuntimeRequest { response_capability: .Message(contracts.OrchestrationV2RuntimeRequestResponseCapabilityMessage {}), ..q.clone() }) }
+    let gone: str = "The server ${if trigger is .Startup { "restarted" } else { "shut down" }} before this runtime request was resolved."
+    for r in expired {
+        p.runtime_request_updated(orch_core.Scope { node_id: .Some(r.node_id.clone()), ..bare.clone() }, contracts.OrchestrationV2RuntimeRequest {
+            status: if trigger is .Startup { .Expired } else { .Cancelled }, response_capability: .NotResumable(contracts.OrchestrationV2RuntimeRequestResponseCapabilityNotResumable { reason: gone.clone() }), resolved_at: .Some(now), ..r.clone()
+        })
+    }
+
+    // ---- the runs that were cut ----------------------------------------------------------------
+    for r in runs {
+        p.run_updated(run_and(r, .None, now), contracts.OrchestrationV2Run { status: .Cancelled, queue_position: .Some(.None), completed_at: .Some(now), ..r.clone() })
+        let attempts: Set<str> = Set.new()
+        for a in all.attempts {
+            if a.run_id != r.id { continue }
+            let _ = attempts.insert(a.id.value.clone())
+            if a.status is .Pending | .Running { p.run_attempt_updated(run_and(r, .Some(a.root_node_id.clone()), now), contracts.OrchestrationV2RunAttempt { status: .Cancelled, completed_at: .Some(now), ..a.clone() }) }
+        }
+        for n in all.nodes {
+            if n.run_id != .Some(r.id.clone()) || by_message.contains(n.id.value) || task_nodes.contains(n.id.value) || !orch_core.node_active(n.status) { continue }
+            p.node_updated(run_and(r, .Some(n.id.clone()), now), contracts.OrchestrationV2ExecutionNode { status: .Cancelled, completed_at: .Some(now), ..n.clone() })
+        }
+        for t in all.provider_turns {
+            if !(t.run_attempt_id is .Some(a) && attempts.contains(a.value)) || !(t.status is .Pending | .Running) { continue }
+            p.provider_turn_updated(run_and(r, .Some(t.node_id.clone()), now), contracts.OrchestrationV2ProviderTurn { status: .Cancelled, completed_at: .Some(now), ..t.clone() })
+        }
+        for m in all.messages { if m.run_id == .Some(r.id.clone()) && m.streaming { p.message_updated(run_and(r, m.node_id, now), contracts.OrchestrationV2ConversationMessage { streaming: false, updated_at: now, ..m.clone() }) } }
+        for item in all.turn_items {
+            if orch_model.item_run_id(item) != .Some(r.id.value.clone()) || unsent_items.contains(orch_model.item_id(item)) || is_app_task_item(item) { continue }
+            if orch_model.item_node_id(item) is .Some(n) && by_message.contains(n) { continue }
+            // These cards wait on the person, not on the run, and answer by message.
+            if item is .LinkRequest(_) | .FeedbackRequest(_) | .HandoffRequest(_) || !orch_core.is_work_active(orch_model.item_status(item)) { continue }
+            // The orchestrator queues a steer the provider never reported reading.
+            if item is .UserMessage(u) && u.status is .Pending && u.input_intent is .Steer | .PromotedQueuedToSteer { continue }
+            // A native subagent that is cut does not resume: the continuation starts it again.
+            if r.status is .Waiting || (item is .Subagent(s) && s.origin is .ProviderNative) { losses.item(all, item) }
+            p.turn_item_updated(run_and(r, node_of(item), now), cancelled_item(item, now))
+        }
+        // Queued runs and unsent resumes leave no visible turn behind, so there is nothing to explain.
+        if r.status is .Queued || unsent.any({ u => u.id == r.id }) { continue }
+        out.ended_runs += 1
+        p.turn_item_updated(run_and(r, r.root_node_id, now), .SystemNotice(contracts.OrchestrationV2TurnItemSystemNotice {
+            id: contracts.TurnItemId { value: orch_model.run_signal_turn_item_id(r.id.value, "server-recovery") }, thread_id: thread_id.clone(), run_id: .Some(r.id.clone()), node_id: r.root_node_id.clone(), provider_thread_id: r.provider_thread_id.clone(),
+            provider_turn_id: .None, native_item_ref: .None, parent_item_id: .None, ordinal: 0, status: .Completed, title: .Some(if trigger is .Startup { "Server restarted" } else { "Server shut down" }),
+            started_at: .Some(now), completed_at: .Some(now), updated_at: now, message: stopped_because(trigger),
+        }))
+    }
+    // A wait inside a turn dies with it; the results of its tasks wake the continuation instead.
+    for t in all.subagents {
+        if !(t.origin is .AppOwned) || !(t.completion_wake is .Some(.SettledOnly)) || !orch_core.is_work_active(t.status) || !(t.run_id is .Some(id) && runs.any({ r => r.id == id })) { continue }
+        p.subagent_updated(orch_core.task_scope(t, now), contracts.OrchestrationV2Subagent { completion_wake: .Some(.Always), updated_at: now, ..t.clone() })
+    }
+
+    // ---- work that outlived its run ------------------------------------------------------------
+    let stale_nodes: Set<str> = Set.new()
+    for item in all.turn_items {
+        let run = run_of(item)
+        if run is .Some(id) && runs.any({ r => r.id == id }) { continue }
+        if !is_background_item(item) || !orch_core.is_work_active(orch_model.item_status(item)) || is_app_task_item(item) { continue }
+        losses.item(all, item)
+        let scope = orch_core.Scope { run_id: run, node_id: node_of(item), provider_instance_id: .Some(instance_of(item, all)), ..bare.clone() }
+        p.turn_item_updated(scope, cancelled_item(item, now))
+        for n in all.nodes { if node_of(item) == .Some(n.id.clone()) && orch_core.node_active(n.status) && stale_nodes.insert(n.id.value.clone()) { p.node_updated(scope, contracts.OrchestrationV2ExecutionNode { status: .Cancelled, completed_at: .Some(now), ..n.clone() }) } }
+    }
+    let end = orch_core.WorkEnd { thread_id: thread_id.clone(), status: .Cancelled, completed_at: now }
+    for s in all.subagents { orch_core.end_native_subagent(mut p, all, s.id.value, end) }
+    orch_core.end_runless_turns(mut p, all, all.thread.provider_instance_id, end)
+
+    // ---- provider threads and sessions ---------------------------------------------------------
+    for t in all.provider_threads {
+        let active = t.status is .Active
+        if !active && t.pending_background_tasks.is_empty() { continue }
+        if t.owner_node_id.is_none() {
+            for task in t.pending_background_tasks {
+                // A subagent already named covers the shells it started.
+                if losses.native_ids.contains(orch_model.task_task_id(task)) || (orch_model.task_parent_task_id(task) is .Some(x) && losses.native_ids.contains(x)) { continue }
+                let _ = losses.native_ids.insert(orch_model.task_task_id(task))
+                losses.add(t.id.value, cancelled_task_work(task))
+            }
+        }
+        p.provider_thread_updated(orch_core.Scope { driver: .Some(t.driver.clone()), provider_instance_id: .Some(t.provider_instance_id.clone()), ..bare.clone() },
+            contracts.OrchestrationV2ProviderThread { status: if active { .Idle } else { t.status }, pending_background_tasks: [], updated_at: now, ..t.clone() })
+    }
+    for s in all.provider_sessions {
+        let failed = s.status is .Error
+        if s.status is .Stopped || (failed && s.extension_statuses.is_empty()) { continue }
+        let id = p.event_id(thread_id.value)
+        p.emit(.ProviderSessionAttached(contracts.OrchestrationV2DomainEventProviderSessionAttached {
+            id, type_: .ProviderSessionUpdated, thread_id: thread_id.clone(), driver: .Some(s.driver.clone()), provider_instance_id: .Some(s.provider_instance_id.clone()), occurred_at: now,
+            payload: contracts.OrchestrationV2ProviderSession { status: if failed { .Error } else { .Stopped }, extension_statuses: [], updated_at: now, last_error: if failed { s.last_error.clone() } else { .None }, ..s.clone() },
+        }))
+    }
+    for (provider_thread, work) in losses.by_thread.entries() {
+        let .Some(r) = latest_run_of(all.runs, provider_thread) else { continue }
+        let id = p.event_id(thread_id.value)
+        // An event of its own: a stale copy of the run could undo changes made meanwhile.
+        p.emit(.RunBackgroundWorkCancelled(contracts.OrchestrationV2DomainEventRunBackgroundWorkCancelled {
+            id, thread_id: thread_id.clone(), run_id: .Some(r.id.clone()), provider_instance_id: .Some(r.provider_instance_id.clone()), occurred_at: now,
+            payload: contracts.OrchestrationV2RunBackgroundWorkCancelled { run_id: r.id.clone(), restart_cancelled_background_work: merge_work(r.restart_cancelled_background_work.clone() ?? [], work) },
+        }))
+    }
+
+    if !go_on || !(trigger is .Startup) { return out }
+    let live = all.clone()
+    live.provider_sessions = sessions_at_start(all, stopped)
+    let .Some(run) = continuation_run(live, now) else { return out }
+    // An upgrade must not use up the crashes an unfinished turn is allowed.
+    let losses_so_far: i64 = 1
+    if run.restart_continuation_of_run_id is .Some(before) && !(run.status is .Completed | .Waiting) {
+        if orch_core.effect(mut d, "effect:restart-continuation:${before.value}")? is .Some(e) && e.request is .ProviderRuntimeContinue(c) { losses_so_far += c.process_loss_count ?? 0 }
+    }
+    p.effect("effect:restart-continuation:${run.id.value}", thread_id.value, .ProviderRuntimeContinue(contracts.OrchestrationEffectRequestV2ProviderRuntimeContinue { source_run_id: run.id.clone(), process_loss_count: .Some(losses_so_far) }))
+    out
+}
+
+/// A message a person wrote to be answered, not one the server or an agent sent.
+priv fn is_persons(m: contracts.OrchestrationV2ConversationMessage) -> bool { m.created_by is .User && m.scheduled_task_id.is_none() && m.notification.is_none() && m.delegated_completion.is_none() }
+
+/// `isProviderNativeSubagentThread`
+priv fn is_native_child(t: contracts.OrchestrationV2AppThread) -> bool { orch_core.is_native_subagent(t) }
+
+priv fn question_card(items: Vec<contracts.OrchestrationV2TurnItem>, request_id: str) -> Option<contracts.OrchestrationV2TurnItemUserInputRequest> {
+    let found: Option<contracts.OrchestrationV2TurnItemUserInputRequest> = .None
+    for i in items { if i is .UserInputRequest(q) && q.request_id.value == request_id { found = .Some(q.clone()) } }
+    found
+}
+
+priv fn has_open_capture(mut d: db.Db, run_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    for e in orch_core.effects_of_command(mut d, "command:effect:checkpoint.capture:$run_id")? { if e.status is .Pending | .Running && e.request is .CheckpointCapture(c) && c.run_id.value == run_id { return true } }
+    false
+}
+
+/// The user messages of these runs as they show in the thread.
+priv fn prompts_of(mut d: db.Db, thread_id: str, runs: Vec<contracts.OrchestrationV2Run>) -> Vec<contracts.OrchestrationV2TurnItemUserMessage> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    if runs.is_empty() { return [] }
+    let ids: Vec<Option<str>> = [Option<str>.Some(r.id.value.clone()) for r in runs]
+    let read = orch_core.records(mut d, thread_id, [.TurnItems], orch_model.Filter { turn_item_types: .Some(["user_message"]), turn_item_run_ids: .Some(ids) })?
+    let out: Vec<contracts.OrchestrationV2TurnItemUserMessage> = []
+    if read is .Some(p) { for i in p.turn_items { if i is .UserMessage(u) { out.push(u.clone()) } } }
+    out
+}
+
+/// `resolveStaleBackgroundItemProviderInstanceId`
+priv fn instance_of(item: contracts.OrchestrationV2TurnItem, p: contracts.OrchestrationV2ThreadProjection) -> contracts.ProviderInstanceId {
+    if run_of(item) is .Some(id) { for r in p.runs { if r.id == id { return r.provider_instance_id.clone() } } }
+    if item is .Subagent(s) { return s.provider_instance_id.clone() }
+    if orch_model.item_provider_thread_id(item) is .Some(t) { for x in p.provider_threads { if x.id.value == t { return x.provider_instance_id.clone() } } }
+    if p.provider_threads.is_empty() { p.thread.provider_instance_id.clone() } else { p.provider_threads[0].provider_instance_id.clone() }
+}
+
+/// The thread's sessions as they were before this pass stopped them for another thread.
+priv fn sessions_at_start(p: contracts.OrchestrationV2ThreadProjection, stopped: Map<str, contracts.OrchestrationV2ProviderSession>) -> Vec<contracts.OrchestrationV2ProviderSession> {
+    let out: Vec<contracts.OrchestrationV2ProviderSession> = p.provider_sessions.clone()
+    for t in p.provider_threads {
+        let .Some(id) = t.provider_session_id else { continue }
+        let .Some(was) = stopped.get_cloned(id.value) else { continue }
+        out = [s.clone() for s in out if s.id != was.id]
+        out.push(was.clone())
+    }
+    out
+}
+
+/// Before sessions close: keeps the turns to go on with, while their rows still say they run.
+fn prepare_for_shutdown() needs { Recovering } {
+    let ids: Vec<str> = listed(try restart_thread_ids())
+    for id in ids {
+        let now = contracts.DateTime { epoch_ms: core.now_ms() }
+        let found = try store.read { mut d =>
+            let state = recovery_state(mut d, id)?
+            let out: Option<contracts.OrchestrationV2Run> = .None
+            if state is .Some(s) && RunSettings.continue_after_restart(s.thread.project_id.value) { out = continuation_run(rewind_unaccepted(mut d, s)?, now) }
+            out
+        }
+        let .Ok(.Some(run)) = found else { continue }
+        let command_id = "command:restart-prepare:${run.id.value}"
+        let kept = try orch_model.EventSink.write(orch_model.Write { command_id: .Some(command_id.clone()), effects: [orch_model.PendingEffect {
+            id: "effect:restart-continuation:${run.id.value}", command_id: command_id.clone(), thread_id: id.clone(), request: .ProviderRuntimeContinue(contracts.OrchestrationEffectRequestV2ProviderRuntimeContinue { source_run_id: run.id.clone(), process_loss_count: .Some(0) }),
+        }] })
+        if kept is .Err(e) { std.Log.warn("could not keep a turn to continue", [std.log.Field.Str("thread", id), std.log.Field.Str("cause", e.message)]) }
+    }
+}

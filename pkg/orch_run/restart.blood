@@ -1,0 +1,187 @@
+/// Which turn goes on after a restart, and the message that makes it (RestartContinuation.ts).
+///
+/// Covers [[continuation_blocked]], [[stop_requested]], [[continuation_run]], [[continue_run]].
+namespace orch_run
+
+const CONTINUE_PROMPT: str = "Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it."
+const LONGEST_CHAIN: i64 = 3
+const LOOP_WINDOW_MS: i64 = 300_000
+
+/// The newest provider turn of the run's current attempt (`latestProviderTurnForAttempt`).
+priv fn turn_of_attempt(turns: Vec<contracts.OrchestrationV2ProviderTurn>, attempt: Option<contracts.RunAttemptId>) -> Option<contracts.OrchestrationV2ProviderTurn> {
+    let at: Option<u64> = .None
+    if attempt.is_none() { return .None }
+    for i in 0..turns.len() { if turns[i].run_attempt_id == attempt && !(at is .Some(j) && turns[j].ordinal >= turns[i].ordinal) { at = .Some(i) } }
+    match at { .Some(i) => .Some(turns[i].clone()), .None => .None }
+}
+
+/// The thread was put away, the turn had ended by itself, or it waits for an answer.
+fn continuation_blocked(p: contracts.OrchestrationV2ThreadProjection, source: contracts.OrchestrationV2Run, now: contracts.DateTime, settled: bool) -> bool {
+    let t = p.thread
+    if t.archived_at.is_some() || t.deleted_at.is_some() || t.settled_override is .Some(.Settled) { return true }
+    if (t.snoozed_until ?? .None) is .Some(until) && until.epoch_ms > now.epoch_ms { return true }
+    let turn = turn_of_attempt(p.provider_turns, source.active_attempt_id)
+    if !settled && turn is .Some(x) && x.status is .Completed | .Failed | .Interrupted { return true }
+    for r in p.runtime_requests {
+        if r.kind is .DynamicToolCall | .AuthRefresh || r.response_capability is .Message(_) { continue }
+        if r.status is .Pending { return true }
+        let ended_with_it = turn is .Some(x) && r.provider_turn_id == .Some(x.id.clone())
+        if r.status is .Expired | .Cancelled && r.response_capability is .NotResumable(_) && ended_with_it { return true }
+    }
+    for item in p.turn_items {
+        let .SecretRequest(s) = item else { continue }
+        if s.run_id != .Some(source.id.clone()) { continue }
+        if s.secret_status is .Pending { return true }
+        if s.secret_status is .Cancelled && s.completed_at.is_some() && s.completed_at == source.completed_at { return true }
+    }
+    false
+}
+
+/// `restartStopRequested`: a Stop of the run, or of the parent's run that delegated it, that a restart cut
+/// short.
+fn stop_requested(mut d: db.Db, thread: contracts.OrchestrationV2AppThread, source: contracts.OrchestrationV2Run) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    if stop_completed(mut d, thread.id.value, source.id.value)? { return true }
+    let task_id: Option<str> = if source.delegated_task_id is .Some(t) { .Some(t.value.clone()) } else if thread.forked_from is .Some(.Node(n)) { .Some(n.node_id.value.clone()) } else { .None }
+    let .Some(task) = task_id else { return false }
+    let .Some(parent) = thread.lineage.parent_thread_id else { return false }
+    if !(thread.lineage.relationship_to_parent is .Some(.Subagent)) { return false }
+    let read = orch_core.records(mut d, parent.value, [.Subagents], orch_model.Filter { subagent_ids: .Some([task.clone()]) })?
+    let .Some(p) = read else { return false }
+    for s in p.subagents {
+        // A settled task no longer owns later work in its thread.
+        if s.id.value != task || s.result.is_some() || !orch_core.is_work_active(s.status) { continue }
+        if s.run_id is .Some(r) { return stop_completed(mut d, parent.value, r.value)? }
+    }
+    false
+}
+
+priv fn stop_completed(mut d: db.Db, thread_id: str, run_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let read = orch_core.records(mut d, thread_id, [.TurnItems], orch_model.Filter { turn_item_run_ids: .Some([Option<str>.Some(run_id.clone())]), turn_item_types: .Some(["run_interrupt_request"]), turn_item_statuses: .Some(["completed"]) })?
+    match read { .Some(p) => p.turn_items.any({ x => orch_model.item_run_id(x) == .Some(run_id.clone()) }), .None => false }
+}
+
+/// App-owned delegations go on in their own threads and report back; this is the rest an agent waits for.
+priv fn has_open_awaited_work(p: contracts.OrchestrationV2ThreadProjection, on: contracts.OrchestrationV2ProviderThread) -> bool {
+    for item in p.turn_items {
+        if !(orch_model.item_status(item) is .Pending | .Running | .Waiting) || is_app_task_item(item) { continue }
+        if cancelled_item_work(item, .None) is .Some(w) && is_awaited(w) && awaiting_thread_id(item, p.runs) == .Some(on.id.value.clone()) { return true }
+    }
+    if on.owner_node_id.is_some() { return false }
+    for t in on.pending_background_tasks { if is_awaited(cancelled_task_work(t)) { return true } }
+    false
+}
+
+/// A delegated task's card: its own thread is recovered and reports back by itself.
+fn is_app_task_item(item: contracts.OrchestrationV2TurnItem) -> bool { item is .Subagent(s) && s.origin is .AppOwned && (s.child_thread_id.is_some() || s.remote_child.is_some()) }
+
+/// `restartContinuationRun`: the run to go on with. One that had ended needs a live session, so an old
+/// crash's rows cannot wake it.
+fn continuation_run(p: contracts.OrchestrationV2ThreadProjection, now: contracts.DateTime) -> Option<contracts.OrchestrationV2Run> {
+    let at: Option<u64> = .None
+    for i in 0..p.runs.len() {
+        if p.runs[i].status is .Queued || orch_core.never_started(p.runs[i]) { continue }
+        if at is .Some(j) && !orch_core.ran_after(p.runs[i], p.runs[j]) { continue }
+        at = .Some(i)
+    }
+    let .Some(i) = at else { return .None }
+    let run = p.runs[i].clone()
+    let prepared = run.status is .Starting && run.restart_continuation_of_run_id.is_some()
+    let settled = run.status is .Completed | .Waiting
+    if !(run.status is .Running) && !prepared && !settled { return .None }
+    if continuation_blocked(p, run, now, settled) || p.thread.provider_instance_id != run.provider_instance_id { return .None }
+    let needs_turn = !prepared && !settled
+    let thread_at = p.provider_threads.find_index { t => run.provider_thread_id == .Some(t.id.clone()) }
+    let .Some(ti) = thread_at else { return .None }
+    let on = p.provider_threads[ti].clone()
+    let .Some(native) = on.native_thread_ref else { return .None }
+    if on.app_thread_id != .Some(p.thread.id.clone()) || on.owner_node_id.is_some() || on.provider_instance_id != run.provider_instance_id { return .None }
+    if native.native_id.is_none() || !(native.strength is .Strong) || native.driver != on.driver { return .None }
+    if (needs_turn && !(on.status is .Active)) || on.status is .Closed | .Archived { return .None }
+    // Adapters stay ready during turns; only a stopped or failed session was not alive.
+    let session_at = p.provider_sessions.find_index { s => on.provider_session_id == .Some(s.id.clone()) }
+    let .Some(si) = session_at else { return .None }
+    let session = p.provider_sessions[si].clone()
+    if session.provider_instance_id != run.provider_instance_id || session.driver != on.driver || (!prepared && session.status is .Stopped | .Error) { return .None }
+    if settled { return if has_open_awaited_work(p, on) { .Some(run) } else { .None } }
+    if needs_turn && !p.provider_turns.any({ t => t.provider_thread_id == on.id && t.run_attempt_id == run.active_attempt_id && t.status is .Running }) { return .None }
+    .Some(run)
+}
+
+pub bundle Continuing = { orch_model.Orchestrator, orch_core.Lane, orch_model.LiveSessions, RunSettings, store.Store, std.sys.Fs, std.sys.Clock, std.Log }
+
+/// `continueRestartedRun`: sends the message that goes on with `source_run_id`, unless something else
+/// happened in the thread since. A child that is not continued still owes its parent a result.
+fn continue_run(thread_id: str, r: contracts.OrchestrationEffectRequestV2ProviderRuntimeContinue) needs { Continuing } fails { Broken } {
+    let planned = try store.read { mut d => plan_continuation(mut d, thread_id, r)? }
+    match planned {
+        .Err(e) => fail Broken { message: "Could not read the thread to continue: ${e.message}" }
+        .Ok(.Some(c)) => send_continuation(c)?
+        .Ok(.None) => {}
+    }
+    orch_core.recover_delegated_task(thread_id, .Some(r.source_run_id.value.clone()), .None) catch { orch_core.Refusal { error, .. } => fail Broken { message: "${error.message} ${error.detail}" } }
+}
+
+priv fn send_continuation(c: contracts.OrchestrationV2CommandMessageDispatch) needs { Continuing } fails { Broken } {
+    let sent = try orch_model.Orchestrator.dispatch(.MessageDispatch(c.clone()))
+    let .Err(e) = sent else { return }
+    // A mode above the administrator's ceiling cannot go on; trying again would not change that.
+    if e.tag is .RuntimeModeAboveCeiling {
+        std.Log.info("a restarted run cannot continue", [std.log.Field.Str("thread", c.thread_id.value), std.log.Field.Str("cause", e.message)])
+        return
+    }
+    fail Broken { message: "${e.message} ${e.detail}" }
+}
+
+priv fn plan_continuation(mut d: db.Db, thread_id: str, r: contracts.OrchestrationEffectRequestV2ProviderRuntimeContinue) -> Option<contracts.OrchestrationV2CommandMessageDispatch> needs { RunSettings, std.sys.Fs, std.sys.Clock, std.Log } fails { db.SqlError } {
+    let source_id = r.source_run_id.value.clone()
+    let message_id = "message:restart-continuation:$source_id"
+    let read = orch_core.records(mut d, thread_id, [.Messages, .Runs, .ProviderTurns, .Attempts, .RuntimeRequests, .TurnItems], orch_model.Filter { message_ids: .Some([message_id.clone()]), turn_item_types: .Some(["secret_request"]) })?
+    let .Some(p) = read else { return .None }
+    if !RunSettings.continue_after_restart(p.thread.project_id.value) || p.messages.any({ m => m.id.value == message_id }) { return .None }
+    let at = p.runs.find_index { x => x.id.value == source_id }
+    let .Some(i) = at else { return .None }
+    let source = p.runs[i].clone()
+    let now = contracts.DateTime { epoch_ms: core.now_ms() }
+    if !orch_core.continues_after_restart(source, p.provider_turns) && !orch_core.failed_before_prompt(source, p.provider_turns) { return .None }
+    if continuation_blocked(p, source, now, is_note_source(source, p.provider_turns)) { return .None }
+    for x in p.runs { if x.id != source.id && !(x.status is .Queued) && !orch_core.cancelled_before_start(x) && orch_core.ran_after(x, source) { return .None } }
+    if p.thread.provider_instance_id != source.provider_instance_id { return .None }
+    // A turn that keeps crashing the server would otherwise restart it forever.
+    let too_often = match r.process_loss_count { .Some(n) => n > LONGEST_CHAIN, .None => chain_length(p.runs, source) >= LONGEST_CHAIN }
+    if too_often {
+        std.Log.warn("not continuing a run restarted too many times in a row", [std.log.Field.Str("thread", thread_id), std.log.Field.Str("run", source_id)])
+        return .None
+    }
+    if stop_requested(mut d, p.thread, source)? { return .None }
+    let asked = orch_core.records(mut d, thread_id, [.Messages], orch_model.Filter { message_ids: .Some([source.user_message_id.value.clone()]) })?
+    if asked is .Some(q) { for m in q.messages { if m.id == source.user_message_id && is_maintenance(m) { return .None } } }
+    let lost = continuation_note(source, p.runs, p.provider_turns, p.attempts)
+    let text: str = if lost.work.is_empty() { CONTINUE_PROMPT.clone() } else if lost.settled { lost_work_note(lost.work, r.cause) } else { "${lost_work_note(lost.work, r.cause)}\n\n$CONTINUE_PROMPT" }
+    let summary: str = if r.cause { "The agent runtime exited and stopped background work" } else if lost.settled && !lost.work.is_empty() { "T3 Code restarted and stopped background work" } else { "T3 Code restarted and resumed this turn" }
+    .Some(contracts.OrchestrationV2CommandMessageDispatch {
+        command_id: contracts.CommandId { value: "command:restart-continuation:$source_id" }, thread_id: p.thread.id.clone(), message_id: contracts.MessageId { value: message_id.clone() }, text: text.clone(),
+        notification: .Some(contracts.OrchestrationV2Notification { source: .System(contracts.OrchestrationV2NotificationSourceSystem {}), outcome: .Updated, summary, detail: .Some(text.clone()) }),
+        attachments: [], model_selection: .Some(source.model_selection.clone()), dispatch_mode: .StartImmediately(contracts.OrchestrationV2CommandMessageDispatchDispatchModeStartImmediately {}),
+        created_by: .Agent, creation_source: .Server, restart_continuation_of_run_id: .Some(source.id.clone()),
+    })
+}
+
+/// How many continuations in a row led to this run within the window.
+priv fn chain_length(runs: Vec<contracts.OrchestrationV2Run>, source: contracts.OrchestrationV2Run) -> i64 {
+    let from = (source.completed_at ?? source.requested_at).epoch_ms - LOOP_WINDOW_MS
+    let n: i64 = 0
+    let at: Option<contracts.OrchestrationV2Run> = .Some(source.clone())
+    while at is .Some(r) && n < LONGEST_CHAIN {
+        let .Some(before) = r.restart_continuation_of_run_id else { break }
+        if r.requested_at.epoch_ms < from { break }
+        n += 1
+        let i = runs.find_index { x => x.id == before }
+        at = match i { .Some(k) => .Some(runs[k].clone()), .None => .None }
+    }
+    n
+}
+
+/// `/compact` and `/logout` are not turns to go on with.
+priv fn is_maintenance(m: contracts.OrchestrationV2ConversationMessage) -> bool {
+    m.attachments.is_empty() && std.text.lower(contracts.trim_js(m.text)) is "/compact" | "/logout"
+}
