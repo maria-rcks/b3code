@@ -1,0 +1,236 @@
+/// Which files of a pull request its reader has seen: asked of a host that keeps the marks, kept in
+/// `pull_request_files_viewed` for one that does not. A mark names the file's head revision, so a later
+/// push turns it into "dismissed".
+namespace pull_requests
+
+const VIEWED_MS: i64 = 15_000
+const REVISIONS_MS: i64 = 60_000
+const REVISION_SCOPES: u64 = 64
+/// Bounds one scope: a reader ticking one file after another grows it.
+const REVISION_PATHS: u64 = 1000
+const MARK_ROWS: u64 = 500
+
+priv struct Mark { path: str, revision: Option<str> }
+priv struct Marks { files: Vec<Mark>, truncated: bool }
+
+/// Whose marks on which pull request.
+priv fn mark_scope(t: Target, number: i64, viewer: str) -> Vec<db.Value> {
+    [db.text(t.host_def.kind), db.text(t.host), db.text(t.remote), db.int(number), db.text(viewer)]
+}
+
+priv fn select_marks(mut d: db.Db, scope_: Vec<db.Value>) -> Marks needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT path, revision FROM pull_request_files_viewed WHERE provider = ? AND host = ? AND repository = ? AND number = ? AND viewer = ? ORDER BY path LIMIT ${MARK_ROWS + 1}", scope_)?
+    let shown = std.num.min(rows.len(), MARK_ROWS)
+    Marks { files: [Mark { path: rows.text(i, 0), revision: rows.opt_text(i, 1) } for i in 0..shown], truncated: rows.len() > MARK_ROWS }
+}
+
+priv struct Press { path: str, viewed: bool, revision: Option<str> }
+
+priv fn write_marks(mut d: db.Db, scope_: Vec<db.Value>, presses: Vec<Press>, at: str) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    for p in presses {
+        let args = scope_.clone()
+        args.push(db.text(p.path))
+        if p.viewed {
+            args.push(db.opt_text(p.revision))
+            args.push(db.text(at))
+            let _ = db.run(mut d, "INSERT INTO pull_request_files_viewed (provider, host, repository, number, viewer, path, revision, viewed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (provider, host, repository, number, viewer, path) DO UPDATE SET revision = excluded.revision, viewed_at = excluded.viewed_at", args)?
+        } else {
+            let _ = db.run(mut d, "DELETE FROM pull_request_files_viewed WHERE provider = ? AND host = ? AND repository = ? AND number = ? AND viewer = ? AND path = ?", args)?
+        }
+    }
+}
+
+priv fn no_record(operation: str) -> Fault { op_fault(operation, "This environment could not reach its record of which files you have seen.") }
+priv fn no_marks(operation: str) -> Fault { op_fault(operation, "This host does not track which files a reader has seen.") }
+
+// Head revisions of files, held so that opening a pull request again does not ask for all of them.
+
+priv fn revisions_key(s: State, t: Target, r: Ref) -> str {
+    let own = canonical(r, t)
+    let scope = scope_key(own)
+    "${ref_epoch(s, own)} ${s.every_revision}:${epoch_at(s.revisions_epoch, scope) ?? 0} ${r.project_id} ${forge.ascii_lower(t.repository.trim())} ${r.number}"
+}
+
+/// The held revisions when every one of `paths` was asked for, and when they were read.
+priv fn held_revisions(mut s: State, key: str, paths: Vec<str>, now: i64) -> Option<(Map<str, str>, i64)> {
+    let held = s.revisions.get_cloned(key)?
+    keep(mut s.revisions, key, held.clone(), REVISION_SCOPES)
+    if now - held.at > STALE_MS { return .None }
+    for p in paths { if !held.asked.contains(p) { return .None } }
+    .Some((held.revisions.clone(), held.at))
+}
+
+priv fn record_revisions(mut s: State, key: str, paths: Vec<str>, answer: forge.FileRevisions, now: i64) -> Map<str, str> {
+    let next = HeldRevisions { at: now, asked: std.OrderedMap.new(), revisions: Map.new() }
+    let carried_at = now
+    if s.revisions.get_cloned(key) is .Some(held) && now - held.at <= STALE_MS {
+        next = held.clone()
+        carried_at = held.at
+    }
+    let learned = paths.clone()
+    if answer.complete == .Some(true) { for p in answer.revisions.keys_view() { learned.push(p.clone()) } }
+    for p in learned {
+        let _ = next.asked.remove(p)
+        next.asked.insert(p.clone(), true)
+        if answer.revisions.lookup(p) is .Some(revision) { next.revisions.insert(p.clone(), revision) }
+    }
+    while next.asked.len() > REVISION_PATHS {
+        let .Ok(oldest) = try next.asked.key_at(0) else { break }
+        let _ = next.asked.remove(oldest)
+        let _ = next.revisions.remove(oldest)
+    }
+    // A partial answer keeps the oldest time, so carried revisions cannot outlive their freshness.
+    let whole = true
+    for p in next.revisions.keys_view() { if !answer.revisions.contains(p) { whole = false } }
+    next.at = if whole { now } else { carried_at }
+    let out = next.revisions.clone()
+    keep(mut s.revisions, key, next, REVISION_SCOPES)
+    out
+}
+
+priv fn fetch_revisions(st: std.sync.Shared<std.sync.Mutex<State>>, t: Target, r: Ref, paths: Vec<str>) -> Map<str, str> needs { Uses } fails { forge.HostError } {
+    let key = with_state(st, { mut s => revisions_key(s, t, r) }).clone()
+    let answer = guard(t, r, "getFileRevisions", false) { repo => try forge.PullRequests.file_revisions(repo, r.number, paths) }?
+    let now = core.now_ms()
+    with_state(st, { mut s => record_revisions(mut s, key, paths, answer, now) }).clone()
+}
+
+/// `fileRevisionsOf`: `.None` where the host cannot say. A page is answered with held ones and refreshed
+/// behind it; a press asks again, so it does not save an outdated head.
+priv fn revisions_of(st: std.sync.Shared<std.sync.Mutex<State>>, t: Target, r: Ref, paths: Vec<str>, current: bool) -> Option<Map<str, str>> needs { Uses } {
+    if !t.has("getFileRevisions") { return .None }
+    let now = core.now_ms()
+    let key = with_state(st, { mut s => revisions_key(s, t, r) }).clone()
+    if with_state(st, { mut s => held_revisions(mut s, key, paths, now) }).clone() is .Some(held) {
+        if now - held.1 <= REVISIONS_MS { return .Some(held.0.clone()) }
+        if !current {
+            if with_state(st, { mut s => s.refreshing.insert(key.clone()) }) { refresh_later(Job { what: "revisions", r: r.clone(), key: key.clone() }) }
+            return .Some(held.0.clone())
+        }
+    }
+    match (try fetch_revisions(st, t, r, paths)) {
+        .Ok(m) => .Some(m.clone())
+        .Err(e) => {
+            std.Log.warn("viewed files are handled without what the head has of them", [std.log.Field.Str("reason", e.reason.wire())])
+            .None
+        }
+    }
+}
+
+/// The background half of [[revisions_of]]: every path the scope was asked about.
+priv fn refresh_revisions(st: std.sync.Shared<std.sync.Mutex<State>>, t: Target, r: Ref, key: str) needs { Uses } {
+    let paths = with_state(st, { mut s => asked_paths(s, key) }).clone()
+    let _ = try fetch_revisions(st, t, r, paths)
+    with_state(st, { mut s => forget_refreshing(mut s, key) })
+}
+
+priv fn asked_paths(s: State, key: str) -> Vec<str> { match s.revisions.get_view(key) { .Some(h) => h.asked.keys(), .None => [] } }
+priv fn forget_refreshing(mut s: State, key: str) { let _ = s.refreshing.remove(key) }
+
+// Reading.
+
+priv fn files_viewed(st: std.sync.Shared<std.sync.Mutex<State>>, given: Ref) -> str needs { Uses } fails { Fault } {
+    let t = target_of(given)?
+    let r = canonical(given, t)
+    let key = with_state(st, { mut s => "${ref_key(s, r)} ${epoch_at(s.viewed, scope_key(r)) ?? 0}" }).clone()
+    cached(st, .FilesViewed, key) { => load_viewed(st, t, r) }?.json.clone()
+}
+
+priv fn load_viewed(st: std.sync.Shared<std.sync.Mutex<State>>, t: Target, r: Ref) -> Result<Held, Fault> needs { Uses } {
+    match (try read_viewed(st, t, r)) {
+        .Ok(v) => .Ok(Held { json: contracts.encode(v), life: VIEWED_MS })
+        .Err(f) => .Err(f.clone())
+    }
+}
+
+priv fn read_viewed(st: std.sync.Shared<std.sync.Mutex<State>>, t: Target, r: Ref) -> contracts.PullRequestFilesViewedResult needs { Uses } fails { Fault } {
+    let store_kind = t.host_def.capabilities.viewed_files
+    if store_kind is .Some(.Host) && t.has("getFilesViewed") {
+        return match (try guard(t, r, "getFilesViewed", false) { repo => try forge.PullRequests.files_viewed(repo, r.number) }) {
+            .Ok(v) => contracts.PullRequestFilesViewedResult { files: v.files.clone(), truncated: v.truncated }
+            .Err(e) => fail host_fault("filesViewed", e)
+        }
+    }
+    if !(store_kind is .Some(.Environment)) { fail no_marks("filesViewed") }
+    let viewer = required_viewer(st, t, "filesViewed")?
+    let scope_ = mark_scope(t, r.number, viewer)
+    let .Ok(held) = try store.read { mut d => select_marks(mut d, scope_)? } else { fail no_record("filesViewed") }
+    if held.files.is_empty() { return contracts.PullRequestFilesViewedResult { files: [], truncated: held.truncated } }
+    let revisions = revisions_of(st, t, r, [m.path.clone() for m in held.files], false) ?? Map.new()
+    contracts.PullRequestFilesViewedResult { files: [contracts.PullRequestFileViewed { path: m.path.clone(), state: mark_state(m, revisions) } for m in held.files], truncated: held.truncated }
+}
+
+priv fn mark_state(m: Mark, revisions: Map<str, str>) -> contracts.PullRequestFileViewedState {
+    if m.revision is .Some(seen) && revisions.lookup(m.path) is .Some(now) && now != seen { .Dismissed } else { .Viewed }
+}
+
+// Pressing.
+
+/// Waits for this press's turn on its pull request: a slow tick must not overwrite a later untick.
+priv fn enter_gate(st: std.sync.Shared<std.sync.Mutex<State>>, key: str) -> u64 needs { std.tasks.Tasks } {
+    let mine = with_state(st, { mut s => take_ticket(mut s, key) })
+    while with_state(st, { mut s => (s.gates.lookup(key) ?? Gate {}).serving < mine }) {
+        if (try std.tasks.sleep(std.time.millis(2))) is .Err(_) { break }
+    }
+    mine
+}
+
+priv fn take_ticket(mut s: State, key: str) -> u64 {
+    let g = s.gates.lookup(key) ?? Gate {}
+    let mine = g.next
+    g.next += 1
+    s.gates.insert(key.clone(), g)
+    mine
+}
+
+priv fn leave_gate(mut s: State, key: str) {
+    let g = s.gates.lookup(key) ?? Gate {}
+    g.serving += 1
+    if g.serving >= g.next { let _ = s.gates.remove(key) } else { s.gates.insert(key.clone(), g) }
+}
+
+priv fn press_files(st: std.sync.Shared<std.sync.Mutex<State>>, t: Target, r: Ref, files: Vec<contracts.PullRequestSetFilesViewedInputFilesItem>) needs { Uses } fails { Fault } {
+    let viewer = required_viewer(st, t, "setFilesViewed")?
+    let blank: Vec<str> = [f.path.clone() for f in files if f.viewed && f.revision.is_none()]
+    let revisions: Map<str, str> = if blank.is_empty() { Map.new() } else { revisions_of(st, t, r, blank, true) ?? Map.new() }
+    // The revision on screen wins over the head's. None at all keeps the mark until it is replaced.
+    let presses: Vec<Press> = [Press { path: f.path.clone(), viewed: f.viewed, revision: if f.revision.is_some() { f.revision.clone() } else { revisions.lookup(f.path) } } for f in files]
+    let scope_ = mark_scope(t, r.number, viewer)
+    let at = core.now_iso()
+    if (try store.write { mut d => write_marks(mut d, scope_, presses, at)? }) is .Err(_) { fail no_record("setFilesViewed") }
+}
+
+/// `setFilesViewed`. It says nothing about the pull request itself, so only the marks are read again.
+priv fn set_files_viewed(st: std.sync.Shared<std.sync.Mutex<State>>, given: Ref, files: Vec<contracts.PullRequestSetFilesViewedInputFilesItem>) needs { Uses } fails { Fault } {
+    let t = target_of(given)?
+    let r = canonical(given, t)
+    let outcome = try write_viewed(st, t, given, files)
+    let named = files.find_index({ f => f.viewed && f.revision.is_some() }).is_some()
+    with_state(st, { mut s => note_press(mut s, r, named) })
+    if outcome is .Err(f) { fail f.clone() }
+}
+
+priv fn note_press(mut s: State, r: Ref, named: bool) {
+    let scope = scope_key(r)
+    let epoch = next_epoch(mut s)
+    bump(mut s.viewed, scope, epoch)
+    if named {
+        let next = next_epoch(mut s)
+        bump(mut s.revisions_epoch, scope, next)
+    }
+}
+
+priv fn write_viewed(st: std.sync.Shared<std.sync.Mutex<State>>, t: Target, r: Ref, files: Vec<contracts.PullRequestSetFilesViewedInputFilesItem>) needs { Uses } fails { Fault } {
+    let store_kind = t.host_def.capabilities.viewed_files
+    if store_kind is .Some(.Host) && t.has("setFilesViewed") {
+        let changes: Vec<forge.ViewedChange> = [forge.ViewedChange { path: f.path.clone(), viewed: f.viewed } for f in files]
+        if (try guard(t, r, "setFilesViewed", true) { repo => try forge.PullRequests.set_files_viewed(repo, r.number, changes) }) is .Err(e) { fail host_fault("setFilesViewed", e) }
+        return
+    }
+    if !(store_kind is .Some(.Environment)) { fail no_marks("setFilesViewed") }
+    let gate = "${t.id()} ${t.remote} ${r.number}"
+    let _ = enter_gate(st, gate)
+    let outcome = try press_files(st, t, r, files)
+    with_state(st, { mut s => leave_gate(mut s, gate) })
+    if outcome is .Err(f) { fail f.clone() }
+}

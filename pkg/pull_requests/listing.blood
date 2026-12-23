@@ -1,0 +1,724 @@
+/// `pullRequests.list`, `listStats` and `filterOptions`: every project's change requests on every host,
+/// newest first, with each repository's place to continue from.
+namespace pull_requests
+
+const PAGE: i64 = 99
+/// Reads run this many at a time.
+const LANES: u64 = 12
+/// Repositories one across-search names.
+const SEARCH_CHUNK: u64 = 100
+const FILTERED_READS: u64 = 5
+const LIST_MS: i64 = 30_000
+const VIEWER_MS: i64 = 600_000
+const STATS_MS: i64 = 60_000
+
+/// `ResolvedViewer`: who a host's credential signs in as, or why nobody.
+priv struct Viewer { host: str, kind: str, viewer: Option<str> = .None, error: Option<forge.HostError> = .None }
+
+priv fn seen_viewer(st: std.sync.Shared<std.sync.Mutex<State>>, host: str, now: i64) -> Option<str> {
+    with_state(st, { mut s => known_viewer(s, host, now) }).clone()
+}
+
+priv fn known_viewer(s: State, host: str, now: i64) -> Option<str> {
+    let v = s.viewers.lookup(host)?
+    if now - v.at <= VIEWER_MS { .Some(v.viewer.clone()) } else { .None }
+}
+
+/// Asks from each checkout in turn: one unreadable worktree must not mark the whole host signed out.
+priv fn ask_viewer(st: std.sync.Shared<std.sync.Mutex<State>>, t: Target, roots: Vec<str>) -> Result<Held, Fault> needs { Uses } {
+    let last = Fault { error: unsupported_fault().error }
+    for root in roots {
+        let from = t.clone()
+        from.project.workspace_root = root.clone()
+        from.repository = ""
+        // Interactive, so a pause caused by a background read does not sign the person out.
+        let answered = try guard(from, Ref { project_id: "", repository: "", number: 0 }, "getViewer", true) { repo => try forge.PullRequests.viewer(repo) }
+        match answered {
+            .Ok(viewer) => {
+                let now = core.now_ms()
+                with_state(st, { mut s => s.viewers.insert(t.host.clone(), SeenViewer { at: now, viewer: viewer.clone() }) })
+                return .Ok(Held { json: viewer.clone(), life: 1000 })
+            }
+            .Err(e) => last = host_fault("getViewer", e)
+        }
+    }
+    .Err(last)
+}
+
+priv fn viewer_for(st: std.sync.Shared<std.sync.Mutex<State>>, t: Target, roots: Vec<str>, allow_paused: bool) -> Viewer needs { Uses } {
+    let out = Viewer { host: t.host.clone(), kind: t.host_def.kind.clone() }
+    if seen_viewer(st, t.host, core.now_ms()) is .Some(v) {
+        out.viewer = .Some(v)
+        return out
+    }
+    if !allow_paused {
+        // Checked outside the shared lookup, so background reads cannot start CLIs that extend the pause.
+        if (try forge.RateLimit.check(forge.RateKey { provider: out.kind.clone(), host: t.host.clone() }, false)) is .Err(p) {
+            out.error = .Some(paused(out.kind, "getViewer", p))
+            return out
+        }
+    }
+    let asked: Vec<str> = if roots.is_empty() { [t.cwd()] } else { roots.clone() }
+    match (try cached(st, .Viewer, key_of([t.host.clone(), out.kind.clone()])) { => ask_viewer(st, t, asked) }) {
+        .Ok(held) => out.viewer = .Some(held.json.clone())
+        .Err(f) => out.error = f.host.clone()
+    }
+    out
+}
+
+/// Runs `f(0..n)` on up to [[LANES]] threads, results in order.
+priv fn fan<T: std.Portable>(n: u64, f: (u64) -> T from {}) -> Vec<T> needs { std.tasks.Tasks } {
+    if n == 0 { return [] }
+    if n == 1 { return [f(0)] }
+    std.tasks.for_n_bounded(n, LANES, f)
+}
+
+/// `resolveViewers`, one per host in the order hosts first appear.
+priv fn viewers_of(st: std.sync.Shared<std.sync.Mutex<State>>, targets: Vec<Target>, roots: Map<str, Vec<str>>) -> Vec<Viewer> needs { Uses } {
+    let firsts: Vec<Target> = []
+    for t in targets { if !firsts.find_index({ f => f.host == t.host }).is_some() { firsts.push(t.clone()) } }
+    fan(firsts.len()) { i => viewer_for(st, firsts[i], roots.lookup(firsts[i].host) ?? [], false) }
+}
+
+/// `viewerOf`: the pinned account, or who the host's credential signs in as. Blank when nobody knows.
+priv fn viewer_name(st: std.sync.Shared<std.sync.Mutex<State>>, t: Target, r: Ref) -> str needs { Uses } {
+    if r.credential is .Some(c) { return c.viewer.clone() }
+    viewer_for(st, t, [], false).viewer ?? ""
+}
+
+/// `requiredViewerOf`: refuses when the lookup failed, since an unnamed reader hides and orphans marks.
+priv fn required_viewer(st: std.sync.Shared<std.sync.Mutex<State>>, t: Target, operation: str) -> str needs { Uses } fails { Fault } {
+    let found = viewer_for(st, t, [], true)
+    if found.error is .Some(e) { fail host_fault(operation, e) }
+    found.viewer ?? ""
+}
+
+// Rows.
+
+priv fn holds(labels: Vec<str>, wanted: str) -> bool { labels.contains(forge.ascii_lower(wanted.trim())) }
+
+/// `resolvePullRequestAuthorFilter`
+priv fn author_filter(author: str, viewer: str) -> str {
+    let t = author.trim()
+    let low = forge.ascii_lower(t)
+    if low != "me" && low != "@me" || viewer.trim().is_empty() { t } else { viewer.clone() }
+}
+
+priv fn review_matches(item: forge.ChangeRequest, wanted: contracts.PullRequestListFiltersReview) -> bool {
+    match item.review_decision {
+        // A host that does not report the decision cannot rule a row out.
+        .None => wanted is .None || !item.nulls.contains("reviewDecision")
+        .Some(d) => match wanted { .None => false, _ => d.wire() == wanted.wire() }
+    }
+}
+
+priv fn row_matches(item: forge.ChangeRequest, filters: Option<contracts.PullRequestListFilters>, viewer: str) -> bool {
+    let .Some(f) = filters else { return true }
+    if f.draft is .Some(d) && item.is_draft != (d is .Only) { return false }
+    if f.review is .Some(wanted) && !review_matches(item, wanted) { return false }
+    if f.checks is .Some(wanted) {
+        match item.checks_state {
+            .Some(c) => if c.wire() != wanted.wire() { return false }
+            .None => if item.nulls.contains("checksState") { return false }
+        }
+    }
+    let labels: Vec<str> = [forge.ascii_lower(l.name.trim()) for l in item.labels]
+    if f.labels is .Some(groups) {
+        for group in groups { if !group.find_index({ l => holds(labels, l) }).is_some() { return false } }
+    }
+    if f.excluded_labels is .Some(out) && out.find_index({ l => holds(labels, l) }).is_some() { return false }
+    if f.author is .Some(a) {
+        let login: str = match item.author { .Some(who) => who.login.clone(), .None => return false }
+        if !same(login, author_filter(a, viewer)) { return false }
+    }
+    true
+}
+
+priv fn row(t: Target, item: forge.ChangeRequest, viewer: str, observed_at: i64) -> contracts.PullRequestListEntry {
+    let own = match item.author { .Some(a) => same(a.login, viewer), .None => false }
+    contracts.PullRequestListEntry {
+        stack: item.stack.clone(),
+        provider: contracts.SourceControlProviderKind { value: t.host_def.kind.clone() },
+        host: t.host.clone(),
+        project_id: t.project.id.clone(),
+        project_title: t.project.title.clone(),
+        repository: t.repository.clone(),
+        number: item.number,
+        title: item.title.clone(),
+        url: item.url.clone(),
+        author: item.author.clone(),
+        head_branch: item.head_branch.clone(),
+        base_branch: item.base_branch.clone(),
+        state: item.state,
+        is_draft: item.is_draft,
+        mergeability: item.mergeability,
+        rebase_required: item.rebase_required,
+        additions: item.additions,
+        deletions: item.deletions,
+        created_at: item.created_at.clone(),
+        updated_at: item.updated_at.clone(),
+        observed_at: .Some(observed_at.to_f64()),
+        viewer_review_requested: !own && item.review_request_logins.find_index({ l => same(l, viewer) }).is_some(),
+        labels: item.labels.clone(),
+        review_decision: item.review_decision,
+        checks_state: item.checks_state,
+        visibility: item.visibility,
+    }
+}
+
+// One repository.
+
+/// `RepositoryBatch`
+priv struct Batch {
+    key: str,
+    entries: Vec<contracts.PullRequestListEntry> = [],
+    errors: Vec<contracts.PullRequestListProjectError> = [],
+    truncated: bool = false,
+    next: Option<str> = .None,
+}
+
+/// What every read of one listing shares.
+priv struct Ask {
+    input: contracts.PullRequestListInput,
+    involvement: contracts.PullRequestInvolvement,
+    limit: i64,
+    /// Decoded continuation cursors by [[Target.cursor_key]]; `.None` on a first page.
+    cursors: Option<Map<str, Cursor>>,
+    viewers: Map<str, str>,
+}
+
+priv fn Ask.cursor(a: Ask, t: Target) -> Option<Cursor> { match a.cursors { .Some(m) => m.lookup(t.cursor_key), .None => .None } }
+
+priv fn Ask.query(a: Ask, viewer: str, cursor: Option<forge.ListCursor>) -> forge.ListQuery {
+    forge.ListQuery { state: a.input.state, involvement: a.involvement, viewer: viewer.clone(), limit: a.limit, query: a.input.query.clone(), cursor: cursor.clone(), filters: a.input.filters.clone() }
+}
+
+priv const NOBODY: str = ""
+
+/// `list` has no pull request in it, so its calls carry no credential of their own.
+priv fn plain_ref() -> Ref { Ref { project_id: "", repository: "", number: 0 } }
+
+priv fn failure_reason(r: forge.Reason) -> Option<contracts.SourceControlFailureReason> {
+    match r {
+        .MissingTool => .Some(.MissingTool), .Unauthenticated => .Some(.Unauthenticated), .Forbidden => .Some(.Forbidden),
+        .RateLimited => .Some(.RateLimited), .NotFound => .Some(.NotFound), .Failed => .None,
+    }
+}
+
+priv fn unread_row(t: Target, hint: Option<str> = .None, reason: Option<contracts.SourceControlFailureReason> = .None) -> contracts.PullRequestListProjectError {
+    let message = "${t.repository} could not be read."
+    if hint is .Some(h) { message.push(" $h") }
+    contracts.PullRequestListProjectError { project_id: t.project.id.clone(), project_title: t.project.title.clone(), message, reason }
+}
+
+priv fn read_slice(a: Ask, t: Target, cursor: Option<Cursor>) -> Batch needs { Uses } {
+    let viewer = a.viewers.lookup(t.host) ?? NOBODY
+    let at: Option<forge.ListCursor> = match cursor {
+        .Some(c) => .Some(forge.ListCursor { updated_before: c.updated_before.clone(), delivered: c.delivered, seen_at: [forge.RepositoryNumber { repository: "", number: n } for n in c.seen_at], resume_after: c.resume_after.clone() })
+        .None => .None
+    }
+    let observed_at = core.now_ms()
+    let q = a.query(viewer, at)
+    match (try guard(t, plain_ref(), "listChangeRequests", false) { repo => try forge.PullRequests.list(repo, q) }) {
+        .Ok(page) => {
+            let items = unseen(page.items, cursor)
+            let next: Option<str> = if page.continues && page.truncated { next_cursor(cursor, page.items, page.cursor_advance ?? items.len().to_i64(), page.resume_after) } else { .None }
+            Batch { key: t.cursor_key.clone(), entries: [row(t, i, viewer, observed_at) for i in items if row_matches(i, a.input.filters, viewer)], truncated: page.truncated, next }
+        }
+        .Err(e) => {
+            // A continuation keeps its cursor so the next load retries the slice that failed.
+            let given: Option<str> = if a.input.cursors is .Some(m) { m.lookup(t.cursor_key) } else { .None }
+            Batch { key: t.cursor_key.clone(), errors: [unread_row(t, e.access_hint, failure_reason(e.reason))], truncated: cursor.is_some(), next: if cursor.is_some() { given } else { .None } }
+        }
+    }
+}
+
+/// Filters a host cannot apply thin out its slices, so a repository keeps reading until it has a page's
+/// worth, runs out, or has read [[FILTERED_READS]] slices.
+priv fn read_repository(a: Ask, t: Target) -> Batch needs { Uses } {
+    let batch = read_slice(a, t, a.cursor(t))
+    if a.input.filters.is_none() { return batch }
+    for _ in 1..FILTERED_READS {
+        let cursor: Option<Cursor> = match batch.next { .Some(raw) => parse_cursor(raw), .None => .None }
+        if cursor.is_none() || !batch.errors.is_empty() || batch.entries.len().to_i64() >= a.limit { break }
+        let next = read_slice(a, t, cursor)
+        // A slice that failed keeps the cursor before it, so the reader can try again.
+        if !next.errors.is_empty() { break }
+        batch.entries.append_cloned(next.entries)
+        batch.truncated = next.truncated
+        batch.next = next.next.clone()
+    }
+    batch
+}
+
+/// One search across a host's repositories, split back into a batch for each.
+priv fn read_together(a: Ask, chunk: Vec<Target>) -> Vec<Batch> needs { Uses } {
+    let first = chunk[0].clone()
+    let viewer = a.viewers.lookup(first.host) ?? NOBODY
+    let cursor = a.cursor(first)
+    let at: Option<forge.ListCursor> = match cursor {
+        .None => .None
+        .Some(c) => {
+            let seen: Vec<forge.RepositoryNumber> = []
+            for t in chunk { if a.cursor(t) is .Some(own) { for n in own.seen_at { seen.push(forge.RepositoryNumber { repository: t.repository.clone(), number: n }) } } }
+            .Some(forge.ListCursor { updated_before: c.updated_before.clone(), delivered: c.delivered, seen_at: seen })
+        }
+    }
+    let observed_at = core.now_ms()
+    let names: Vec<str> = [t.repository.clone() for t in chunk]
+    let q = a.query(viewer, at)
+    let read = try guard(first, plain_ref(), "listChangeRequestsAcross", false) { repo => try forge.PullRequests.list_across(repo, names, q) }
+    let .Ok(page) = read else { return fan(chunk.len()) { i => read_repository(a, chunk[i]) } }
+    let boundary: Option<str> = .None
+    for i in page.items {
+        if boundary is .Some(b) && i.item.updated_at >= b { continue }
+        boundary = .Some(i.item.updated_at.clone())
+    }
+    let unresolved: Vec<str> = [forge.ascii_lower(u.trim()) for u in page.unresolved]
+    fan(chunk.len()) { i => split_batch(a, chunk[i], page, boundary, unresolved, viewer, observed_at) }
+}
+
+priv fn split_batch(a: Ask, t: Target, page: forge.BatchedPage, boundary: Option<str>, unresolved: Vec<str>, viewer: str, observed_at: i64) -> Batch needs { Uses } {
+    let key = forge.ascii_lower(t.repository.trim())
+    let fetched: Vec<forge.ChangeRequest> = [i.item.clone() for i in page.items if forge.ascii_lower(i.repository.trim()) == key]
+    if fetched.is_empty() && unresolved.contains(key) { return read_repository(a, t) }
+    let cursor = a.cursor(t)
+    let items = unseen(fetched, cursor)
+    let next: Option<str> = match boundary { .Some(b) => if page.truncated { .Some(cursor_at(cursor, b, fetched, items.len().to_i64())) } else { .None }, .None => .None }
+    Batch { key: t.cursor_key.clone(), entries: [row(t, i, viewer, observed_at) for i in items if row_matches(i, a.input.filters, viewer)], truncated: page.truncated, next }
+}
+
+/// The reads one listing makes: repositories on hosts with an across-search go together, by host and
+/// boundary.
+priv fn groups_of(a: Ask, readable: Vec<Target>) -> Vec<Vec<Target>> {
+    let out: Vec<Vec<Target>> = []
+    let together: std.OrderedMap<str, Vec<Target>> = std.OrderedMap.new()
+    for t in readable {
+        if !t.has("listChangeRequestsAcross") {
+            out.push([t.clone()])
+            continue
+        }
+        let before: str = match a.cursor(t) { .Some(c) => c.updated_before.clone(), .None => "" }
+        let key = "${t.host}\n$before"
+        let held = together.get_cloned(key) ?? []
+        held.push(t.clone())
+        together.insert(key, held)
+    }
+    for group in together.values() {
+        let at: u64 = 0
+        while at < group.len() {
+            let end = std.num.min(at + SEARCH_CHUNK, group.len())
+            out.push(group.slice(at, end))
+            at = end
+        }
+    }
+    out
+}
+
+priv fn decode_cursors(given: Option<Map<str, str>>) -> Option<Map<str, Cursor>> fails { Fault } {
+    let m = given?
+    let out: Map<str, Cursor> = Map.new()
+    for key in m.keys_view() {
+        match parse_cursor(m.lookup(key) ?? "") {
+            .Some(c) => out.insert(key.clone(), c)
+            .None => fail op_fault("list", "The list could not be carried on from where it left off.")
+        }
+    }
+    .Some(out)
+}
+
+priv fn provider_rows(w: Workspace, viewers: Vec<Viewer>) -> Vec<contracts.PullRequestProviderSummary> needs { forge.PullRequests } {
+    let out: Vec<contracts.PullRequestProviderSummary> = []
+    for v in viewers {
+        let count: i64 = 0
+        let capabilities: Option<contracts.PullRequestCapabilities> = .None
+        for t in w.supported {
+            if t.host != v.host { continue }
+            if capabilities.is_none() { capabilities = .Some(t.host_def.capabilities.clone()) }
+            count += 1
+        }
+        out.push(contracts.PullRequestProviderSummary {
+            host: v.host.clone(),
+            kind: contracts.SourceControlProviderKind { value: v.kind.clone() },
+            searches_on_host: match capabilities { .Some(c) => c.search, .None => false },
+            actions: .Some(match capabilities { .Some(c) => c.actions.clone(), .None => [] }),
+            project_count: count,
+            project_ids: project_ids(w, v.host),
+            configured: v.viewer.is_some(),
+            detail: match v.error { .Some(e) => .Some(host_detail(e)), .None => .None },
+        })
+    }
+    for u in w.unread {
+        out.push(contracts.PullRequestProviderSummary {
+            host: u.host.clone(),
+            kind: contracts.SourceControlProviderKind { value: u.kind.clone() },
+            searches_on_host: false,
+            actions: .Some([]),
+            project_count: u.count,
+            project_ids: project_ids(w, u.host),
+            configured: false,
+            detail: .Some("This host cannot be browsed here yet."),
+        })
+    }
+    out
+}
+
+priv fn project_ids(w: Workspace, host: str) -> Option<Vec<contracts.ProjectId>> {
+    let ids = w.refined.lookup(host)?
+    .Some([contracts.ProjectId { value: i.clone() } for i in ids])
+}
+
+/// `listUncached`.
+priv fn read_list(st: std.sync.Shared<std.sync.Mutex<State>>, input: contracts.PullRequestListInput) -> contracts.PullRequestListResult needs { Uses } fails { Fault } {
+    let epoch = with_state(st, { mut s => s.epoch })
+    let cursors = decode_cursors(input.cursors)?
+    let w = read_workspace(Filter {
+        project: match input.project_id { .Some(id) => .Some(id.value.clone()), .None => .None },
+        projects: match input.project_ids { .Some(ids) => .Some([i.value.clone() for i in ids]), .None => .None },
+        host: input.host.clone(),
+    })?
+    let found = viewers_of(st, w.supported, w.viewer_roots)
+    let viewers: Map<str, str> = Map.new()
+    for v in found { if v.viewer is .Some(name) { viewers.insert(v.host.clone(), name.clone()) } }
+    let selected: Vec<Target> = [t.clone() for t in w.supported if (match cursors { .Some(m) => m.contains(t.cursor_key), .None => true })]
+    let readable: Vec<Target> = [t.clone() for t in selected if viewers.contains(t.host)]
+    let out = contracts.PullRequestListResult {
+        viewers: viewers.clone(),
+        providers: provider_rows(w, found),
+        entries: [],
+        errors: [unread_row(t) for t in selected if !viewers.contains(t.host)],
+        truncated: false,
+        next_cursors: Map.new(),
+    }
+    if readable.is_empty() {
+        let blocking: Option<forge.HostError> = .None
+        for v in found {
+            if v.error is .Some(e) && selected.find_index({ t => t.host == v.host }).is_some() {
+                if blocking.is_none() || unusable(e) && !(blocking is .Some(b) && unusable(b)) { blocking = .Some(e.clone()) }
+            }
+        }
+        if blocking is .Some(e) { fail with_list(host_fault("list", e), out) }
+        return out
+    }
+    let a = Ask { input: input.clone(), involvement: input.involvement ?? .All, limit: input.limit ?? PAGE, cursors, viewers: viewers.clone() }
+    let groups = groups_of(a, readable)
+    let read: Vec<Vec<Batch>> = fan(groups.len()) { i => if groups[i][0].has("listChangeRequestsAcross") { read_together(a, groups[i]) } else { [read_repository(a, groups[i][0])] } }
+    // A repository whose host could not be read this time is retried from where it stopped.
+    if input.cursors is .Some(given) {
+        for t in selected { if !viewers.contains(t.host) && given.lookup(t.cursor_key) is .Some(c) { out.next_cursors.insert(t.cursor_key.clone(), c) } }
+    }
+    for group in read {
+        for b in group {
+            if b.next is .Some(c) { out.next_cursors.insert(b.key.clone(), c.clone()) }
+            if b.truncated { out.truncated = true }
+            out.entries.append_cloned(b.entries)
+            out.errors.append_cloned(b.errors)
+        }
+    }
+    if !out.next_cursors.is_empty() { out.truncated = true }
+    out.entries.sort_by { x, y => y.updated_at.cmp(x.updated_at) }
+    let now = core.now_ms()
+    with_state(st, { mut s => seed_previews(mut s, out.entries, epoch, now) })
+    out
+}
+
+/// The failure keeps its meaning and carries the listing, so a client can try another server for these hosts.
+priv fn with_list(f: Fault, listing: contracts.PullRequestListResult) -> Fault {
+    let out = f.clone()
+    match f.error {
+        .PullRequestUnavailableError(e) => {
+            let error = e.clone()
+            error.list_result = .Some(listing.clone())
+            out.error = .PullRequestUnavailableError(error)
+        }
+        .PullRequestOperationError(e) => {
+            let error = e.clone()
+            error.list_result = .Some(listing.clone())
+            out.error = .PullRequestOperationError(error)
+        }
+        .EnvironmentAuthorizationError(_) => {}
+    }
+    out
+}
+
+/// Hover cards on listed rows read from here. A refresh during the read makes it another scope; half the
+/// cache stays free for previews read directly.
+priv fn seed_previews(mut s: State, entries: Vec<contracts.PullRequestListEntry>, epoch: i64, now: i64) {
+    if s.epoch != epoch { return }
+    let at = std.num.min(entries.len(), capacity(.Preview) / 2)
+    while at > 0 {
+        at -= 1
+        let e = entries[at].clone()
+        let key = ref_key(s, Ref { project_id: e.project_id.value.clone(), host: .Some(e.host.clone()), repository: e.repository.clone(), number: e.number })
+        if fresh(s, .Preview, key, now).is_some() { continue }
+        let preview = contracts.PullRequestPreview { project_id: e.project_id.clone(), repository: e.repository.clone(), number: e.number, title: e.title.clone(), url: e.url.clone(), author: e.author.clone(), state: e.state, is_draft: e.is_draft, created_at: e.created_at.clone() }
+        put(mut s, .Preview, key, Held { json: contracts.encode(preview) }, now + detail_life(.Some(e.state)), now)
+    }
+}
+
+priv fn detail_life(state: Option<contracts.PullRequestState>) -> i64 { if state is .Some(.Merged) { 600_000 } else { 60_000 } }
+
+/// The input as a key: unordered parts are put in order, so equal questions share an answer.
+priv fn list_key(input: contracts.PullRequestListInput, listings: i64) -> str {
+    let plain = input.clone()
+    if plain.project_ids is .Some(ids) {
+        let sorted: Vec<str> = [i.value.clone() for i in ids]
+        sorted.sort()
+        plain.project_ids = .Some([contracts.ProjectId { value: i.clone() } for i in sorted])
+    }
+    if plain.cursors is .Some(m) {
+        let keys = m.keys()
+        keys.sort()
+        let sorted: Map<str, str> = Map.new()
+        for k in keys { sorted.insert(k.clone(), m.lookup(k) ?? "") }
+        plain.cursors = .Some(sorted)
+    }
+    "$listings ${contracts.encode(plain)}"
+}
+
+priv fn list(st: std.sync.Shared<std.sync.Mutex<State>>, input: contracts.PullRequestListInput) -> str needs { Uses } fails { Fault } {
+    let key = with_state(st, { mut s => list_key(input, s.listings) }).clone()
+    cached(st, .List, key) { => load_list(st, input) }?.json.clone()
+}
+
+priv fn load_list(st: std.sync.Shared<std.sync.Mutex<State>>, input: contracts.PullRequestListInput) -> Result<Held, Fault> needs { Uses } {
+    match (try read_list(st, input)) {
+        // A continuation that failed somewhere is retried with the same cursors, so it must read again.
+        .Ok(r) => .Ok(Held { json: contracts.encode(r), life: if r.errors.is_empty() || input.cursors.is_none() { LIST_MS } else { 0 } })
+        .Err(f) => .Err(f.clone())
+    }
+}
+
+// Line counts for rows already on the page.
+
+priv struct Wanted { target: Target, number: i64 }
+
+/// `listStatsUncached`: one call per host; several projects asking for one pull request each get a row.
+priv fn read_stats(refs: Vec<Ref>) -> Vec<contracts.PullRequestDiffStat> needs { Uses } fails { Fault } {
+    let ids: Vec<str> = []
+    for r in refs { if !ids.contains(r.project_id) { ids.push(r.project_id.clone()) } }
+    let supported: Vec<Target> = []
+    for id in ids { supported.append_cloned(read_workspace(Filter { project: .Some(id.clone()) })?.supported) }
+    let by_host: std.OrderedMap<str, Vec<Wanted>> = std.OrderedMap.new()
+    let seen: Set<str> = Set.new()
+    for r in refs {
+        for t in supported {
+            if t.id() != r.project_id || !same(t.repository, r.repository.trim()) || (r.host.is_some() && t.host != low_opt(r.host)) { continue }
+            if t.has("listChangeRequestStats") && seen.insert("${r.project_id} ${t.host} ${forge.ascii_lower(t.repository)} ${r.number}") {
+                let held = by_host.get_cloned(t.host) ?? []
+                held.push(Wanted { target: t.clone(), number: r.number })
+                by_host.insert(t.host.clone(), held)
+            }
+            break
+        }
+    }
+    let hosts = by_host.values()
+    let read: Vec<Vec<contracts.PullRequestDiffStat>> = fan(hosts.len()) { i => host_stats(hosts[i]) }
+    let out: Vec<contracts.PullRequestDiffStat> = []
+    for rows in read { out.append_cloned(rows) }
+    out
+}
+
+priv fn host_stats(wanted: Vec<Wanted>) -> Vec<contracts.PullRequestDiffStat> needs { Uses } {
+    let items: Vec<forge.RepositoryNumber> = []
+    for w in wanted {
+        if !items.find_index({ i => i.number == w.number && same(i.repository, w.target.repository) }).is_some() { items.push(forge.RepositoryNumber { repository: w.target.repository.clone(), number: w.number }) }
+    }
+    let out: Vec<contracts.PullRequestDiffStat> = []
+    let read = try guard(wanted[0].target, plain_ref(), "listChangeRequestStats", false) { repo => try forge.PullRequests.stats(repo, items) }
+    if read is .Ok(stats) {
+        for stat in stats {
+            for w in wanted {
+                if w.number != stat.number || !same(w.target.repository, stat.repository) { continue }
+                out.push(contracts.PullRequestDiffStat { project_id: w.target.project.id.clone(), host: .Some(w.target.host.clone()), repository: w.target.repository.clone(), number: stat.number, additions: stat.additions, deletions: stat.deletions })
+            }
+        }
+    }
+    out
+}
+
+priv fn stat_key(s: State, r: Ref) -> str { "${s.listings} ${ref_key(s, r)}" }
+
+priv fn find_stat(s: State, r: Ref) -> (str, Option<Stat>) {
+    let key = stat_key(s, r)
+    let stat = s.stats.get_cloned(key)
+    (key, stat)
+}
+
+/// `listStats`. References that name no project here are left out.
+priv fn list_stats(st: std.sync.Shared<std.sync.Mutex<State>>, input: contracts.PullRequestListStatsInput) -> str needs { Uses } fails { Fault } {
+    let refs: Vec<Ref> = []
+    for given in input.refs {
+        let r = ref_of(given)
+        if (try target_of(r)) is .Ok(t) { refs.push(canonical(r, t)) }
+    }
+    let now = core.now_ms()
+    let held: Vec<contracts.PullRequestDiffStat> = []
+    let missing: std.OrderedMap<str, Ref> = std.OrderedMap.new()
+    for r in refs {
+        let (key, stat) = with_state(st, { mut s => find_stat(s, r) }).clone()
+        if stat is .Some(x) && now - x.at < STATS_MS { held.push(x.value.clone()) } else { missing.insert(key, r.clone()) }
+    }
+    if missing.is_empty() { return contracts.encode(contracts.PullRequestListStatsResult { stats: held }) }
+    let batch = missing.keys()
+    batch.sort()
+    let answer = shared_stats(st, key_of(batch), missing.values())?
+    let stats = match (try contracts.decode<contracts.PullRequestListStatsResult>(answer.json)) { .Ok(r) => r.stats.clone(), .Err(_) => [] }
+    with_state(st, { mut s => keep_stats(mut s, missing, stats, answer.at) })
+    held.append_cloned(stats)
+    contracts.encode(contracts.PullRequestListStatsResult { stats: held })
+}
+
+priv fn shared_stats(st: std.sync.Shared<std.sync.Mutex<State>>, key: str, refs: Vec<Ref>) -> Held needs { Uses } fails { Fault } {
+    cached(st, .Stats, key) { => load_stats(refs) }?.clone()
+}
+
+priv fn keep_stats(mut s: State, asked: std.OrderedMap<str, Ref>, stats: Vec<contracts.PullRequestDiffStat>, at: i64) {
+    for key in asked.keys() {
+        if asked.get_view(key) is .Some(r) && stat_of(stats, r) is .Some(value) { keep(mut s.stats, key, Stat { at, value }, REF_CAPACITY) }
+    }
+}
+
+priv fn stat_of(stats: Vec<contracts.PullRequestDiffStat>, r: Ref) -> Option<contracts.PullRequestDiffStat> {
+    for x in stats { if x.number == r.number && x.project_id.value == r.project_id && same(x.repository, r.repository) && (r.host.is_none() || low_opt(x.host) == low_opt(r.host)) { return .Some(x.clone()) } }
+    .None
+}
+
+priv fn load_stats(refs: Vec<Ref>) -> Result<Held, Fault> needs { Uses } {
+    match (try read_stats(refs)) {
+        .Ok(stats) => .Ok(Held { json: contracts.encode(contracts.PullRequestListStatsResult { stats: stats.clone() }), at: core.now_ms(), life: STATS_MS })
+        .Err(f) => .Err(f.clone())
+    }
+}
+
+// Filter options.
+
+const OPTIONS: u64 = 100
+
+/// `foldPullRequestCompletionSearch`, without Unicode composition.
+pub fn fold_search(text: str) -> str {
+    let out: str = ""
+    let after_i = false
+    for c in text.chars() {
+        if after_i && c == 0x307 { continue }
+        let low = std.text.lower_char(c)
+        let folded: std.text.Char = if low == 0x3c2 { std.text.Char(0x3c3) } else { low }
+        after_i = folded == 'i'
+        std.text.push_char(mut out, folded)
+    }
+    out
+}
+
+/// How the default locale orders punctuation, digits and letters.
+const COLLATION: str = "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789abcdefghijklmnopqrstuvwxyz"
+
+priv fn collates(c: u8) -> u64 { if c >= 128 { 200 + c.to_u64() } else { ascii_rank(c) } }
+
+priv fn ascii_rank(c: u8) -> u64 {
+    for i in 0..COLLATION.len() { if COLLATION.byte(i) == c { return i } }
+    0
+}
+
+/// `localeCompare` with base sensitivity, exact for ASCII.
+priv fn collate(a: str, b: str) -> Ordering {
+    let x = fold_search(a)
+    let y = fold_search(b)
+    for i in 0..std.num.min(x.len(), y.len()) {
+        if x.byte(i) != y.byte(i) { return collates(x.byte(i)).cmp(collates(y.byte(i))) }
+    }
+    x.len().cmp(y.len())
+}
+
+priv struct Choice { at: u64, score: u64, key: str }
+
+/// `rankFilterOptions`: exact matches, then names that begin with the query, then the rest. Returns the
+/// indices to show and whether there were more.
+priv fn rank(keys: Vec<str>, texts: Vec<Vec<str>>, query: Option<str>, host_order: bool) -> (Vec<u64>, bool) {
+    let wanted = fold_search((query ?? "").trim())
+    let seen: Set<str> = Set.new()
+    let found: Vec<Choice> = []
+    for i in 0..keys.len() {
+        if !seen.insert(fold_search(keys[i])) { continue }
+        let score: u64 = if wanted.is_empty() { 0 } else { 3 }
+        for text in texts[i] {
+            if text.is_empty() || wanted.is_empty() { continue }
+            let folded = fold_search(text)
+            let s: u64 = if folded == wanted { 0 } else if folded.starts_with(wanted) { 1 } else if folded.contains(wanted) { 2 } else { 3 }
+            if s < score { score = s }
+        }
+        if score < 3 { found.push(Choice { at: i, score, key: keys[i].clone() }) }
+    }
+    found.sort_by { a, b => if a.score != b.score { a.score.cmp(b.score) } else if host_order { a.at.cmp(b.at) } else { tie(a, b) } }
+    ([found[i].at for i in 0..std.num.min(found.len(), OPTIONS)], found.len() > OPTIONS)
+}
+
+priv fn tie(a: Choice, b: Choice) -> Ordering {
+    let by_name = collate(a.key, b.key)
+    if by_name is .Equal { a.at.cmp(b.at) } else { by_name }
+}
+
+priv fn filter_options(input: contracts.PullRequestFilterOptionsInput) -> str needs { Uses } fails { Fault } {
+    let w = read_workspace(Filter {
+        project: match input.project_id { .Some(id) => .Some(id.value.clone()), .None => .None },
+        projects: match input.project_ids { .Some(ids) => .Some([i.value.clone() for i in ids]), .None => .None },
+        host: input.host.clone(),
+    })?
+    let targets = w.supported.clone()
+    let out = contracts.PullRequestFilterOptions { labels: [], authors: [], references: [], truncated: false }
+    // One repository the host cannot read leaves the others' options standing, as a listing does.
+    match input.kind {
+        .Labels => {
+            let pages: Vec<forge.Labels> = fan(targets.len()) { i => label_page(targets[i], input.query) }
+            let all: Vec<contracts.IssueLabel> = []
+            for p in pages {
+                all.append_cloned(p.items)
+                out.truncated = out.truncated || p.truncated
+            }
+            let (order, more) = rank([l.name.clone() for l in all], [[l.name.clone()] for l in all], input.query, false)
+            out.labels = [all[i].clone() for i in order]
+            out.truncated = out.truncated || more
+        }
+        .Authors => {
+            let pages: Vec<forge.Actors> = fan(targets.len()) { i => author_page(targets[i], input.query) }
+            let all: Vec<contracts.IssueActor> = []
+            for p in pages {
+                all.append_cloned(p.items)
+                out.truncated = out.truncated || p.truncated
+            }
+            let (order, more) = rank([a.login.clone() for a in all], [[a.login.clone(), a.name.clone() ?? ""] for a in all], input.query, false)
+            out.authors = [all[i].clone() for i in order]
+            out.truncated = out.truncated || more
+        }
+        .References => {
+            let sigil: str = match input.sigil { .Some(s) => word(s.wire()), .None => "" }
+            let pages: Vec<forge.References> = fan(targets.len()) { i => reference_page(targets[i], input.query, sigil) }
+            let all: Vec<contracts.PullRequestReferenceCandidate> = []
+            for p in pages {
+                all.append_cloned(p.items)
+                out.truncated = out.truncated || p.truncated
+            }
+            let (order, more) = rank([c.reference.clone() for c in all], [["${c.number}", c.title.clone()] for c in all], input.query, true)
+            out.references = [all[i].clone() for i in order]
+            out.truncated = out.truncated || more
+        }
+    }
+    contracts.encode(out)
+}
+
+priv fn label_page(t: Target, query: Option<str>) -> forge.Labels needs { Uses } {
+    if !t.has("listRepositoryLabels") { return forge.Labels {} }
+    let read: Option<forge.Labels> = try guard(t, plain_ref(), "listRepositoryLabels", true) { repo => try forge.PullRequests.repository_labels(repo, query) }
+    read ?? forge.Labels {}
+}
+
+priv fn author_page(t: Target, query: Option<str>) -> forge.Actors needs { Uses } {
+    if !t.has("searchRepositoryAuthors") { return forge.Actors {} }
+    let read: Option<forge.Actors> = try guard(t, plain_ref(), "searchRepositoryAuthors", true) { repo => try forge.PullRequests.repository_authors(repo, query) }
+    read ?? forge.Actors {}
+}
+
+priv fn reference_page(t: Target, query: Option<str>, sigil: str) -> forge.References needs { Uses } {
+    if !t.has("searchRepositoryReferences") { return forge.References {} }
+    let read: Option<forge.References> = try guard(t, plain_ref(), "searchRepositoryReferences", true) { repo => try forge.PullRequests.repository_references(repo, query, sigil) }
+    read ?? forge.References {}
+}

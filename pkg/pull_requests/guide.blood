@@ -1,0 +1,314 @@
+/// Review guides: a tour of a pull request that a model writes from a scratch checkout of its head
+/// (`PullRequestReviewGuideService.ts`). One is written at a time per pull request; asking again while the
+/// same head is being written joins that run, a newer head takes over from it.
+///
+/// Covers [[GuideWriter]], [[GuideRequest]], [[GuideLayer]], [[GuideFailed]], [[review_guide]], [[generate_guide]].
+namespace pull_requests
+
+pub struct GuideFailed { pub detail: str }
+
+/// A pull request of the same stack. `head_sha` is absent when its commit could not be fetched.
+pub struct GuideLayer { pub number: i64, pub title: Option<str> = .None, pub state: contracts.PullRequestState, pub head_sha: Option<str> = .None }
+
+/// `ReviewGuideGenerationInput`
+pub struct GuideRequest {
+    /// The scratch checkout of the head.
+    pub cwd: str,
+    /// The project folder it was made from.
+    pub project_cwd: str,
+    pub project_id: str,
+    pub number: i64,
+    pub title: str,
+    pub description: str,
+    pub base_branch: str,
+    pub base_commit: str,
+    pub settled_review: str,
+    pub instructions: str = "",
+    pub stack: Vec<GuideLayer> = [],
+    pub model: contracts.ModelSelection,
+}
+
+/// What this package asks of `text_generation`.
+pub shareable service GuideWriter {
+    /// `resolveReviewGuideModelSelection` for the project.
+    fn model(project_id: str) -> contracts.ModelSelection fails { GuideFailed }
+    /// `generateReviewGuide`
+    fn write(request: GuideRequest) -> Vec<contracts.PullRequestReviewGuideStop> fails { GuideFailed }
+}
+
+/// Until text generation is wired in: a guide ends as failed and says why.
+pub layer GuideWriter.Unavailable: GuideWriter {
+    fn model(_project_id: str) -> contracts.ModelSelection fails { GuideFailed } { fail GuideFailed { detail: "Text generation is not available on this server." } }
+    fn write(_request: GuideRequest) -> Vec<contracts.PullRequestReviewGuideStop> fails { GuideFailed } { fail GuideFailed { detail: "Text generation is not available on this server." } }
+}
+
+const GUIDE: str = "pull-requests.guide"
+
+/// What a run needs once its request was answered.
+priv struct GuideJob { r: Ref, key: contracts.ThreadPullRequestKey, root: str, own: OwnRepository, head: str, run: contracts.PullRequestReviewGuideRunRunning }
+
+priv struct Subject { key: contracts.ThreadPullRequestKey, root: str, identity: contracts.RepositoryIdentity }
+
+priv fn guide_name(k: contracts.ThreadPullRequestKey) -> str { "${k.host}/${k.repository}#${k.number}" }
+
+/// `keyFor`
+priv fn subject_of(r: Ref) -> Subject needs { Projects } fails { Fault } {
+    let found: Option<Option<contracts.OrchestrationProjectShell>> = try Projects.shell(r.project_id)
+    if (found ?? .None) is .Some(p) {
+        let identity = if identity_of(p).is_some() { identity_of(p) } else { Projects.identity(p.workspace_root) }
+        if sync_key(r.host, r.repository, r.number, identity) is .Some(key) && identity is .Some(i) { return Subject { key, root: p.workspace_root.clone(), identity: i.clone() } }
+    }
+    fail op_fault("reviewGuide", "Could not identify this pull request's host.")
+}
+
+priv fn select_guide(mut d: db.Db, k: contracts.ThreadPullRequestKey) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT guide_json FROM pull_request_review_guides WHERE host = ? AND repository = ? AND number = ?", [db.text(k.host), db.text(k.repository), db.int(k.number)])?
+    if rows.len() == 0 { .None } else { .Some(rows.text(0, 0)) }
+}
+
+priv fn put_guide(mut d: db.Db, k: contracts.ThreadPullRequestKey, json: str) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let _ = db.run(mut d, "INSERT INTO pull_request_review_guides (host, repository, number, guide_json) VALUES (?, ?, ?, ?) ON CONFLICT (host, repository, number) DO UPDATE SET guide_json = excluded.guide_json", [db.text(k.host), db.text(k.repository), db.int(k.number), db.text(json)])?
+}
+
+priv fn stored_guide(k: contracts.ThreadPullRequestKey) -> Option<contracts.PullRequestReviewGuide> needs { store.Store, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let read = try store.read { mut d => select_guide(mut d, k)? }
+    match read {
+        .Ok(.None) => return .None
+        .Ok(.Some(json)) => if (try contracts.decode<contracts.PullRequestReviewGuide>(json)) is .Ok(g) { return .Some(g.clone()) }
+        .Err(_) => {}
+    }
+    fail op_fault("reviewGuide", "Could not read the stored review guide.")
+}
+
+priv fn head_of(st: std.sync.Shared<std.sync.Mutex<State>>, r: Ref) -> (Option<str>, contracts.PullRequestDetail) needs { Uses } fails { Fault } {
+    let held = detail(st, r)?
+    match (try contracts.decode<contracts.PullRequestDetail>(held.json)) {
+        .Ok(d) => (d.head_sha.clone(), d.clone())
+        .Err(_) => fail op_fault("reviewGuide", "Could not read the pull request.")
+    }
+}
+
+/// `reviewGuide`: the stored guide, a run in progress or its failure, and the head they are compared with.
+priv fn review_guide(st: std.sync.Shared<std.sync.Mutex<State>>, r: Ref) -> str needs { Uses } fails { Fault } {
+    let s = subject_of(r)?
+    let guide = stored_guide(s.key)?
+    let (head, _) = head_of(st, r)?
+    let name = guide_name(s.key)
+    let run = with_state(st, { mut x => x.guides.lookup(name) }).clone()
+    contracts.encode(contracts.PullRequestReviewGuideResult { guide, run, current_head_sha: head })
+}
+
+priv fn not_written(detail: str) -> Fault { op_fault("generateReviewGuide", detail) }
+
+/// `generateReviewGuide`: claims the pull request and answers; the guide is written behind it.
+priv fn generate_guide(st: std.sync.Shared<std.sync.Mutex<State>>, r: Ref) -> str needs { Uses } fails { Fault } {
+    let .Ok(settings) = try forge.Settings.server() else { fail not_written("Could not read the server settings.") }
+    if !settings.review_guides_enabled { fail not_written("Review guides are off. Turn them on in Settings → Source control & issues.") }
+    let s = subject_of(r)?
+    let own: Option<OwnRepository> = .None
+    for o in own_repositories(s.identity) { if o.host == s.key.host && o.repository == s.key.repository { own = .Some(o.clone()) } }
+    let .Some(from) = own else {
+        fail not_written("Guides are written from this project's checkout, and this pull request is in another repository. Write it from a project that is a checkout of that repository.")
+    }
+    invalidate(st, .Some(r.clone()), false, false)
+    let (head, _) = head_of(st, r)?
+    let guide = stored_guide(s.key)?
+    let .Some(sha) = head else { fail not_written("This host did not report the pull request's head commit.") }
+    // Read again right before claiming, so a stale press cannot take over a newer head's run.
+    let (latest, _) = head_of(st, r)?
+    if latest != .Some(sha.clone()) { fail not_written("The pull request changed while the guide was starting. Try again.") }
+    let running = contracts.PullRequestReviewGuideRunRunning { head_sha: sha.clone(), started_at: core.now_iso() }
+    let name = guide_name(s.key)
+    let id = core.uuid()
+    let job = GuideJob { r: r.clone(), key: s.key.clone(), root: s.root.clone(), own: from, head: sha.clone(), run: running }
+    let claimed = with_state(st, { mut x => claim_guide(mut x, name, id, job) }).clone()
+    if claimed.1 { core.Spawner.start(GUIDE, id) }
+    contracts.encode(contracts.PullRequestReviewGuideResult { guide, run: .Some(claimed.0), current_head_sha: .Some(sha) })
+}
+
+/// The run the pull request now has, and whether it is this one.
+priv fn claim_guide(mut s: State, name: str, id: str, job: GuideJob) -> (contracts.PullRequestReviewGuideRun, bool) {
+    if s.guides.lookup(name) is .Some(.Running(current)) && current.head_sha == job.head { return (.Running(current.clone()), false) }
+    s.guides.insert(name.clone(), .Running(job.run.clone()))
+    s.guide_owner.insert(name.clone(), id.clone())
+    s.guide_jobs.insert(id.clone(), job.clone())
+    (.Running(job.run.clone()), true)
+}
+
+priv fn take_job(mut s: State, id: str) -> Option<GuideJob> { s.guide_jobs.remove(id) }
+
+/// Ends a run unless a newer one took the pull request over.
+priv fn end_guide(mut s: State, name: str, id: str, next: Option<contracts.PullRequestReviewGuideRun>) {
+    if s.guide_owner.lookup(name) != .Some(id.clone()) { return }
+    let _ = s.guide_owner.remove(name)
+    match next { .Some(run) => s.guides.insert(name.clone(), run.clone()), .None => { let _ = s.guides.remove(name) } }
+}
+
+priv fn run_guide(st: std.sync.Shared<std.sync.Mutex<State>>, id: str) needs { Uses, GuideWriter } {
+    let .Some(job) = with_state(st, { mut s => take_job(mut s, id) }).clone() else { return }
+    let name = guide_name(job.key)
+    let wrote = try write_guide(st, id, job)
+    let next: Option<contracts.PullRequestReviewGuideRun> = match wrote {
+        .Ok(_) => .None
+        .Err(f) => {
+            std.Log.warn("a review guide could not be written", [std.log.Field.Str("pullRequest", name), std.log.Field.Str("error", f.detail)])
+            // Stopping with the server is no failure to show.
+            if std.tasks.scope_cancelled() { .None } else { .Some(.Failed(contracts.PullRequestReviewGuideRunFailed { head_sha: job.head.clone(), failed_at: core.now_iso(), detail: f.detail.clone() })) }
+        }
+    }
+    with_state(st, { mut s => end_guide(mut s, name, id, next) })
+}
+
+priv fn git(cwd: str, args: Vec<str>, timeout_ms: u64 = 30_000, max_bytes: u64 = 1_000_000) -> str needs { Uses } fails { GuideFailed } {
+    match (try forge.run_git(forge.Repo { kind: "git", cwd: cwd.clone() }, args, timeout_ms, max_bytes)) { .Ok(ran) => ran.stdout.clone(), .Err(e) => fail GuideFailed { detail: e.detail.clone() } }
+}
+
+const LONG_MS: u64 = 300_000
+
+priv fn fault_text(f: Fault) -> GuideFailed { GuideFailed { detail: f.detail() } }
+
+priv fn write_guide(st: std.sync.Shared<std.sync.Mutex<State>>, id: str, job: GuideJob) needs { Uses, GuideWriter } fails { GuideFailed } {
+    let seen: contracts.PullRequestDetail = match (try head_of(st, job.r)) { .Ok(x) => x.1.clone(), .Err(f) => fail fault_text(f) }
+    let talk: str = match (try activity(st, job.r)) { .Ok(json) => json.clone(), .Err(f) => fail fault_text(f) }
+    let model = GuideWriter.model(job.r.project_id)?
+    let layers: Option<str> = try stack(st, job.r, true, false)
+    let stacked: Option<contracts.PullRequestsStackSuccess> = try contracts.decode<contracts.PullRequestsStackSuccess>(layers ?? "null")
+    let whole: Option<contracts.PullRequestStack> = match stacked { .Some(x) => x.value.clone(), .None => .None }
+    let base_ref = "refs/t3/review-guide/$id/base"
+    let scratch = std.path.join(core.Config.paths().worktrees_dir, "review-guide-${core.random_hex(6)}")
+    let path = std.path.join(scratch, "checkout")
+    let made = try from_checkout(st, job, seen, talk, whole, model, base_ref, scratch, path)
+    clean_up(job.root, base_ref, scratch, path)
+    let (stops, change) = match made { .Ok(m) => m.clone(), .Err(e) => fail e.clone() }
+    let guide = contracts.PullRequestReviewGuide { head_sha: job.head.clone(), generated_at: core.now_iso(), model_selection: model, stops: normalize_guide(stops, change) }
+    let name = guide_name(job.key)
+    // A newer head's run owns the pull request now.
+    if !with_state(st, { mut s => s.guide_owner.lookup(name) == .Some(id.clone()) }) { return }
+    let json = contracts.encode(guide)
+    if (try store.write { mut d => put_guide(mut d, job.key, json)? }) is .Err(_) { fail GuideFailed { detail: "The review guide could not be stored." } }
+}
+
+priv fn clean_up(root: str, base_ref: str, scratch: str, path: str) needs { Uses } {
+    let _ = try git(root, ["worktree", "remove", "--force", path.clone()], LONG_MS)
+    let _ = try git(root, ["update-ref", "-d", base_ref.clone()])
+    let _ = try std.sys.Fs.remove_tree(scratch)
+    let _ = try git(root, ["worktree", "prune"])
+}
+
+/// The remote whose URL is the repository's. Names can be stale, and `insteadOf` can rewrite one of the two.
+priv fn remote_of(job: GuideJob) -> str needs { Uses } fails { GuideFailed } {
+    let names: Vec<str> = [job.own.remote_name.clone()]
+    for n in git(job.root, ["remote"])?.split("\n") { if !n.is_empty() && !names.contains(n) { names.push(n.clone()) } }
+    for name in names {
+        for args in [["remote", "get-url", "--", name.clone()], ["config", "--get-all", "remote.$name.url", "."]] {
+            let asked: Vec<str> = [a.clone() for a in args if a != "."]
+            let text: Option<str> = try git(job.root, asked)
+            let first = (text ?? "").split("\n")[0].trim()
+            if !first.is_empty() && forge.without_remote_url_credentials(first) == job.own.remote_url { return name.clone() }
+        }
+    }
+    fail GuideFailed { detail: "This project's checkout no longer has a remote for the pull request's repository." }
+}
+
+priv fn commit_at(cwd: str, revision: str) -> str needs { Uses } fails { GuideFailed } { git(cwd, ["rev-parse", "--verify", "$revision^{commit}"])?.trim() }
+
+/// rev-parse prefers a branch or tag of the same name over a short hash.
+priv fn head_commit(root: str, sha: str) -> str needs { Uses } fails { GuideFailed } {
+    let found = commit_at(root, sha)?
+    if !found.starts_with(sha) { fail GuideFailed { detail: "$sha names $found here, a branch or tag rather than the commit." } }
+    found
+}
+
+priv fn fetch(root: str, remote: str, spec: str) needs { Uses } fails { GuideFailed } { let _ = git(root, ["fetch", "--quiet", "--no-tags", "--", remote.clone(), spec.clone()], LONG_MS)? }
+
+/// Finds a head commit locally, by its id, on its branch, or at the ref the host keeps for the pull request.
+priv fn fetch_head(root: str, remote: str, kind: str, number: i64, reported: str, branch: str) -> str needs { Uses } fails { GuideFailed } {
+    let sha = forge.ascii_lower(reported)
+    if !is_sha_prefix(sha, 7, 64) { fail GuideFailed { detail: "The host reported a head for #$number that is not a commit hash." } }
+    let failures: Vec<str> = []
+    match (try head_commit(root, sha)) { .Ok(c) => return c.clone(), .Err(e) => failures.push("local objects: ${e.detail}") }
+    let branch_ref = "refs/heads/$branch"
+    let sources: Vec<(str, str)> = []
+    if sha.len() == 40 || sha.len() == 64 { sources.push(("the commit", sha.clone())) }
+    sources.push(("branch $branch", branch_ref.clone()))
+    if forge.change_request_head_ref(kind, number) is .Some(head_ref) { sources.push((head_ref.clone(), head_ref.clone())) }
+    for source in sources {
+        let got = try {
+            if source.1 == branch_ref { let _ = git(root, ["check-ref-format", branch_ref.clone()])? }
+            fetch(root, remote, source.1)?
+            head_commit(root, sha)?
+        }
+        match got { .Ok(c) => return c.clone(), .Err(e) => failures.push("${source.0}: ${e.detail}") }
+    }
+    fail GuideFailed { detail: "Could not find head $sha of #$number. ${std.text.join(failures, " ")}" }
+}
+
+priv fn from_checkout(st: std.sync.Shared<std.sync.Mutex<State>>, job: GuideJob, d: contracts.PullRequestDetail, talk: str, whole: Option<contracts.PullRequestStack>, model: contracts.ModelSelection, base_ref: str, scratch: str, path: str) -> (Vec<contracts.PullRequestReviewGuideStop>, GuideChange) needs { Uses, GuideWriter } fails { GuideFailed } {
+    let remote = remote_of(job)?
+    // Refuse invalid names and refspec operators before fetching what the host named.
+    let _ = git(job.root, ["check-ref-format", "--branch", d.base_branch.clone()])?
+    if d.base_branch.starts_with("+") || d.base_branch.contains(":") { fail GuideFailed { detail: "The pull request's base branch name is not one git can fetch." } }
+    // FETCH_HEAD belongs to the whole workspace; a ref of its own keeps this run's base from other fetches.
+    fetch(job.root, remote, "+refs/heads/${d.base_branch}:$base_ref")?
+    let base_tip = commit_at(job.root, base_ref)?
+    let kind: str = d.provider.value.clone()
+    let head = fetch_head(job.root, remote, kind, d.number, job.head, d.head_branch)?
+    let layers: Vec<GuideLayer> = []
+    if whole is .Some(s) {
+        for l in s.layers {
+            let at: Option<str> = if l.number == d.number { .Some(job.head.clone()) } else if l.head_sha is .Some(sha) { try fetch_head(job.root, remote, kind, l.number, sha, l.head_branch) } else { .None }
+            layers.push(GuideLayer { number: l.number, title: l.title.clone(), state: l.state, head_sha: at })
+        }
+    }
+    if (try std.sys.Fs.make_dir_all(scratch)) is .Err(_) { fail GuideFailed { detail: "Could not make a folder for the checkout." } }
+    // A scratch checkout for reading: the repository's hooks (installs, LFS) only slow it or fail it.
+    let _ = git(job.root, ["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", "--quiet", path.clone(), head], LONG_MS)?
+    let base = git(path, ["merge-base", base_tip, "HEAD"])?.trim()
+    let settings: Option<contracts.ServerSettings> = try forge.Settings.server()
+    let request = GuideRequest {
+        cwd: path.clone(), project_cwd: job.root.clone(), project_id: job.r.project_id.clone(), number: d.number, title: d.title.clone(), description: d.body.clone(),
+        base_branch: d.base_branch.clone(), base_commit: base.clone(), settled_review: settled_review(talk), instructions: guide_instructions(settings, job.r.project_id), stack: layers, model: model.clone(),
+    }
+    let stops = GuideWriter.write(request)?
+    let range = "$base...HEAD"
+    // Fixed prefixes, so the user's diff settings cannot hide the headers.
+    let names = git(path, ["-c", "core.quotePath=false", "diff", "--src-prefix=a/", "--dst-prefix=b/", "--name-only", "-z", range.clone()], 60_000, 67_108_864)?
+    let patch = git(path, ["-c", "core.quotePath=false", "diff", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv", range], 60_000, 67_108_864)?
+    (stops, guide_change(names, patch))
+}
+
+priv fn guide_instructions(settings: Option<contracts.ServerSettings>, project_id: str) -> str {
+    let .Some(s) = settings else { return "" }
+    if s.project_settings_overrides.lookup(project_id) is .Some(own) && own.review_guide_instructions is .Some(text) { return text.clone() }
+    s.review_guide_instructions.clone()
+}
+
+const REMARK: u64 = 200
+
+/// One remark on one line, without HTML comments, cut at 200 characters.
+priv fn one_line(text: str) -> str {
+    let plain: str = ""
+    let at: u64 = 0
+    while (try text.find_from("<!--", at)) is .Ok(open) {
+        let .Ok(close) = try text.find_from("-->", open + 4) else { break }
+        plain.push(text[at..open])
+        at = close + 3
+    }
+    plain.push(text[at..])
+    let flat = std.text.join([w.clone() for w in plain.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") if !w.is_empty()], " ")
+    if forge.utf16_len(flat) <= REMARK { return flat }
+    "${flat[0..forge.utf16_offset(flat, REMARK)]}…"
+}
+
+/// `settledReviewSummary`: what reviewers already settled, so the guide does not raise it again.
+priv fn settled_review(activity_json: str) -> str {
+    let out: Vec<str> = []
+    for t in forge.jlist_at(forge.parse_json(activity_json) ?? .Null, "reviewThreads") {
+        let resolved = forge.jflag(t, "isResolved")
+        if !resolved && !forge.jflag(t, "isOutdated") { continue }
+        let .Some(opener) = forge.jlist_at(t, "comments").get_cloned(0) else { continue }
+        let who: str = forge.jstr_at(forge.jget(opener, "author"), "login") ?? "ghost"
+        out.push("- ${forge.jtext(t, "path")} (${if resolved { "resolved" } else { "outdated" }}, $who): ${one_line(forge.jtext(opener, "body"))}")
+    }
+    std.text.join(out, "\n")
+}

@@ -1,0 +1,418 @@
+/// Everything that changes a pull request. Each operation refuses what the host cannot do, then what this
+/// account may not do (access can change after a page loads, so it is asked again), and only then writes.
+/// Afterwards every answer about the pull request, and every listing, is read again.
+namespace pull_requests
+
+const REVIEWER_REFUSAL: str = "You need write access on this repository to ask for a review."
+const LABEL_REFUSAL: str = "You need triage access on this repository to change its labels."
+
+priv fn verdict_verb(v: contracts.PullRequestReviewVerdict) -> str { match v { .Comment => "review", .Approve => "approve", .RequestChanges => "request changes on" } }
+
+priv fn action_refusal(a: contracts.PullRequestAction) -> str {
+    match a {
+        .Merge => "You need write access on this repository to merge.",
+        .Ready => "You need write access on this repository, or to have opened this change request, to mark it ready for review.",
+        .Draft => "You need write access on this repository, or to have opened this change request, to return it to a draft.",
+        .Close => "You need write access on this repository, or to have opened this change request, to close it.",
+        .UpdateBranch => "You need write access on this repository, or to have opened this change request, to update its branch.",
+        .Reopen => "You need write access on this repository, or to have opened this change request, to reopen it.",
+        .EnableAutoMerge => "Auto-merge needs write access on this repository, and the repository has to allow it.",
+        .DisableAutoMerge => "You need write access on this repository to stop it being merged for you once it is ready.",
+        .Revert => "You need write access on this repository to open a revert pull request.",
+        .DeleteBranch => "You need write access on the source repository to delete its branch.",
+        .ApproveWorkflows => "You need write access on this repository to approve workflows from a fork pull request.",
+    }
+}
+
+priv fn permissions(t: Target, r: Ref, operation: str, update_branch: bool = false) -> contracts.PullRequestViewerPermissions needs { Uses } fails { Fault } {
+    match (try guard(t, r, "getViewerPermissions", true) { repo => try forge.PullRequests.viewer_permissions(repo, r.number, update_branch) }) {
+        .Ok(p) => p.clone()
+        .Err(e) => fail host_fault(operation, e)
+    }
+}
+
+/// `isHeadSha`: the full id, or a hex prefix of at least 7 characters.
+pub fn is_head_sha(head: str, expected: str) -> bool {
+    let wanted = forge.ascii_lower(expected)
+    if is_sha_prefix(wanted, 7, std.u64.MAX) { forge.ascii_lower(head).starts_with(wanted) } else { head == expected }
+}
+
+/// `pinnedHead`: a host that cannot pin a write to a commit still refuses a head that already moved.
+priv fn pinned_head(t: Target, r: Ref, expected: Option<str>, operation: str) -> Option<str> needs { Uses } fails { Fault } {
+    let .Some(wanted) = expected else { return .None }
+    match (try guard(t, r, "getChangeRequest", false) { repo => try forge.PullRequests.get(repo, r.number) }) {
+        .Err(e) => fail host_fault(operation, e)
+        .Ok(d) => {
+            if d.head_sha is .Some(head) && is_head_sha(head, wanted) { return .Some(head.clone()) }
+            fail op_fault(operation, "The head is now ${d.head_sha.clone() ?? "unknown"}, not $wanted. Review the new commits first.")
+        }
+    }
+}
+
+priv fn host_ok(outcome: Result<(), forge.HostError>, operation: str) needs { forge.PullRequests } fails { Fault } {
+    if outcome is .Err(e) { fail host_fault(operation, e) }
+}
+
+/// One write and what it says. Reading the old answers again is [[mutate]]'s part.
+pub enum Change {
+    Comment { body: str },
+    UpdateComment { id: str, kind: contracts.PullRequestCommentUpdateInputKind, body: str },
+    Update { title: Option<str>, body: Option<str>, maintainer_can_modify: Option<bool> },
+    Review { verdict: contracts.PullRequestReviewVerdict, body: str, comments: Vec<contracts.PullRequestReviewCommentDraft>, expected_head: Option<str> },
+    Reply { thread_id: str, body: str },
+    Resolve { thread_id: str, resolved: bool },
+    React { subject_id: Option<str>, content: contracts.IssueReactionContent, reacted: bool },
+    Reviewers { reviewers: Vec<forge.Reviewer>, requested: bool },
+    Labels { labels: Vec<str>, applied: bool },
+}
+
+/// `invalidatedByMutation`: a host may apply part of a write it then rejects, so a failure it caused also
+/// makes the old answers doubtful; a refusal before any host call does not.
+priv fn mutate(st: std.sync.Shared<std.sync.Mutex<State>>, given: Ref, what: Change) needs { Uses } fails { Fault } {
+    let t = target_of(given)?
+    let r = canonical(given, t)
+    let scope = scope_key(r)
+    forget_scope(st, scope)
+    let outcome = try apply(t, given, what)
+    forget_scope(st, scope)
+    let written = match outcome { .Ok(_) => true, .Err(f) => f.host.is_some() }
+    if written { announce(REFRESHES, with_state(st, { mut s => moved(mut s, r) })) }
+    if outcome is .Err(f) { fail f.clone() }
+}
+
+priv fn apply(t: Target, r: Ref, what: Change) needs { Uses } fails { Fault } {
+    let can = t.host_def.capabilities.clone()
+    match what {
+        .Comment { body } => {
+            if body.trim().is_empty() { fail op_fault("comment", "A comment cannot be empty.") }
+            if !can.comment { fail op_fault("comment", "This host cannot post a comment on a change request.") }
+            if !permissions(t, r, "comment")?.comment { fail op_fault("comment", "You need write access on this repository to comment on a change request.") }
+            host_ok(try guard(t, r, "comment", true) { repo => try forge.PullRequests.comment(repo, r.number, body) }, "comment")?
+        }
+        .UpdateComment { id, kind, body } => {
+            if body.trim().is_empty() { fail op_fault("updateComment", "A comment cannot be empty.") }
+            let edits = match can.edit { .Some(e) => e.comment, .None => false }
+            if !edits || !t.has("updateComment") { fail op_fault("updateComment", "This host cannot rewrite a comment.") }
+            let comment_kind = word(kind.wire())
+            host_ok(try guard(t, r, "updateComment", true) { repo => try forge.PullRequests.update_comment(repo, r.number, id, comment_kind, body) }, "updateComment")?
+        }
+        // Hosts let authors edit without saying so; checking a permission would wrongly deny them.
+        .Update { title, body, maintainer_can_modify } => {
+            let edits = match can.edit { .Some(e) => e.change_request, .None => false }
+            if !edits || !t.has("updateChangeRequest") { fail op_fault("update", "This host cannot rewrite a change request.") }
+            let maintainers = match can.edit { .Some(e) => e.maintainer_edits == .Some(true), .None => false }
+            if maintainer_can_modify.is_some() && !maintainers { fail op_fault("update", "This host does not support maintainer edits.") }
+            if title.is_none() && body.is_none() && maintainer_can_modify.is_none() { fail op_fault("update", "Nothing was changed.") }
+            let request = forge.UpdateRequest { number: r.number, maintainer_can_modify, title: title.clone(), body: body.clone() }
+            host_ok(try guard(t, r, "updateChangeRequest", true) { repo => try forge.PullRequests.update(repo, request) }, "update")?
+        }
+        .Review { verdict, body, comments, expected_head } => {
+            let verb = verdict_verb(verdict)
+            if !can.review.verdicts.contains(verdict) { fail op_fault("submitReview", "This host cannot $verb a change request.") }
+            if !comments.is_empty() && !can.review.inline_comment { fail op_fault("submitReview", "This host cannot comment on a line of a change request.") }
+            if !(verdict is .Approve) && body.trim().is_empty() && comments.is_empty() { fail op_fault("submitReview", "A review needs a summary or at least one comment.") }
+            let viewer = permissions(t, r, "submitReview")?
+            if !viewer.verdicts.contains(verdict) { fail op_fault("submitReview", "You need write access on this repository to $verb a change request.") }
+            if !comments.is_empty() && !viewer.comment { fail op_fault("submitReview", "You need write access on this repository to comment on a line of a change request.") }
+            let head = pinned_head(t, r, expected_head, "submitReview")?
+            let review = forge.ReviewSubmission { number: r.number, verdict, body: body.clone(), comments: comments.clone(), expected_head_sha: head }
+            host_ok(try guard(t, r, "submitReview", true) { repo => try forge.PullRequests.submit_review(repo, review) }, "submitReview")?
+        }
+        .Reply { thread_id, body } => {
+            if body.trim().is_empty() { fail op_fault("replyToThread", "A reply cannot be empty.") }
+            if !can.review.reply { fail op_fault("replyToThread", "This host cannot reply to a review conversation.") }
+            if !permissions(t, r, "replyToThread")?.comment { fail op_fault("replyToThread", "You need write access on this repository to reply to a review conversation.") }
+            host_ok(try guard(t, r, "replyToThread", true) { repo => try forge.PullRequests.reply(repo, r.number, thread_id, body) }, "replyToThread")?
+        }
+        .Resolve { thread_id, resolved } => {
+            if !can.review.resolve { fail op_fault("setThreadResolution", "This host cannot resolve a review conversation.") }
+            if !permissions(t, r, "setThreadResolution")?.resolve { fail op_fault("setThreadResolution", "You need write access on this repository, or to have opened this change request, to resolve a review conversation.") }
+            host_ok(try guard(t, r, "setThreadResolution", true) { repo => try forge.PullRequests.set_thread_resolution(repo, r.number, thread_id, resolved) }, "setThreadResolution")?
+        }
+        // Hosts take a reaction from anyone who can read, and reading was already checked.
+        .React { subject_id, content, reacted } => {
+            if can.reactions != .Some(true) { fail op_fault("setReaction", "This host has no reactions.") }
+            let request = forge.ReactionRequest { number: r.number, subject_id: subject_id.clone(), content, reacted }
+            host_ok(try guard(t, r, "setReaction", true) { repo => try forge.PullRequests.set_reaction(repo, request) }, "setReaction")?
+        }
+        .Reviewers { reviewers, requested } => {
+            if !can.reviewers.request { fail op_fault("requestReviewers", "This host cannot ask somebody for a review.") }
+            if !permissions(t, r, "requestReviewers")?.request_reviewers { fail op_fault("requestReviewers", REVIEWER_REFUSAL) }
+            host_ok(try guard(t, r, "setReviewerRequest", true) { repo => try forge.PullRequests.set_reviewers(repo, r.number, reviewers, requested) }, "requestReviewers")?
+        }
+        .Labels { labels, applied } => {
+            if can.labels != .Some(true) || !t.has("setLabels") { fail op_fault("setLabels", "This host cannot change the labels on a change request.") }
+            if permissions(t, r, "setLabels")?.labels == .Some(false) { fail op_fault("setLabels", LABEL_REFUSAL) }
+            host_ok(try guard(t, r, "setLabels", true) { repo => try forge.PullRequests.set_labels(repo, r.number, labels, applied) }, "setLabels")?
+        }
+    }
+}
+
+priv fn reviewer_candidates(r: Ref, query: Option<str>) -> str needs { Uses } fails { Fault } {
+    let t = target_of(r)?
+    if !t.host_def.capabilities.reviewers.list_candidates { fail op_fault("reviewerCandidates", "This host cannot say who may review a change request.") }
+    if !permissions(t, r, "reviewerCandidates")?.request_reviewers { fail op_fault("reviewerCandidates", REVIEWER_REFUSAL) }
+    match (try guard(t, r, "listReviewerCandidates", true) { repo => try forge.PullRequests.reviewer_candidates(repo, r.number, query) }) {
+        .Ok(list) => contracts.encode(list)
+        .Err(e) => fail host_fault("reviewerCandidates", e)
+    }
+}
+
+priv fn label_candidates(r: Ref) -> str needs { Uses } fails { Fault } {
+    let t = target_of(r)?
+    if t.host_def.capabilities.labels != .Some(true) || !t.has("listLabelCandidates") { fail op_fault("labelCandidates", "This host cannot change the labels on a change request.") }
+    if permissions(t, r, "labelCandidates")?.labels == .Some(false) { fail op_fault("labelCandidates", LABEL_REFUSAL) }
+    match (try guard(t, r, "listLabelCandidates", true) { repo => try forge.PullRequests.label_candidates(repo, r.number) }) {
+        .Ok(list) => contracts.encode(list)
+        .Err(e) => fail host_fault("labelCandidates", e)
+    }
+}
+
+// Actions.
+
+priv fn stack_allowed(can: contracts.PullRequestCapabilities, input: contracts.PullRequestActionInput) -> bool {
+    if can.stack_actions != .Some(true) { return false }
+    let auto = input.action is .EnableAutoMerge | .DisableAutoMerge
+    if !(input.action is .Merge | .UpdateBranch) && !(auto && can.stack_auto_merge == .Some(true)) { return false }
+    if input.expected_stack_heads.is_none() && !(input.action is .DisableAutoMerge) { return false }
+    !(input.action is .UpdateBranch) || input.update_method is .Some(.Rebase)
+}
+
+/// `resolveProjectSettings(settings, projectId).settings.removeAgentCreditsOnMerge`
+priv fn removes_credits(project_id: str) -> bool needs { forge.Settings } fails { Fault } {
+    let .Ok(settings) = try forge.Settings.server() else { fail op_fault("runAction", "Could not read merge settings.") }
+    if settings.project_settings_overrides.lookup(project_id) is .Some(own) && own.remove_agent_credits_on_merge is .Some(b) { return b }
+    settings.remove_agent_credits_on_merge
+}
+
+/// What an action did, and the repository its caches go by.
+priv struct Done { repository: str, summary: Option<contracts.PullRequestSummary> = .None }
+
+priv fn act(st: std.sync.Shared<std.sync.Mutex<State>>, t: Target, given: Ref, input: contracts.PullRequestActionInput) -> Done needs { Uses } fails { Fault } {
+    let can = t.host_def.capabilities.clone()
+    let verb = word(input.action.wire())
+    if input.action is .DeleteBranch && can.delete_branch != .Some(true) { fail op_fault("runAction", "This host cannot delete a change request's source branch.") }
+    if input.stack_number.is_some() && !stack_allowed(can, input) { fail op_fault("runAction", "This stack action is not supported or has no expected head revision.") }
+    if !can.actions.contains(input.action) { fail op_fault("runAction", "This host cannot $verb a change request.") }
+    // Hosts silently map a method they do not know to their default.
+    if input.merge_method is .Some(m) && !can.merge_methods.contains(m) { fail op_fault("runAction", "This host cannot merge with the ${word(m.wire())} strategy.") }
+    if input.update_method is .Some(m) && !(can.update_methods.clone() ?? []).contains(m) { fail op_fault("runAction", "This host cannot update a branch by ${word(m.wire())}.") }
+    let r = given.clone()
+    if input.action is .DeleteBranch && t.has("withVerifiedCredential") {
+        match (try forge.PullRequests.verified_credential(t.repo(r))) {
+            .Ok(i) => r.credential = .Some(Credential { fingerprint: i.credential_fingerprint.clone(), viewer: i.viewer.clone() })
+            .Err(e) => fail host_fault("runAction", e)
+        }
+    }
+    let viewer = permissions(t, r, "runAction", input.action is .UpdateBranch)?
+    let stack_rebase = input.stack_number.is_some() && input.action is .UpdateBranch
+    let allowed = if stack_rebase { viewer.stack_rebase == .Some(true) } else { viewer.actions.contains(input.action) }
+    if !allowed { fail op_fault("runAction", action_refusal(input.action)) }
+    if !stack_rebase && input.update_method is .Some(m) && !(viewer.update_methods.clone() ?? []).contains(m) { fail op_fault("runAction", action_refusal(.UpdateBranch)) }
+    let head = pinned_head(t, r, input.expected_head_sha, "runAction")?
+    let rewrites = t.has("mergeMessageRewrite") && input.stack_number.is_none() && input.action is .Merge | .EnableAutoMerge
+    let request = forge.ActionRequest {
+        number: r.number, action: input.action, stack_number: input.stack_number, expected_stack_heads: input.expected_stack_heads.clone() ?? [], expected_head_sha: head,
+        remove_agent_credits_on_merge: rewrites && removes_credits(t.id())?, merge_method: input.merge_method, update_method: input.update_method,
+    }
+    let observed_at = core.now_ms()
+    let outcome = try guard(t, r, "runAction", true) { repo => try forge.PullRequests.run_action(repo, request) }
+    if input.stack_number.is_some() { refresh_after_turn(st, t.id(), false) }
+    let repository: str = if t.repository_key.is_some() { r.repository.trim() } else { t.repository.clone() }
+    match outcome {
+        .Err(e) => fail host_fault("runAction", e)
+        .Ok(reply) => Done { repository, summary: if reply is .Some(c) && input.stack_number.is_none() { .Some(summary_of(t, c, observed_at, true)) } else { .None } }
+    }
+}
+
+/// `runAction`. A refusal, such as a merge conflict, means readers hold an old state, so they read again too.
+priv fn run_action(st: std.sync.Shared<std.sync.Mutex<State>>, given: Ref, input: contracts.PullRequestActionInput) -> Option<contracts.PullRequestSummary> needs { Uses } fails { Fault } {
+    let t = target_of(given)?
+    let r = canonical(given, t)
+    let scope = scope_key(r)
+    forget_scope(st, scope)
+    let outcome = try act(st, t, given, input)
+    forget_scope(st, scope)
+    let named = r.clone()
+    if outcome is .Ok(done) { named.repository = done.repository.clone() }
+    announce(REFRESHES, with_state(st, { mut s => moved(mut s, named) }))
+    let done: Done = match outcome { .Ok(d) => d.clone(), .Err(f) => fail f.clone() }
+    if input.action is .Merge { confirm_merge(given, done) }
+    if input.reply_with_summary { done.summary } else { .None }
+}
+
+/// A merge that succeeded may only have queued the pull request or armed auto-merge, so the host is asked.
+priv fn confirm_merge(given: Ref, done: Done) needs { Uses } {
+    let merged: Option<contracts.PullRequestSummary> = if done.summary is .Some(s) && s.state is .Merged { .Some(s.clone()) } else { .None }
+    let at: Option<str> = match merged { .Some(m) => m.merged_at.clone() ?? .None, .None => .None }
+    if at.is_none() {
+        let asked = given.clone()
+        asked.repository = done.repository.clone()
+        let again = try {
+            let t = target_of(asked)?
+            read_summary(t, canonical(asked, t))?
+        }
+        match again {
+            .Ok(held) => {
+                if held.state is .Some(.Merged) && (try contracts.decode<contracts.PullRequestSummary>(held.json)) is .Ok(s) {
+                    merged = .Some(s.clone())
+                    at = s.merged_at.clone() ?? .None
+                }
+            }
+            .Err(f) => {
+                let why = f.detail()
+                std.Log.warn("could not confirm a pull request merge", [std.log.Field.Str("error", why)])
+            }
+        }
+    }
+    if merged.is_none() { return }
+    let o = forge.jobj()
+    o.s("projectId", given.project_id)
+    o.s("repository", done.repository)
+    o.n("number", given.number)
+    o.s("mergedAt", at ?? core.now_iso())
+    core.Bus.publish(core.Event { topic: MERGED, json: std.json.encode(o.done()) })
+}
+
+// Checks.
+
+/// `selectChecks`: the failing checks, or the named one.
+priv fn select_checks(t: Target, r: Ref, check: Option<str>, operation: str) -> Vec<forge.CheckReference> needs { Uses } fails { Fault } {
+    let read: Result<Vec<forge.Check>, forge.HostError> = if t.has("getChangeRequestChecks") {
+        match (try guard(t, r, "getChangeRequestChecks", false) { repo => try forge.PullRequests.checks(repo, r.number) }) { .Ok(c) => Result.Ok(c.checks.clone()), .Err(e) => Result.Err(e.clone()) }
+    } else {
+        match (try guard(t, r, "getChangeRequest", false) { repo => try forge.PullRequests.get(repo, r.number) }) { .Ok(d) => Result.Ok(d.checks.clone()), .Err(e) => Result.Err(e.clone()) }
+    }
+    let all: Vec<forge.Check> = match read { .Ok(v) => v.clone(), .Err(e) => fail host_fault(operation, e) }
+    let named: Option<str> = match check { .Some(c) => .Some(forge.ascii_lower(c.trim())), .None => .None }
+    let out: Vec<forge.CheckReference> = []
+    for c in all {
+        let wanted = match named { .Some(n) => forge.ascii_lower(c.check.name) == n, .None => c.check.status is .Failure | .Cancelled }
+        if wanted { out.push(forge.CheckReference { name: c.check.name.clone(), url: c.check.url.clone(), native_id: c.native_id.clone() }) }
+    }
+    if check is .Some(asked) && out.is_empty() {
+        let names = std.text.join([c.check.name.clone() for c in all], ", ")
+        fail op_fault(operation, "No check is named $asked. Checks: ${if names.is_empty() { "none" } else { names }}.")
+    }
+    out
+}
+
+/// Many failing checks would flood an agent's context; the rest stay a name away.
+const CHECK_LOGS: u64 = 5
+
+priv fn check_logs(given: Ref, check: Option<str>, tail_lines: i64) -> Vec<forge.CheckLog> needs { Uses } fails { Fault } {
+    let t = target_of(given)?
+    if !t.has("getCheckLogs") { fail op_fault("checkLogs", "This host cannot read check logs.") }
+    let found = select_checks(t, given, check, "checkLogs")?
+    if found.is_empty() { return [] }
+    let shown = if check.is_some() { found.len() } else { std.num.min(found.len(), CHECK_LOGS) }
+    let asked = found.slice(0, shown)
+    match (try guard(t, given, "getCheckLogs", true) { repo => try forge.PullRequests.check_logs(repo, asked, tail_lines) }) {
+        .Err(e) => fail host_fault("checkLogs", e)
+        .Ok(logs) => {
+            let out = logs.clone()
+            for i in shown..found.len() { out.push(forge.CheckLog { name: found[i].name.clone(), url: found[i].url.clone(), detail: .Some("Not read, to keep the reply short. Ask for this check by name.") }) }
+            out
+        }
+    }
+}
+
+/// `rerunChecks`. A failure can follow a run that already restarted, so readers read again either way.
+priv fn rerun_checks(st: std.sync.Shared<std.sync.Mutex<State>>, given: Ref, check: Option<str>) -> Vec<forge.CheckRerun> needs { Uses } fails { Fault } {
+    let t = target_of(given)?
+    if !t.has("rerunChecks") { fail op_fault("rerunChecks", "This host cannot re-run checks.") }
+    // A failed job on screen may have been retried since.
+    forge.PullRequests.forget(t.repo(given), .Some(given.number))
+    let found = select_checks(t, given, check, "rerunChecks")?
+    if found.is_empty() { return [] }
+    let r = canonical(given, t)
+    let outcome = try guard(t, given, "rerunChecks", true) { repo => try forge.PullRequests.rerun_checks(repo, found) }
+    forget_scope(st, scope_key(r))
+    announce(REFRESHES, with_state(st, { mut s => moved(mut s, r) }))
+    match outcome { .Ok(runs) => runs.clone(), .Err(e) => fail host_fault("rerunChecks", e) }
+}
+
+// Forgetting.
+
+/// What the hosts themselves hold: of one pull request, or everything.
+priv fn forget_hosts(repository: str, number: Option<i64>) needs { forge.PullRequests } {
+    let hosts: Vec<forge.PullRequestHost> = []
+    forge.PullRequests.hosts(mut hosts)
+    for h in hosts { if h.has("forgetChangeRequestReads") { forge.PullRequests.forget(forge.Repo { kind: h.kind.clone(), cwd: "", repository: repository.clone() }, number) } }
+}
+
+/// `invalidate`. A reference that means nothing here has nothing to forget.
+priv fn invalidate(st: std.sync.Shared<std.sync.Mutex<State>>, reference: Option<Ref>, files_viewed_only: bool, notify: bool) needs { Uses } {
+    let known: Option<Ref> = .None
+    if reference is .Some(given) && (try target_of(given)) is .Ok(t) { known = .Some(canonical(given, t)) }
+    if files_viewed_only {
+        match reference {
+            .None => with_state(st, { mut s => clear_shelf(mut s, .FilesViewed) })
+            .Some(_) => if known is .Some(r) { with_state(st, { mut s => note_press(mut s, r, false) }) }
+        }
+        return
+    }
+    if reference.is_some() {
+        if known is .Some(r) {
+            forget_hosts(r.repository, .Some(r.number))
+            forget_scope(st, scope_key(r))
+            with_state(st, { mut s => bump_ref(mut s, r) })
+        }
+    } else {
+        forget_hosts("", .None)
+        with_state(st, { mut s => forget_listings(mut s) })
+    }
+    if notify { announce(REFRESHES, with_state(st, { mut s => next_refresh(mut s) })) }
+}
+
+priv fn forget_listings(mut s: State) {
+    s.listings = next_epoch(mut s)
+    s.every_revision = next_epoch(mut s)
+    s.viewers = Map.new()
+    clear_shelf(mut s, .Viewer)
+}
+
+priv fn next_refresh(mut s: State) -> i64 {
+    s.refreshes = next_epoch(mut s)
+    s.refreshes
+}
+
+/// `refreshAfterTurn`: an agent may have touched any pull request, also one of another repository, so the
+/// hosts forget everything before any epoch moves. A push can open or move one, so it also outdates the
+/// listings; a plain turn waits for them to expire, to spare the host's quota.
+priv fn refresh_after_turn(st: std.sync.Shared<std.sync.Mutex<State>>, project_id: str, pushed: bool) needs { Uses } {
+    forget_hosts("", .None)
+    let revision = with_state(st, { mut s => turn_ended(mut s, project_id, pushed) })
+    forget_scope(st, project_scope(project_id))
+    announce(REFRESHES, revision)
+}
+
+priv fn turn_ended(mut s: State, project_id: str, pushed: bool) -> i64 {
+    let epoch = next_epoch(mut s)
+    if pushed { s.listings = epoch }
+    let _ = s.projects.remove(project_id)
+    if s.projects.len() >= REF_CAPACITY && (try s.projects.at_index(0)) is .Ok(oldest) {
+        s.project_floor = oldest.1
+        let _ = s.projects.remove(oldest.0)
+    }
+    s.projects.insert(project_id.clone(), epoch)
+    s.refreshes = epoch
+    epoch
+}
+
+const REPORTED_MS: i64 = 300_000
+
+/// `reportState`: what another environment saw. Kept apart from this server's own readings, which an
+/// unverified report must not outrank.
+priv fn report_state(st: std.sync.Shared<std.sync.Mutex<State>>, given: Ref, state: contracts.PullRequestState, is_draft: Option<bool>) needs { Uses } fails { Fault } {
+    let r = canonical(given, target_of(given)?)
+    let now = core.now_ms()
+    if with_state(st, { mut s => note_report(mut s, r, Reported { state, is_draft, at: now }) }) { announce_state(r) }
+}
+
+priv fn note_report(mut s: State, r: Ref, next: Reported) -> bool {
+    let scope = scope_key(r)
+    let known = match s.reported.get_view(scope) { .Some(last) => last.state == next.state && last.is_draft == next.is_draft && next.at - last.at < REPORTED_MS, .None => false }
+    if !known { keep(mut s.reported, scope, next, REF_CAPACITY) }
+    !known
+}

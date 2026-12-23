@@ -1,0 +1,305 @@
+/// What the service holds between requests: bounded caches of JSON answers with one lookup in flight per
+/// key, and the epochs that make a change invisible to readers of the old key.
+///
+/// A key names the epoch it was built under, so a write that moves the epoch leaves the old answer behind
+/// instead of hunting for it. TypeScript shares a lookup through `effect/Cache`; here the first caller runs
+/// it on its own thread and the others wait for its outcome.
+namespace pull_requests
+
+/// Which cache a key belongs to.
+@derive(Copy, Eq, Show)
+priv enum Shelf { List, Stats, Detail, Preview, Checks, Fingerprint, Activity, Breakdown, Diff, FilesViewed, Viewer, Persisted, LastSummary, LastDetail }
+
+/// One cached answer and the parts of it decisions need.
+priv struct Held {
+    json: str,
+    /// When the read that produced it began.
+    at: i64 = 0,
+    state: Option<contracts.PullRequestState> = .None,
+    is_draft: Option<bool> = .None,
+    updated_at: str = "",
+    /// How long it is served, in milliseconds from now; 0 is never.
+    life: i64 = 0,
+}
+
+priv struct Slot { held: Held, until: i64, recorded: i64 }
+
+priv struct Flight { waiting: u64 = 0, outcome: Option<Result<Held, Fault>> = .None }
+
+/// `PullRequestReading`: enough of an answer to tell the newer of two.
+@derive(Eq, Show)
+priv struct Reading { state: contracts.PullRequestState, is_draft: Option<bool> = .None, updated_at: str = "", observed_at: Option<i64> = .None }
+
+@derive(Copy)
+priv struct Reported { state: contracts.PullRequestState, is_draft: Option<bool>, at: i64 }
+
+priv struct Stat { at: i64, value: contracts.PullRequestDiffStat }
+
+priv struct SeenViewer { at: i64, viewer: str }
+
+/// The file names of one diff slice, kept even when its patch is too large to be.
+priv struct SliceFiles { at: i64, files: Set<str>, next: Option<str> }
+
+priv struct HeldRevisions { at: i64, asked: std.OrderedMap<str, bool>, revisions: Map<str, str> }
+
+priv struct State {
+    /// By [[shelf_at]].
+    shelves: Vec<std.OrderedMap<str, Slot>>,
+    flights: Map<u64, Flight>,
+    flying: Map<str, u64>,
+    next_flight: u64 = 1,
+
+    /// One counter for every epoch, so an evicted scope never reuses a number an old entry holds.
+    epoch: i64 = 0,
+    listings: i64 = 0,
+    refs: std.OrderedMap<str, i64>,
+    projects: std.OrderedMap<str, i64>,
+    project_floor: i64 = 0,
+    merged: std.OrderedMap<str, i64>,
+    viewed: std.OrderedMap<str, i64>,
+    revisions_epoch: std.OrderedMap<str, i64>,
+    every_revision: i64 = 0,
+    refreshes: i64 = 0,
+    linked: i64 = 0,
+
+    viewers: Map<str, SeenViewer>,
+    stats: std.OrderedMap<str, Stat>,
+    readings: std.OrderedMap<str, Reading>,
+    reported: std.OrderedMap<str, Reported>,
+    slices: std.OrderedMap<str, SliceFiles>,
+    revisions: std.OrderedMap<str, HeldRevisions>,
+    refreshing: Set<str>,
+    guides: Map<str, contracts.PullRequestReviewGuideRun>,
+    /// The run that may end each guide, and runs not picked up yet.
+    guide_owner: Map<str, str>,
+    guide_jobs: Map<str, GuideJob>,
+    /// Presses on one pull request's viewed files, served in the order they came: next ticket, now serving.
+    gates: Map<str, Gate>,
+    kept: Kept,
+}
+
+/// Tickets handed out, and the one being served.
+@derive(Copy)
+priv struct Gate { next: u64 = 0, serving: u64 = 0 }
+
+const REF_CAPACITY: u64 = 2048
+const STALE_MS: i64 = 600_000
+
+priv fn new_cells() -> std.sync.Shared<std.sync.Mutex<State>> {
+    let shelves: Vec<std.OrderedMap<str, Slot>> = []
+    for _ in 0..SHELVES { shelves.push(std.OrderedMap.new()) }
+    std.sync.Shared.new_mutex<State>(State {
+        shelves, flights: Map.new(), flying: Map.new(),
+        refs: std.OrderedMap.new(), projects: std.OrderedMap.new(), merged: std.OrderedMap.new(), viewed: std.OrderedMap.new(), revisions_epoch: std.OrderedMap.new(),
+        viewers: Map.new(), stats: std.OrderedMap.new(), readings: std.OrderedMap.new(), reported: std.OrderedMap.new(), slices: std.OrderedMap.new(),
+        revisions: std.OrderedMap.new(), refreshing: Set.new(), guides: Map.new(), guide_owner: Map.new(), guide_jobs: Map.new(), gates: Map.new(), kept: Kept { scopes: Map.new() },
+    })
+}
+
+const SHELVES: u64 = 14
+
+priv fn shelf_at(shelf: Shelf) -> u64 {
+    match shelf {
+        .List => 0, .Stats => 1, .Detail => 2, .Preview => 3, .Checks => 4, .Fingerprint => 5, .Activity => 6, .Breakdown => 7,
+        .Diff => 8, .FilesViewed => 9, .Viewer => 10, .Persisted => 11, .LastSummary => 12, .LastDetail => 13,
+    }
+}
+
+priv fn capacity(shelf: Shelf) -> u64 {
+    match shelf { .List => 64, .Stats => 32, .Viewer => 32, .Persisted => 512, _ => 128 }
+}
+
+/// Puts `value` last, dropping the oldest entry of a full map.
+priv fn keep<V>(mut m: std.OrderedMap<str, V>, key: str, move value: V, limit: u64) {
+    let _ = m.remove(key)
+    if m.len() >= limit {
+        if (try m.key_at(0)) is .Ok(oldest) { let _ = m.remove(oldest) }
+    }
+    m.insert(key.clone(), move value)
+}
+
+priv fn put(mut s: State, shelf: Shelf, key: str, held: Held, until: i64, now: i64) {
+    keep(mut s.shelves[shelf_at(shelf)], key, Slot { held: held.clone(), until, recorded: now }, capacity(shelf))
+}
+
+priv fn slot(s: State, shelf: Shelf, key: str) -> Option<Slot> {
+    s.shelves[shelf_at(shelf)].get_cloned(key)
+}
+
+priv fn fresh(s: State, shelf: Shelf, key: str, now: i64) -> Option<Held> {
+    let found = slot(s, shelf, key)?
+    if found.until > now { .Some(found.held.clone()) } else { .None }
+}
+
+priv fn peek(s: State, shelf: Shelf, key: str) -> Option<Held> {
+    let found = slot(s, shelf, key)?
+    .Some(found.held.clone())
+}
+
+priv fn clear_shelf(mut s: State, shelf: Shelf) { s.shelves[shelf_at(shelf)].clear() }
+
+// Lookups in flight.
+
+priv enum Claim { Hit { held: Held }, Mine { id: u64 }, Wait { id: u64 } }
+
+priv fn claim(mut s: State, shelf: Shelf, key: str, now: i64) -> Claim {
+    if fresh(s, shelf, key, now) is .Some(held) { return .Hit { held } }
+    let name = "${shelf} $key"
+    if s.flying.lookup(name) is .Some(id) {
+        let f = s.flights.lookup(id) ?? Flight {}
+        f.waiting += 1
+        s.flights.insert(id, f)
+        return .Wait { id }
+    }
+    let id = s.next_flight
+    s.next_flight += 1
+    s.flying.insert(name, id)
+    s.flights.insert(id, Flight {})
+    .Mine { id }
+}
+
+priv fn land(mut s: State, shelf: Shelf, key: str, id: u64, outcome: Result<Held, Fault>) {
+    let _ = s.flying.remove("${shelf} $key")
+    let f = s.flights.lookup(id) ?? Flight {}
+    if f.waiting == 0 {
+        let _ = s.flights.remove(id)
+        return
+    }
+    f.outcome = .Some(outcome.clone())
+    s.flights.insert(id, f)
+}
+
+/// The outcome of a lookup another caller runs. The last waiter to take it forgets it.
+priv fn collect(mut s: State, id: u64) -> Option<Result<Held, Fault>> {
+    let f = s.flights.lookup(id)?
+    if f.outcome.is_none() { return .None }
+    let out = f.outcome.clone()
+    f.waiting -= 1
+    if f.waiting == 0 { let _ = s.flights.remove(id) } else { s.flights.insert(id, f) }
+    out
+}
+
+/// The cached answer, or the outcome of one shared `load`, kept for its `life`. A failure is never kept.
+priv fn cached(st: std.sync.Shared<std.sync.Mutex<State>>, shelf: Shelf, key: str, load: () -> Result<Held, Fault> from { load }) -> Held needs { std.sys.Clock, std.tasks.Tasks } fails { Fault } {
+    match with_state(st, { mut s => claim(mut s, shelf, key, core.now_ms()) }) {
+        .Hit { held } => held.clone()
+        .Mine { id } => {
+            let outcome = load()
+            let now = core.now_ms()
+            with_state(st, { mut s => arrive(mut s, shelf, key, id, outcome, now) })
+            match outcome { .Ok(held) => held.clone(), .Err(e) => fail e.clone() }
+        }
+        .Wait { id } => match wait_for(st, id) { .Ok(held) => held.clone(), .Err(e) => fail e.clone() }
+    }
+}
+
+priv fn arrive(mut s: State, shelf: Shelf, key: str, id: u64, outcome: Result<Held, Fault>, now: i64) {
+    if outcome is .Ok(held) && held.life > 0 { put(mut s, shelf, key, held, now + held.life, now) }
+    land(mut s, shelf, key, id, outcome)
+}
+
+priv fn wait_for(st: std.sync.Shared<std.sync.Mutex<State>>, id: u64) -> Result<Held, Fault> needs { std.tasks.Tasks } {
+    let pause: i64 = 1
+    while true {
+        if with_state(st, { mut s => collect(mut s, id) }) is .Some(outcome) { return outcome.clone() }
+        // Host reads take tens of milliseconds; a waiter adds at most 8 to them.
+        if (try std.tasks.sleep(std.time.millis(pause))) is .Err(_) { break }
+        if pause < 8 { pause *= 2 }
+    }
+    .Err(op_fault("read", "The server is stopping."))
+}
+
+/// One step on the state. The answer counts as borrowed from what the closure reads, so a function that
+/// hands it on writes `.clone()`.
+priv fn with_state<R>(st: std.sync.Shared<std.sync.Mutex<State>>, f: (mut State) -> R from { f }) -> R { std.sync.Shared.with_mutex(st, f) }
+
+// Epochs.
+
+/// Everything that tells two pull requests apart, however their reference was written.
+priv fn scope_key(r: Ref) -> str { key_of([r.project_id.clone(), low_opt(r.host), forge.ascii_lower(r.repository), "${r.number}"]) }
+
+priv fn epoch_at(m: std.OrderedMap<str, i64>, key: str) -> Option<i64> { m.get_cloned(key) }
+
+priv fn ref_epoch(s: State, r: Ref) -> i64 {
+    let scope = scope_key(r)
+    let base = epoch_at(s.merged, scope) ?? epoch_at(s.projects, r.project_id) ?? s.project_floor
+    let own = epoch_at(s.refs, scope) ?? 0
+    if own > base { own } else { base }
+}
+
+/// A merged pull request stops following its project's turns.
+priv fn note_merged(mut s: State, r: Ref) {
+    let scope = scope_key(r)
+    if s.merged.contains(scope) { return }
+    let at = epoch_at(s.projects, r.project_id) ?? s.project_floor
+    keep(mut s.merged, scope, at, REF_CAPACITY)
+}
+
+priv fn next_epoch(mut s: State) -> i64 {
+    s.epoch += 1
+    s.epoch
+}
+
+/// Moves one reference's epoch without changing its place among the others.
+priv fn bump(mut m: std.OrderedMap<str, i64>, scope: str, epoch: i64) {
+    if m.contains(scope) { m.insert(scope.clone(), epoch) } else { keep(mut m, scope, epoch, REF_CAPACITY) }
+}
+
+priv fn bump_ref(mut s: State, r: Ref) {
+    let epoch = next_epoch(mut s)
+    bump(mut s.refs, scope_key(r), epoch)
+}
+
+/// The key of everything read about one pull request: its epoch, itself, and whose account reads it.
+priv fn ref_key(s: State, r: Ref) -> str {
+    key_of(["${ref_epoch(s, r)}", r.project_id.clone(), low_opt(r.host), forge.ascii_lower(r.repository), "${r.number}", r.account.clone() ?? "", r.scope()])
+}
+
+/// After a write: the pull request's answers and every listing are old. Returns the revision to announce.
+priv fn moved(mut s: State, r: Ref) -> i64 {
+    bump_ref(mut s, r)
+    s.listings = next_epoch(mut s)
+    s.refreshes = s.listings
+    s.listings
+}
+
+/// Tells readers of `topic` to read again.
+priv fn announce(topic: str, revision: i64) needs { core.Bus } {
+    core.Bus.publish(core.Event { topic: topic.clone(), seq: revision.to_u64(), json: "$revision" })
+}
+
+/// `supersedesReading`: merged never goes back, then the later update, then the later look.
+priv fn supersedes(current: Option<Reading>, next: Reading) -> bool {
+    match current {
+        .None => true
+        .Some(c) => {
+            if c.state is .Merged && !(next.state is .Merged) { return false }
+            if next.updated_at != c.updated_at { return next.updated_at > c.updated_at }
+            (next.observed_at ?? std.i64.MIN) >= (c.observed_at ?? std.i64.MIN)
+        }
+    }
+}
+
+priv fn reading(h: Held) -> Option<Reading> {
+    let state = h.state?
+    .Some(Reading { state, is_draft: h.is_draft, updated_at: h.updated_at.clone(), observed_at: .Some(h.at) })
+}
+
+/// Keeps diffs within the patch budget, the newest first, and forgets the ones nobody may be served.
+priv fn trim_diffs(mut s: State, now: i64) {
+    let i = shelf_at(.Diff)
+    let gone: Vec<str> = []
+    let total: u64 = 0
+    let at = s.shelves[i].len()
+    while at > 0 {
+        at -= 1
+        if s.shelves[i].key_view_at(at) is .Some(key) && s.shelves[i].value_view_at(at) is .Some(entry) {
+            let size = entry.held.json.len()
+            if total + size > DIFF_BUDGET || now - entry.recorded > STALE_MS { gone.push(key.to_owned()) } else { total += size }
+        }
+    }
+    for key in gone { let _ = s.shelves[i].remove(key) }
+}
+
+/// TypeScript allows 32 MiB of UTF-16 patch text, which is half as many characters.
+const DIFF_BUDGET: u64 = 16_777_216
