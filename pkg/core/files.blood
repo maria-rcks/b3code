@@ -1,0 +1,165 @@
+/// Watches files for [[Spawner.watch]]: one thread, one inotify queue, no polling.
+///
+/// A path is followed by its name in its folder, which survives editors that replace the file. While
+/// the folder is missing its nearest parent is watched, and a symbolic link's target is watched too.
+///
+/// Covers [[run_files]], [[wait_woken]], [[ring_at_end]].
+namespace core
+
+/// `IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE`.
+const FILE_EVENTS: u32 = 968
+const IN_Q_OVERFLOW: u32 = 16_384
+/// The folder is gone, and its watch with it.
+const IN_IGNORED: u32 = 32_768
+/// Editors and git write several files per save; they are taken together.
+const SETTLE_MS: i64 = 20
+
+/// Why a watched folder matters: an entry of that name, or any entry when `name` is empty.
+@derive(Eq)
+priv struct Interest { name: str, path: str, signal: str }
+
+priv struct Folders { ifd: i32, by_wd: Map<i64, Vec<Interest>> }
+
+/// Waits for a poller that has its own wake (a `Waker` that other threads ring, at shutdown too).
+/// Inside a task scope Blood's `Poll.wait` returns to the kernel every second to look for a cancel. A
+/// `defer` runs with cancels masked, so the wait in it sleeps until something happens.
+pub fn wait_woken(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let failed: Option<std.sys.IoError> = .None
+    wait_masked(mut poll, mut events, timeout_ns, mut failed)
+    if failed is .Some(e) { fail e.clone() }
+}
+
+priv fn wait_masked(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>, mut failed: Option<std.sys.IoError>) needs { std.sys.Poll } {
+    defer { if (try std.sys.Poll.wait(mut poll, mut events, timeout_ns)) is .Err(e) { failed = .Some(e.clone()) } }
+}
+
+/// Rings `w` when the scope it runs in is cancelled, or once the server drains: fork it beside a loop
+/// that uses [[wait_woken]] and has no other way to hear of the end.
+pub fn ring_at_end(w: std.sys.Waker, key: str) needs { Spawner } {
+    while Spawner.pause(key, [], 86_400_000) {}
+    w.wake()
+}
+
+priv fn open_queue() -> Option<std.sys.LinuxWatchHandles> needs { std.sys.Fs } { (try std.sys.pal_watch_linux_open()).ok() }
+
+/// Runs until [[Spawner.stop]]. Without inotify it returns, and loops with signals poll slowly.
+pub fn run_files() needs { Spawner, std.sys.Fs, std.sys.Poll, std.tasks.Tasks } {
+    let .Some(h) = open_queue() else { return }
+    let polled = try std.sys.Poll.open()
+    if move polled is .Ok(p) {
+        let poll = move p
+        if (try follow_files(mut poll, h.ifd)) is .Err(_) { Spawner.watch_files(.None) }
+        let _ = try std.sys.Poll.close(mut poll)
+    }
+    std.sys.pal_watch_linux_close(h.ifd, h.ep)
+}
+
+priv fn follow_files(mut poll: std.sys.Poller, ifd: i32) needs { Spawner, std.sys.Fs, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Poll.register(mut poll, ifd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    Spawner.watch_files(.Some(poll.waker(std.sys.WAKE_TOKEN)?))
+    let folders = Folders { ifd, by_wd: Map.new() }
+    let events: Vec<std.sys.PollEvent> = []
+    while !Spawner.stopping() {
+        let (fresh, ended) = Spawner.take_watches()
+        for w in ended { lift(mut folders, w.0, w.1) }
+        for w in fresh {
+            place(mut folders, w.0, w.1)
+            // It may have changed between the caller's read and here.
+            Spawner.signal(w.1)
+        }
+        events.clear()
+        wait_woken(mut poll, mut events, .None)?
+        if events.any({ e => e.token.raw == 1 }) {
+            let _ = try std.tasks.sleep(std.time.millis(SETTLE_MS))
+            for signal in take_events(mut folders) { Spawner.signal(signal) }
+        }
+    }
+    Spawner.watch_files(.None)
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) { .Ok(s) => s.kind is .Dir, .Err(_) => false }
+}
+
+/// Watches what decides `path`: its entry in the folder that holds it, or in the nearest one that
+/// exists, the target of a link, and its own entries when it is a folder.
+priv fn place(mut f: Folders, path: str, signal: str) needs { std.sys.Fs } {
+    add_folder_entry(mut f, path, path, signal)
+    let real = std.sys.Fs.resolve(path) ?? path.clone()
+    if real != path { add_folder_entry(mut f, real, path, signal) }
+    if is_folder(path) { add_interest(mut f, path, Interest { name: "", path: path.clone(), signal: signal.clone() }) }
+}
+
+priv fn add_folder_entry(mut f: Folders, at: str, path: str, signal: str) needs { std.sys.Fs } {
+    let entry = at.clone()
+    loop {
+        let .Ok(folder) = try std.path.parent(entry) else { return }
+        if folder == entry || folder.is_empty() { return }
+        if is_folder(folder) {
+            add_interest(mut f, folder, Interest { name: std.path.file_name(entry) ?? "", path: path.clone(), signal: signal.clone() })
+            return
+        }
+        entry = folder.clone()
+    }
+}
+
+priv fn add_interest(mut f: Folders, folder: str, i: Interest) needs { std.sys.Fs } {
+    let wd = std.sys.pal_watch_linux_add_watch(f.ifd, std.bytes.of_str(folder).view_of(), FILE_EVENTS)
+    if wd < 0 { return }
+    let all = f.by_wd.remove(wd.to_i64()) ?? []
+    if !all.contains(i) { all.push(i.clone()) }
+    f.by_wd.insert(wd.to_i64(), all)
+}
+
+/// Forgets what was watched for one path, and the folders nobody else watches.
+priv fn lift(mut f: Folders, path: str, signal: str) needs { std.sys.Fs } {
+    for wd in f.by_wd.keys() {
+        let all = f.by_wd.remove(wd) ?? []
+        all.retain { i => i.path != path || i.signal != signal }
+        if all.is_empty() { std.sys.pal_watch_linux_rm_watch(f.ifd, wd.to_i32()) } else { f.by_wd.insert(wd, all) }
+    }
+}
+
+priv fn le32(v: [u8], at: u64) -> u32 { v[at].to_u32() | (v[at + 1].to_u32() << 8) | (v[at + 2].to_u32() << 16) | (v[at + 3].to_u32() << 24) }
+
+/// Reads every queued event and answers the signals they stand for, each once.
+priv fn take_events(mut f: Folders) -> Vec<str> needs { std.sys.Fs } {
+    let hit: Vec<Interest> = []
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.resize(16_384, 0)
+    loop {
+        let n = std.sys.pal_watch_linux_read(f.ifd, mut buf.slice_mut(0, 16_384))
+        if n <= 0 { break }
+        read_events(mut f, buf.view_of()[0..n.to_u64()], mut hit)
+    }
+    let out: Vec<str> = []
+    for i in hit {
+        // What the path stands for may have changed: a folder that now exists, a link that moved.
+        place(mut f, i.path, i.signal)
+        if !out.contains(i.signal) { out.push(i.signal.clone()) }
+    }
+    out
+}
+
+/// `inotify_event`: watch, mask, cookie and name length, then the name padded with zeros.
+priv fn read_events(mut f: Folders, events: [u8], mut hit: Vec<Interest>) {
+    let at: u64 = 0
+    while at + 16 <= events.len {
+        let wd = le32(events, at).to_i64()
+        let mask = le32(events, at + 4)
+        let len = le32(events, at + 12).to_u64()
+        if at + 16 + len > events.len { return }
+        let end = at + 16
+        while end < at + 16 + len && events[end] != 0 { end += 1 }
+        if (mask & IN_Q_OVERFLOW) != 0 {
+            for all in f.by_wd.values_view() { for i in all { note(mut hit, i) } }
+        } else if (mask & IN_IGNORED) != 0 {
+            for i in f.by_wd.remove(wd) ?? [] { note(mut hit, i) }
+        } else {
+            for i in f.by_wd.lookup(wd) ?? [] { if i.name.is_empty() || std.bytes.of_str(i.name).view_of() == events[at + 16..end] { note(mut hit, i) } }
+        }
+        at += 16 + len
+    }
+}
+
+priv fn note(mut hit: Vec<Interest>, i: Interest) { if !hit.contains(i) { hit.push(i.clone()) } }

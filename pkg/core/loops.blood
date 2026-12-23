@@ -10,8 +10,16 @@
 /// connection. It must stop promptly: wait with `std.tasks.sleep(d)?`. A channel wait does not
 /// notice the cancel (Blood 0.0.19): keep it short, or have a sleeping loop send to it at the end.
 ///
+/// Nothing polls at rest. A repeating loop that follows a change names the signals that make it due in
+/// `on` and repeats only as often as its own clock needs. [[Spawner.signal]] makes it due now,
+/// [[Spawner.within]] no later than a deadline, [[Spawner.watch]] when a file changes. A long-lived loop
+/// waits for the same signals with [[Spawner.pause]].
+///
 /// Covers [[Loop]], [[Loops]], [[Loops.None]], [[Spawner]], [[Spawner.Live]], [[run_loops]].
 namespace core
+
+/// Signalled when a client reports what it is looking at, for work done only for active clients.
+pub const ACTIVITY: str = "client.activity"
 
 @derive(Eq, Show)
 pub struct Loop {
@@ -19,6 +27,8 @@ pub struct Loop {
     pub every_ms: u64 = 0,
     /// Delay before the first run of a repeating loop.
     pub first_ms: u64 = 0,
+    /// Signals that make a repeating loop due at once. Its own name always does.
+    pub on: Vec<str> = [],
     /// Listed only so [[Spawner.start]] can run it.
     pub on_demand: bool = false,
     /// Not cancelled at shutdown, for work that must not be cut off half-way (a spent single-use token
@@ -53,15 +63,57 @@ pub shareable service Spawner {
     /// The server is shutting down. Only a loop that `drains` has to ask.
     fn stopping() -> bool { false }
     fn stop() {}
+    /// Makes every repeating loop named `name`, or with `name` in its `on`, due now. One that is
+    /// running runs once more.
+    fn signal(name: str) {}
+    /// Makes the loop named `name` due within `ms`, sooner than its interval.
+    fn within(name: str, ms: u64) {}
+    /// Signals `signal` whenever `path` is written, replaced, created or removed; for a folder, whenever
+    /// something directly in it is. The path need not exist yet. Repeating a call changes nothing.
+    fn watch(path: str, signal: str) {}
+    /// How a long-lived loop waits: until one of `on` or `key` itself is signalled, `ms` passed, or the
+    /// server stops, when it answers `false`. A signal that came while the loop worked ends the next
+    /// pause at once, so check, then pause. `key` names the loop; the first pause returns at once.
+    fn pause(key: str, on: Vec<str>, ms: u64) -> bool { false }
+    /// Ends one [[Spawner.watch]].
+    fn unwatch(path: str, signal: str) {}
+    /// What was signalled since the last call, with how soon. Only the scheduler asks.
+    fn take_signals() -> Vec<(str, u64)> { [] }
+    /// The watches asked for since the last call, and those ended. Only [[run_files]] asks.
+    fn take_watches() -> (Vec<(str, str)>, Vec<(str, str)>) { ([], []) }
+    /// Whether files are watched. While they are not, loops with signals fall back to a slow poll.
+    fn files_watched() -> bool { false }
+    fn watch_files(move waker: Option<std.sys.Waker>) { if move waker is .Some(w) { w.release() } }
+}
+
+/// Whether a signal a pausing loop waits for came since its last pause.
+priv struct Rung { on: Vec<str>, rung: bool = true }
+
+priv struct Hub {
+    stopped: bool = false,
+    watched: bool = false,
+    signals: Vec<(str, u64)> = [],
+    known: Vec<(str, str)> = [],
+    fresh: Vec<(str, str)> = [],
+    ended: Vec<(str, str)> = [],
+    pausing: Map<str, Rung> = Map.new(),
 }
 
 pub layer Spawner.Live: Spawner {
     let starts: std.sync.Channel<Start> = std.sync.Channel.new(0)
     defer starts_release(move starts)
-    let stopped: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+    let hub: std.sync.Shared<std.sync.Mutex<Hub>> = std.sync.Shared.new_mutex<Hub>(Hub {})
+    let bell: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>> = std.sync.Shared.new_mutex<Option<std.sys.Waker>>(.None)
+    defer bell_release(move bell)
+    let pauses: std.sync.Shared<std.sync.Mutex<Bell>> = Bell.new(0)
+    defer Bell.close(move pauses)
 
-    fn stopping() -> bool { std.sync.Shared.with_mutex(stopped, { mut s => s }) }
-    fn stop() { std.sync.Shared.with_mutex(stopped, { mut s => s = true }) }
+    fn stopping() -> bool { std.sync.Shared.with_mutex(hub, { mut h => h.stopped }) }
+    fn stop() {
+        std.sync.Shared.with_mutex(hub, { mut h => h.stopped = true })
+        bus_ring(bell)
+        Bell.ring(pauses, .None)
+    }
 
     fn start(name: str, arg: str) {
         // The channel is unbounded and closes only with the server, when nothing new should start.
@@ -74,10 +126,93 @@ pub layer Spawner.Live: Spawner {
             .Err(_) => .None,
         }
     }
+
+    fn signal(name: str) {
+        if std.sync.Shared.with_mutex(hub, { mut h => note_signal(mut h, name) }) { Bell.ring(pauses, .None) }
+        let _ = starts.try_send(Start { name: "", arg: "" })
+    }
+    fn within(name: str, ms: u64) {
+        std.sync.Shared.with_mutex(hub, { mut h => h.signals.push((name.clone(), ms)) })
+        let _ = starts.try_send(Start { name: "", arg: "" })
+    }
+    fn pause(key: str, on: Vec<str>, ms: u64) -> bool {
+        let until: u64 = std.perf.now_ns() + ms * 1_000_000
+        loop {
+            // Counted before the look, so a signal in between still ends the wait.
+            let seen = Bell.count(pauses)
+            let (stopped, rung) = std.sync.Shared.with_mutex(hub, { mut h => (h.stopped, take_rung(mut h, key, on)) })
+            if stopped || std.tasks.scope_cancelled() { return false }
+            let now: u64 = std.perf.now_ns()
+            if rung || now >= until { return true }
+            let _ = Bell.wait_cancel(pauses, seen, (until - now) / 1_000_000 + 1)
+        }
+    }
+    fn take_signals() -> Vec<(str, u64)> { std.sync.Shared.with_mutex(hub, { mut h => std.mem.take(mut h.signals) }) }
+    fn watch(path: str, signal: str) {
+        if std.sync.Shared.with_mutex(hub, { mut h => add_watch(mut h, path, signal) }) { bus_ring(bell) }
+    }
+    fn unwatch(path: str, signal: str) {
+        if std.sync.Shared.with_mutex(hub, { mut h => end_watch(mut h, path, signal) }) { bus_ring(bell) }
+    }
+    fn take_watches() -> (Vec<(str, str)>, Vec<(str, str)>) { std.sync.Shared.with_mutex(hub, { mut h => (std.mem.take(mut h.fresh), std.mem.take(mut h.ended)) }) }
+    fn files_watched() -> bool { std.sync.Shared.with_mutex(hub, { mut h => h.watched }) }
+    fn watch_files(move waker: Option<std.sys.Waker>) {
+        let on = waker.is_some()
+        std.sync.Shared.with_mutex(hub, { mut h => h.watched = on })
+        let old = std.sync.Shared.with_mutex(bell, { mut b => std.mem.replace(mut b, move waker) })
+        if move old is .Some(prev) { prev.release() }
+    }
+}
+
+/// Whether a pausing loop waits for it.
+priv fn note_signal(mut h: Hub, name: str) -> bool {
+    h.signals.push((name.clone(), 0))
+    let woke = false
+    for key in h.pausing.keys() {
+        let .Some(at) = h.pausing.index_of_opt(key) else { continue }
+        let all: [Rung] = h.pausing.values_view_mut()
+        if key == name || all[at].on.contains(name) {
+            all[at].rung = true
+            woke = true
+        }
+    }
+    woke
+}
+
+priv fn take_rung(mut h: Hub, key: str, on: Vec<str>) -> bool {
+    let rung = match h.pausing.get_view(key) { .Some(r) => r.rung, .None => true }
+    h.pausing.insert(key.clone(), Rung { on: on.clone(), rung: false })
+    rung
+}
+
+priv fn end_watch(mut h: Hub, path: str, signal: str) -> bool {
+    let entry: (str, str) = (path.clone(), signal.clone())
+    if !h.known.contains(entry) { return false }
+    h.known.retain { e => e != entry }
+    // Not placed yet: there is nothing to undo.
+    if h.fresh.contains(entry) {
+        h.fresh.retain { e => e != entry }
+        return false
+    }
+    h.ended.push(entry)
+    true
+}
+
+priv fn add_watch(mut h: Hub, path: str, signal: str) -> bool {
+    let entry: (str, str) = (path.clone(), signal.clone())
+    if h.known.contains(entry) { return false }
+    h.known.push(entry.clone())
+    h.fresh.push(entry)
+    true
 }
 
 /// `ticket` is the run in progress, `0` between runs.
-priv struct Timer { name: str, every_ms: u64, due_ms: u64, ticket: u64 = 0 }
+/// `soon_ms` is a deadline asked for while the loop ran, for its next run.
+priv struct Timer { name: str, on: Vec<str>, every_ms: u64, due_ms: u64, ticket: u64 = 0, soon_ms: u64 = NEVER }
+
+const NEVER: u64 = 1 << 62
+/// How often a loop that waits for file signals runs while files cannot be watched.
+const UNWATCHED_MS: u64 = 1_000
 
 priv linear struct Running { id: u64, task: std.tasks.Task<(), std.tasks.NoError> }
 
@@ -116,9 +251,28 @@ pub fn run_loops(stop: std.sync.WaitFlag) needs { Loops, Spawner, std.sys.Clock,
             if listed[i].drains { draining.push_linear(Running { id: i, task: fork { run_listed(i) } }) }
         }
         listed.retain { l => !l.drains }
+        let bell = fork { ring_at(stop) }
         run_cancellable(stop, listed)
+        std.tasks.Task.join_ok(move bell)
         Spawner.stop()
         Vec.drain_with(move draining) { move t => t.join() }
+    }
+}
+
+/// The scheduler waits on its channel for as long as nothing is due, so the stop flag rings it.
+priv fn ring_at(stop: std.sync.WaitFlag) needs { Spawner } {
+    let _ = stop.wait_cancel(.None)
+    Spawner.start("", "")
+}
+
+/// Moves up what was signalled. A loop that is running remembers it for its next run.
+priv fn apply_signals(mut timers: Vec<Timer>, signals: Vec<(str, u64)>, now: u64) {
+    for s in signals {
+        for t in mut timers {
+            if t.name != s.0 && !(s.1 == 0 && t.on.contains(s.0)) { continue }
+            let at = now + s.1
+            if t.ticket != 0 { t.soon_ms = std.num.min(t.soon_ms, at) } else { t.due_ms = std.num.min(t.due_ms, at) }
+        }
     }
 }
 
@@ -140,7 +294,7 @@ priv fn run_cancellable(stop: std.sync.WaitFlag, listed: Vec<Loop>) needs { Loop
         for l in listed {
             if l.on_demand || l.on_stop { continue }
             if l.every_ms > 0 {
-                timers.push(Timer { name: l.name.clone(), every_ms: l.every_ms, due_ms: mono_ms() + l.first_ms })
+                timers.push(Timer { name: l.name.clone(), on: l.on.clone(), every_ms: l.every_ms, due_ms: mono_ms() + l.first_ms })
             } else {
                 queued.push(ticket(tickets, l.name, ""))
             }
@@ -149,12 +303,18 @@ priv fn run_cancellable(stop: std.sync.WaitFlag, listed: Vec<Loop>) needs { Loop
             let now = mono_ms()
             let done: Vec<u64> = std.sync.Shared.with_mutex(tickets, { mut t => std.mem.take(mut t.done) })
             if !done.is_empty() { tasks = reap(move tasks, done) }
-            let wait: u64 = 250
+            let slow = !timers.is_empty() && !Spawner.files_watched()
             for t in mut timers {
                 if t.ticket != 0 && done.contains(t.ticket) {
                     t.ticket = 0
-                    t.due_ms = now + t.every_ms
+                    let every = if slow && !t.on.is_empty() { std.num.min(t.every_ms, UNWATCHED_MS) } else { t.every_ms }
+                    t.due_ms = std.num.min(now + every, t.soon_ms)
+                    t.soon_ms = NEVER
                 }
+            }
+            apply_signals(mut timers, Spawner.take_signals(), now)
+            let wait: u64 = 3_600_000
+            for t in mut timers {
                 if t.ticket == 0 && t.due_ms <= now {
                     t.ticket = ticket(tickets, t.name, "")
                     queued.push(t.ticket)
