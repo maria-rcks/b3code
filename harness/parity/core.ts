@@ -17,6 +17,8 @@ export interface Options {
   shape?: boolean;
   /** Keys whose values are not compared. */
   ignore?: string[];
+  /** Keys left out altogether: for members either side may or may not have yet. */
+  omit?: string[];
   /** Keys whose whole subtree is compared by shape. */
   shapeKeys?: string[];
   /** Order of arrays is not part of the contract here. */
@@ -148,6 +150,22 @@ export class Side {
       await sleep(500);
       return { id: thread.threadId, messageId: thread.messageId, projectId };
     });
+  }
+
+  /**
+   * Waits until the provider checks a server started with are over: until then a status message or a version
+   * advisory is there or not by how far a check has come.
+   */
+  async providersSettled() {
+    let last = "";
+    let still = 0;
+    for (let i = 0; i < 60 && still < 6; i++) {
+      const config: any = await (await this.rpc()).call("server.getConfig", {});
+      const now = JSON.stringify((config.providers ?? []).map((p: any) => [p.instanceId, p.status, p.message ?? null, p.versionAdvisory?.status ?? null, p.usageLimits === undefined]));
+      still = now === last ? still + 1 : 0;
+      last = now;
+      await sleep(1_000);
+    }
   }
 
   private record(method: string, label: string, outcome: Step["outcome"], value: unknown, options: Options) {
@@ -337,7 +355,7 @@ export class Side {
         return shapes.map((s) => JSON.parse(s));
       }
       if (v !== null && typeof v === "object")
-        return Object.fromEntries(Object.entries(v).filter(([k]) => k !== "cause" && k !== "stack").map(([k, x]) => [text(k), options.ignore?.includes(k) ? "<ignored>" : shapeOf(x)]));
+        return Object.fromEntries(Object.entries(v).filter(([k]) => k !== "cause" && k !== "stack" && !options.omit?.includes(k)).map(([k, x]) => [text(k), options.ignore?.includes(k) ? "<ignored>" : shapeOf(x)]));
       return v === null ? "null" : typeof v;
     };
     const walk = (v: any, key: string): unknown => {
@@ -351,7 +369,7 @@ export class Side {
         return Object.fromEntries(
           Object.entries(v)
             // Defect causes and stacks describe the implementation, not the contract.
-            .filter(([k]) => k !== "cause" && k !== "stack" && k !== "traceId")
+            .filter(([k]) => k !== "cause" && k !== "stack" && k !== "traceId" && !options.omit?.includes(k))
             .map(([k, x]) => [text(k), walk(x, k)]),
         );
       if (typeof v === "string") {

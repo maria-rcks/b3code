@@ -139,7 +139,9 @@ export const connectGroups: Group[] = [
       const environmentId = known.environmentId as string;
       const relay = keys(7);
 
-      await state("not linked");
+      // Both servers look at the tunnel three seconds after start, so whether this first answer has a
+      // `reachability` yet is a race on either side.
+      await t.http("HTTP GET /api/connect/link-state", "GET", "/api/connect/link-state", { token, label: "not linked", omit: ["reachability"] });
       await t.http("HTTP GET /api/connect/link-state", "GET", "/api/connect/link-state", { label: "anonymous", ignore: ["traceId"] });
       await post("/api/connect/reachability", "not linked", undefined, { ignore: ["checkedAt"] });
       await post("/api/connect/unlink", "not linked", undefined);

@@ -13,6 +13,7 @@ export const serverGroups: Group[] = [
     name: "server",
     async run(t) {
       await t.call("server.probe", {}, { ignore: ["serverTime"] });
+      await t.providersSettled();
       await t.call("server.getConfig", {}, { shape: true, label: "shape" });
       await t.call("server.getSettings", {});
       await t.call("server.discoverSourceControl", {}, { shape: true, sort: true });
@@ -101,6 +102,7 @@ export const serverGroups: Group[] = [
   {
     name: "subscriptions",
     async run(t) {
+      await t.providersSettled();
       await t.stream("subscribeServerConfig", {}, { shape: true, until: (i) => i.type === "snapshot" });
       const themes = path.join(t.server.baseDir, "userdata/themes");
       const theme = { name: "Nightfall", appearance: "dark", canvas: "#1a1b26", accent: "#7aa2f7" };

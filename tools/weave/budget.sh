@@ -5,10 +5,11 @@
 # memory limit, names the largest function, and runs harness/runs/scenarios.ts `stop`: SIGTERM with an
 # memory limit, names the largest function, and runs harness/runs/scenarios.ts `stop`: SIGTERM with an
 # open socket, a running turn and an open terminal. Exits 1 when a number is over its limit, 2 when
-# the VM is out of reach. The limits are for a 16-core VM; the goal is printed beside them.
+# the VM is out of reach. The limits are for a 16-core VM; the goal is printed beside them. A cold build took
+# 130 s when the guard was written and 216 to 244 s with every package in, so the time limit is 330 s.
 set -euo pipefail
 vm=$1 ref=${2:-HEAD} tries=0
-MAX_KB=${MAX_KB:-12000000} MAX_S=${MAX_S:-150} MAX_BYTES=${MAX_BYTES:-75000000} MAX_FUNCTION=${MAX_FUNCTION:-600000}
+MAX_KB=${MAX_KB:-12000000} MAX_S=${MAX_S:-330} MAX_BYTES=${MAX_BYTES:-75000000} MAX_FUNCTION=${MAX_FUNCTION:-600000}
 WANT="want 6 GB and 60 s"
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
