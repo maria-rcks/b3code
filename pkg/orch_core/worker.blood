@@ -1,0 +1,195 @@
+/// The effect worker (`EffectWorker.ts`, `runDaemonWithOptions`). One parked thread claims; each claimed
+/// effect runs on a thread of its own that ends with it, so an idle server holds no worker threads.
+///
+/// Covers [[Pending]], [[Outbox.Live]], [[Effected.Live]], [[Worker.Loops]].
+namespace orch_core
+
+/// Effects that may hold a slot at once. One that runs longer than [[SLOT_WAIT_MS]] gives its slot up
+/// and keeps only its thread's lane.
+const SLOTS: u64 = 4
+const SLOT_WAIT_MS: i64 = 30_000
+/// Finds rows whose wake was missed.
+const LIVENESS_MS: i64 = 30_000
+const MAX_ATTEMPTS: i64 = 5
+const WORKER: str = "orchestration-v2"
+
+priv struct Running { effect: orch_model.Effect, since: i64, cancelled: bool = false }
+
+priv struct PendingState { running: Map<str, Running> }
+
+/// What the lane, the worker and its handlers share in memory.
+pub shareable service Pending {
+    fn ring()
+    fn count() -> i64
+    /// Returns when something rang after `after`, time ran out, or the caller's scope was cancelled.
+    fn wait(after: i64, timeout_ms: u64) -> i64
+    fn begin(e: orch_model.Effect, now: i64)
+    fn get(id: str) -> Option<orch_model.Effect>
+    fn finish(id: str)
+    fn cancel(ids: Vec<str>)
+    fn is_cancelled(id: str) -> bool
+    /// Slots in use, and when the next one frees by time.
+    fn busy(now: i64) -> (u64, i64)
+}
+
+priv fn close_pending(move s: std.sync.Shared<std.sync.Mutex<PendingState>>) { std.sync.Shared.release_mutex(move s) }
+
+pub layer Pending.Live: Pending {
+    let bell: std.sync.Shared<std.sync.Mutex<Bell>> = Bell.new(0)
+    defer Bell.close(move bell)
+    let st: std.sync.Shared<std.sync.Mutex<PendingState>> = std.sync.Shared.new_mutex<PendingState>(PendingState { running: Map.new() })
+    defer close_pending(move st)
+
+    fn ring() { Bell.ring(bell, .None) }
+    fn count() -> i64 { Bell.count(bell) }
+    fn wait(after: i64, timeout_ms: u64) -> i64 { Bell.wait_cancel(bell, after, timeout_ms) }
+    fn begin(e: orch_model.Effect, now: i64) { std.sync.Shared.with_mutex(st, { mut s => s.running.insert(e.id.clone(), Running { effect: e.clone(), since: now }) }) }
+    fn get(id: str) -> Option<orch_model.Effect> { std.sync.Shared.with_mutex(st, { mut s => match s.running.get_view(id) { .Some(r) => .Some(r.effect.clone()), .None => .None } }) }
+    fn finish(id: str) {
+        std.sync.Shared.with_mutex(st, { mut s => let _ = s.running.remove(id) })
+        Bell.ring(bell, .None)
+    }
+    fn cancel(ids: Vec<str>) {
+        std.sync.Shared.with_mutex(st, { mut s => mark_cancelled(mut s, ids) })
+        Bell.ring(bell, .None)
+    }
+    fn is_cancelled(id: str) -> bool { std.sync.Shared.with_mutex(st, { mut s => match s.running.get_view(id) { .Some(r) => r.cancelled, .None => false } }) }
+    fn busy(now: i64) -> (u64, i64) { std.sync.Shared.with_mutex(st, { mut s => slots_busy(s, now) }) }
+}
+
+priv fn mark_cancelled(mut s: PendingState, ids: Vec<str>) {
+    for id in ids { if s.running.remove(id) is .Some(r) { s.running.insert(id.clone(), Running { cancelled: true, ..r.clone() }) } }
+}
+priv fn slots_busy(s: PendingState, now: i64) -> (u64, i64) {
+    let n: u64 = 0
+    let frees: i64 = std.i64.MAX
+    for r in s.running.values_view() {
+        // A cancelled effect gives its slot up at once; its handler notices in its own time.
+        if r.cancelled || now - r.since >= SLOT_WAIT_MS { continue }
+        n += 1
+        if r.since + SLOT_WAIT_MS < frees { frees = r.since + SLOT_WAIT_MS }
+    }
+    (n, frees)
+}
+
+pub layer Effected.Live: Effected needs { Pending } {
+    fn available() { Pending.ring() }
+    fn cancelled(ids: Vec<str>) { Pending.cancel(ids) }
+}
+
+pub layer Outbox.Live: orch_model.Outbox needs { Pending, store.Store, std.sys.Fs, std.sys.Clock } {
+    fn is_cancelled(effect_id: str) -> bool { Pending.is_cancelled(effect_id) }
+    fn await_settled(effect_id: str, timeout_ms: u64) -> bool {
+        let until = core.now_ms() + timeout_ms.to_i64()
+        loop {
+            // Counted before the read, so an end in between still wakes the wait.
+            let seen = Pending.count()
+            let open = match (try store.read { mut d => effect(mut d, effect_id)? }) { .Ok(e) => match e { .Some(x) => x.status is .Pending | .Running, .None => false }, .Err(_) => true }
+            if !open { return true }
+            let left = until - core.now_ms()
+            if left <= 0 { return false }
+            let _ = Pending.wait(seen, std.num.min(left, 1000).to_u64())
+        }
+    }
+    fn notify() { Pending.ring() }
+}
+
+/// The chain the worker's loops join. `Effects` is called from here only.
+pub struct Worker {}
+
+pub layer Worker.Loops: core.Loops needs { core.Loops, core.Spawner, Pending, orch_model.Effects, store.Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: "orch_core.effects" })
+        out.push(core.Loop { name: "orch_core.effect", on_demand: true })
+        out.push(core.Loop { name: "orch_core.prune", every_ms: 3_600_000, first_ms: 60_000 })
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) {
+        match name {
+            "orch_core.effects" => claim_effects()
+            "orch_core.effect" => run_effect(arg)
+            "orch_core.prune" => prune()
+            _ => core.Loops.run(name, arg)
+        }
+    }
+}
+
+priv fn claim_effects() needs { core.Spawner, Pending, store.Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    while !std.tasks.scope_cancelled() {
+        let seen = Pending.count()
+        let now = core.now_ms()
+        let (busy, frees) = Pending.busy(now)
+        // Titles can take minutes, so one slot always stays free for turns.
+        let filter = ClaimFilter { max_titles: SLOTS.to_i64() - 1 }
+        let wait: i64 = LIVENESS_MS
+        if busy >= SLOTS { wait = frees - now } else {
+            match (try store.write { mut d => claim_next(mut d, WORKER, filter)? }) {
+                .Ok(claimed) => {
+                    if claimed is .Some(e) {
+                        Pending.begin(e, now)
+                        core.Spawner.start("orch_core.effect", e.id)
+                        continue
+                    }
+                    let next = try store.read { mut d => next_claimable_at(mut d, filter)? }
+                    if next is .Ok(at_) && at_ is .Some(at) { wait = if at > now { at - now } else { 25 } }
+                }
+                .Err(e) => {
+                    std.Log.warn("claiming an effect failed", [std.log.Field.Str("cause", e.message)])
+                    wait = 1000
+                }
+            }
+        }
+        let _ = Pending.wait(seen, std.num.clamp(wait, 1, LIVENESS_MS).to_u64())
+    }
+}
+
+/// Provider turns that own a starting run: giving them up would leave it starting forever.
+priv fn owns_starting_run(r: contracts.OrchestrationEffectRequestV2) -> bool {
+    match r { .ProviderTurnStart(_) => true, .ProviderTurnRestart(_) => true, .ProviderSessionDetach(d) => d.handoff_run_id.is_some(), _ => false }
+}
+
+priv fn run_effect(id: str) needs { Pending, orch_model.Effects, store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    let .Some(e) = Pending.get(id) else { return }
+    // A Stop can cancel the row between its claim and here.
+    let now = try store.read { mut d => effect(mut d, id)? }
+    let held = match now { .Ok(x) => match x { .Some(r) => r.status is .Running, .None => false }, .Err(_) => true }
+    if held { settle_effect(e, orch_model.Effects.run(e, e.attempt_count < MAX_ATTEMPTS)) }
+    Pending.finish(id)
+}
+
+priv fn settle_effect(e: orch_model.Effect, end: orch_model.EffectEnd) needs { store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    let (status, error): (str, Option<str>) = match end {
+        .Done => ("succeeded", .None)
+        .FailedForGood { error } => ("failed", .Some(error.clone()))
+        .Failed { error } => (if e.attempt_count >= MAX_ATTEMPTS && !owns_starting_run(e.request) { "failed" } else { "retry" }, .Some(error.clone()))
+    }
+    if error is .Some(why) { std.Log.warn("an effect failed", [std.log.Field.Str("effect", e.id), std.log.Field.Str("type", orch_model.effect_type(e.request)), std.log.Field.Int("attempt", e.attempt_count), std.log.Field.Str("error", why)]) }
+    let delay: i64 = std.num.min(30_000, 100 << std.num.clamp(e.attempt_count - 1, 0, 20))
+    // The row stays running, and its thread blocked, until this is stored.
+    let pause: i64 = 100
+    loop {
+        let done = try store.write { mut d => end_row(mut d, e.id, status, error, delay)? }
+        let .Err(bad) = done else { return }
+        std.Log.warn("an effect's end could not be stored", [std.log.Field.Str("effect", e.id), std.log.Field.Str("cause", bad.message)])
+        if pause > 30_000 { return }
+        std.sys.Clock.sleep(std.time.millis(pause))
+        pause = pause * 3
+    }
+}
+
+/// `false` when a Stop cancelled the row meanwhile, which then stays as it is.
+priv fn end_row(mut d: db.Db, id: str, status: str, error: Option<str>, delay: i64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    if status == "retry" { retry(mut d, id, WORKER, error ?? "", delay)? } else { settle(mut d, id, WORKER, status, error)? }
+}
+
+priv fn prune() needs { store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    loop {
+        match (try store.write { mut d => prune_settled(mut d)? }) {
+            .Ok(more) => if !more { return }
+            .Err(e) => {
+                std.Log.warn("pruning effects failed", [std.log.Field.Str("cause", e.message)])
+                return
+            }
+        }
+    }
+}
