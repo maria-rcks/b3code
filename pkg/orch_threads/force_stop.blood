@@ -1,0 +1,152 @@
+/// Force stop and stopping one workflow (`ThreadManagementService.ts`): what reaches past a provider that
+/// does not answer a Stop.
+///
+/// Covers [[ForceStops]], [[force_stop]], [[stop_workflow]].
+namespace orch_threads
+
+const FORCED: str = "Force stopped by user"
+const FORCE_WAIT_MS: i64 = 10_000
+const STOP_TASK_MS: u64 = 15_000
+
+pub bundle ForceNeeds = { orch_run.Engine, orch_model.Orchestrator, orch_model.Records, processes.AgentScope, core.Spawner, store.Store, std.sys.Fs, std.sys.Clock, std.Log }
+
+/// What the client is told instead of an answer.
+pub enum StopFailure {
+    /// Another run took over since the user asked.
+    Superseded,
+    Broken { tag: str, message: str },
+}
+
+priv fn is_running(r: contracts.OrchestrationV2Run) -> bool { r.status is .Preparing | .Starting | .Running | .Waiting }
+
+priv fn broken(e: orch_model.ReadError, thread_id: str) -> StopFailure {
+    let _ = e
+    .Broken { tag: "OrchestratorProjectionError", message: "Failed to load orchestration projection for thread $thread_id." }
+}
+
+/// The run Force stop acts on: the active one, else the latest that started. Queued follow-ups never
+/// ran, so they neither count nor supersede the request.
+priv fn force_target(runs: Vec<contracts.OrchestrationV2Run>) -> Option<contracts.OrchestrationV2Run> {
+    let active: Option<contracts.OrchestrationV2Run> = .None
+    let started: Option<contracts.OrchestrationV2Run> = .None
+    for r in runs {
+        if is_running(r) && !(active is .Some(a) && a.ordinal > r.ordinal) { active = .Some(r.clone()) }
+        if !(r.status is .Queued) && !(started is .Some(s) && s.ordinal > r.ordinal) { started = .Some(r.clone()) }
+    }
+    if active.is_some() { active } else { started }
+}
+
+pub fn force_stop(thread_id: str, run_id: Option<str>) -> contracts.OrchestrationV2ForceStopThreadResult needs { ForceNeeds } fails { StopFailure } {
+    let p = match (try orch_model.Records.thread(thread_id, [.Runs, .ProviderThreads, .ProviderTurns], orch_model.Filter {})) { .Ok(x) => x.clone(), .Err(e) => fail broken(e, thread_id) }
+    let target = force_target(p.runs)
+    if run_id is .Some(want) && !(target is .Some(t) && t.id.value == want) { fail .Superseded }
+    // Shared scopes are never tracked per thread, so this only kills the thread's own agent.
+    let killed = processes.AgentScope.kill(thread_id)
+    let own: Vec<str> = []
+    let sessions: Vec<str> = []
+    for t in p.provider_threads {
+        if !(t.app_thread_id is .Some(a) && a.value == thread_id) { continue }
+        own.push(t.id.value.clone())
+        if t.provider_session_id is .Some(s) && !sessions.contains(s.value) { sessions.push(s.value.clone()) }
+    }
+    if target is .Some(run) { settle_forced(p, run)? }
+    let through: i64 = match target { .Some(t) => t.ordinal, .None => 0 }
+    let shared = false
+    let releasing = false
+    let with: Vec<contracts.ThreadId> = []
+    for s in sessions {
+        let .Some(i) = orch_run.Engine.info(s) else { continue }
+        // Decided just before the teardown, so the answer matches what happens to the process.
+        let others = if i.shared() { working_threads(i.threads, thread_id) } else { [] }
+        for t in others { if !with.any({ w => w.value == t }) { with.push(contracts.ThreadId { value: t.clone() }) } }
+        // Settling the target can start a queued follow-up on the same session, which is not ours to end.
+        let kept = !others.is_empty()
+        if !kept && !later_run_active(thread_id, s, through) {
+            match orch_run.release_unless_busy(s, own, through, orch_run.Closing { why: .ManualShutdown, detail: FORCED }, FORCE_WAIT_MS) {
+                .Gone => {}
+                .StillEnding => releasing = true
+                .Kept => kept = !later_run_active(thread_id, s, through)
+            }
+        }
+        if kept {
+            shared = true
+            // The provider may take its time to let the thread go; the answer does not wait for it.
+            core.Spawner.start("orch_threads.detach", "$s\n$thread_id")
+        }
+    }
+    contracts.OrchestrationV2ForceStopThreadResult { outcome: if killed { .Killed } else if shared { .Shared } else if releasing { .Releasing } else { .Released }, shared_with_thread_ids: with }
+}
+
+/// The thread [[force_stop]] takes off a session others still use.
+pub fn detach_forced(arg: str) needs { orch_run.Engine, orch_model.Records, std.sys.Clock, std.Log } {
+    let parts = arg.split("\n")
+    if parts.len() == 2 { orch_run.detach(parts[0], parts[1], FORCED) }
+}
+
+/// A run that already ended may still hold background work; settling it does nothing otherwise.
+priv fn settle_forced(p: contracts.OrchestrationV2ThreadProjection, run: contracts.OrchestrationV2Run) needs { orch_model.Orchestrator, std.sys.Clock } fails { StopFailure } {
+    let active = is_running(run)
+    let turn: Option<contracts.OrchestrationV2ProviderTurn> = .None
+    for t in p.provider_turns { if t.run_attempt_id == run.active_attempt_id && (!active || t.status is .Running) { turn = .Some(t.clone()) } }
+    if turn.is_none() && !active { return }
+    let id = contracts.CommandId { value: "server:force-stop:${run.id.value}:${core.now_ms()}" }
+    let command: contracts.OrchestrationV2ServerCommand = match turn {
+        .None => .RunInterrupt(contracts.OrchestrationV2CommandRunInterrupt { command_id: id, thread_id: run.thread_id.clone(), run_id: run.id.clone(), reason: .Some(FORCED) })
+        .Some(t) => .ThreadBackgroundWorkSettle(contracts.OrchestrationV2InternalCommandThreadBackgroundWorkSettle { command_id: id, thread_id: run.thread_id.clone(), provider_thread_id: t.provider_thread_id.clone(), provider_turn_id: t.id.clone(), reason: .Some(FORCED) })
+    }
+    if (try orch_model.Orchestrator.dispatch(command)) is .Err(e) { fail .Broken { tag: "OrchestratorDispatchError", message: e.message.clone() } }
+}
+
+/// `otherWorkingThreads`. An unreadable thread may still be working; never end it unseen.
+priv fn working_threads(attached: Vec<str>, except: str) -> Vec<str> needs { orch_model.Records, store.Store, std.sys.Fs, std.sys.Clock } {
+    let out: Vec<str> = []
+    for id in attached {
+        if id == except { continue }
+        let works = true
+        if (try orch_model.Records.thread(id, [.Runs], orch_model.Filter {})) is .Ok(p) && (try orch_shell.list_shells(.Ids([id.clone()]))) is .Ok(l) {
+            works = p.runs.any({ r => is_running(r) }) || l.shells.any({ s => !s.pending_background_tasks.is_empty() })
+        }
+        if works { out.push(id.clone()) }
+    }
+    out
+}
+
+/// Whether a newer run of the thread uses the session. Unreadable counts as yes.
+priv fn later_run_active(thread_id: str, session_id: str, through: i64) -> bool needs { orch_model.Records } {
+    let .Ok(p) = try orch_model.Records.thread(thread_id, [.Runs, .ProviderThreads], orch_model.Filter {}) else { return true }
+    let here: Vec<str> = []
+    for t in p.provider_threads { if t.provider_session_id is .Some(s) && s.value == session_id { here.push(t.id.value.clone()) } }
+    for r in p.runs { if r.ordinal > through && is_running(r) && r.provider_thread_id is .Some(t) && here.contains(t.value) { return true } }
+    false
+}
+
+// ---- workflows ---------------------------------------------------------------------------------
+
+pub struct WorkflowStop { pub reason: contracts.OrchestrationV2StopWorkflowErrorReason, pub cause: Option<contracts.Json> = .None }
+
+/// Stops one Claude workflow of a thread and leaves the turn running.
+pub fn stop_workflow(thread_id: str, subagent_id: str) needs { orch_run.Engine, orch_model.Records } fails { WorkflowStop } {
+    let read = try orch_model.Records.thread(thread_id, [.Subagents, .Runs, .ProviderThreads], orch_model.Filter {})
+    let .Ok(p) = read else {
+        let missing = projects.named_cause("ProjectionStoreThreadNotFoundError", "No orchestration projection exists for thread $thread_id.")
+        fail WorkflowStop { reason: .Unavailable, cause: .Some(projects.named_cause("OrchestratorProjectionError", "Failed to load orchestration projection for thread $thread_id.", .Some(missing))) }
+    }
+    if p.thread.deleted_at.is_some() { fail WorkflowStop { reason: .Unavailable } }
+    let task: Option<contracts.OrchestrationV2Subagent> = .None
+    for s in p.subagents { if s.id.value == subagent_id && s.thread_id.value == thread_id && s.workflow.is_some() && s.status is .Running { task = .Some(s.clone()) } }
+    let .Some(t) = task else { fail WorkflowStop { reason: .NotRunning } }
+    if !(t.origin is .ProviderNative) || t.driver.value != "claudeAgent" { fail WorkflowStop { reason: .Unsupported } }
+    let on: Option<contracts.ProviderThreadId> = t.provider_thread_id.clone()
+    if on.is_none() { for r in p.runs { if t.run_id == .Some(r.id.clone()) { on = r.provider_thread_id.clone() } } }
+    let native: str = match t.native_task_ref { .Some(r) => (r.native_id ?? "").clone(), .None => "" }
+    for x in p.provider_threads {
+        if on != .Some(x.id.clone()) || !(x.app_thread_id is .Some(a) && a.value == thread_id) || x.provider_instance_id != t.provider_instance_id || x.driver != t.driver { continue }
+        let .Some(session) = x.provider_session_id else { break }
+        if native.is_empty() { break }
+        let .Some(i) = orch_run.Engine.info(session.value) else { break }
+        if !i.traits.stop_task { fail WorkflowStop { reason: .Unsupported } }
+        if orch_run.Engine.ask(session.value, .StopTask { provider_thread: x.clone(), task_id: native.clone() }, STOP_TASK_MS) is .Failed(e) { fail WorkflowStop { reason: .StopFailed, cause: .Some(projects.named_cause("ProviderAdapterProtocolError", e.message)) } }
+        return
+    }
+    fail WorkflowStop { reason: .Unavailable }
+}

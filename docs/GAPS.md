@@ -1083,3 +1083,7 @@ Missing or different:
   found there. It should call `forge.Registry`.
 - **Lower case** is Unicode's one-to-one mapping: `İ` in a repository name lowers to `i`, in JavaScript to `i` and a combining dot.
 - Windows paths and shells are not handled.
+
+## orch_core: restore check
+
+- A checkpoint restore is refused here in one case where TypeScript allows it: a finished subagent in the same worktree whose link card is still waiting.
