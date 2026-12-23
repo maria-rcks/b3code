@@ -1,0 +1,242 @@
+/// Reads every pull request operation is built from (`GitCafePullRequestProvider.ts`).
+namespace forge_gitcafe
+
+const PAGE_SIZE: i64 = 100
+const MAX_PAGES: u64 = 10
+/// GitCafe's cap on paths per `/diff-files` read, and so one diff page.
+const DIFF_FILES_BATCH: u64 = 64
+/// Changed-path pages carry no hunks, so they can be read in larger pages.
+const CHANGES_PAGE_LIMIT: i64 = 500
+/// Line totals require hunk reads; omit them for large pull requests.
+const LINE_STATS_MAX_FILES: u64 = 256
+const MAX_CHANGE_PAGES: u64 = 20
+
+const MOVED: str = "GitCafe answered from a different revision of the pull request. Refresh the diff."
+
+pub fn ask(repo: forge.Repo, operation: str, path: str) -> Ask {
+    Ask { host: repo.host.clone(), operation: operation.clone(), path: path.clone(), cancel: repo.ctx.cancel }
+}
+
+/// A write with a JSON body.
+pub fn write(repo: forge.Repo, operation: str, method: str, path: str, body: std.json.Value) -> Ask {
+    Ask { host: repo.host.clone(), operation: operation.clone(), method: method.clone(), path: path.clone(), body: .Some(body.clone()), cancel: repo.ctx.cancel }
+}
+
+/// `/repos/<owner>/<name>`, only for a repository GitCafe serves.
+pub fn base_path(repo: forge.Repo, operation: str) -> str fails { Refused } {
+    if known_host(repo.host).is_none() || (repository_path(repo.repository) ?? "") != repo.repository {
+        fail refused(operation, "GitCafe serves owner/name repositories on git.cafe and staging.git.cafe.")
+    }
+    "/repos/${repo.repository}"
+}
+
+pub fn pull_path(repo: forge.Repo, operation: str, number: i64) -> str fails { Refused } { "${base_path(repo, operation)?}/pulls/$number" }
+
+pub fn get_pull(repo: forge.Repo, operation: str, number: i64) -> PullDetail needs { forge.Net, Credentials } fails { Refused } {
+    let v = read_object(ask(repo, operation, pull_path(repo, operation, number)?))?
+    read_pull_detail(v) ?? fail unreadable_answer(operation)
+}
+
+/// Checks that a write's answer has the id GitCafe gives what it wrote.
+pub fn expect_written(a: Ask) needs { forge.Net, Credentials } fails { Refused } {
+    let v = read_object(a)?
+    let id: str = name_at(v, "id") ?? fail unreadable_answer(a.operation)
+    if !is_id(id) { fail unreadable_answer(a.operation) }
+}
+
+/// Checks that a write's answer has the new version.
+pub fn expect_versioned(a: Ask) needs { forge.Net, Credentials } fails { Refused } {
+    let v = read_object(a)?
+    let _ = count_at(v, "version", 0) ?? fail unreadable_answer(a.operation)
+}
+
+/// Every row of a listing, up to ten pages; `next` is what was left unread.
+pub fn read_pages<T: Row>(repo: forge.Repo, operation: str, path: str) -> Page<T> needs { forge.Net, Credentials } fails { Refused } {
+    let items: Vec<T> = []
+    let next: Option<str> = .None
+    for _ in 0..MAX_PAGES {
+        let query: Vec<(str, str)> = [("limit", "$PAGE_SIZE")]
+        if next is .Some(after) { query.push(("after", after.clone())) }
+        let batch = read_page<T>(ask(repo, operation, "$path?${forge.form_query(query)}"))?
+        let previous = next.clone()
+        next = batch.next.clone()
+        let empty = batch.items.is_empty()
+        items.append_move(move batch.items)
+        if next.is_none() || next == previous || empty { break }
+    }
+    Page<T> { items, next }
+}
+
+/// The chunk length that shares `count` items among at most four requests at a time.
+pub fn four_ways(count: u64) -> u64 { std.num.max<u64>(1, (count + 3) / 4) }
+
+priv fn head_of(repo: forge.Repo, operation: str, number: i64) -> Option<str> needs { forge.Net, Credentials } fails { Refused } {
+    get_pull(repo, operation, number)?.pull.head_oid.clone()
+}
+
+/// GitCafe's stack lists no heads, and they are what a land or restack is fenced on, so each open layer's
+/// pull is read.
+pub fn get_stack(repo: forge.Repo, operation: str, number: i64) -> Option<PullStack> needs { forge.Net, Credentials, std.tasks.Tasks } fails { Refused } {
+    let text = request(ask(repo, operation, "${pull_path(repo, operation, number)?}/stack"))?
+    let found: Option<PullStack> = read_stack(text) ?? fail unreadable_answer(operation)
+    let stack = found ?? return .None
+    let open = [m.number for m in stack.members if !(m.state is .Merged)]
+    let heads = std.tasks.par_map_dynamic(open, four_ways(open.len())) { n => try head_of(repo, operation, n) }
+    let at: u64 = 0
+    for m in mut stack.members {
+        if m.state is .Merged { continue }
+        match heads[at] {
+            .Ok(head) => if head.is_some() { m.head_oid = head.clone() },
+            .Err(e) => fail e.clone(),
+        }
+        at += 1
+    }
+    .Some(stack)
+}
+
+/// The commits a diff compares, at one version of the pull request.
+pub struct Revision { pub version: i64, pub head_oid: str, pub base_oid: str }
+
+pub struct DiffPage { pub items: Vec<DiffFile>, pub revision: Revision, pub next_cursor: Option<str> }
+
+priv struct DiffCursor { priv revision: Revision, priv after: str }
+
+priv fn encode_cursor(r: Revision, after: str) -> str {
+    let o = forge.jobj()
+    o.n("version", r.version)
+    o.s("headOid", r.head_oid)
+    o.s("baseOid", r.base_oid)
+    o.s("after", after)
+    o.done().encode()
+}
+
+priv fn decode_cursor(text: str) -> DiffCursor fails { forge.Unreadable } {
+    let v = forge.shape_object(text)?
+    DiffCursor { revision: Revision { version: count_at(v, "version", 0)?, head_oid: name_at(v, "headOid")?, base_oid: name_at(v, "baseOid")? }, after: name_at(v, "after")? }
+}
+
+pub fn changes_query(version: i64, limit: i64, after: Option<str>) -> str {
+    let query: Vec<(str, str)> = [("expectedVersion", "$version"), ("limit", "$limit")]
+    if after is .Some(token) { query.push(("after", token.clone())) }
+    forge.form_query(query)
+}
+
+pub fn get_diff_page(repo: forge.Repo, operation: str, number: i64, range: forge.DiffRange, limit: i64) -> DiffPage needs { forge.Net, Credentials } fails { Refused } {
+    if range.commit.is_some() { fail refused(operation, "GitCafe commit diffs are not supported yet.") }
+    let version: i64 = 0
+    // A pull without a head yet has nothing to pin; its version still is.
+    let head: Option<str> = .None
+    let base: Option<str> = .None
+    let after: Option<str> = .None
+    if range.cursor is .Some(text) {
+        let cursor: DiffCursor = decode_cursor(text) ?? fail refused(operation, "Invalid GitCafe diff cursor.")
+        version = cursor.revision.version
+        head = .Some(cursor.revision.head_oid.clone())
+        base = .Some(cursor.revision.base_oid.clone())
+        after = .Some(cursor.after.clone())
+    } else {
+        let pull = get_pull(repo, operation, number)?.pull
+        version = pull.version
+        head = pull.head_oid.clone()
+    }
+    let path = pull_path(repo, operation, number)?
+    let page: Changes = read_changes(request(ask(repo, operation, "$path/changes?${changes_query(version, limit, after)}"))?, true) ?? fail unreadable_answer(operation)
+    if page.version != version || (head.is_some() && (head ?? "") != page.head_oid) || (base.is_some() && (base ?? "") != page.base_oid) { fail refused(operation, MOVED) }
+    if after.is_some() && page.next == after { fail refused(operation, "GitCafe returned a repeated diff page cursor.") }
+    let revision = Revision { version, head_oid: page.head_oid.clone(), base_oid: page.base_oid.clone() }
+    let next_cursor: Option<str> = match page.next { .Some(token) => .Some(encode_cursor(revision, token)), .None => .None }
+    DiffPage { items: page.items.clone(), revision, next_cursor }
+}
+
+/// The paths whose hunks GitCafe can send.
+pub fn detailable(files: Vec<DiffFile>) -> Vec<str> { [f.path.clone() for f in files if !f.binary && !f.too_large] }
+
+/// The files with their hunks.
+pub fn get_diff_files(repo: forge.Repo, number: i64, revision: Revision, paths: Vec<str>) -> Vec<DiffFile> needs { forge.Net, Credentials } fails { Refused } {
+    if paths.is_empty() { return [] }
+    let body = forge.jobj()
+    body.v("paths", forge.jstrs(paths))
+    body.n("expectedVersion", revision.version)
+    let text = request(write(repo, "getDiff", "POST", "${pull_path(repo, "getDiff", number)?}/diff-files", body.done()))?
+    let files: Changes = read_changes(text, false) ?? fail unreadable_answer("getDiff")
+    if files.version != revision.version || files.head_oid != revision.head_oid || files.base_oid != revision.base_oid { fail refused("getDiff", MOVED) }
+    files.items.clone()
+}
+
+/// `files` with the read hunks in place of the rows of the same path.
+pub fn with_details(files: Vec<DiffFile>, details: Vec<DiffFile>) -> Vec<DiffFile> {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..details.len() { at.insert(details[i].path.clone(), i) }
+    [match at.lookup(f.path) { .Some(i) => details[i].clone(), .None => f.clone() } for f in files]
+}
+
+priv struct Counted { priv head_oid: Option<str>, priv complete: bool, priv stats: LineStats }
+
+priv fn count_lines(repo: forge.Repo, number: i64, version: i64) -> Counted needs { forge.Net, Credentials, Memory, std.tasks.Tasks } fails { Refused } {
+    let operation: str = "getChangeRequest"
+    let path = pull_path(repo, operation, number)?
+    let files: Vec<DiffFile> = []
+    let first: Option<Revision> = .None
+    let after: Option<str> = .None
+    for _ in 0..MAX_CHANGE_PAGES {
+        let batch: Changes = read_changes(request(ask(repo, operation, "$path/changes?${changes_query(version, CHANGES_PAGE_LIMIT, after)}"))?, true) ?? fail unreadable_answer(operation)
+        if first.is_none() { first = .Some(Revision { version: batch.version, head_oid: batch.head_oid.clone(), base_oid: batch.base_oid.clone() }) }
+        for f in batch.items { files.push(f.clone()) }
+        let previous = after.clone()
+        after = batch.next.clone()
+        if after.is_none() || after == previous || batch.items.is_empty() { break }
+    }
+    let revision = first ?? return Counted { head_oid: .None, complete: true, stats: LineStats { files: 0, additions: .Some(0), deletions: .Some(0) } }
+    let head_oid: Option<str> = .Some(revision.head_oid.clone())
+    let key = "${repo.host} ${std.text.lower(repo.repository)} $number ${revision.base_oid} ${revision.head_oid}"
+    // A listing that stopped before its last page counts only part of the diff, so nothing is held.
+    let listed = after.is_none()
+    let count = files.len().to_i64()
+    if Memory.totals(key) is .Some(held) { return Counted { head_oid, complete: listed, stats: LineStats { files: count, additions: held.additions, deletions: held.deletions } } }
+    let too_many = files.len() > LINE_STATS_MAX_FILES
+    let details: Option<Vec<DiffFile>> = if files.any({ f => f.additions.is_some() }) { .Some(files.clone()) } else if too_many { .None } else { read_details(repo, number, revision, detailable(files)) }
+    // Unread hunks leave the lines unknown rather than zero; the file count still stands.
+    let counted = details ?? return Counted { head_oid, complete: listed && too_many, stats: LineStats { files: count } }
+    let additions: i64 = 0
+    let deletions: i64 = 0
+    for f in counted {
+        additions += f.additions ?? 0
+        deletions += f.deletions ?? 0
+    }
+    let stats = LineStats { files: count, additions: .Some(additions), deletions: .Some(deletions) }
+    if listed { Memory.keep_totals(key, stats) }
+    Counted { head_oid, complete: listed, stats }
+}
+
+priv fn read_details(repo: forge.Repo, number: i64, revision: Revision, paths: Vec<str>) -> Option<Vec<DiffFile>> needs { forge.Net, Credentials, std.tasks.Tasks } {
+    let batches: Vec<Vec<str>> = []
+    let at: u64 = 0
+    while at < paths.len() {
+        let end = std.num.min<u64>(paths.len(), at + DIFF_FILES_BATCH)
+        batches.push(paths.slice(at, end))
+        at = end
+    }
+    let out: Vec<DiffFile> = []
+    let reads = std.tasks.par_map_dynamic(batches, four_ways(batches.len())) { batch => try get_diff_files(repo, number, revision, batch) }
+    for read in reads {
+        match read { .Ok(files) => for f in files { out.push(f.clone()) }, .Err(_) => return .None }
+    }
+    .Some(out)
+}
+
+/// GitCafe's pulls carry no line totals, and linked pull requests are summarized every minute, so totals
+/// are held per compared pair of commits. The pair follows from the head and the target tip, so while
+/// neither moves the files are not even listed again.
+pub fn line_stats(repo: forge.Repo, d: PullDetail) -> Option<LineStats> needs { forge.Net, Credentials, Memory, std.tasks.Tasks } {
+    let head = d.pull.head_oid ?? return .None
+    let key: Option<str> = match d.observed_base_oid {
+        .Some(base) => .Some("${repo.host} ${std.text.lower(repo.repository)} ${d.pull.number} ${d.pull.target_branch} $base $head"),
+        .None => .None,
+    }
+    if key is .Some(k) && Memory.stats(k) is .Some(held) { return .Some(held) }
+    let counted = match (try count_lines(repo, d.pull.number, d.pull.version)) { .Ok(c) => c.clone(), .Err(_) => return .None }
+    // A failed hunk read is retried next time rather than held as unknown, and a head that moved between
+    // the two reads would hold another pair's stats.
+    if key is .Some(k) && counted.complete && (counted.head_oid ?? "") == head { Memory.keep_stats(k, counted.stats) }
+    .Some(counted.stats)
+}
