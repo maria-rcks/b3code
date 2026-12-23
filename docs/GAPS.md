@@ -164,7 +164,6 @@ outcome is not compared: `SessionHost` cannot cancel an operation. Not ported or
   replies and the per-folder snapshot belong to `text_generation` and `providers`.
 - **Compatibility policy and updates.** No check refuses a Pi version the policy rates broken, and there is no version
   advisory or `pi update --self` / npm / mise maintenance: `providers` has no such services yet.
-- **Extracted document text** is found beside an attachment (`<file>.txt`), but nothing extracts it yet.
 - **Port discovery** is not told that an agent runs (`trackAgent`).
 - **Windows**: process trees, `PATH` lookup and home variables follow Linux only.
 - Text that JavaScript would cut inside a surrogate pair loses that character instead: strings here are UTF-8.
@@ -482,7 +481,11 @@ Gaps in what is ported:
   (catalog digests), rescans a session asks for itself, the git-root scan directory, and dropping the entry from
   other clients' config stream for those that asked for `workspaceSnapshotsOnDemand`.
 - **Runtime mode limits** (`getProviderRuntimeModeLimits`) are always empty.
-- **Document text** extraction for attachments (`documentTextWorker.ts`: PDF and Office readers) is not ported.
+- **Document text** (`pkg/document_text`) covers docx, pptx, xlsx and ipynb, on claim only (not at upload, guest shares
+  or MCP attachment tools), in-process with no 15 s limit. Missing: odt, ods, odp, rtf and epub; image descriptions;
+  hidden text set through Word styles, hidden shapes and rows; heading levels from custom styles; `_xHHHH_` escapes;
+  vMerge matching by column; notebook carriage-return and erase replay. So hidden content in those cases appears in the
+  sidecar where TypeScript drops it. Four sample files in `extract_tests.blood` extract byte for byte as TypeScript does.
 - **`packages/provider-core`** is ported only as far as the registry needs: snapshot builder, display names, custom
   models. Process probe helpers, maintenance and turn-usage helpers are left to the drivers.
 - **Providers stream.** Clients that ask for `providerStatusDeltas` get full `providerStatuses`, which they accept.
