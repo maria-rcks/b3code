@@ -544,7 +544,7 @@ const scenarios: Record<string, (server: Server, token: string, name: string) =>
       const at = await open("exec cat > never.txt");
       const began = now();
       const rpc2 = await Rpc.connect(server.origin, token);
-      const sent = tagOf(rpc2.call("terminal.write", { ...at, data: long("c.txt") }));
+      const sent = tagOf(rpc2.call("terminal.write", { ...at, data: long("c.txt") }, 90_000));
       const result = await Promise.race([sent, sleep(75_000).then(() => "pending")]);
       rpc2.close();
       return `${result} after ${Math.round((now() - began) / 1000 / 10) * 10}s`;
