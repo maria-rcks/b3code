@@ -201,7 +201,7 @@ const streamed = (t: Side, url: string) =>
 const cloud = () => {
   const running: ChildProcess[] = [];
   const serve = async (args: string[]) => {
-    const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "inherit"] });
+    const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, FAKE_EXPO_TLS: "1" } });
     running.push(child);
     await new Promise((resolve) => child.stdout!.once("data", resolve));
   };
@@ -263,6 +263,12 @@ export const deviceGroups: Group[] = [
                 const ticket = await mediaTicket(side);
                 const shot = await request(side.server.origin, "GET", `/api/device-hub/vendor/serve-sim/api/screenshot?hostId=${host}&device=${encodeURIComponent(id)}&wsTicket=${ticket}`);
                 side.check(HUB, `${host} screenshot`, shot.status === 200, { status: shot.status, type: shot.headers["content-type"] });
+                if (host === "cloud") {
+                  // An Expo preview host is TLS: a stream that does not end, and the input socket.
+                  const stream = await streamed(side, `/vendor/serve-sim/helper/${id}/stream.mjpeg?hostId=cloud`);
+                  side.check(HUB, "cloud mjpeg over TLS", stream.status === 200, stream);
+                  await socket(side, `/vendor/serve-sim/helper/ws?hostId=cloud&device=${id}`, "cloud socket over TLS");
+                }
                 await call(side, "device.close", { threadId: thread, hostId: host, shutdown: true }, `close on ${host}`);
               }
               await call(side, "device.configure", { enabled: false }, "cloud: disable");

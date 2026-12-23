@@ -13,14 +13,18 @@
 // POST /__set {...}        startPolls: reads before a session is ready; createStatus, stopStatus,
 //                          listStatus: HTTP status of those answers; refuseCreate: true
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
 
+// With FAKE_EXPO_TLS=1 the preview host is an HTTPS server of its own, as Expo's are, with a
+// WebSocket that echoes and a stream that does not end.
 const port = Number(process.argv[2]);
 const dir = process.argv[3];
 const base = `http://127.0.0.1:${port}`;
+let previewOrigin = base;
 mkdirSync(dir, { recursive: true });
 const at = (name) => path.join(dir, name);
 const ssl = (...args) => execFileSync("openssl", args, { stdio: "ignore" });
@@ -66,7 +70,7 @@ const operations = {
       agentDeviceRemoteSessionUrl: `${base}/agent`,
       agentDeviceRemoteSessionToken: `agent-${id}`,
       webPreviewToken: `preview-${id}`,
-      previewApiUrl: `${base}?token=preview-${id}`,
+      previewApiUrl: `${previewOrigin}?token=preview-${id}`,
     };
     return { deviceRunSessions: { byId: { id, status: session.status, remoteConfig } } };
   },
@@ -120,4 +124,65 @@ server.on("connect", (request, socket, head) => {
   if (head.length > 0) socket.unshift(head);
   expo.emit("connection", socket);
 });
-server.listen(port, "127.0.0.1", () => console.log("ready"));
+const preview = async (request, response) => {
+  const url = new URL(request.url, previewOrigin);
+  if (url.pathname.endsWith("/stream.mjpeg")) {
+    calls.push({ method: request.method, url: request.url, authorization: request.headers.authorization });
+    response.writeHead(200, { "content-type": "multipart/x-mixed-replace; boundary=frame" });
+    response.write("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\n\r\nAAAA\r\n");
+    return;
+  }
+  return local(request, response);
+};
+
+const echo = (request, socket, head) => {
+  const protocol = request.headers["sec-websocket-protocol"];
+  calls.push({ upgrade: request.url, authorization: request.headers.authorization, protocol });
+  const accept = createHash("sha1").update(`${request.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+  socket.write(`HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}\r\n${protocol ? `sec-websocket-protocol: ${protocol}\r\n` : ""}\r\n`);
+  const frame = (opcode, data) => {
+    const size = data.length < 126 ? Buffer.from([0x80 | opcode, data.length]) : data.length < 65536 ? Buffer.from([0x80 | opcode, 126, data.length >> 8, data.length & 255]) : Buffer.concat([Buffer.from([0x80 | opcode, 127, 0, 0, 0, 0]), Buffer.from([data.length >>> 24, (data.length >> 16) & 255, (data.length >> 8) & 255, data.length & 255])]);
+    socket.write(Buffer.concat([size, data]));
+  };
+  frame(1, Buffer.from(JSON.stringify({ path: request.url, authorization: request.headers.authorization, protocol })));
+  let buffer = head;
+  socket.on("data", (chunk) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    while (buffer.length >= 2) {
+      let length = buffer[1] & 0x7f;
+      let at = 2;
+      if (length === 126) {
+        if (buffer.length < 4) return;
+        length = buffer.readUInt16BE(2);
+        at = 4;
+      } else if (length === 127) {
+        if (buffer.length < 10) return;
+        length = Number(buffer.readBigUInt64BE(2));
+        at = 10;
+      }
+      if (buffer.length < at + 4 + length) return;
+      const mask = buffer.subarray(at, at + 4);
+      const data = Buffer.from(buffer.subarray(at + 4, at + 4 + length));
+      for (let i = 0; i < data.length; i++) data[i] ^= mask[i % 4];
+      const opcode = buffer[0] & 0x0f;
+      buffer = buffer.subarray(at + 4 + length);
+      if (opcode === 8 || (opcode === 1 && data.toString() === "bye")) return socket.end(Buffer.from([0x88, 2, 0x03, 0xe8]));
+      frame(opcode, data);
+    }
+  });
+  socket.on("error", () => {});
+};
+
+const listen = () => server.listen(port, "127.0.0.1", () => console.log("ready"));
+if (!process.env.FAKE_EXPO_TLS) listen();
+else {
+  ssl("req", ...pair(at("preview.key"), at("preview.csr")), "-subj", "/CN=127.0.0.1");
+  writeFileSync(at("preview.ext"), "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n");
+  ssl("x509", "-req", "-in", at("preview.csr"), "-CA", at("ca.pem"), "-CAkey", at("ca.key"), "-CAcreateserial", "-days", "30", "-extfile", at("preview.ext"), "-out", at("preview.pem"));
+  const secure = https.createServer({ key: readFileSync(at("preview.key")), cert: readFileSync(at("preview.pem")) }, preview);
+  secure.on("upgrade", echo);
+  secure.listen(0, "127.0.0.1", () => {
+    previewOrigin = `https://127.0.0.1:${secure.address().port}`;
+    listen();
+  });
+}
