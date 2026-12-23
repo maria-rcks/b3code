@@ -302,8 +302,8 @@ contract round trip is `providerThread.contextUsage.updatedAt`: the TypeScript a
 Where `pkg/contracts` differs from the Effect schemas, or does not cover something:
 
 - Strings are UTF-8: a lone surrogate (which JavaScript keeps) decodes to U+FFFD.
-- `Schema.Struct({})` hands back whatever non-null value it was given; `contracts.Empty` and the empty structs write `{}`.
-- An `optional` key that arrived as `null` is left out when written again; TypeScript writes `null` if the object still holds the key.
+- `Schema.Struct({})` hands back whatever non-null value it was given, extra members and all; `contracts.Empty` writes `{}`.
+  Only 37 RPC payload and success wrappers use it, none of them stored, and clients send `{}`.
 - `DateTimeUtc` reads ISO-8601 forms only. JavaScript's `Date.parse` also takes forms such as `March 5, 2020`.
 - Speech dictionary uniqueness lowercases but does not apply Unicode NFC. It needs a normalizer in Blood.
 - The URL checks (`http_url`, base URL, https feed URL) split the string by hand instead of running a WHATWG URL parser.
@@ -312,8 +312,6 @@ Where `pkg/contracts` differs from the Effect schemas, or does not cover somethi
 - `contracts.RpcMethod.scope()` is the base scope. The payload-dependent rules of `requiredScopesForRpcCall` (settings patches, asset resources, sign-out prompts, secret references) belong to the server and are not generated.
 - Effect RPC's envelope (request, chunk, exit) is not a schema here. Provider adapter events are TypeScript-only types in `apps/server`, as are its persistence row schemas: neither is generated.
 - The notification and background-task kind lists in `rewrite.blood` are written by hand; a new kind upstream must be added there (the corpus catches it).
-- The corpus run of 2026-12-23 had 2 mismatches in 214,000: a `"NaN"` interval in `BackgroundActivityOverrides` is kept where TypeScript makes it 0,
-  and one sampled `ServerConfig` (with an issue index of 5.5e31) is accepted where TypeScript refuses it.
 - Decoding is slower than `@derive(std.Json)` on the same struct (see docs/CONTRACTS.md). One pass could go by making the readers check punctuation themselves instead of validating the text first.
 
 ## db (vendor/bsqlite/engine, pkg/db)
@@ -356,8 +354,7 @@ Not ported. Nothing below is blocked by a missing interface; it is unwritten. In
 
 Thread launch is in (`orch_threads.ThreadLaunch.Live`): `launch`, `retry_preparation`, `prepare_run`,
 `check_worktree_base`, `is_non_git`, `resolve_client_strategy`. `harness/parity/launch-rows.ts` compares the stored
-rows of both servers; the one known difference is `contracts` writing `null` for a provider thread's unset
-`contextUsage`, `nativeMetadata`, `goal` and an empty `pendingBackgroundTasks`.
+rows of both servers.
 
 Launch gaps:
 
@@ -383,9 +380,9 @@ Gaps there:
   session in the same agent process also goes on in its recorded turns instead of starting over.
 - After a turn's checkpoint Blood stores no `checkpoint.capture` command receipt; TypeScript does. Claude sessions also
   report `provider-session.updated` once less on a turn after a switch or fork.
-- `contracts` leaves out `opens` on a thread where TypeScript writes `null`.
-- `contracts` writes `null` for a provider thread's unset `contextUsage`, `nativeMetadata`, `goal` and an empty
-  `pendingBackgroundTasks`.
+- In a Replay (ACP) turn, `provider-thread.updated` events carry `pendingBackgroundTasks: []` and `goal: null` where
+  TypeScript leaves them out: the run engine hands the adapter a thread it read from the database, TypeScript the one it
+  just built. Both decode to the same thread.
 
 Pull request discovery, sync and watch, delegated task questions and stops, worktree branch sync and thread titles
 are in (`orch_threads.Background`); the notification mailbox's two rules live in `orch_core`. `harness/reactors/run.ts`
@@ -450,10 +447,6 @@ Pi, Muse and Replay. Not ported:
 - **Palette picks of a thread open** (`pickedQuery`) are folded exactly for Latin letters, case and quotes. Other
   scripts lose their case only: Greek or Vietnamese accents stay, where TypeScript strips them by Unicode
   decomposition, so such a pick does not match its query again. Needs decomposition tables.
-- **An imported thread's provider thread** is stored with `"pendingBackgroundTasks":[]`, which TypeScript leaves out. Both
-  decode to the same row; the contract types cannot tell the two apart.
-- **A new provider thread's row** also carries `contextUsage`, `goal` and `nativeMetadata` as null where TypeScript leaves them
-  out, for the same reason.
 - **A result's JSON Schema** (`outputSchema`) is refused for the keywords and references `SchemaRepresentation` cannot import.
   Overlapping unions inside an intersection, circular aliases and references below a nested `$id` are accepted here and
   refused there. Needs a port of that importer.

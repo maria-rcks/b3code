@@ -769,7 +769,10 @@ export class Emitter {
       const mask = 1n << BigInt(n % 64);
       return { n, mask, word, set: `f_${word} |= ${mask}`, test: `(x.${word} & ${mask}) != 0` };
     };
+    /** Named bits, so a caller never writes a number that a schema change would move. */
+    const constants: string[] = [];
     for (const f of d.fields) {
+      const before = bits;
       let prop = snake(f.wire);
       for (let i = 2; used.has(prop); i++) prop = `${snake(f.wire)}${i}`;
       used.add(prop);
@@ -810,6 +813,7 @@ export class Emitter {
           }
         }
         arms[arms.length - 1] = `${lit(f.wire)}\u0000${arms.at(-1)}`;
+        if (bits > before) constants.push(bitName(name, prop, before));
         continue;
       }
       const nullable = ir.k === "nullable" || ir.k === "lenientNull";
@@ -881,6 +885,7 @@ export class Emitter {
       decls.push(`    pub ${prop}: ${type}${dflt},`);
       arms.push(`${lit(f.wire)}\u0000${arm}`);
       writes.push(write);
+      if (bits > before) constants.push(bitName(name, prop, before));
     }
     let other = "contracts.skip(s, mut at)";
     if (d.rest) {
@@ -926,7 +931,7 @@ export class Emitter {
     const copies = !d.rest && d.fields.every((f) => this.isCopy(f.ir));
     const derive = copies ? "@derive(Copy)\n" : "";
     const header = derive + (decls.length ? `pub struct ${name} {\n${decls.join("\n")}\n}\n\n` : `pub struct ${name} {}\n\n`);
-    return header + impl(read.join("\n"), write.join("\n"));
+    return header + constants.join("") + impl(read.join("\n"), write.join("\n"));
   }
 
   private emitUnion(t: Named, d: Extract<IR, { k: "union" }>, impl: (r: string, w: string) => string): string {
@@ -1132,6 +1137,12 @@ function withoutNull(ir: IR): IR {
   let d = deref(ir);
   while (d.k === "nullable" || d.k === "lenientNull") d = deref(d.inner);
   return d;
+}
+
+/** The bit of `held` (or `held2`) that keeps `prop` written although empty. */
+function bitName(struct: string, prop: string, n: number): string {
+  const word = n < 64 ? "HELD" : "HELD2";
+  return `pub const ${struct}.${word}_${prop.replace(/_$/, "").toUpperCase()}: u64 = ${1n << BigInt(n % 64)}\n`;
 }
 
 /** Unions of unions dispatch as one. */
