@@ -1,0 +1,142 @@
+/// Walking a folder before it goes: how much it frees, and whether a git repository hides in it.
+///
+/// Covers [[Walk]], [[Measured]], [[measure]].
+namespace storage
+
+const MAX_ENTRIES: u64 = 2_000_000
+const UNINSPECTED: str = "worktree could not be fully inspected"
+
+@derive(Copy, Eq, Show)
+pub enum Walk {
+    /// Only the size.
+    Size
+    /// A checkout: repositories below its root keep it.
+    Checkout
+    /// A plain folder: a repository at its root counts too.
+    PlainFolder
+}
+
+@derive(Eq, Show)
+pub struct Measured { pub bytes_: Option<u64>, pub reason: Option<str> = .None }
+
+/// `limit_ms` is for walks under a lease, which provider startup waits on; `0` has no limit, because
+/// a removal that ran out of time would repeat the whole walk on every sweep.
+pub fn measure(path: str, walk: Walk, limit_ms: u64) -> Measured needs { Disk, core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    (try walk_tree(path, walk, limit_ms)).ok() ?? Measured { bytes_: .None, reason: .Some(UNINSPECTED) }
+}
+
+priv fn listed(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Trouble } { std.sys.Fs.list(dir) catch { std.sys.IoError { path, kind } => fail trouble("$path: $kind") } }
+pub fn real(p: str) -> str needs { std.sys.Fs } fails { Trouble } { std.sys.Fs.resolve(p) catch { std.sys.IoError { path, kind } => fail trouble("$path: $kind") } }
+pub fn exists(p: str) -> bool needs { std.sys.Fs } fails { Trouble } { std.sys.Fs.exists(p) catch { std.sys.IoError { path, kind } => fail trouble("$path: $kind") } }
+pub fn kind_of(p: str) -> std.sys.FileKind needs { std.sys.Fs } fails { Trouble } { (std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p)) catch { std.sys.IoError { path, kind } => fail trouble("$path: $kind") }).kind }
+priv fn entry_of(p: str) -> Entry needs { Disk } fails { Trouble } { Disk.entry(p) catch { DiskError { path, .. } => fail trouble("$path could not be read") } }
+
+priv fn is_repository(names: Vec<str>) -> bool {
+    let git = false
+    let head = false
+    let objects = false
+    let refs = false
+    for n in names {
+        match std.text.ascii_lower_str(n) { ".git" => git = true, "head" => head = true, "objects" => objects = true, "refs" => refs = true, _ => {} }
+    }
+    git || (head && objects && refs)
+}
+
+/// A `.git` file whose target is gone holds no repository. An unreadable one counts. Read as Git
+/// does: only trailing line ends go, and `..` is left to the kernel.
+priv fn is_dangling(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    let file = std.path.join(dir, name)
+    let st: std.sys.Stat = (try std.sys.Fs.stat(file)).ok() ?? return false
+    if !(st.kind is .File) { return false }
+    let text: str = (try std.sys.Fs.read_text(file)).ok() ?? return false
+    while text.ends_with("\n") || text.ends_with("\r") { text = text[0..text.len() - 1].clone() }
+    if !text.starts_with("gitdir: ") || text.len() == 8 { return false }
+    let target: str = text[8..text.len()].clone()
+    if is_network_path(target) { return false }
+    !there(if target.starts_with("/") { target } else { "$dir/$target" }, true)
+}
+
+/// Populated submodules of a checkout, as absolute paths.
+pub fn submodules_of(cwd: str) -> Vec<str> needs { core.Bus, std.sys.Process, std.sys.Clock } fails { Trouble } {
+    let r = git(Git { cwd: cwd.clone(), args: ["submodule", "foreach", "--recursive", "--quiet", "printf \"%s\\0\" \"$$toplevel/$$sm_path\""], max_bytes: SMALL })?
+    if r.truncated { fail trouble("submodule inspection exceeded the limit") }
+    split_nul(r.stdout)
+}
+
+/// pnpm clones or reflinks packages from a store on the same device. Those files have one name but
+/// share blocks with the store, so removing them frees almost nothing.
+priv fn shared_store(root: str) -> Option<str> needs { std.sys.Fs } {
+    let modules = std.path.join(root, "node_modules")
+    let text: str = (try std.sys.Fs.read_text(std.path.join(modules, ".modules.yaml"))).ok() ?? return .None
+    let store: str = manifest_value(text, "storeDir") ?? return .None
+    let own: str = manifest_value(text, "virtualStoreDir") ?? ".pnpm"
+    // An agent can write this file, and a network path would sign in to its host on Windows.
+    if is_network_path(store) || is_network_path(own) { return .None }
+    let virtual_dir = resolve_under(modules, own)
+    let a: std.sys.Stat = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(store))).ok() ?? return .None
+    let b: std.sys.Stat = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(virtual_dir))).ok() ?? return .None
+    if a.dev == b.dev { .Some(virtual_dir) } else { .None }
+}
+
+/// A top-level text value of pnpm's manifest: JSON since pnpm 11, YAML before.
+pub fn manifest_value(text: str, key: str) -> Option<str> {
+    if (try std.json.Value.parse(text)) is .Ok(v) {
+        return match v.get_view(key) { .Some(.Str { value }) => .Some(value.clone()), _ => .None }
+    }
+    for line in text.lines() {
+        if !line.starts_with("$key:") { continue }
+        let v: str = line[key.len() + 1..line.len()].clone().trim()
+        if v.len() >= 2 && (v.byte(0) == '"' || v.byte(0) == '\'') && v.byte(v.len() - 1) == v.byte(0) { v = v[1..v.len() - 1].clone() }
+        return if v.is_empty() { .None } else { .Some(v) }
+    }
+    .None
+}
+
+priv fn walk_tree(path: str, walk: Walk, limit_ms: u64) -> Measured needs { Disk, core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Trouble } {
+    let root = real(path)?
+    let skipped = shared_store(root)
+    let deadline = std.sys.Clock.now() + limit_ms * 1_000_000
+    // Repositories that are meant to be here: the checkout and its registered submodules.
+    let known: Vec<str> = if walk is .PlainFolder { [] } else { [root.clone()] }
+    let stores: Vec<str> = []
+    if walk is .Checkout && exists(std.path.join(root, ".gitmodules"))? {
+        for s in submodules_of(root)? {
+            known.push(s.clone())
+            known.push(std.path.join(s, ".git"))
+            stores.push(std.path.join(s, ".git/modules"))
+        }
+    }
+    let pending: Vec<str> = [root.clone()]
+    let entries: u64 = 1
+    let total: u64 = 0
+    while (try pending.pop()).ok() is .Some(dir) {
+        if limit_ms > 0 && std.sys.Clock.now() > deadline { fail trouble(UNINSPECTED) }
+        let in_store = skipped is .Some(s) && (dir == s || inside(s, dir))
+        if in_store && walk is .Size { continue }
+        let found = listed(dir)?
+        entries += found.len()
+        if entries > MAX_ENTRIES { fail trouble(UNINSPECTED) }
+        if !(walk is .Size) && !known.contains(dir) && !under_any(stores, dir) {
+            let names: Vec<str> = [e.name.clone() for e in found]
+            if is_repository(names) {
+                names.retain { n => std.text.ascii_lower_str(n) != ".git" }
+                for e in found { if std.text.ascii_lower_str(e.name) == ".git" && !is_dangling(dir, e.name) { names.push(".git") } }
+                if is_repository(names) { return Measured { bytes_: .None, reason: .Some("contains a nested Git repository") } }
+            }
+        }
+        for e in found {
+            let child = std.path.join(dir, e.name)
+            if e.kind is .Dir { pending.push(child); continue }
+            // The store's files free nothing; links have no blocks worth counting.
+            if in_store || e.kind is .Symlink { continue }
+            let facts = entry_of(child)?
+            if facts.kind is .Dir { pending.push(child) } else if facts.kind is .File && facts.names == 1 { total += facts.allocated }
+        }
+    }
+    Measured { bytes_: .Some(total) }
+}
+
+priv fn under_any(roots: Vec<str>, dir: str) -> bool {
+    for r in roots { if dir == r || inside(r, dir) { return true } }
+    false
+}
