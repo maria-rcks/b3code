@@ -9,6 +9,7 @@ def sub(a, b, n=1):
     assert s.count(a) >= 1, a[:90]
     s = s.replace(a, b, n)
 s = 'import * as Rec from "./recordCodex.ts";\n' + s
+sub('? DateTime.nowUnsafe()', '? Rec.now()')
 sub('  const mcpSessions = yield* McpProviderSessions.McpProviderSessions;', '  const outerMcpSessions = yield* McpProviderSessions.McpProviderSessions;')
 sub('  yield* mcpSessions.showsApprovalRequests', '  yield* outerMcpSessions.showsApprovalRequests')
 # The session-independent helpers move inside openSession, where the recorder lives.

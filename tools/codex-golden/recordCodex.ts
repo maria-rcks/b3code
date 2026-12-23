@@ -3,10 +3,14 @@
 // the host answered, each with the clock's time. pkg/provider_codex replays the inputs in this order.
 import * as NodeFS from "node:fs";
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { expect } from "vitest";
 
 const dir = process.env.T3_RECORD_CODEX;
+/** The test clock as of the last recorded line, for code that reads the wall clock instead. */
+let lastMillis = 0;
+export const now = () => DateTime.makeUnsafe(lastMillis);
 const used = new Map<string, number>();
 const plain = (value: any): any =>
   JSON.parse(JSON.stringify(value ?? null, (_k, v) => (v instanceof Set ? [...v] : v instanceof Map ? Object.fromEntries(v) : typeof v === "bigint" ? String(v) : v)) ?? "null");
@@ -37,7 +41,8 @@ export const begin = (options: Record<string, unknown>) => {
   const log = (line: Record<string, unknown>) =>
     Effect.clockWith((clock) =>
       Effect.sync(() => {
-        if (file) NodeFS.appendFileSync(file, `${JSON.stringify({ t: clock.currentTimeMillisUnsafe(), ...safe(line) })}\n`);
+        lastMillis = clock.currentTimeMillisUnsafe();
+        if (file) NodeFS.appendFileSync(file, `${JSON.stringify({ t: lastMillis, ...safe(line) })}\n`);
       }),
     );
   const host = <A, E, R>(key: string, effect: Effect.Effect<A, E, R>, map: (a: A) => unknown = (a) => a) =>

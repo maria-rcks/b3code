@@ -1,0 +1,782 @@
+/// `CodexAdapterV2`'s session as a state machine on one thread, without a process: feed it Codex's
+/// frames, the orchestrator's operations and the clock, and take what it wants done from [[Core]]`.out`.
+///
+/// What TypeScript writes as fibers are [[Flow]]s here: an operation that waits for answers is parked
+/// with the promises it waits for and stepped again when they are kept. Everything between two waits
+/// runs at once, so nothing needs a lock.
+///
+/// Covers [[Core]], [[Config]], [[Outside]], [[Out]], [[Fault]].
+namespace provider_codex;
+
+/// No context, no sub-agent, no promise.
+const NONE: u64 = 0xffff_ffff_ffff_ffff
+/// Setup and turn requests answer promptly; silence this long means a wedged app-server.
+const REQUEST_LIMIT_MS: u64 = 120_000
+const INITIALIZE_MS: u64 = 30_000
+const SHORT_MS: u64 = 10_000
+/// How long Stop waits for Codex to end the turn before Force stop is offered.
+const STOP_CONFIRM_MS: u64 = 10_000
+/// Codex starts a goal's next turn milliseconds after the last one.
+const GOAL_GRACE_MS: u64 = 5_000
+/// Longest a retry may run before the turn fails.
+const RETRY_BUDGET_MS: u64 = 600_000
+const CAPACITY_RETRIES: u64 = 5
+const APP_CAPTURE_MS: u64 = 20_000
+const TEXT_FLUSH_MS: u64 = 50
+/// A plan flush stores three copies, so it keeps to the client's slower cadence.
+const PLAN_FLUSH_MS: u64 = 400
+
+/// Why an operation failed.
+pub struct Fault {
+    /// `request` (Codex refused), `exit`, `protocol`, `unresponsive`, `retired`, `goal_too_long`,
+    /// `timeout`, `stop_timeout`, `thread_in_use`, `sign_in`, `broken_version`.
+    pub tag: str
+    pub detail: str
+    /// The JSON-RPC code of a refusal.
+    pub code: i64 = 0
+    /// The method a refusal answered.
+    pub method: str = ""
+    pub reason: str = ""
+}
+
+fn protocol_fault(detail: str) -> Fault { Fault { tag: "protocol", detail: detail.clone() } }
+
+fn Fault.is_unknown_thread(f: Fault) -> bool { f.tag == "request" && f.code == -32600 && f.detail.starts_with("thread not found:") }
+fn Fault.is_archived(f: Fault) -> bool {
+    if f.tag != "request" { return false }
+    let low = f.detail.ascii_lower_str()
+    low.contains("codex unarchive") || (low.contains("session ") && low.contains(" is archived"))
+}
+fn Fault.is_closing(f: Fault) -> bool {
+    let low = f.detail.ascii_lower_str()
+    f.tag == "request" && low.contains("thread ") && low.contains(" is closing")
+}
+/// The app-server is gone, so what it ran is gone too.
+fn Fault.is_gone(f: Fault) -> bool { f.tag == "exit" }
+
+pub enum Out {
+    Event(std.json.Value)
+    Request { id: u64, method: str, params: std.json.Value }
+    Notify { method: str }
+    /// The answer to a request Codex made; `rid` is its id.
+    Respond { rid: std.json.Value, result: std.json.Value }
+    Refuse { rid: std.json.Value, message: str }
+    /// The end of an operation.
+    Reply { ticket: u64, value: std.json.Value }
+    Failed { ticket: u64, fault: Fault }
+    /// Asks for a run that reports background work (`ProviderContinuationRequest`).
+    Offer(std.json.Value)
+    /// `ProviderUsageLimitsUpdate` with `checkedAt`.
+    Usage(std.json.Value)
+    /// The person's answer to a request T3's own tools are waiting on.
+    AnswerApproval { thread: str, message: str, approved: bool }
+    /// GET this address without following redirects and call [[Core]]`.fetched`.
+    Fetch { id: u64, url: str }
+    /// The session is over: deliver the events before this, then close it.
+    Ended(str)
+}
+
+/// What the session asks of the server around it. Every answer comes from memory or a small file.
+pub shareable service Outside {
+    /// The thread's T3 MCP session, or null: `endpoint`, `authorizationHeader`,
+    /// `browserToolsAvailable`, `capabilities`, `tools { servers, disabledSkills }`.
+    fn mcp_session(thread_id: str) -> std.json.Value
+    /// Whether a delegated task this thread started will wake it with its result.
+    fn pending_wake(thread_id: str) -> bool
+    /// Whether T3's gateway must sign this server in again before it can serve it.
+    fn gateway_sign_in(thread_id: str, server: str) -> bool
+    /// What T3's own MCP tools ask this thread's person with exactly this message, or null.
+    fn approval_request(thread_id: str, message: str) -> std.json.Value
+    /// The provider's published models.
+    fn models() -> Vec<std.json.Value>
+    /// A message as Codex input items: its text with attachment paths, then its images.
+    fn prompt(message: std.json.Value) -> Vec<std.json.Value> fails { Fault }
+    /// Keeps an MCP app's page and returns its reference, or null.
+    fn keep_app(thread_id: str, server: str, tool: str, uri: str, contents: std.json.Value) -> std.json.Value
+    fn drop_app(reference: std.json.Value)
+    fn suggestions_enabled() -> bool
+    /// Why this Codex version must not run, or "".
+    fn version_refusal(version: str) -> str
+    fn uuid() -> str
+    fn warn(message: str)
+}
+
+pub struct Config {
+    pub instance_id: str = "codex"
+    /// A shared ChatGPT subscription rejects service tiers and native sub-agents.
+    pub sharing: bool = false
+    /// The server starts runs for work that ends after its turn.
+    pub continuation: bool = true
+    /// Codex's own `TZ`, else the server's, for reset times it writes as text.
+    pub zone: time.TimeZone
+    /// Handshake while opening, so a refused version fails the open.
+    pub rate_version: bool = false
+    pub client_version: str = "0.0.0"
+}
+
+struct NoteFailure {
+    message: str
+    code: Option<str>
+    info: std.json.Value
+    failure: std.json.Value
+}
+
+struct Retry {
+    /// The turn whose row this is, once a continuation carries it on.
+    owner: u64 = NONE
+    message: str
+    code: Option<str>
+    details: Option<str> = .None
+    info: std.json.Value = .Null
+    /// `{ attempt, maxAttempts, retryDelayMs }`.
+    retry: std.json.Value
+    failure: std.json.Value
+    started: str
+    started_ms: u64
+    ordinal: u64
+    /// The row's id, "" for the turn's own.
+    item_id: str
+    /// Tells one notice of the same retry from the next.
+    serial: u64
+}
+
+/// One native turn (`ActiveCodexTurnContext`).
+struct Ctx {
+    /// The turn input that started it, or that of the root turn above a sub-agent.
+    input: std.json.Value
+    app_thread: std.json.Value
+    thread: str
+    /// "" for a sub-agent's turn, which has no run.
+    run: str
+    native_turn: str
+    provider_thread: std.json.Value
+    turn_id: str
+    ordinal: u64
+    node: str
+    parent_node: str
+    root_node: str
+    /// Index into `Core.subs`, or NONE for a root turn.
+    sub: u64 = NONE
+    started: str
+    prompt_pending: bool = false
+    /// Steers Codex accepted but has not recorded, by the client id sent with each.
+    steers: Map<str, std.json.Value> = Map.new()
+    hook_reason: str = ""
+    applied_tier: Option<str> = .None
+    capacity_attempt: u64 = 0
+    /// Kept with the next turn's context, or NONE, when a capacity retry is decided.
+    capacity_pending: u64 = NONE
+    closed_commands: Set<str> = Set.new()
+    /// Why Auto-review denied a command, until its declined item arrives.
+    denials: Map<str, str> = Map.new()
+    recovered: u64 = 0
+    /// Final answers a retry interrupted: whether a later one replaced each.
+    retried: Map<str, bool> = Map.new()
+    failure: Option<NoteFailure> = .None
+    /// Kept when Codex starts a turn it only queued.
+    start_ready: u64 = NONE
+    compactions: Vec<str> = []
+    searches: Map<str, std.json.Value> = Map.new()
+    change_kinds: Map<str, std.json.Value> = Map.new()
+    phases: Map<str, str> = Map.new()
+    async_items: Set<str> = Set.new()
+    positions: Map<str, (u64, str)> = Map.new()
+}
+
+struct Sub {
+    native_thread: str
+    parent: u64
+    provider_thread: std.json.Value
+    child_thread: std.json.Value
+    node: str
+    child_root: str
+    child_id: str
+    turns: Set<str> = Set.new()
+    started: str
+    item_id: str
+    item_ordinal: u64
+    task: std.json.Value
+}
+
+struct Command {
+    id: str
+    command: str
+    output: Option<str>
+    process: str
+}
+
+struct PendingRoot { token: u64, input: std.json.Value, has_prompt: bool }
+
+struct Images {
+    /// Image items being made, by id: the arguments they show.
+    running: Map<str, std.json.Value> = Map.new()
+    saved: Map<str, str> = Map.new()
+    pending: bool = false
+    answer_id: str = ""
+    answer: str = ""
+    answer_interrupted: bool = false
+}
+
+struct Hold { ctx: u64, event: std.json.Value, turn: std.json.Value, next: u64, token: u64 }
+
+struct Activation { token: u64, stopped: bool = false, wake: Option<str> = .None }
+
+struct Allowance { mode: str, kinds: Set<str> = Set.new(), serial: u64 }
+
+struct Asked {
+    /// `approval` or `questions`.
+    questions: bool
+    kind: str
+    promise: u64
+}
+
+struct SignIn { redirect: str, state: str, promise: u64, serial: u64 }
+
+struct Capture { item: std.json.Value, flow: u64 }
+
+struct StopState {
+    roots: Vec<u64>
+    /// Each turn to stop and the promise that it ended.
+    targets: Vec<(u64, u64)> = []
+    tracked: Set<str> = Set.new()
+    joined: bool = false
+    contained: Set<str> = Set.new()
+    attempted: Set<str> = Set.new()
+    settled: Vec<u64> = []
+    restart: bool = false
+    provider_turn: str = ""
+    goal_thread: str = ""
+}
+
+@derive(Copy, Eq, Show)
+enum Kind {
+    Init, Stdio, Resume, Unsubscribe, TurnStart, Rename,
+    EnsureThread, ResumeThread, StartTurn, Goal, ActivateGoal, Steer, Compact, Inject, ApplyTitle, ApplyTier, Unload,
+    Stop, SettleStop, LateChildren, Remaining, Terminals, KillTerminal, AwaitAll, LateStop,
+    Rollback, StopChildren, Revert, Fork, HistoryMode,
+    Loaded, McpTools, McpCall, McpRead, SignInStart, SignInFinish, McpReload, Feedback, Snapshot,
+    RestoreContext, Sample, UsageReset, SettleExited, LateInterrupt, ChildModel, CaptureApp, OrphanGoal,
+    StalledRetry, Capacity, GoalGrace, PauseGoal, Ask,
+}
+
+/// One operation in progress.
+struct Flow {
+    kind: Kind
+    /// Kept with the result, or broken with the fault, when the flow ends.
+    id: u64 = NONE
+    step: u64 = 0
+    ticket: u64 = NONE
+    /// Goes on when all of these are kept, or at `due`.
+    waits: Vec<u64> = []
+    due: u64 = 0
+    late: bool = false
+    /// Retires the app-server when the flow still waits then; `limit_method` is what did not answer.
+    limit: u64 = 0
+    limit_method: str = ""
+    init: u64 = NONE
+    input: std.json.Value = .Null
+    thread: str = ""
+    ctx: u64 = NONE
+    n: u64 = 0
+    more: u64 = 0
+    word: str = ""
+    names: Vec<str> = []
+    ids: Vec<u64> = []
+    value: std.json.Value = .Null
+    other: std.json.Value = .Null
+    yes: bool = false
+    aux: str = ""
+    seen: Vec<str> = []
+    retry: Option<Retry> = .None
+}
+
+fn flow(kind: Kind) -> Flow { Flow { kind } }
+
+enum Step { Wait, Done(std.json.Value) }
+
+enum Answer { Kept(std.json.Value), Broken(Fault) }
+
+/// Text that streams in, published at most once per interval (`ProviderTextDeltaCoalescer`).
+struct Streaming { turn: str, item: str, body: str, dirty: bool }
+
+struct Buffers { every: u64, due: u64 = 0, texts: Vec<Streaming> = [] }
+
+fn Buffers.at(b: Buffers, turn: str, item: str) -> u64 {
+    for i in 0..b.texts.len() { if b.texts[i].item == item && b.texts[i].turn == turn { return i } }
+    NONE
+}
+
+fn Buffers.append(mut b: Buffers, turn: str, item: str, delta: str, now: u64) {
+    if delta.is_empty() { return }
+    let i = b.at(turn, item)
+    if i == NONE {
+        b.texts.push(Streaming { turn: turn.clone(), item: item.clone(), body: delta.clone(), dirty: true })
+    } else {
+        b.texts[i].body.push(delta)
+        b.texts[i].dirty = true
+    }
+    if b.due == 0 { b.due = now + b.every }
+}
+
+/// Removes an item and returns its text.
+fn Buffers.take(mut b: Buffers, turn: str, item: str) -> str {
+    let i = b.at(turn, item)
+    if i == NONE { return "" }
+    let body = std.mem.take(mut b.texts[i].body)
+    let _ = try b.texts.remove(i)
+    body
+}
+
+struct Part { turn: str, item: str, content: bool, index: u64 }
+
+pub struct Core {
+    pub cfg: Config
+    pub session: std.json.Value
+    pub session_id: str
+    pub out: Vec<Out> = []
+    now: u64
+    stamp: str
+    next_id: u64 = 0
+    next_request: u64 = 0
+    next_serial: u64 = 0
+    /// JSON-RPC ids out, and the promise each keeps.
+    requests: Map<u64, u64> = Map.new()
+    methods: Map<u64, str> = Map.new()
+    answers: Map<u64, Answer> = Map.new()
+    flows: Map<u64, Flow> = Map.new()
+    queue: Vec<u64> = []
+    running: bool = false
+    /// Frames that name a turn whose start has not been answered yet.
+    parked: Vec<(str, std.json.Value, std.json.Value)> = []
+
+    initialized: bool = false
+    init_busy: u64 = NONE
+    init_failed: Option<Fault> = .None
+    /// Codex 0.171 keeps additionalContext through compaction; restoring it would double it.
+    keeps_context: bool = false
+    retired: bool = false
+
+    ctxs: Vec<Ctx> = []
+    subs: Vec<Sub> = []
+    sub_of: Map<str, u64> = Map.new()
+    /// By native turn id, in the order they started.
+    active: Map<str, u64> = Map.new()
+    /// Completed turns whose background work still reports.
+    settled: Map<str, u64> = Map.new()
+    pending_roots: Map<str, PendingRoot> = Map.new()
+    pending_children: Map<str, Vec<(str, str)>> = Map.new()
+    ordinals: Map<str, u64> = Map.new()
+    context_of: Map<str, std.json.Value> = Map.new()
+    awaiting_context: Set<str> = Set.new()
+    uses: Map<str, ThreadUse> = Map.new()
+    limits: std.json.Value = .Null
+    limits_serial: u64 = 0
+    limited_items: Map<str, std.json.Value> = Map.new()
+    mcp_failures: Map<str, Map<str, (str, bool)>> = Map.new()
+    /// Failures already shown, which outlive the session: Codex restarts a thread's servers on each resume.
+    pub shown_failures: Map<str, Map<str, str>> = Map.new()
+    sign_ins: Map<str, SignIn> = Map.new()
+    selections: Map<str, std.json.Value> = Map.new()
+    rerouted_turns: Map<str, str> = Map.new()
+    rerouted_threads: Set<str> = Set.new()
+    /// By provider turn id.
+    retries: Map<str, Retry> = Map.new()
+    plans: Map<str, str> = Map.new()
+    asked: Map<str, Asked> = Map.new()
+    closings: Map<str, u64> = Map.new()
+    pinned: Map<str, Set<str>> = Map.new()
+    allowances: Map<str, Allowance> = Map.new()
+    names: Map<str, str> = Map.new()
+    commands: Map<str, Map<str, Command>> = Map.new()
+    tools: Map<str, Map<str, std.json.Value>> = Map.new()
+    captures: Map<str, Map<str, Capture>> = Map.new()
+    interrupting: Set<str> = Set.new()
+    waiters: Map<str, u64> = Map.new()
+    user_stopped: Set<str> = Set.new()
+    unknown_commands: Map<str, Set<str>> = Map.new()
+    ended_early: Set<str> = Set.new()
+    deferred: Map<str, (u64, std.json.Value)> = Map.new()
+    offered: Map<str, Set<str>> = Map.new()
+    finals: Map<str, Vec<str>> = Map.new()
+    final_texts: Map<str, Vec<str>> = Map.new()
+    images: Map<str, Images> = Map.new()
+    goals: Map<str, std.json.Value> = Map.new()
+    roots: Map<str, std.json.Value> = Map.new()
+    holds: Map<str, Hold> = Map.new()
+    /// Provider turn id to the run's turns in `runs`.
+    run_of: Map<str, u64> = Map.new()
+    runs: Vec<Vec<u64>> = []
+    capacity: Map<str, (u64, Retry)> = Map.new()
+    activations: Map<str, Activation> = Map.new()
+    goal_stops: Map<str, u64> = Map.new()
+    wake_paused: Set<str> = Set.new()
+    goals_held: Set<str> = Set.new()
+    stops: Vec<StopState> = []
+
+    app_thread_of: Map<str, str> = Map.new()
+    starting: Map<str, Vec<str>> = Map.new()
+    resuming: Vec<str> = []
+    phase: str = ""
+    phase_thread: str = ""
+
+    parts: Map<str, Part> = Map.new()
+    agent_text: Buffers = Buffers { every: TEXT_FLUSH_MS }
+    thoughts: Buffers = Buffers { every: TEXT_FLUSH_MS }
+    plan_text: Buffers = Buffers { every: PLAN_FLUSH_MS }
+}
+
+/// `session` is the `OrchestrationV2ProviderSession` record.
+pub fn Core.open(move cfg: Config, session: std.json.Value, now_ms: u64) -> Core {
+    Core { cfg, session: session.clone(), session_id: text(session, "id"), now: now_ms, stamp: iso_from_millis(now_ms) }
+}
+
+// ---- clock, promises and flows -----------------------------------------------------------------
+
+fn Core.set_clock(mut c: Core, now: u64) {
+    if now == c.now { return }
+    c.now = now
+    c.stamp = iso_from_millis(now)
+}
+
+fn Core.serial(mut c: Core) -> u64 {
+    c.next_serial += 1
+    c.next_serial
+}
+
+fn Core.promise(mut c: Core) -> u64 {
+    c.next_id += 1
+    c.next_id
+}
+
+fn Core.is_kept(c: Core, id: u64) -> bool { c.answers.contains(id) }
+
+/// Keeps a promise once; later results are ignored.
+fn Core.settle(mut c: Core, id: u64, move answer: Answer) {
+    if c.answers.contains(id) { return }
+    c.answers.insert(id, move answer)
+    for f in c.flows.values_view() {
+        if f.waits.contains(id) && !c.queue.contains(f.id) && all_kept(c.answers, f.waits) { c.queue.push(f.id) }
+    }
+}
+
+fn all_kept(answers: Map<u64, Answer>, ids: Vec<u64>) -> bool {
+    for id in ids { if !answers.contains(id) { return false } }
+    true
+}
+
+fn Core.keep(mut c: Core, id: u64, move value: std.json.Value) { c.settle(id, .Kept(move value)) }
+
+/// Keeps a promise and lets who waits for it go first.
+fn Core.keep_now(mut c: Core, id: u64, move value: std.json.Value) needs { Outside } {
+    let before = c.queue.len()
+    c.settle(id, .Kept(move value))
+    for i in before..c.queue.len() {
+        let waiting = c.queue[i]
+        c.queue[i] = NONE
+        if c.flows.shift_remove(waiting) is .Some(f) { c.step(f) }
+    }
+}
+
+/// The result behind a promise, consumed.
+fn Core.take(mut c: Core, id: u64) -> std.json.Value fails { Fault } {
+    match c.answers.shift_remove(id) {
+        .Some(.Kept(v)) => v
+        .Some(.Broken(f)) => fail f
+        .None => fail protocol_fault("nothing was answered")
+    }
+}
+
+/// A promise's value left in place; null while it is open.
+fn Core.peek(c: Core, id: u64) -> std.json.Value { if c.answers.get_view(id) is .Some(.Kept(v)) { v.clone() } else { .Null } }
+
+fn Core.request(mut c: Core, method: str, move params: std.json.Value) -> u64 {
+    let id = c.promise()
+    c.next_request += 1
+    c.requests.insert(c.next_request, id)
+    c.methods.insert(c.next_request, method.clone())
+    c.out.push(.Request { id: c.next_request, method: method.clone(), params: move params })
+    id
+}
+
+/// Sends a request and waits for it alone.
+fn Core.ask(mut c: Core, mut f: Flow, method: str, move params: std.json.Value) { f.waits = [c.request(method, move params)] }
+
+fn Core.got(mut c: Core, f: Flow) -> std.json.Value fails { Fault } { c.take(f.waits[0])? }
+
+/// Starts a flow and runs it to its first wait. The id is the promise of its end.
+fn Core.start(mut c: Core, move f: Flow) -> u64 needs { Outside } {
+    f.id = c.promise()
+    let id = f.id
+    c.step(move f)
+    id
+}
+
+/// Starts a flow after what runs now.
+fn Core.fork(mut c: Core, move f: Flow) -> u64 {
+    f.id = c.promise()
+    let id = f.id
+    c.queue.push(id)
+    c.flows.insert(id, move f)
+    id
+}
+
+/// Waits for another flow alone.
+fn Core.call(mut c: Core, mut f: Flow, move other: Flow) needs { Outside } { f.waits = [c.start(move other)] }
+
+/// Drops a flow and everything it waits for; its promise stays open.
+fn Core.cancel(mut c: Core, id: u64) {
+    let .Some(f) = c.flows.shift_remove(id) else { return }
+    for w in f.waits { c.cancel(w) }
+    if f.init != NONE { c.cancel(f.init) }
+}
+
+/// True once Codex is initialized; false when `f` must wait for that and be stepped again.
+fn Core.ready(mut c: Core, mut f: Flow) -> bool needs { Outside } fails { Fault } {
+    if f.init != NONE {
+        let id = f.init
+        f.init = NONE
+        let _ = c.take(id)?
+        return true
+    }
+    if c.initialized { return true }
+    let id = c.start(flow(.Init))
+    f.init = id
+    f.waits = [id]
+    false
+}
+
+fn Core.deadline(mut c: Core, mut f: Flow, method: str) {
+    f.limit = c.now + REQUEST_LIMIT_MS
+    f.limit_method = method.clone()
+}
+
+fn Core.step(mut c: Core, move f: Flow) needs { Outside } {
+    loop {
+        f.due = 0
+        let ended = try c.advance(mut f)
+        f.late = false
+        match move ended {
+            .Ok(.Wait) => {
+                // What it waits for may have ended already, without a pause.
+                if !f.waits.is_empty() && all_kept(c.answers, f.waits) { continue }
+                let id = f.id
+                let again = f.waits.is_empty() && f.due == 0
+                c.flows.insert(id, move f)
+                if again && !c.queue.contains(id) { c.queue.push(id) }
+                return
+            }
+            .Ok(.Done(v)) => { c.finish(move f, .Kept(v.clone())); return }
+            .Err(fault) => { c.finish(move f, .Broken(fault.clone())); return }
+        }
+    }
+}
+
+fn Core.finish(mut c: Core, move f: Flow, move end: Answer) needs { Outside } {
+    c.closing_steps(mut f, end)
+    if f.ticket != NONE {
+        match end {
+            .Kept(v) => c.out.push(.Reply { ticket: f.ticket, value: v.clone() })
+            .Broken(fault) => c.out.push(.Failed { ticket: f.ticket, fault: fault.clone() })
+        }
+        return
+    }
+    // Only a flow someone may still ask about leaves its result behind.
+    let wanted = false
+    for other in c.flows.values_view() { if other.waits.contains(f.id) || other.ids.contains(f.id) { wanted = true } }
+    c.settle(f.id, move end)
+    if !wanted && f.kind.is_background() { let _ = c.answers.shift_remove(f.id) }
+}
+
+/// Flows nothing waits for.
+fn Kind.is_background(k: Kind) -> bool {
+    match k {
+        .RestoreContext | .Sample | .UsageReset | .SettleExited | .LateInterrupt | .ChildModel | .CaptureApp | .OrphanGoal
+            | .StalledRetry | .Capacity | .GoalGrace | .PauseGoal | .LateStop | .Ask => true
+        _ => false
+    }
+}
+
+/// Runs every flow that can go on.
+fn Core.run(mut c: Core) needs { Outside } {
+    if c.running { return }
+    c.running = true
+    let at: u64 = 0
+    while at < c.queue.len() {
+        let id = c.queue[at]
+        // It may be queued again while it runs.
+        c.queue[at] = NONE
+        at += 1
+        if c.flows.shift_remove(id) is .Some(f) { c.step(f) }
+    }
+    c.queue = []
+    c.running = false
+}
+
+/// When [[Core]]`.tick` has something to do.
+pub fn Core.next_due(c: Core) -> Option<u64> {
+    let first = NONE
+    for due in [c.agent_text.due, c.thoughts.due, c.plan_text.due] { if due != 0 && due < first { first = due } }
+    for f in c.flows.values_view() {
+        if f.due != 0 && f.due < first { first = f.due }
+        if f.limit != 0 && f.limit < first { first = f.limit }
+    }
+    if first == NONE { .None } else { .Some(first) }
+}
+
+/// Moves the clock, doing what falls due on the way in order.
+pub fn Core.tick(mut c: Core, now_ms: u64) needs { Outside } {
+    loop {
+        let due = c.next_due() ?? NONE
+        if due > now_ms { break }
+        c.set_clock(std.num.max(due, c.now))
+        if c.agent_text.due != 0 && c.agent_text.due <= c.now { c.flush_agent_text(); continue }
+        if c.thoughts.due != 0 && c.thoughts.due <= c.now { c.flush_thoughts(); continue }
+        if c.plan_text.due != 0 && c.plan_text.due <= c.now { c.flush_plans(); continue }
+        let hit = NONE
+        for f in c.flows.values_view() {
+            if hit != NONE { break }
+            if (f.due != 0 && f.due <= c.now) || (f.limit != 0 && f.limit <= c.now) { hit = f.id }
+        }
+        let .Some(f) = c.flows.shift_remove(hit) else { break }
+        for w in f.waits { if !c.is_kept(w) { c.cancel(w) } }
+        if f.limit != 0 && f.limit <= c.now {
+            let message = "Codex app-server did not answer ${f.limit_method} within 2 minutes."
+            c.retire(message)
+            c.finish(f, .Broken(Fault { tag: "unresponsive", detail: message }))
+        } else {
+            f.late = true
+            c.step(f)
+        }
+        c.run()
+    }
+    c.set_clock(std.num.max(now_ms, c.now))
+}
+
+/// Ends the event stream, which makes the session's owner release this app-server. The outcome of
+/// an unanswered request is unknown, so it is failed and never sent again.
+fn Core.retire(mut c: Core, cause: str) {
+    if c.retired { return }
+    c.retired = true
+    c.out.push(.Ended(cause.clone()))
+}
+
+fn Core.reject_if_retired(c: Core) fails { Fault } {
+    if c.retired { fail Fault { tag: "retired", detail: "Codex app-server was retired and accepts no new work." } }
+}
+
+// ---- what comes in -----------------------------------------------------------------------------
+
+/// Codex answered request `id`.
+pub fn Core.response(mut c: Core, id: u64, move result: std.json.Value) needs { Outside } {
+    let _ = c.methods.shift_remove(id)
+    if c.requests.shift_remove(id) is .Some(p) { c.keep(p, move result) }
+    c.run()
+    c.unpark()
+}
+
+pub fn Core.refused(mut c: Core, id: u64, code: i64, message: str) needs { Outside } {
+    let method = c.methods.shift_remove(id) ?? ""
+    if c.requests.shift_remove(id) is .Some(p) { c.settle(p, .Broken(Fault { tag: "request", detail: message.clone(), code, method })) }
+    c.run()
+    c.unpark()
+}
+
+/// The GET asked for with `Fetch` ended; `reached` when anything answered.
+pub fn Core.fetched(mut c: Core, id: u64, reached: bool) needs { Outside } {
+    c.keep(id, jbool(reached))
+    c.run()
+}
+
+/// The app-server is gone; `message` says how.
+pub fn Core.exited(mut c: Core, message: str) needs { Outside } {
+    c.retire(message)
+    let open: Vec<u64> = c.requests.values()
+    c.requests = Map.new()
+    c.methods = Map.new()
+    for p in open { c.settle(p, .Broken(Fault { tag: "exit", detail: message.clone() })) }
+    c.run()
+}
+
+/// A person stopped the command behind this item outside a turn's Stop; its end wakes nobody.
+pub fn Core.command_stopped(mut c: Core, item: str) {
+    for items_ in c.commands.values_view() { if items_.contains(item) { c.user_stopped.insert(item.clone()); return } }
+}
+
+pub fn Core.command_stop_abandoned(mut c: Core, item: str) { let _ = c.user_stopped.remove(item) }
+
+fn Core.emit(mut c: Core, kind: str, key: str, move value: std.json.Value) {
+    let o = obj()
+    o.s("type", kind)
+    o.s("driver", "codex")
+    o.v(key, move value)
+    c.out.push(.Event(o.done()))
+}
+
+/// The same for the events that name their thread.
+fn Core.emit_in(mut c: Core, kind: str, thread: str, key: str, move value: std.json.Value) {
+    let o = obj()
+    o.s("type", kind)
+    o.s("driver", "codex")
+    o.s("threadId", thread)
+    o.v(key, move value)
+    c.out.push(.Event(o.done()))
+}
+
+fn native_thread_of(thread: std.json.Value) -> str { text(get(thread, "nativeThreadRef"), "nativeId") }
+
+fn need_native(thread: std.json.Value) -> str fails { Fault } {
+    let id = native_thread_of(thread)
+    if id.is_empty() { fail protocol_fault("Provider thread ${text(thread, "id")} is missing a native Codex thread id.") }
+    id
+}
+
+fn Core.native_of(c: Core, ctx: u64) -> str { native_thread_of(c.ctxs[ctx].provider_thread) }
+
+/// The turn running on a native thread, or NONE.
+fn Core.active_on(c: Core, native_thread: str) -> u64 {
+    for i in c.active.values_view() { if c.native_of(i) == native_thread { return i } }
+    NONE
+}
+
+fn Core.is_active(c: Core, ctx: u64) -> bool { (c.active.lookup(c.ctxs[ctx].native_turn.clone()) ?? NONE) == ctx }
+
+fn Core.descends(c: Core, candidate: u64, ancestor: u64) -> bool {
+    let at = c.ctxs[candidate].sub
+    while at != NONE {
+        let parent = c.subs[at].parent
+        if parent == ancestor { return true }
+        at = c.ctxs[parent].sub
+    }
+    false
+}
+
+/// The run's turns a context belongs to, itself alone when nothing continued it.
+fn Core.run_turns(c: Core, turn_id: str, alone: u64) -> Vec<u64> {
+    if c.run_of.lookup(turn_id.clone()) is .Some(r) { return c.runs[r].clone() }
+    if alone == NONE { [] } else { [alone] }
+}
+
+fn Core.descends_from_run(c: Core, candidate: u64, ctx: u64) -> bool {
+    for a in c.run_turns(c.ctxs[ctx].turn_id, ctx) { if c.descends(candidate, a) { return true } }
+    false
+}
+
+fn Core.latest_turn(c: Core, turn_id: str) -> str {
+    let turns = c.run_turns(turn_id, NONE)
+    if turns.is_empty() { turn_id.clone() } else { c.ctxs[turns[turns.len() - 1]].turn_id.clone() }
+}
+
+/// Joins `next` to the run of `first`.
+fn Core.continue_run(mut c: Core, first: u64, next: u64) {
+    let id: str = c.ctxs[first].turn_id.clone()
+    let r = c.run_of.lookup(id.clone()) ?? NONE
+    if r == NONE {
+        r = c.runs.len()
+        c.runs.push([first])
+        c.run_of.insert(id, r)
+    }
+    c.runs[r].push(next)
+    c.run_of.insert(c.ctxs[next].turn_id.clone(), r)
+}
+
+fn Core.is_goal_active(c: Core, native: str) -> bool { if c.goals.get_view(native) is .Some(g) { text(g, "status") == "active" } else { false } }
