@@ -131,6 +131,18 @@ Also missing or different:
 - Text generation returns the raw reply; decoding the JSON and asking once more is the caller's part.
 - Never run: anything against Cursor's real service. The browser sign-in's HTTP steps are tested one by one with stubs.
 
+## forge_gitcafe
+
+- `forge.Settings.secret` gets a secret reference as its JSON text (`{"provider":...,"reference":...}`). `Settings.Live`
+  returns it unread, which GitCafe reports as an unresolved secret, as TypeScript does when the provider cannot be
+  read. The server's settings layer has to answer it with `secrets.Resolver`.
+- Tracing attributes (`gitcafe.list.*`, `http.response.status_code`) are not recorded; there is no span API here.
+- `rerunChecks` starts runs one after another, where TypeScript starts two at a time.
+- `forge.Git` relies on git's own `config.lock` and a retry instead of the TypeScript's lock per repository, and does not
+  apply the repository-hooks policy.
+- Not proven against TypeScript, only ported: the 30 s request, 10 s `cafe`, 5 s probe and 30 s repository admission
+  timeouts, the 5 minute and 10 second lifetimes of tokens, and a source file whose text passes 1 MiB while its `size` does not.
+
 ## contracts
 
 Where `pkg/contracts` differs from the Effect schemas, or does not cover something:
