@@ -1,0 +1,838 @@
+/// Finding the projects other coding agents have worked in, from their session files
+/// (`project/AgentSessionScanner.ts`).
+namespace orch_threads
+
+const MAX_TRANSCRIPTS_PER_SOURCE: u64 = 5000
+const MAX_DISCOVERY_OPERATIONS: u64 = 20_000
+const MAX_METADATA_BYTES: u64 = 67_108_864
+const MAX_METADATA_OPERATIONS: u64 = 20_000
+const MAX_METADATA_RECORDS: u64 = 100_000
+const MAX_RECORDS_PER_TRANSCRIPT: u64 = 1_000
+const MAX_TRANSCRIPT_SCAN_BYTES: u64 = 1_048_576
+const METADATA_READ_BYTES: u64 = 8192
+const MAX_GIT_FILE_BYTES: u64 = 1_048_576
+const MAX_CODEX_PROJECT_ROOT_ROWS: i64 = 100_000
+/// Compressed rollouts are expanded in memory, so their limit is far below the TypeScript 4 GiB.
+pub const MAX_DECOMPRESSED_BYTES: u64 = 536_870_912
+const ZSTD_SUFFIX: str = ".jsonl.zst"
+
+/// The provider instance settings the scan reads.
+pub struct SessionHome {
+    pub source: contracts.AgentSessionSource,
+    pub instance_id: str,
+    pub path: str,
+}
+
+/// Where the server runs and what it must not offer as a project.
+pub struct ScanPlaces {
+    pub home: str,
+    pub base_dir: str,
+    pub worktrees_dir: str,
+    pub temp_dir: str = "/tmp",
+}
+
+pub struct Identity {
+    pub file_path: str,
+    pub size: u64,
+    pub mtime_ms: i64,
+    pub device: u64,
+    pub inode: str,
+}
+
+pub struct Transcript {
+    pub identity: Identity,
+    pub instance_id: str,
+    pub home: str,
+    pub project_roots: Vec<str> = [],
+}
+
+pub struct Candidate {
+    pub cwd: str,
+    pub source: contracts.AgentSessionSource,
+    pub instance_id: str,
+    pub home: str,
+    pub last_active_ms: i64,
+    pub transcripts: Vec<Transcript>,
+}
+
+pub struct Collected {
+    pub candidates: Vec<Candidate> = [],
+    pub truncated: bool = false,
+    pub metadata_truncated: bool = false,
+}
+
+/// A transcript an earlier import recorded, with the folder it was imported for.
+pub struct Recorded {
+    pub cwd: str,
+    pub source: contracts.AgentSessionImportSource,
+}
+
+pub bundle Scans = { std.sys.Fs, std.sys.Clock, std.sys.Process, core.Bus }
+
+// ---- files -------------------------------------------------------------------------------------
+
+/// Metadata of what a path leads to, symlinks followed.
+pub fn stat_followed(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let .Ok(real) = try std.sys.Fs.resolve(path) else { return .None }
+    let .Ok(st) = try std.sys.Fs.stat(real) else { return .None }
+    .Some(st)
+}
+
+pub fn identity_of(path: str, st: std.sys.Stat) -> Identity {
+    Identity { file_path: path.clone(), size: st.len, mtime_ms: st.modified.ns / 1_000_000, device: st.dev, inode: "${st.inode}" }
+}
+
+priv fn inode_text(inode: Option<contracts.AgentSessionImportSourceInode>) -> str {
+    let .Some(v) = inode else { return "" }
+    let text = contracts.encode(v)
+    if text.starts_with("\"") { text[1..text.len() - 1].clone() } else { text }
+}
+
+/// Whether a recorded import names exactly this file as it is now. This server cannot read birth
+/// times on Linux, so they do not take part.
+pub fn same_identity(recorded: contracts.AgentSessionImportSource, now: Identity) -> bool {
+    recorded.file_path == now.file_path && recorded.size == now.size.to_i64() && (recorded.mtime_ms ?? -1.0) == now.mtime_ms.to_f64() && recorded.device == now.device.to_f64() && inode_text(recorded.inode) == now.inode
+}
+
+priv struct Listed { name: str, dir: bool }
+
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return [] }
+    [e.name.clone() for e in entries]
+}
+
+// ---- paths -------------------------------------------------------------------------------------
+
+pub fn expand_home(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { return std.path.join(home, path[2..].clone()) }
+    path.clone()
+}
+
+priv fn absolute(path: str, base: str) -> str {
+    let joined: str = if path.starts_with("/") { path.clone() } else { std.path.join(base, path) }
+    let n = std.path.normalize(joined)
+    if n.len() > 1 && n.ends_with("/") { n[0..n.len() - 1].clone() } else { n }
+}
+
+priv fn slashed(path: str) -> str { if path.ends_with("/") { path.clone() } else { "$path/" } }
+
+priv fn t3_owned(path: str, base_dir: str, worktrees_dir: str) -> bool {
+    let p = slashed(path)
+    p.starts_with(slashed(base_dir)) || p.starts_with(slashed(worktrees_dir)) || p.contains("/.t3/worktrees/")
+}
+
+priv fn scratch_path(path: str, places: ScanPlaces) -> bool {
+    if path == places.home || path == places.temp_dir || path == "/tmp" || path == "/private/tmp" { return true }
+    let p = slashed(path)
+    p.starts_with(slashed(std.path.join(places.home, "Downloads"))) || p.starts_with(slashed(std.path.join(places.home, "Documents/Codex")))
+}
+
+priv fn real_of(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? path.clone() }
+
+priv fn excluded_project(path: str, places: ScanPlaces) -> bool {
+    scratch_path(path, places) || t3_owned(path, places.base_dir, places.worktrees_dir)
+}
+
+/// The stats of a folder that may be offered as a project.
+priv fn project_stats(dir: str, places: ScanPlaces) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if excluded_project(dir, places) { return .None }
+    let .Some(st) = stat_followed(dir) else { return .None }
+    if !(st.kind is .Dir) { return .None }
+    // Symlinks can disguise excluded worktree paths; check their targets too.
+    let real = real_of(dir)
+    if scratch_path(real, places) || t3_owned(real, real_of(places.base_dir), real_of(places.worktrees_dir)) { return .None }
+    .Some(st)
+}
+
+pub fn directory_identity(path: str) -> str needs { std.sys.Fs } {
+    if stat_followed(path) is .Some(st) && st.inode > 0 { return "inode:${st.dev}:${st.inode}" }
+    "path:${real_of(path)}"
+}
+
+/// The provider driver a session source belongs to.
+pub fn source_name(source: contracts.AgentSessionSource) -> str {
+    match source { .ClaudeAgent => "claudeAgent", .Codex => "codex", .Pi => "pi" }
+}
+
+// ---- provider homes ----------------------------------------------------------------------------
+
+priv fn str_at(v: std.json.Value, key: str) -> str {
+    let .Some(found) = v.get_view(key) else { return "" }
+    let .Some(s) = found.as_str() else { return "" }
+    s
+}
+
+priv fn flag_at(v: std.json.Value, key: str) -> Option<bool> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    found.as_bool()
+}
+
+priv fn variable(instance: std.json.Value, name: str) -> Option<str> {
+    let .Some(list) = instance.get_view("environment") else { return .None }
+    let found: Option<str> = .None
+    let at: u64 = 0
+    while list.at_view(at) is .Some(item) {
+        if str_at(item, "name") == name { found = .Some(str_at(item, "value")) }
+        at += 1
+    }
+    found
+}
+
+priv fn enabled(instance: std.json.Value) -> bool {
+    let own = flag_at(instance, "enabled")
+    let config: Option<bool> = .None
+    if instance.get_view("config") is .Some(c) { config = flag_at(c, "enabled") }
+    if own is .Some(false) || config is .Some(false) { return false }
+    own ?? config ?? true
+}
+
+priv fn resolve_home(source: contracts.AgentSessionSource, instance: std.json.Value, places: ScanPlaces) -> str needs { core.Config } {
+    let configured: str = ""
+    let shadow: str = ""
+    if instance.get_view("config") is .Some(c) {
+        configured = js_trim(str_at(c, "homePath"))
+        shadow = js_trim(str_at(c, "shadowHomePath"))
+    }
+    if source is .Pi {
+        let user = variable(instance, "HOME") ?? core.Config.env("HOME") ?? ""
+        let home: str = if user.is_empty() { places.home.clone() } else { user }
+        let sessions = variable(instance, "PI_CODING_AGENT_SESSION_DIR") ?? core.Config.env("PI_CODING_AGENT_SESSION_DIR") ?? ""
+        if !sessions.is_empty() { return absolute(expand_home(sessions, home), places.home) }
+        let agent = variable(instance, "PI_CODING_AGENT_DIR") ?? core.Config.env("PI_CODING_AGENT_DIR") ?? ""
+        let dir: str = if agent.is_empty() { std.path.join(home, ".pi/agent") } else { expand_home(agent, home) }
+        return absolute(std.path.join(dir, "sessions"), places.home)
+    }
+    let name: str = if source is .ClaudeAgent { "CLAUDE_CONFIG_DIR" } else { "CODEX_HOME" }
+    let from_env = js_trim(variable(instance, name) ?? core.Config.env(name) ?? "")
+    let chosen: str = configured.clone()
+    // A shadow home shares the configured home's sessions, never the environment's.
+    if chosen.is_empty() && (source is .ClaudeAgent || shadow.is_empty()) { chosen = from_env }
+    if chosen.is_empty() { return std.path.join(places.home, if source is .ClaudeAgent { ".claude" } else { ".codex" }) }
+    absolute(expand_home(chosen, places.home), places.home)
+}
+
+priv fn homes_of(source: contracts.AgentSessionSource, settings: std.json.Value, places: ScanPlaces) -> Vec<SessionHome> needs { core.Config, std.sys.Fs } {
+    let driver = source_name(source)
+    let instances: Vec<(str, std.json.Value)> = []
+    let others: Vec<(str, std.json.Value)> = []
+    let has_default: bool = false
+    if settings.get_view("providerInstances") is .Some(table) && table is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name: str = keys.get(i).clone()
+            if name == driver { has_default = true }
+            let value = values.get(i).clone()
+            if str_at(value, "driver") != driver || !enabled(value) { continue }
+            // The default instance goes first, so it owns a shared home.
+            if name == driver { instances.push((name, value)) } else { others.push((name, value)) }
+        }
+    }
+    if !has_default { instances.push((driver.clone(), std.json.Value.Null)) }
+    instances.append_move(move others)
+    let out: Vec<SessionHome> = []
+    let seen: Set<str> = []
+    for i in 0..instances.len() {
+        let path = resolve_home(source, instances[i].1, places)
+        if !seen.insert(directory_identity(path)) { continue }
+        out.push(SessionHome { source, instance_id: instances[i].0.clone(), path })
+    }
+    out
+}
+
+// ---- discovery ---------------------------------------------------------------------------------
+
+priv struct Found {
+    transcripts: Vec<Transcript> = [],
+    truncated: bool = false,
+    left: u64,
+}
+
+/// Lists a folder, charging the budget.
+priv fn list_charged(dir: str, mut f: Found) -> Vec<str> needs { std.sys.Fs } {
+    if f.left == 0 {
+        f.truncated = true
+        return []
+    }
+    f.left -= 1
+    names_in(dir)
+}
+
+priv fn add_file(path: str, home: SessionHome, mut f: Found) needs { std.sys.Fs } {
+    if f.left == 0 {
+        f.truncated = true
+        return
+    }
+    f.left -= 1
+    let .Some(st) = stat_followed(path) else { return }
+    if !(st.kind is .File) { return }
+    f.transcripts.push(Transcript { identity: identity_of(path, st), instance_id: home.instance_id.clone(), home: home.path.clone() })
+}
+
+priv fn newest_first(move names: Vec<str>) -> Vec<str> {
+    names.sort_by { a, b => b.cmp(a) }
+    names
+}
+
+priv struct Dated { name: str, at: i64 }
+
+priv fn discover_claude(home: SessionHome, budget: u64, mut f: Found) needs { std.sys.Fs } {
+    let projects = std.path.join(home.path, "projects")
+    // Folder names carry no date, so the newest folders are read first: a budget that runs out
+    // then drops the oldest sessions.
+    let dates_left = budget
+    let dated: Vec<Dated> = []
+    let undated: Vec<str> = []
+    for name in list_charged(projects, mut f) {
+        if dates_left == 0 {
+            undated.push(name.clone())
+            continue
+        }
+        dates_left -= 1
+        let .Some(st) = stat_followed(std.path.join(projects, name)) else { continue }
+        if st.kind is .Dir { dated.push(Dated { name: name.clone(), at: st.modified.ns }) }
+    }
+    dated.sort_by { a, b => if a.at == b.at { a.name.cmp(b.name) } else { b.at.cmp(a.at) } }
+    let order = [d.name.clone() for d in dated]
+    for name in undated { order.push(name.clone()) }
+    for name in order {
+        if f.left == 0 {
+            f.truncated = true
+            return
+        }
+        let dir = std.path.join(projects, name)
+        for entry in list_charged(dir, mut f) {
+            if !entry.ends_with(".jsonl") { continue }
+            add_file(std.path.join(dir, entry), home, mut f)
+        }
+    }
+}
+
+priv fn discover_codex(home: SessionHome, mut f: Found) needs { std.sys.Fs } {
+    let sessions = std.path.join(home.path, "sessions")
+    for year in newest_first(move list_charged(sessions, mut f)) {
+        let in_year = std.path.join(sessions, year)
+        for month in newest_first(move list_charged(in_year, mut f)) {
+            let in_month = std.path.join(in_year, month)
+            for day in newest_first(move list_charged(in_month, mut f)) {
+                let in_day = std.path.join(in_month, day)
+                for entry in newest_first(move list_charged(in_day, mut f)) {
+                    if !entry.starts_with("rollout-") || !(entry.ends_with(".jsonl") || entry.ends_with(ZSTD_SUFFIX)) { continue }
+                    add_file(std.path.join(in_day, entry), home, mut f)
+                }
+            }
+        }
+    }
+}
+
+priv fn discover_pi(home: SessionHome, mut f: Found) needs { std.sys.Fs } {
+    for entry in list_charged(home.path, mut f) {
+        if f.left == 0 {
+            f.truncated = true
+            return
+        }
+        let path = std.path.join(home.path, entry)
+        if entry.ends_with(".jsonl") {
+            add_file(path, home, mut f)
+            continue
+        }
+        for nested in list_charged(path, mut f) {
+            if nested.ends_with(".jsonl") { add_file(std.path.join(path, nested), home, mut f) }
+        }
+    }
+}
+
+priv fn discover(home: SessionHome, budget: u64) -> Found needs { std.sys.Fs, std.sys.Clock } {
+    let f = Found { left: budget }
+    if home.source is .ClaudeAgent { discover_claude(home, budget, mut f) }
+    if home.source is .Codex {
+        discover_codex(home, mut f)
+        add_project_roots(home.path, mut f)
+    }
+    if home.source is .Pi { discover_pi(home, mut f) }
+    f
+}
+
+/// The thread id at the end of a rollout's file name, and the rollout id of a rewound one.
+pub fn rollout_ids(path: str) -> Option<(str, str)> {
+    let stem: str = ""
+    if path.ends_with(".jsonl") { stem = path[0..path.len() - 6].clone() }
+    if path.ends_with(ZSTD_SUFFIX) { stem = path[0..path.len() - ZSTD_SUFFIX.len()].clone() }
+    if stem.len() < 37 { return .None }
+    let end = stem.len()
+    let last: str = stem[stem.floor_char_boundary(end - 36)..].clone()
+    if !is_uuid(last) || stem.byte(end - 37) != '-' && stem.byte(end - 37) != '_' { return .None }
+    if stem.byte(end - 37) == '-' { return .Some((last, "")) }
+    if end < 74 || stem.byte(end - 74) != '-' { return .None }
+    let thread: str = stem[stem.floor_char_boundary(end - 73)..end - 37].clone()
+    if !is_uuid(thread) { return .None }
+    .Some((thread, last))
+}
+
+pub fn is_uuid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36 {
+        let b = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return false }
+        } else if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn read_project_roots(mut d: db.Db) -> Map<str, Vec<str>> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT threads.id AS id, project_roots.path AS path FROM threads JOIN project_roots ON project_roots.project_id = threads.project_id ORDER BY threads.rowid DESC, project_roots.position LIMIT ?", [db.int(MAX_CODEX_PROJECT_ROOT_ROWS)])?
+    let by_thread: Map<str, Vec<str>> = Map.new()
+    for i in 0..rows.len() {
+        let id = rows.text(i, 0)
+        let root = rows.text(i, 1)
+        if id.is_empty() || js_trim(root).is_empty() { continue }
+        let roots: Vec<str> = by_thread.lookup(id) ?? Vec.new<str>()
+        roots.push(root)
+        by_thread.insert(id, roots)
+    }
+    by_thread
+}
+
+/// Codex records a chat's project only in its state database; moving a chat leaves the rollout's
+/// folder unchanged. A database that cannot be read contributes nothing.
+priv fn add_project_roots(home: str, mut f: Found) needs { std.sys.Fs, std.sys.Clock } {
+    let path = std.path.join(home, "state_5.sqlite")
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let opened = try db.open(path, db.OpenOptions { read_only: true, any_journal: true, busy_ms: 100 })
+    let .Ok(d) = move opened else { return }
+    let roots = try read_project_roots(mut d)
+    db.close(move d)
+    let .Ok(by_thread) = roots else { return }
+    for t in mut f.transcripts {
+        if rollout_ids(t.identity.file_path) is .Some(ids) && by_thread.lookup(ids.0) is .Some(found) { t.project_roots = found.clone() }
+    }
+}
+
+// ---- the folder a transcript ran in ------------------------------------------------------------
+
+priv struct MetaBudget {
+    bytes: u64 = MAX_METADATA_BYTES,
+    operations: u64 = MAX_METADATA_OPERATIONS,
+    records: u64 = MAX_METADATA_RECORDS,
+    truncated: bool = false,
+}
+
+priv fn take_record(mut b: MetaBudget, mut read: u64) -> bool {
+    if read == MAX_RECORDS_PER_TRANSCRIPT || b.records == 0 {
+        b.truncated = true
+        return false
+    }
+    read += 1
+    b.records -= 1
+    true
+}
+
+/// The bytes of a session file, expanded when compressed.
+pub fn read_whole(path: str, limit: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return .None }
+    if !path.ends_with(ZSTD_SUFFIX) {
+        if bytes.len() > limit { return .None }
+        return .Some(bytes.clone())
+    }
+    let .Ok(out) = try std.compress.zstd.decompress(bytes.view_of(), limit) else { return .None }
+    .Some(out.clone())
+}
+
+priv struct Scanned { cwd: str = "", excluded: bool = false, done: bool = false }
+
+priv fn look_at(line: [u8], source: contracts.AgentSessionSource, mut out: Scanned) {
+    match cwd_hint(line, source) {
+        .Found(c) => {
+            out.cwd = c.clone()
+            out.done = true
+        }
+        .Excluded => {
+            out.excluded = true
+            out.done = true
+        }
+        .Nothing => ()
+    }
+}
+
+/// Claude writes `cwd` before `message`, so a record with a large image need not be read to its end.
+priv fn leading_cwd(line: [u8]) -> str {
+    let c = std.json.Cursor.new(line)
+    let walk = c
+    loop {
+        let .Ok(.Some(f)) = try walk.next_field() else { return "" }
+        if !key_is(f, "cwd") { continue }
+        let .Ok(value) = try f.value.as_str() else { return "" }
+        return value
+    }
+}
+
+/// Where a transcript says it ran, from its first records. Empty when unknown or excluded.
+priv fn read_cwd(source: contracts.AgentSessionSource, t: Transcript, mut budget: MetaBudget) -> str needs { std.sys.Fs } {
+    if t.identity.size == 0 { return "" }
+    if budget.bytes == 0 || budget.operations < 2 || budget.records == 0 {
+        budget.truncated = true
+        return ""
+    }
+    budget.operations -= 1
+    let compressed = t.identity.file_path.ends_with(ZSTD_SUFFIX)
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    let whole: Vec<u8> = []
+    if compressed {
+        let .Some(bytes) = read_whole(t.identity.file_path, MAX_DECOMPRESSED_BYTES) else { return "" }
+        whole = bytes
+    }
+    let size: u64 = if compressed { whole.len() } else { t.identity.size }
+    let max = std.num.min(MAX_TRANSCRIPT_SCAN_BYTES, size)
+    let at: u64 = 0
+    let line_start: u64 = 0
+    let records: u64 = 0
+    let found = Scanned {}
+    while at < max {
+        if budget.bytes == 0 || budget.operations == 0 {
+            budget.truncated = true
+            return ""
+        }
+        let want = std.num.min(std.num.min(METADATA_READ_BYTES, max - at), budget.bytes)
+        budget.operations -= 1
+        budget.bytes -= want
+        let before = data.len()
+        if compressed {
+            data.push_bytes(whole.view_of()[at..at + want])
+        } else if !read_piece(t.identity.file_path, at, want, mut data) {
+            return ""
+        }
+        let got = data.len() - before
+        if got == 0 { break }
+        at += got
+        let i = before
+        while i < data.len() {
+            if data.view_of()[i] == '\n' {
+                if i > line_start {
+                    if !take_record(mut budget, mut records) { return "" }
+                    look_at(data.view_of()[line_start..i], source, mut found)
+                    if found.done { return found.cwd }
+                } else if !take_record(mut budget, mut records) {
+                    return ""
+                }
+                line_start = i + 1
+            }
+            i += 1
+        }
+        if !(source is .Pi) && data.len() > line_start {
+            let early = leading_cwd(data.view_of()[line_start..data.len()])
+            if !js_trim(early).is_empty() { return if take_record(mut budget, mut records) { early } else { "" } }
+        }
+    }
+    if at < size {
+        budget.truncated = true
+        return ""
+    }
+    if data.len() > line_start && take_record(mut budget, mut records) { look_at(data.view_of()[line_start..data.len()], source, mut found) }
+    found.cwd
+}
+
+priv fn read_piece(path: str, at: u64, want: u64, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open(path, .Read)
+    let .Ok(fd) = move opened else { return false }
+    let got = try std.sys.Fs.read_at(fd, at, want, mut into)
+    let _ = try std.sys.Fs.close(move fd)
+    got is .Ok(_)
+}
+
+/// Only chats left in a scratch folder, such as Codex's, take their project's root; T3's own stay
+/// excluded.
+pub fn project_cwd(cwd: str, roots: Vec<str>, places: ScanPlaces) -> str needs { std.sys.Fs } {
+    if roots.is_empty() { return cwd.clone() }
+    let resolved = absolute(expand_home(js_trim(cwd), places.home), places.home)
+    if !scratch_path(resolved, places) || t3_owned(resolved, places.base_dir, places.worktrees_dir) { return cwd.clone() }
+    if t3_owned(real_of(resolved), real_of(places.base_dir), real_of(places.worktrees_dir)) { cwd.clone() } else { roots[0].clone() }
+}
+
+priv fn group_by_cwd(source: contracts.AgentSessionSource, transcripts: Vec<Transcript>, mut budget: MetaBudget, recorded: Vec<Recorded>, places: ScanPlaces, mut out: Vec<Candidate>) needs { std.sys.Fs } {
+    let index: Map<str, u64> = Map.new()
+    let first = out.len()
+    let by_file: Map<str, Vec<u64>> = Map.new()
+    for i in 0..recorded.len() {
+        let key: str = "${recorded[i].source.provider_instance_id.value}\n${recorded[i].source.file_path}"
+        let list: Vec<u64> = by_file.lookup(key) ?? Vec.new<u64>()
+        list.push(i)
+        by_file.insert(key, list)
+    }
+    for t in transcripts {
+        // Unchanged imported transcripts keep their import folder, so they never spend the read
+        // budget. Codex is excluded: its first record carries the subagent marker.
+        let cwd: str = ""
+        if !(source is .Codex) && by_file.lookup("${t.instance_id}\n${t.identity.file_path}") is .Some(list) {
+            for i in list {
+                if cwd.is_empty() && recorded[i].source.provider.wire() == source.wire() && same_identity(recorded[i].source, t.identity) { cwd = recorded[i].cwd.clone() }
+            }
+        }
+        if cwd.is_empty() { cwd = read_cwd(source, t, mut budget) }
+        if cwd.is_empty() { continue }
+        cwd = project_cwd(cwd, t.project_roots, places)
+        let key: str = "${t.instance_id}\n$cwd"
+        if index.lookup(key) is .Some(at) {
+            let c = std.mem.take(mut out[at].transcripts)
+            c.push(copy_transcript(t))
+            out[at].transcripts = c
+            if t.identity.mtime_ms > out[at].last_active_ms { out[at].last_active_ms = t.identity.mtime_ms }
+        } else {
+            index.insert(key, out.len())
+            out.push(Candidate { cwd, source, instance_id: t.instance_id.clone(), home: t.home.clone(), last_active_ms: t.identity.mtime_ms, transcripts: [copy_transcript(t)] })
+        }
+    }
+}
+
+pub fn copy_transcript(t: Transcript) -> Transcript {
+    let i = t.identity
+    Transcript { identity: Identity { file_path: i.file_path.clone(), size: i.size, mtime_ms: i.mtime_ms, device: i.device, inode: i.inode.clone() }, instance_id: t.instance_id.clone(), home: t.home.clone(), project_roots: t.project_roots.clone() }
+}
+
+/// One source's homes, within the shared budgets.
+priv fn collect_source(source: contracts.AgentSessionSource, settings: std.json.Value, recorded: Vec<Recorded>, places: ScanPlaces, mut out: Collected) needs { core.Config, std.sys.Fs, std.sys.Clock } {
+    let homes = homes_of(source, settings, places)
+    let count = homes.len()
+    let results: Vec<Found> = []
+    let used: Vec<u64> = []
+    for i in 0..count {
+        let share: u64 = MAX_DISCOVERY_OPERATIONS / count + (if i < MAX_DISCOVERY_OPERATIONS % count { 1 } else { 0 })
+        let f = discover(homes[i], share)
+        used.push(share - f.left)
+        results.push(f)
+    }
+    // Budget that small homes left unused goes to the homes that ran out, which rescan with it.
+    let total: u64 = 0
+    for u in used { total += u }
+    let unused = MAX_DISCOVERY_OPERATIONS - total
+    let starved: Vec<u64> = [i for i in 0..count if results[i].truncated]
+    while unused > 0 && !starved.is_empty() {
+        for position in 0..starved.len() {
+            if unused == 0 { break }
+            let i = starved[position]
+            let rest = starved.len() - position
+            let budget = used[i] + (unused + rest - 1) / rest
+            let f = discover(homes[i], budget)
+            let spent = budget - f.left
+            let more = spent - used[i]
+            unused -= std.num.min(more, unused)
+            used[i] = spent
+            results[i] = f
+        }
+        starved = [i for i in starved if results[i].truncated]
+    }
+    let all: Vec<Transcript> = []
+    for r in results {
+        if r.truncated { out.truncated = true }
+        for t in r.transcripts { all.push(copy_transcript(t)) }
+    }
+    all.sort_by { a, b => if a.identity.mtime_ms == b.identity.mtime_ms { a.identity.file_path.cmp(b.identity.file_path) } else { b.identity.mtime_ms.cmp(a.identity.mtime_ms) } }
+    if all.len() > MAX_TRANSCRIPTS_PER_SOURCE { out.truncated = true }
+    // Every instance gets its turn before any gets a second one.
+    let selected = round_robin(all)
+    let budget = MetaBudget {}
+    group_by_cwd(source, selected, mut budget, recorded, places, mut out.candidates)
+    if budget.truncated { out.metadata_truncated = true }
+}
+
+priv fn round_robin(all: Vec<Transcript>) -> Vec<Transcript> {
+    let names: Vec<str> = []
+    let groups: Map<str, Vec<u64>> = Map.new()
+    for i in 0..all.len() {
+        let list: Vec<u64> = groups.lookup(all[i].instance_id) ?? Vec.new<u64>()
+        if list.is_empty() { names.push(all[i].instance_id.clone()) }
+        list.push(i)
+        groups.insert(all[i].instance_id.clone(), list)
+    }
+    let selected: Vec<Transcript> = []
+    let lists: Vec<Vec<u64>> = [groups.lookup(n) ?? Vec.new<u64>() for n in names]
+    let round: u64 = 0
+    let added: bool = true
+    while added && selected.len() < MAX_TRANSCRIPTS_PER_SOURCE {
+        added = false
+        for list in lists {
+            if selected.len() == MAX_TRANSCRIPTS_PER_SOURCE { break }
+            if round >= list.len() { continue }
+            selected.push(copy_transcript(all[list[round]]))
+            added = true
+        }
+        round += 1
+    }
+    selected
+}
+
+pub fn collect_candidates(settings: std.json.Value, recorded: Vec<Recorded>, places: ScanPlaces) -> Collected needs { core.Config, std.sys.Fs, std.sys.Clock } {
+    let out = Collected {}
+    collect_source(.ClaudeAgent, settings, recorded, places, mut out)
+    collect_source(.Codex, settings, recorded, places, mut out)
+    collect_source(.Pi, settings, recorded, places, mut out)
+    if out.metadata_truncated { out.truncated = true }
+    out
+}
+
+// ---- projects ----------------------------------------------------------------------------------
+
+/// The project a folder counts toward: a linked worktree counts toward its main checkout.
+pub struct DirProject {
+    pub key: str,
+    pub path: str,
+    pub remote_key: str = "",
+    pub repository: str = "",
+    pub repository_dir: bool = false,
+    /// Set for a linked worktree.
+    pub worktree_git_dir: str = "",
+}
+
+/// A git file of an arbitrary folder: `cat` under a deadline, since a FIFO or a privacy prompt
+/// would otherwise hold the thread.
+pub fn read_git_file(path: str) -> str needs { core.Bus, std.sys.Process, std.sys.Clock } {
+    let ran = try core.run(core.Cmd { program: "cat", args: ["--", path.clone()], timeout_ms: 2000, max_bytes: MAX_GIT_FILE_BYTES })
+    let .Ok(r) = ran else { return "" }
+    if r.code != 0 { return "" }
+    std.text.from_utf8_lossy(r.stdout.view_of())
+}
+
+priv fn parent_of(path: str) -> str { std.path.parent(path) ?? "/" }
+
+pub fn leaf_of(path: str) -> str {
+    let last: str = ""
+    for p in path.split("/") { if !p.is_empty() { last = p.clone() } }
+    last
+}
+
+priv fn linked_worktree_dir(git_dir: str) -> bool {
+    let trimmed: str = if git_dir.ends_with("/") { git_dir[0..git_dir.len() - 1].clone() } else { git_dir.clone() }
+    leaf_of(parent_of(trimmed)) == "worktrees"
+}
+
+priv fn repository_project(dir: str, git_dir: str, worktree_dir: str, places: ScanPlaces) -> Option<DirProject> needs { core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let config = read_git_file(std.path.join(git_dir, "config"))
+    let remote_key: str = ""
+    let repository: str = ""
+    if origin_url(config) is .Some(url) {
+        remote_key = forge.repository_key_from_remote(url)
+        repository = forge.repository_path_from_remote_url(url) ?? ""
+    }
+    // Bare repositories have no main checkout, so their linked worktrees stand on their own.
+    if !worktree_dir.is_empty() && !bare_config(config) {
+        // Only a common dir named .git sits inside its main checkout, and an unreadable config
+        // cannot rule out a bare repository.
+        if config.is_empty() || leaf_of(git_dir) != ".git" { return .None }
+        let main = parent_of(git_dir)
+        if project_stats(main, places) is .None { return .None }
+        return .Some(DirProject { key: directory_identity(main), path: main, remote_key, repository, repository_dir: true, worktree_git_dir: worktree_dir.clone() })
+    }
+    .Some(DirProject { key: directory_identity(dir), path: dir.clone(), remote_key, repository, repository_dir: true })
+}
+
+/// Which project a folder belongs to, or `.None` when it is missing or excluded.
+pub fn directory_project(dir: str, places: ScanPlaces) -> Option<DirProject> needs { core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if project_stats(dir, places) is .None { return .None }
+    let git_path = std.path.join(dir, ".git")
+    let .Some(st) = stat_followed(git_path) else { return .Some(DirProject { key: directory_identity(dir), path: dir.clone() }) }
+    if st.kind is .Dir { return repository_project(dir, git_path, "", places) }
+    let target = gitfile_target(read_git_file(git_path))
+    if target.is_empty() { return .Some(DirProject { key: directory_identity(dir), path: dir.clone() }) }
+    let git_dir = absolute(target, dir)
+    if !linked_worktree_dir(git_dir) { return repository_project(dir, git_dir, "", places) }
+    let common = js_trim(read_git_file(std.path.join(git_dir, "commondir")))
+    if common.is_empty() { return .None }
+    repository_project(dir, absolute(common, git_dir), git_dir, places)
+}
+
+/// The folder of a candidate, or empty when its `cwd` is relative.
+pub fn resolved_cwd(cwd: str, places: ScanPlaces) -> str {
+    let expanded = expand_home(js_trim(cwd), places.home)
+    if expanded.starts_with("/") { absolute(expanded, "/") } else { "" }
+}
+
+pub fn excluded_root(root: str, places: ScanPlaces) -> bool needs { std.sys.Fs } {
+    excluded_project(root, places) || scratch_path(real_of(root), places) || t3_owned(real_of(root), real_of(places.base_dir), real_of(places.worktrees_dir))
+}
+
+priv struct Merged {
+    path: str,
+    sources: Vec<contracts.AgentSessionSource>,
+    count: u64,
+    last_active: i64,
+    git: Option<contracts.AgentSessionProjectGit>,
+}
+
+/// An added project, as the scan needs it.
+pub struct KnownProject { pub id: str, pub workspace_root: str }
+
+/// The scan's answer: candidates merged per project, newest first.
+pub fn scan_result(collected: Collected, projects: Vec<KnownProject>, places: ScanPlaces) -> contracts.AgentSessionScanResult needs { core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let merged: Vec<Merged> = []
+    let keys: Map<str, u64> = Map.new()
+    let seen: Map<str, Option<DirProject>> = Map.new()
+    for c in collected.candidates {
+        let dir = resolved_cwd(c.cwd, places)
+        if dir.is_empty() { continue }
+        if !seen.contains(dir) { seen.insert(dir.clone(), directory_project(dir, places)) }
+        let .Some(.Some(p)) = seen.get_view(dir) else { continue }
+        if keys.lookup(p.key) is .Some(at) {
+            let has = loop (i: u64 = 0) {
+                if i >= merged[at].sources.len() { break false }
+                if merged[at].sources[i].wire() == c.source.wire() { break true }
+                continue(i + 1)
+            }
+            if !has {
+                let sources = std.mem.take(mut merged[at].sources)
+                sources.push(c.source)
+                merged[at].sources = sources
+            }
+            merged[at].count += c.transcripts.len()
+            if c.last_active_ms > merged[at].last_active { merged[at].last_active = c.last_active_ms }
+            continue
+        }
+        keys.insert(p.key.clone(), merged.len())
+        let git: Option<contracts.AgentSessionProjectGit> = .None
+        if p.repository_dir {
+            git = .Some(contracts.AgentSessionProjectGit {
+                remote_key: if p.remote_key.is_empty() { .None } else { .Some(p.remote_key.clone()) },
+                repository: if p.repository.is_empty() { .None } else { .Some(p.repository.clone()) },
+            })
+        }
+        merged.push(Merged { path: p.path.clone(), sources: [c.source], count: c.transcripts.len(), last_active: c.last_active_ms, git })
+    }
+    // Added roots are resolved too, since transcripts may reach one folder through other links.
+    let added: Map<str, u64> = Map.new()
+    for i in 0..projects.len() {
+        let root = absolute(expand_home(projects[i].workspace_root, places.home), places.home)
+        added.insert(root.clone(), i)
+        added.insert(directory_identity(root), i)
+    }
+    let key_of: Vec<str> = [k.clone() for k in keys.keys_view()]
+    let out: Vec<contracts.AgentSessionProjectCandidate> = []
+    for i in 0..merged.len() {
+        let found: Option<u64> = added.lookup(merged[i].path)
+        if found is .None { found = added.lookup(key_of[i]) }
+        let path: str = merged[i].path.clone()
+        let project_id: Option<contracts.ProjectId> = .None
+        if found is .Some(at) {
+            path = projects[at].workspace_root.clone()
+            project_id = .Some(contracts.ProjectId { value: projects[at].id.clone() })
+        }
+        let title = leaf_of(path)
+        out.push(contracts.AgentSessionProjectCandidate {
+            title: if title.is_empty() { path.clone() } else { title },
+            path,
+            already_imported: project_id.is_some(),
+            project_id,
+            sources: merged[i].sources.clone(),
+            thread_count: merged[i].count.to_i64(),
+            last_active_at: .Some(core.iso(merged[i].last_active)),
+            git: .Some(merged[i].git.clone()),
+        })
+    }
+    out.sort_by { a, b => newer_first(a, b) }
+    contracts.AgentSessionScanResult { candidates: out, scanned_at: core.iso(core.now_ms()), truncated: if collected.truncated { .Some(true) } else { .None } }
+}
+
+priv fn newer_first(a: contracts.AgentSessionProjectCandidate, b: contracts.AgentSessionProjectCandidate) -> Ordering {
+    let x: str = a.last_active_at ?? ""
+    let y: str = b.last_active_at ?? ""
+    if x == y { locale_compare(a.path, b.path) } else { y.cmp(x) }
+}

@@ -1,0 +1,313 @@
+/// Turning a project's recent sessions into settled threads that resume them.
+namespace orch_threads
+
+/// Removing what a deleted thread still holds, before an import brings it back. The server wires
+/// `orch_output.Maintenance` here.
+pub shareable service ImportPurge {
+    fn purge(thread_id: str) -> bool
+}
+
+/// Nothing can be purged, so a deleted thread is not imported again.
+pub layer ImportPurge.None: ImportPurge {
+    fn purge(_thread_id: str) -> bool { false }
+}
+
+pub bundle ImportNeeds = { orch_model.EventSink, orch_model.DecisionSettings, ImportPurge, settings.Settings, store.Store, core.Config, core.Bus, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio }
+
+priv struct Target { project_id: str, root: str, runtime_mode: str }
+
+priv struct Stored { thread: Option<contracts.OrchestrationV2AppThread>, messages: Vec<(str, str)> = [], runs: i64 = 0 }
+
+priv fn read_project(mut d: db.Db, id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let found = orch_core.project_row(mut d, id, false)?
+    let .Some(p) = found else { return .None }
+    .Some(p.shell.workspace_root.clone())
+}
+
+priv fn read_stored(mut d: db.Db, thread_id: str, with_history: bool) -> Stored needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let out = Stored { thread: orch_core.find_thread(mut d, thread_id)? }
+    if !with_history || out.thread is .None { return out }
+    let rows = db.query(mut d, "SELECT json_extract(payload_json, '$$.role'), json_extract(payload_json, '$$.text') FROM orchestration_v2_projection_messages WHERE thread_id = ? ORDER BY created_at, message_id", [db.text(thread_id)])?
+    out.messages = [(rows.text(i, 0), rows.text(i, 1)) for i in 0..rows.len()]
+    out.runs = db.query(mut d, "SELECT COUNT(*) FROM orchestration_v2_projection_runs WHERE thread_id = ?", [db.text(thread_id)])?.int(0, 0)
+    out
+}
+
+priv fn stored_thread(thread_id: str, with_history: bool) -> Stored needs { store.Store, std.sys.Fs, std.sys.Clock } fails { ImportStep } {
+    match (try store.read { mut d => read_stored(mut d, thread_id, with_history)? }) {
+        .Ok(s) => Stored { thread: s.thread.clone(), messages: s.messages.clone(), runs: s.runs },
+        .Err(e) => fail ImportStep { reason: "database error ${e.code}" },
+    }
+}
+
+priv struct Runtime { thread_id: str, driver: str, instance_id: str, mode: str, seen_at: str, cursor: str, payload: str }
+
+priv fn insert_runtime(mut d: db.Db, r: Runtime) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let _ = db.run(mut d, "INSERT INTO provider_session_runtime (thread_id, provider_name, provider_instance_id, adapter_key, runtime_mode, status, last_seen_at, resume_cursor_json, runtime_payload_json) VALUES (?1, ?2, ?3, ?2, ?4, 'stopped', ?5, ?6, ?7) ON CONFLICT (thread_id) DO NOTHING", [db.text(r.thread_id), db.text(r.driver), db.text(r.instance_id), db.text(r.mode), db.text(r.seen_at), db.text(r.cursor), db.text(r.payload)])?
+}
+
+const RECORD_TRANSCRIPT: str = "WITH current_runtime AS (SELECT CASE WHEN json_valid(runtime_payload_json) THEN CASE WHEN json_type(runtime_payload_json) = 'object' THEN runtime_payload_json ELSE '{}' END ELSE '{}' END AS payload FROM provider_session_runtime WHERE thread_id = ?1) UPDATE provider_session_runtime SET runtime_payload_json = (SELECT json_set(payload, '$$.importedTranscripts', json((SELECT json_group_array(json(value)) FROM (SELECT value FROM json_each(CASE WHEN json_type(payload, '$$.importedTranscripts') = 'array' THEN json_extract(payload, '$$.importedTranscripts') ELSE '[]' END) WHERE CASE WHEN type = 'object' THEN json_extract(value, '$$.providerInstanceId') IS NOT json_extract(?2, '$$.providerInstanceId') OR json_extract(value, '$$.filePath') IS NOT json_extract(?2, '$$.filePath') ELSE 0 END UNION ALL SELECT ?2 AS value)))) FROM current_runtime) WHERE thread_id = ?1"
+
+priv fn mark_transcript(mut d: db.Db, thread_id: str, source: str) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let _ = db.run(mut d, RECORD_TRANSCRIPT, [db.text(thread_id), db.text(source)])?
+}
+
+priv fn record_transcript(thread_id: str, source: contracts.AgentSessionImportSource) needs { store.Store, std.sys.Fs, std.sys.Clock } fails { ImportStep } {
+    let json = contracts.encode(source)
+    if (try store.write { mut d => mark_transcript(mut d, thread_id, json)? }) is .Err(e) { fail ImportStep { reason: "database error ${e.code}" } }
+}
+
+priv fn persist_runtime(r: Runtime) needs { store.Store, std.sys.Fs, std.sys.Clock } fails { ImportStep } {
+    if (try store.write { mut d => insert_runtime(mut d, r)? }) is .Err(e) { fail ImportStep { reason: "database error ${e.code}" } }
+}
+
+priv fn default_model(driver: str) -> str { if driver == "claudeAgent" { "claude-opus-5-5" } else { "gpt-6-astra" } }
+
+priv fn mode_rank(mode: str) -> u64 { if mode == "approval-required" { 0 } else if mode == "auto-accept-edits" { 1 } else if mode == "auto" { 2 } else { 3 } }
+
+/// Imports run in full access, except under a policy ceiling: then in the project's default, capped.
+priv fn import_mode(project_id: str) -> str needs { orch_model.DecisionSettings, settings.Settings } fails { ImportFault } {
+    let .Some(ceiling) = orch_model.DecisionSettings.ceiling() else { return "full-access" }
+    let quoted_top = ceiling.runtime_mode.wire()
+    let top: str = quoted_top[1..quoted_top.len() - 1].clone()
+    let current: std.json.Value = .Null
+    match (try settings.Settings.current()) {
+        .Ok(v) => current = v.clone(),
+        .Err(e) => fail .Read { operation: "read-settings", reason: e.operation.clone() },
+    }
+    let mode: str = "full-access"
+    if current.get_view("defaultRuntimeMode") is .Some(v) && v.as_str() is .Some(s) { mode = s }
+    if current.get_view("projectSettingsOverrides") is .Some(all) && all.get_view(project_id) is .Some(own) && own.get_view("defaultRuntimeMode") is .Some(v) && v.as_str() is .Some(s) { mode = s }
+    if mode_rank(mode) > mode_rank(top) { top } else { mode }
+}
+
+/// `.Some(true)` imported, `.Some(false)` skipped, `.None` neither.
+priv fn import_one(target: Target, thread: SessionThread, source: contracts.AgentSessionImportSource, worktree: Option<Worktree>) -> Option<bool> needs { ImportNeeds } fails { ImportStep } {
+    let driver = source_name(thread.source)
+    let thread_id: str = "import:${thread.provider_instance_id}:${thread.provider_session_id}"
+    if thread.source is .ClaudeAgent && !claude_resumable(thread.provider_session_id) { fail ImportStep { reason: "session ${thread.provider_session_id} cannot be resumed" } }
+    // Pi resumes by session file path; its session id only names the thread.
+    let native: str = if thread.source is .Pi { source.file_path.clone() } else { thread.provider_session_id.clone() }
+    let cursor: str = if thread.source is .ClaudeAgent { "{\"threadId\":${contracts.encode(thread_id.clone())},\"resume\":${contracts.encode(thread.provider_session_id.clone())}}" } else { "{\"threadId\":${contracts.encode(native.clone())}}" }
+    let cwd: str = target.root.clone()
+    let branch: str = ""
+    let worktree_path: str = ""
+    if worktree is .Some(w) {
+        cwd = w.path.clone()
+        worktree_path = w.path.clone()
+        branch = w.branch.clone()
+    }
+    let runtime = Runtime { thread_id: thread_id.clone(), driver: driver.clone(), instance_id: thread.provider_instance_id.clone(), mode: target.runtime_mode.clone(), seen_at: thread.updated_at.clone(), cursor, payload: "{\"cwd\":${contracts.encode(cwd)}}" }
+    let existing = stored_thread(thread_id, true)?
+    if existing.thread is .Some(t) {
+        if t.project_id.value != target.project_id { fail ImportStep { reason: "imported thread $thread_id belongs to another project" } }
+        if !(t.history_origin is .Some(.V1Import)) { fail ImportStep { reason: "imported thread $thread_id already contains non-imported activity" } }
+        if t.deleted_at is .None { return refresh(thread_id, t.created_at, existing, thread, source, runtime)? }
+    }
+    let model: str = if thread.model.is_empty() { default_model(driver) } else { thread.model.clone() }
+    let title: str = if js_trim(thread.title).is_empty() { "Untitled thread" } else { thread.title.clone() }
+    let made = ImportedThread {
+        thread_id: thread_id.clone(),
+        project_id: target.project_id.clone(),
+        title,
+        instance_id: thread.provider_instance_id.clone(),
+        model,
+        runtime_mode: target.runtime_mode.clone(),
+        branch,
+        worktree_path,
+        provider_thread_id: orch_model.provider_thread_id(driver, .Some(thread.provider_instance_id.clone()), native),
+        driver: driver.clone(),
+        native_id: native.clone(),
+        created_at: thread.created_at.clone(),
+        updated_at: thread.updated_at.clone(),
+    }
+    let events: Vec<contracts.OrchestrationV2DomainEvent> = [created_event(made)?]
+    if thread.omitted > 0 { events.push(truncated_notice(thread_id, thread.created_at, thread.omitted)?) }
+    for i in 0..thread.messages.len() {
+        for e in message_events(thread_id, i, thread.messages[i].role, thread.messages[i].text, thread.messages[i].created_at)? { events.push(e.clone()) }
+    }
+    events.push(provider_thread_event(made)?)
+    let owner = try contracts.decode<contracts.OrchestrationV2ProviderThread>(std.bytes.of_str(provider_thread_json(made)).view_of())
+    let .Ok(provider_thread) = owner else { fail ImportStep { reason: "the provider thread does not decode" } }
+    // A deleted thread comes back as its transcript alone. Finish its purge, then create it again in
+    // the tombstone: clients reload a thread whose replay holds a creation.
+    if existing.thread is .Some(_) {
+        if !ImportPurge.purge(thread_id) { return .Some(false) }
+        let kept = stored_thread(thread_id, false)?
+        let .Some(t) = kept.thread else { return .Some(false) }
+        if t.deleted_at is .None || t.title != "Deleted thread" { return .Some(false) }
+        fresh_ids(mut events, thread_id)
+    }
+    if !commit(events, .NativeThreadUnowned(provider_thread.clone()))? { return .None }
+    persist_runtime(runtime)?
+    record_transcript(thread_id, source)?
+    .Some(true)
+}
+
+/// A transcript can change after the import. A thread without runs holds only imported history, so
+/// it takes the changed messages; the transcript is recorded only once the thread holds exactly them.
+priv fn refresh(thread_id: str, created: contracts.DateTime, existing: Stored, thread: SessionThread, source: contracts.AgentSessionImportSource, runtime: Runtime) -> Option<bool> needs { ImportNeeds } fails { ImportStep } {
+    let events: Vec<contracts.OrchestrationV2DomainEvent> = []
+    for i in 0..thread.messages.len() {
+        let same = i < existing.messages.len() && existing.messages[i].0 == thread.messages[i].role && existing.messages[i].1 == thread.messages[i].text
+        if !same {
+            for e in message_events(thread_id, i, thread.messages[i].role, thread.messages[i].text, thread.messages[i].created_at)? { events.push(e.clone()) }
+        }
+    }
+    if !events.is_empty() || existing.messages.len() != thread.messages.len() {
+        if existing.runs > 0 || existing.messages.len() > thread.messages.len() { return .Some(false) }
+        if thread.omitted > 0 { events.push(truncated_notice(thread_id, core.iso(created.epoch_ms), thread.omitted)?) }
+        // Import event ids name a message slot, and a slot's later revisions need their own.
+        fresh_ids(mut events, thread_id)
+        let _ = commit(events, .Always)?
+    }
+    persist_runtime(runtime)?
+    record_transcript(thread_id, source)?
+    // Already a thread: it counts as present, not as newly imported.
+    .None
+}
+
+priv fn fresh_ids(mut events: Vec<contracts.OrchestrationV2DomainEvent>, thread_id: str) needs { std.sys.Random } {
+    for e in mut events { set_event_id(mut e, orch_model.new_event_id(thread_id, .None)) }
+}
+
+priv fn set_event_id(mut e: contracts.OrchestrationV2DomainEvent, id: str) {
+    let json = contracts.encode(e)
+    let .Ok(.Some(old)) = try std.json.Cursor.new(std.bytes.of_str(json).view_of()).opt_str("id") else { return }
+    let prefix: str = "{\"id\":${contracts.encode(old.clone())}"
+    if !json.starts_with(prefix) { return }
+    let next: str = "{\"id\":${contracts.encode(id)}${json[prefix.len()..]}"
+    let .Ok(out) = try contracts.decode<contracts.OrchestrationV2DomainEvent>(std.bytes.of_str(next).view_of()) else { return }
+    e = out.clone()
+}
+
+priv fn commit(events: Vec<contracts.OrchestrationV2DomainEvent>, guard: orch_model.Guard) -> bool needs { orch_model.EventSink } fails { ImportStep } {
+    let write = orch_model.Write { events: events.clone(), guard: guard.clone() }
+    match (try orch_model.EventSink.write(write)) {
+        .Ok(w) => w.committed,
+        .Err(e) => fail ImportStep { reason: e.message.clone() },
+    }
+}
+
+/// UUID versions 1 to 8 with the RFC variant.
+pub fn claude_resumable(id: str) -> bool {
+    if !is_uuid(id) { return false }
+    let version = id.byte(14)
+    let variant = id.byte(19)
+    version >= '1' && version <= '8' && (variant == '8' || variant == '9' || variant == 'a' || variant == 'b' || variant == 'A' || variant == 'B')
+}
+
+priv struct Totals { imported: i64 = 0, skipped: i64 = 0, seen: Set<str> }
+
+priv fn take(target: Target, outcome: Recent, mut totals: Totals) needs { ImportNeeds } {
+    match outcome {
+        .Skipped => totals.skipped += 1
+        .AlreadyImported(source) => { let _ = totals.seen.insert(import_thread_id(source)) }
+        .Duplicate(source) => {
+            let id = import_thread_id(source)
+            if totals.seen.contains(id) {
+                let done = try record_transcript(id, source)
+                if done is .Err(e) { std.sys.Stdio.eprintln("Could not record an imported transcript: ${e.reason}") }
+            }
+        }
+        .Importable { thread, source, worktree } => {
+            let done = try import_one(target, thread, source, copy_worktree(worktree))
+            match done {
+                .Ok(.Some(true)) => {
+                    let _ = totals.seen.insert(import_thread_id(source))
+                    totals.imported += 1
+                }
+                .Ok(.Some(false)) => totals.skipped += 1
+                .Ok(.None) => ()
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("Could not import ${source_name(thread.source)} session ${thread.provider_session_id}: ${e.reason}")
+                    totals.skipped += 1
+                }
+            }
+        }
+    }
+}
+
+priv fn copy_worktree(w: Option<Worktree>) -> Option<Worktree> {
+    let .Some(v) = w else { return .None }
+    .Some(Worktree { path: v.path.clone(), branch: v.branch.clone() })
+}
+
+priv fn import_thread_id(source: contracts.AgentSessionImportSource) -> str { "import:${source.provider_instance_id.value}:${source.provider_session_id}" }
+
+/// Transcripts already imported into this project's live threads. A deleted thread's are read again.
+priv fn completed_sources(project_id: str, rows: Vec<(str, str, str)>) -> Vec<contracts.AgentSessionImportSource> needs { store.Store, std.sys.Fs, std.sys.Clock } fails { ImportFault } {
+    let out: Vec<contracts.AgentSessionImportSource> = []
+    for row in rows {
+        let sources = sources_of(row.2)
+        if sources.is_empty() { continue }
+        let stored = try stored_thread(row.0, false)
+        match stored {
+            .Ok(s) => {
+                if s.thread is .Some(t) && t.project_id.value == project_id && t.deleted_at is .None {
+                    for source in sources { out.push(source.clone()) }
+                }
+            }
+            .Err(e) => fail .Read { operation: "read-projects", reason: e.reason.clone() },
+        }
+    }
+    out
+}
+
+priv fn run_import(input: contracts.AgentSessionImportInput, cache: std.sync.Shared<std.sync.Mutex<Cache>>) -> contracts.AgentSessionImportResult needs { ImportNeeds } fails { ImportFault } {
+    let project_id: str = input.project_id.value.clone()
+    let root: str = ""
+    match (try store.read { mut d => read_project(mut d, project_id)? }) {
+        .Ok(found) => {
+            let .Some(r) = found else { fail .ProjectNotFound { project_id } }
+            root = r.clone()
+        }
+        .Err(e) => fail .Read { operation: "read-projects", reason: "database error ${e.code}" },
+    }
+    if input.expected_workspace_root is .Some(expected) && std.path.normalize(expected) != std.path.normalize(root) { fail .ProjectChanged { project_id } }
+    let target = Target { project_id: project_id.clone(), root: root.clone(), runtime_mode: import_mode(project_id)? }
+    let rows = try rows_of_runtimes()
+    let runtime_rows: Vec<(str, str, str)> = []
+    match rows { .Ok(r) => runtime_rows = r.clone(), .Err(e) => fail .Read { operation: e.operation.clone(), reason: e.reason.clone() } }
+    let completed = completed_sources(project_id, runtime_rows)?
+
+    let cached: Option<Collected> = std.sync.Shared.with_mutex(cache, { mut c => cached_copy(c) })
+    let collected = Collected {}
+    if cached is .Some(c) && !c.metadata_truncated {
+        collected = copy_collected(c)
+    } else {
+        // Imports recorded since a budget-truncated collection can free budget for what it cut off.
+        match (try collect(cache)) { .Ok(c) => collected = copy_collected(c), .Err(e) => fail .Read { operation: e.operation.clone(), reason: e.reason.clone() } }
+    }
+    let at = places()
+    let scan = recent_scan(collected, root, at)
+    let seen: Set<str> = []
+    let totals = Totals { seen }
+    while next_recent(mut scan, collected, completed, at) is .Some(outcome) { take(target, outcome, mut totals) }
+    contracts.AgentSessionImportResult { imported_count: totals.imported, skipped_count: totals.skipped }
+}
+
+priv fn cached_copy(c: Cache) -> Option<Collected> {
+    let .Some(v) = c.collected else { return .None }
+    .Some(copy_collected(v))
+}
+
+pub layer AgentImports.Live: AgentImports needs { ImportNeeds } {
+    // One import at a time: two must not hold selected-history budgets together, nor race on a thread.
+    let lock: std.sync.Shared<std.sync.Mutex<Cache>> = std.sync.Shared.new_mutex<Cache>(Cache {})
+
+    fn import_sessions(input: contracts.AgentSessionImportInput) -> contracts.AgentSessionImportResult fails { ImportFault } {
+        match std.sync.Shared.with_mutex(lock, { mut c => try_import(input, mut c) }) {
+            .Ok(r) => r.clone(),
+            .Err(e) => fail e.clone(),
+        }
+    }
+}
+
+priv fn try_import(input: contracts.AgentSessionImportInput, mut held: Cache) -> Result<contracts.AgentSessionImportResult, ImportFault> needs { ImportNeeds } {
+    let own: std.sync.Shared<std.sync.Mutex<Cache>> = std.sync.Shared.new_mutex<Cache>(Cache { collected: cached_copy(held) })
+    let done = try run_import(input, own)
+    held.collected = std.sync.Shared.with_mutex(own, { mut c => cached_copy(c) })
+    std.sync.Shared.release_mutex(move own)
+    done
+}

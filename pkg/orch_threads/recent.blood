@@ -1,0 +1,436 @@
+/// The recent sessions of one project, read in full, newest first (`recentThreads`).
+namespace orch_threads
+
+const RECENT_THREAD_WINDOW_MS: i64 = 2_592_000_000
+const MAX_IMPORTED_TRANSCRIPT_BYTES: u64 = 4_294_967_296
+const MAX_IMPORT_HISTORY_BYTES: u64 = 33_554_432
+const MAX_IMPORT_BYTES: u64 = 4_294_967_296
+const MAX_IMPORT_TRANSCRIPTS: u64 = 100
+const MAX_CODEX_SESSION_INDEX_BYTES: u64 = 1_048_576
+const READ_CHUNK: u64 = 65_536
+
+pub struct Worktree { pub path: str, pub branch: str = "" }
+
+pub enum Recent {
+    Importable { thread: SessionThread, source: contracts.AgentSessionImportSource, worktree: Option<Worktree> },
+    AlreadyImported(contracts.AgentSessionImportSource),
+    Duplicate(contracts.AgentSessionImportSource),
+    Skipped,
+}
+
+priv struct Eligible { candidate: u64, transcript: u64, mtime_ms: i64, path: str }
+
+/// What one pass over a project's transcripts has used and learned.
+pub struct RecentScan {
+    root_identity: str,
+    eligible: Vec<Eligible> = [],
+    at: u64 = 0,
+    seen_sessions: Set<str>,
+    projects: Map<str, Option<DirProject>>,
+    bytes_left: u64 = MAX_IMPORT_BYTES,
+    transcripts_left: u64 = MAX_IMPORT_TRANSCRIPTS,
+    names: Map<str, Map<str, str>>,
+}
+
+priv fn empty_scan(root_identity: str) -> RecentScan {
+    let seen: Set<str> = []
+    let projects: Map<str, Option<DirProject>> = Map.new()
+    let names: Map<str, Map<str, str>> = Map.new()
+    RecentScan { root_identity: root_identity.clone(), seen_sessions: seen, projects, names }
+}
+
+priv fn project_of(mut s: RecentScan, dir: str, places: ScanPlaces) -> Option<DirProject> needs { Scans } {
+    if s.projects.get_cloned(dir) is .Some(p) { return p }
+    let p = directory_project(dir, places)
+    s.projects.insert(dir.clone(), p.clone())
+    p
+}
+
+priv fn belongs(mut s: RecentScan, dir: str, places: ScanPlaces) -> bool needs { Scans } {
+    if directory_identity(dir) == s.root_identity { return true }
+    let .Some(p) = project_of(mut s, dir, places) else { return false }
+    p.key == s.root_identity
+}
+
+/// Which of the collected transcripts a project's import reads.
+pub fn recent_scan(collected: Collected, workspace_root: str, places: ScanPlaces) -> RecentScan needs { Scans } {
+    let root = resolved_cwd(workspace_root, places)
+    if root.is_empty() || excluded_root(root, places) { return empty_scan("") }
+    let s = empty_scan(directory_identity(root))
+    let now = core.now_ms()
+    for c in 0..collected.candidates.len() {
+        let dir = resolved_cwd(collected.candidates[c].cwd, places)
+        if dir.is_empty() || !belongs(mut s, dir, places) { continue }
+        for t in 0..collected.candidates[c].transcripts.len() {
+            let mtime = collected.candidates[c].transcripts[t].identity.mtime_ms
+            if mtime < now - RECENT_THREAD_WINDOW_MS || mtime > now { continue }
+            s.eligible.push(Eligible { candidate: c, transcript: t, mtime_ms: mtime, path: collected.candidates[c].transcripts[t].identity.file_path.clone() })
+        }
+    }
+    s.eligible.sort_by { a, b => if a.mtime_ms == b.mtime_ms { a.path.cmp(b.path) } else { b.mtime_ms.cmp(a.mtime_ms) } }
+    s
+}
+
+/// The branch checked out in a linked worktree of the root; `.None` for the root itself.
+priv fn root_worktree(mut s: RecentScan, dir: str, places: ScanPlaces) -> Option<Worktree> needs { Scans } {
+    if directory_identity(dir) == s.root_identity { return .None }
+    let .Some(p) = project_of(mut s, dir, places) else { return .None }
+    if p.worktree_git_dir.is_empty() { return .None }
+    let head = read_git_file(std.path.join(p.worktree_git_dir, "HEAD"))
+    let branch: str = ""
+    let line = js_trim(head)
+    if line.starts_with("ref: refs/heads/") { branch = line[16..].clone() }
+    // Reftable repositories keep this placeholder in HEAD, so only git knows the branch.
+    if branch == ".invalid" {
+        branch = ""
+        let ran = try core.run(core.Cmd { program: "git", args: ["-C", dir.clone(), "symbolic-ref", "--quiet", "HEAD"], timeout_ms: 2000 })
+        if ran is .Ok(r) && r.code == 0 {
+            let name = js_trim(std.text.from_utf8_lossy(r.stdout.view_of()))
+            if name.starts_with("refs/heads/") { branch = name[11..].clone() }
+        }
+    }
+    .Some(Worktree { path: dir.clone(), branch })
+}
+
+/// What reading a whole transcript keeps.
+priv struct Snapshot {
+    records: Vec<Record> = [],
+    cwd: str = "",
+    fields: ClaudeFields = ClaudeFields {},
+    dropped: u64 = 0,
+    history_bytes: u64 = 0,
+    failed: bool = false,
+    /// Claude's window: the first user record and how much it holds.
+    first_user: Option<Record> = .None,
+}
+
+priv fn keep_line(mut s: Snapshot, source: contracts.AgentSessionSource, line: [u8]) {
+    if line.len() == 0 || s.failed { return }
+    let .Some(r) = decode_record(line) else { return }
+    if source is .Pi && s.cwd.is_empty() {
+        if cwd_hint(line, source) is .Found(c) { s.cwd = c.clone() }
+    }
+    if !r.valid {
+        // Pi accepts messages this schema rejects, such as null content; keep their tree links.
+        if source is .Pi { s.records.push(Record { kind: r.kind.clone(), id: r.id.clone(), parent_id: r.parent_id.clone() }) }
+    } else {
+        if !(source is .Pi) && s.cwd.is_empty() { s.cwd = decoded_cwd(r) }
+        if source is .ClaudeAgent { fold_claude_fields(mut s.fields, r) }
+        if keeps_record(source, r) {
+            let size = r.retained_bytes()
+            if source is .ClaudeAgent {
+                // The import shows only the first user message and the latest ones.
+                if s.first_user is .None && r.kind == "user" {
+                    s.first_user = .Some(copy_record(r))
+                    s.history_bytes += size
+                }
+                s.history_bytes += size
+                s.records.push(move r)
+                if s.records.len() > MAX_IMPORTED_MESSAGES { evict_oldest(mut s) }
+            } else if source is .Pi && r.kind == "message" && !pi_conversation(r) {
+                // Tool output can dwarf the conversation; keep only the tree links.
+                s.records.push(Record { kind: r.kind.clone(), id: r.id.clone(), parent_id: r.parent_id.clone() })
+            } else {
+                s.records.push(move r)
+                s.history_bytes += size
+            }
+        }
+    }
+    if s.history_bytes > MAX_IMPORT_HISTORY_BYTES || s.records.len() > MAX_IMPORT_RECORDS { s.failed = true }
+}
+
+priv fn evict_oldest(mut s: Snapshot) {
+    let removed = try s.records.remove(0)
+    let .Ok(evicted) = removed else { return }
+    s.history_bytes -= std.num.min(evicted.retained_bytes(), s.history_bytes)
+    let was_first: bool = false
+    if s.first_user is .Some(u) { was_first = same_record(u, evicted) }
+    if !was_first { s.dropped += 1 }
+}
+
+priv fn pi_conversation(r: Record) -> bool {
+    let .Some(m) = r.message else { return false }
+    m.role == "user" || m.role == "assistant"
+}
+
+priv fn same_record(a: Record, b: Record) -> bool {
+    let x: str = ""
+    let y: str = ""
+    if a.message is .Some(m) { x = m.text.clone() }
+    if b.message is .Some(m) { y = m.text.clone() }
+    a.kind == b.kind && a.timestamp == b.timestamp && x == y
+}
+
+priv fn copy_record(r: Record) -> Record {
+    let message: Option<SessionMessage> = .None
+    if r.message is .Some(m) { message = .Some(SessionMessage { role: m.role.clone(), text: m.text.clone(), model: m.model.clone() }) }
+    Record { kind: r.kind.clone(), timestamp: r.timestamp.clone(), sidechain: r.sidechain, meta: r.meta, compact: r.compact, message }
+}
+
+/// Reads `limit` bytes of a transcript line by line. `.None` when the file changed, is short, or
+/// holds more than the history budget.
+priv fn read_snapshot(t: Transcript, source: contracts.AgentSessionSource, prefix: Option<u64>, history_bytes: u64) -> Option<Snapshot> needs { std.sys.Fs } {
+    let path: str = t.identity.file_path.clone()
+    let compressed = path.ends_with(".jsonl.zst")
+    let whole: Vec<u8> = []
+    let limit: u64 = t.identity.size
+    if compressed {
+        let .Some(bytes) = read_whole(path, MAX_DECOMPRESSED_BYTES) else { return .None }
+        whole = bytes
+        limit = whole.len()
+    }
+    if prefix is .Some(end) {
+        if end > limit { return .None }
+        limit = end
+    }
+    if limit > MAX_IMPORTED_TRANSCRIPT_BYTES || !unchanged_file(t) { return .None }
+    let s = Snapshot { history_bytes }
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    if compressed {
+        data.push_bytes(whole.view_of()[0..limit])
+        split_lines(mut s, source, data.view_of())
+    } else {
+        let opened = try std.sys.Fs.open(path, .Read)
+        let .Ok(fd) = move opened else { return .None }
+        let ok = read_lines(mut s, source, fd, limit, mut data)
+        let _ = try std.sys.Fs.close(move fd)
+        if !ok { return .None }
+    }
+    if data.len() > 0 && !compressed { keep_line(mut s, source, data.view_of()) }
+    if s.failed || !unchanged_file(t) { return .None }
+    if source is .ClaudeAgent && s.first_user is .Some(u) {
+        let held = loop (i: u64 = 0) {
+            if i >= s.records.len() { break false }
+            if same_record(s.records[i], u) { break true }
+            continue(i + 1)
+        }
+        if !held {
+            let all: Vec<Record> = [copy_record(u)]
+            all.append_move(std.mem.take(mut s.records))
+            s.records = all
+        }
+    }
+    .Some(s)
+}
+
+priv fn split_lines(mut s: Snapshot, source: contracts.AgentSessionSource, data: [u8]) {
+    let start: u64 = 0
+    for i in 0..data.len() {
+        if data[i] == '\n' {
+            keep_line(mut s, source, data[start..i])
+            start = i + 1
+        }
+    }
+    if start < data.len() { keep_line(mut s, source, data[start..]) }
+}
+
+/// Feeds every complete line to `keep_line`; what is left in `data` is the last one.
+priv fn read_lines(mut s: Snapshot, source: contracts.AgentSessionSource, fd: std.os.Fd, limit: u64, mut data: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let at: u64 = 0
+    while at < limit && !s.failed {
+        let got = try std.sys.Fs.read_at(fd, at, std.num.min(READ_CHUNK, limit - at), mut data)
+        let .Ok(n) = got else { return false }
+        if n == 0 { return false }
+        at += n
+        let view: [u8] = data.view_of()
+        let start: u64 = 0
+        for i in 0..view.len() {
+            if view[i] == '\n' {
+                keep_line(mut s, source, view[start..i])
+                start = i + 1
+            }
+        }
+        if start > 0 {
+            let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+            rest.push_bytes(view[start..])
+            data = rest
+        }
+    }
+    true
+}
+
+priv fn unchanged_file(t: Transcript) -> bool needs { std.sys.Fs } {
+    let .Some(st) = stat_followed(t.identity.file_path) else { return false }
+    let now = identity_of(t.identity.file_path, st)
+    now.size == t.identity.size && now.mtime_ms == t.identity.mtime_ms && now.device == t.identity.device && now.inode == t.identity.inode
+}
+
+/// Codex appends an entry per rename; the newest nonempty name wins.
+priv fn codex_thread_names(home: str) -> Map<str, str> needs { std.sys.Fs } {
+    let names: Map<str, str> = Map.new()
+    let path = std.path.join(home, "session_index.jsonl")
+    let .Some(st) = stat_followed(path) else { return names }
+    let start: u64 = if st.len > MAX_CODEX_SESSION_INDEX_BYTES + 1 { st.len - MAX_CODEX_SESSION_INDEX_BYTES - 1 } else { 0 }
+    let opened = try std.sys.Fs.open(path, .Read)
+    let .Ok(fd) = move opened else { return names }
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = try std.sys.Fs.read_at(fd, start, st.len - start, mut data)
+    let _ = try std.sys.Fs.close(move fd)
+    let text = std.text.from_utf8_lossy(data.view_of())
+    // A tail read starts one byte early so a preceding newline keeps the first complete record.
+    let skip = start > 0
+    for line in text.split("\n") {
+        if skip {
+            skip = false
+            continue
+        }
+        let c = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let id = try c.opt_str("id")
+        let name = try c.opt_str("thread_name")
+        if id is .Ok(.Some(i)) && name is .Ok(.Some(n)) && !js_trim(n).is_empty() { names.insert(i.clone(), js_trim(n)) }
+    }
+    names
+}
+
+/// The prefixes a rewound Codex rollout inherits, oldest first. Without all of them the rollout is
+/// imported on its own.
+priv fn history_base(s: RecentScan, collected: Collected, instance_id: str, records: Vec<Record>, history_bytes: u64) -> Option<Vec<Record>> needs { std.sys.Fs } {
+    let prefixes: Vec<Vec<Record>> = []
+    let visited: Set<str> = []
+    let used = history_bytes
+    let next = base_of(records)
+    while next is .Some(base) {
+        if !visited.insert(base.0.clone()) { return .None }
+        let .Some(at) = rollout_of(collected, instance_id, base.0) else { return .None }
+        if base.1 > s.bytes_left { return .None }
+        let .Some(st) = stat_followed(at) else { return .None }
+        if !(st.kind is .File) { return .None }
+        let t = Transcript { identity: identity_of(at, st), instance_id: instance_id.clone(), home: "" }
+        let .Some(inherited) = read_snapshot(t, .Codex, .Some(base.1), used) else { return .None }
+        used = inherited.history_bytes
+        next = base_of(inherited.records)
+        // The rollout's own session_meta names the thread; inherited ones may name a fork parent.
+        let own: Vec<Record> = []
+        for r in std.mem.take(mut inherited.records) { if r.kind != "session_meta" { own.push(copy_full(r)) } }
+        prefixes.push(own)
+    }
+    if prefixes.is_empty() { return .None }
+    let all: Vec<Record> = []
+    for i in 0..prefixes.len() {
+        for r in prefixes[prefixes.len() - 1 - i] { all.push(copy_full(r)) }
+    }
+    .Some(all)
+}
+
+priv fn copy_full(r: Record) -> Record {
+    let payload: Option<Payload> = .None
+    if r.payload is .Some(p) {
+        payload = .Some(Payload { id: p.id.clone(), session_id: p.session_id.clone(), kind: p.kind.clone(), role: p.role.clone(), message: p.message.clone(), model: p.model.clone(), cwd: p.cwd.clone(), text: p.text.clone(), turn_id: p.turn_id.clone(), history_base: p.history_base.clone() })
+    }
+    Record { kind: r.kind.clone(), timestamp: r.timestamp.clone(), cwd: r.cwd.clone(), payload }
+}
+
+priv fn base_of(records: Vec<Record>) -> Option<(str, u64)> {
+    for r in records {
+        if r.kind != "session_meta" { continue }
+        let .Some(p) = r.payload else { return .None }
+        return p.history_base.clone()
+    }
+    .None
+}
+
+priv fn rollout_of(collected: Collected, instance_id: str, rollout: str) -> Option<str> {
+    for c in collected.candidates {
+        if !(c.source is .Codex) || c.instance_id != instance_id { continue }
+        for t in c.transcripts {
+            if rollout_ids(t.identity.file_path) is .Some(ids) {
+                let id: str = if ids.1.is_empty() { ids.0.clone() } else { ids.1.clone() }
+                if id == rollout { return .Some(t.identity.file_path.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn source_of(identity: Identity, thread: SessionThread) -> contracts.AgentSessionImportSource {
+    contracts.AgentSessionImportSource {
+        provider: thread.source,
+        provider_instance_id: contracts.ProviderInstanceId { value: thread.provider_instance_id.clone() },
+        provider_session_id: thread.provider_session_id.clone(),
+        file_path: identity.file_path.clone(),
+        size: identity.size.to_i64(),
+        mtime_ms: .Some(identity.mtime_ms.to_f64()),
+        device: identity.device.to_f64(),
+        inode: .Some(inode_value(identity.inode)),
+        birthtime_ms: .None,
+    }
+}
+
+priv fn inode_value(text: str) -> contracts.AgentSessionImportSourceInode {
+    let quoted = contracts.encode(text.clone())
+    contracts.decode<contracts.AgentSessionImportSourceInode>(std.bytes.of_str(quoted).view_of()) ?? contracts.AgentSessionImportSourceInode.Str(text.clone())
+}
+
+priv fn stem(path: str) -> str {
+    let name = leaf_of(path)
+    if name.ends_with(".jsonl.zst") { return name[0..name.len() - 10].clone() }
+    if name.ends_with(".jsonl") { return name[0..name.len() - 6].clone() }
+    name
+}
+
+/// The next outcome of the pass; `.None` when every eligible transcript was read.
+pub fn next_recent(mut s: RecentScan, collected: Collected, completed: Vec<contracts.AgentSessionImportSource>, places: ScanPlaces) -> Option<Recent> needs { Scans } {
+    while s.at < s.eligible.len() {
+        let at = s.at
+        s.at += 1
+        let c = s.eligible[at].candidate
+        let t = s.eligible[at].transcript
+        let source = collected.candidates[c].source
+        let instance: str = collected.candidates[c].instance_id.clone()
+        let file: str = s.eligible[at].path.clone()
+        let has_completed: bool = false
+        for done in completed { if done.provider_instance_id.value == instance && done.file_path == file { has_completed = true } }
+        if !has_completed && (s.transcripts_left == 0 || s.bytes_left == 0) { return .Some(.Skipped) }
+        let .Some(st) = stat_followed(file) else { return .Some(.Skipped) }
+        if !(st.kind is .File) { return .Some(.Skipped) }
+        let identity = identity_of(file, st)
+        let done_at: Option<u64> = .None
+        for i in 0..completed.len() {
+            if done_at is .None && completed[i].provider_instance_id.value == instance && completed[i].file_path == file && completed[i].provider.wire() == source.wire() && same_identity(completed[i], identity) { done_at = .Some(i) }
+        }
+        if done_at is .Some(i) {
+            if !s.seen_sessions.insert("${completed[i].provider_instance_id.value}\n${completed[i].provider_session_id}") { continue }
+            return .Some(.AlreadyImported(completed[i].clone()))
+        }
+        if s.transcripts_left == 0 || identity.size > MAX_IMPORTED_TRANSCRIPT_BYTES || identity.size > s.bytes_left { return .Some(.Skipped) }
+        s.bytes_left -= identity.size
+        let transcript = Transcript { identity: identity_of(file, st), instance_id: instance.clone(), home: collected.candidates[c].home.clone() }
+        let .Some(snapshot) = read_snapshot(transcript, source, .None, 0) else { return .Some(.Skipped) }
+        if snapshot.cwd.is_empty() { return .Some(.Skipped) }
+        let dir = resolved_cwd(project_cwd(snapshot.cwd, collected.candidates[c].transcripts[t].project_roots, places), places)
+        if dir.is_empty() || !belongs(mut s, dir, places) { return .Some(.Skipped) }
+        let worktree = root_worktree(mut s, dir, places)
+        let records = std.mem.take(mut snapshot.records)
+        let inherited: Option<Vec<Record>> = .None
+        if source is .Codex { inherited = history_base(s, collected, instance, records, snapshot.history_bytes) }
+        let had_base = inherited.is_some()
+        if inherited is .Some(before) {
+            let all: Vec<Record> = []
+            for r in before { all.push(copy_full(r)) }
+            all.append_move(move records)
+            records = all
+        }
+        let meta = TranscriptMeta { source, provider_instance_id: instance.clone(), fallback_session_id: stem(file), last_active_ms: s.eligible[at].mtime_ms }
+        let thread = match move parse_records(meta, records, snapshot.fields, snapshot.dropped) {
+            .Thread(thread) => thread,
+            .Empty => {
+                // An unreadable history base may hold the conversation.
+                if source is .Codex && !had_base { return .Some(.Skipped) }
+                continue
+            }
+            .Unusable => return .Some(.Skipped),
+        }
+        // Unusable transcripts still cost bytes, but charging a slot would block older sessions on
+        // every retry because those files are never recorded as imported.
+        s.transcripts_left -= 1
+        if source is .Codex {
+            let home: str = collected.candidates[c].home.clone()
+            if !s.names.contains(home) { s.names.insert(home.clone(), codex_thread_names(home)) }
+            if s.names.get_view(home) is .Some(names) && names.lookup(thread.provider_session_id) is .Some(name) { thread.title = name }
+        }
+        let origin = source_of(identity, thread)
+        if !s.seen_sessions.insert("$instance\n${thread.provider_session_id}") { return .Some(.Duplicate(origin)) }
+        return .Some(.Importable { thread, source: origin, worktree })
+    }
+    .None
+}
