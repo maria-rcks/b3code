@@ -1,3 +1,8 @@
+/// Bringing a message into a turn that runs: handed to the provider as it works, or by stopping the turn
+/// and starting it again with the message (`dispatchSteerIntoRun`).
+///
+/// Covers [[steer_into_run]], [[SteerMessage]], [[ensure_steering_message]], [[ensure_input_fits]],
+/// [[handoff_item]], [[provider_handoff_transfer]].
 namespace orch_core
 
 /// A message on its way into a running turn. `message` carries its id, text, attachments, context, who sent
@@ -9,9 +14,272 @@ pub struct SteerMessage {
     pub force_restart: bool = false,
 }
 
-/// `dispatchSteerIntoRun`, for a sent message and for a queued one promoted to a steer; `p.command_type`
-/// says which. `all` is the projection the command decided on, with the turn's records.
-priv fn steer_into_run(mut _d: db.Db, mut p: Plan, _all: contracts.OrchestrationV2ThreadProjection, _x: SteerMessage) needs { Decides } fails { Refusal, db.SqlError } { fail unported(p) }
+const MAX_INPUT: u64 = 120_000
+
+/// `ensureWithinTurnInputLimit`: what the provider reads, with quotes spelled out.
+pub fn ensure_input_fits(p: Plan, text: str) fails { Refusal } {
+    let n = contracts.len16(orch_model.expand_citations(text))
+    if n <= MAX_INPUT { return }
+    let r = p.refusal(.CommandRejected, "Message exceeds 120,000 characters after expanding quotes (it has ${thousands(n)}). Shorten it and try again.")
+    r.error.message = "Orchestration command ${p.command_type} (${p.command_id}) was rejected before commit."
+    fail r
+}
+
+/// `toLocaleString("en-US")`.
+priv fn thousands(n: u64) -> str {
+    let digits: str = "$n"
+    let out: str = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
 
 /// `ensureSteeringMessage`: text the running turn cannot take in is refused.
-priv fn ensure_steering_message(p: Plan, _text: str, _attachments: u64) fails { Refusal } { fail unported(p) }
+priv fn ensure_steering_message(p: Plan, text: str, attachments: u64) fails { Refusal } {
+    ensure_input_fits(p, text)?
+    if is_compaction(text, attachments) { fail p.refuse("Context compaction must run as a separate turn. Queue it or wait for the active turn to finish.") }
+    if is_maintenance(text, attachments) { fail p.refuse("Signing out must run as a separate turn. Queue it or wait for the active turn to finish.") }
+    if parse_goal(text, attachments).is_some() { fail p.refuse("Goal commands must run as a separate turn. Queue it or wait for the active turn to finish.") }
+}
+
+/// The turn a steer joins.
+priv struct Target {
+    run: contracts.OrchestrationV2Run,
+    root: contracts.NodeId,
+    thread: contracts.OrchestrationV2ProviderThread,
+    turn: contracts.OrchestrationV2ProviderTurn,
+    session: contracts.OrchestrationV2ProviderSession,
+}
+
+/// `dispatchSteerIntoRun`, for a sent message and for a queued one promoted to a steer; `p.command_type`
+/// says which. `all` is the projection the command decided on, with the turn's records.
+priv fn steer_into_run(mut d: db.Db, mut p: Plan, all: contracts.OrchestrationV2ThreadProjection, x: SteerMessage) needs { Decides } fails { Refusal, db.SqlError } {
+    let t = steer_target(mut d, p, all, x)?
+    let changed = !same_selection(t.run.model_selection, x.model_selection)
+    let moved = t.run.provider_instance_id != x.model_selection.instance_id
+    let step: Option<orch_model.SelectionPlan> = .None
+    if changed && !moved {
+        let at = adapter_instance(p, t.run.provider_instance_id.value, .AsAdapter)?
+        let answer = orch_model.Adapters.plan_selection(at, t.run.model_selection, x.model_selection, t.session.capabilities) catch { orch_model.AdapterError { message, .. } => fail adapter_refusal(p, .AsAdapter, message) }
+        if answer is .Reject { reason } { fail p.refuse(reason) }
+        step = .Some(answer)
+    }
+    // A selection the provider applies on its next turn joins this one as a steer: restarting for it would
+    // end the turn's native subagents, which a steer must never do.
+    let now_needed = changed && (moved || step != .Some(.ApplyOnNextTurn))
+    let files_restart = !x.message.attachments.is_empty() && t.session.capabilities.turns.active_steering_accepts_attachments == .Some(false)
+    match steering_execution(p, t.run.provider_instance_id.value, t.session.capabilities, x.force_restart || now_needed || files_restart)? {
+        .Active => hand_over(mut d, mut p, all, x, t)?
+        .InterruptRestart => restart_with(mut d, mut p, all, x, t, step)?
+    }
+}
+
+priv fn steer_target(mut d: db.Db, p: Plan, all: contracts.OrchestrationV2ThreadProjection, x: SteerMessage) -> Target needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    let run = find_run(all.runs, x.target_run_id) ?? fail p.refuse("Target run ${x.target_run_id} was not found.")
+    let files = x.message.attachments.len()
+    ensure_steering_message(p, x.message.text, files)?
+    // An explicit restart already gives up the turn, so only steering holds commands back.
+    if !x.force_restart && is_slash_command(x.message.text, files) { fail p.refuse("Commands must run as a separate turn. Queue it or wait for the active turn to finish.") }
+    if find_message(all.messages, run.user_message_id.value) is .Some(m) && is_maintenance_message(m) {
+        fail p.refuse(if is_compaction(m.text, 0) { "Wait for context compaction to finish before steering the thread." } else { "Wait for sign-out to finish before steering the thread." })
+    }
+    let id = run.id.value.clone()
+    let root = run.root_node_id.clone() ?? fail p.refuse("Target run $id has no root node.")
+    if !(run.status is .Running) { fail p.refuse("Target run $id is ${wire_name(run.status)} and cannot be steered.") }
+    // The run reads as running until its provider stops, but a steer accepted after Stop never reaches
+    // the agent.
+    if stop_reached_run(mut d, all.thread.id.value, id)? { fail p.refuse("Target run $id is stopping and cannot be steered.") }
+    let named: str = match run.provider_thread_id { .Some(n) => n.value.clone(), .None => "null" }
+    let absent = p.refuse("Provider thread $named has no active provider session for steering.")
+    let thread = find_provider_thread(all.provider_threads, run.provider_thread_id) ?? fail absent.clone()
+    let session_id = thread.provider_session_id.clone() ?? fail absent.clone()
+    let turn = running_turn(all.provider_turns, run.active_attempt_id) ?? fail p.refuse("No running provider turn found for active run $id.")
+    let gone = p.refuse("Provider session ${session_id.value} is not active.")
+    if !p.probes.live_sessions.contains(session_id.value) { fail gone }
+    let session = find_session(all.provider_sessions, .Some(session_id)) ?? fail gone
+    Target { run, root, thread, turn, session }
+}
+
+/// The steered message and its row in the timeline, on `run`'s attempt at `node`.
+priv struct Landing {
+    node: contracts.NodeId,
+    turn: Option<contracts.ProviderTurnId> = .None,
+    provider_thread: contracts.ProviderThreadId,
+    instance_id: contracts.ProviderInstanceId,
+    ordinal: i64,
+    model_switch: Option<contracts.OrchestrationV2ModelSwitch> = .None,
+}
+
+priv fn land_message(mut d: db.Db, mut p: Plan, all: contracts.OrchestrationV2ThreadProjection, x: SteerMessage, run_id: contracts.RunId, at: Landing) needs { Decides } fails { Refusal, db.SqlError } {
+    let now = p.now
+    let m = contracts.OrchestrationV2ConversationMessage {
+        thread_id: all.thread.id.clone(), run_id: .Some(run_id.clone()), node_id: .Some(at.node.clone()), role: .User, streaming: false, created_at: now, updated_at: now,
+        follows_thread_selection: false, workflow_script: .None, ..x.message.clone()
+    }
+    let intent: contracts.OrchestrationV2UserMessageInputIntent = if p.command_type == "queued-message.promote-to-steer" { .PromotedQueuedToSteer } else { .Steer }
+    let item = user_item(m, at.provider_thread, at.turn, at.ordinal, intent, now)
+    item.model_switch = at.model_switch.clone()
+    let s = Scope { thread_id: all.thread.id.clone(), run_id: .Some(run_id.clone()), node_id: .Some(at.node.clone()), provider_instance_id: .Some(at.instance_id.clone()), occurred_at: now }
+    p.message_updated(s, m)
+    let shown = prompt_event_item(item, m, notice_tasks(mut d, p, m, all.subagents)?)
+    p.turn_item_updated(s, shown)
+}
+
+priv fn select_on_thread(mut p: Plan, t: contracts.OrchestrationV2AppThread, to: contracts.ModelSelection, switched: bool) needs { std.sys.Random } {
+    let now = p.now
+    p.thread_event(if switched { .ThreadProviderSwitched } else { .ThreadModelSelectionUpdated }, contracts.OrchestrationV2AppThread { provider_instance_id: to.instance_id.clone(), model_selection: to.clone(), updated_at: now, ..t.clone() })
+}
+
+/// The provider takes the message into the turn as it runs.
+priv fn hand_over(mut d: db.Db, mut p: Plan, all: contracts.OrchestrationV2ThreadProjection, x: SteerMessage, t: Target) needs { Decides } fails { Refusal, db.SqlError } {
+    let id = all.thread.id.value.clone()
+    refuse_turn_above_limit(p, id, turn_modes(all.attempts, t.run))?
+    // Only a user's steer carries the picker's selection; the adapter applies it to the live turn.
+    let picks = x.message.delegated_completion.is_none() && x.message.notification.is_none()
+    let switched = all.thread.provider_instance_id != x.model_selection.instance_id
+    if picks && (switched || !same_selection(all.thread.model_selection, x.model_selection)) { select_on_thread(mut p, all.thread, x.model_selection, switched) }
+    let ordinal = next_item_ordinal(mut d, all)?
+    land_message(mut d, mut p, all, x, t.run.id, Landing { node: t.root.clone(), turn: .Some(t.turn.id.clone()), provider_thread: t.thread.id.clone(), instance_id: t.run.provider_instance_id.clone(), ordinal })?
+    p.own_effect("provider-turn.steer:${t.turn.id.value}", id, .ProviderTurnSteer(contracts.OrchestrationEffectRequestV2ProviderTurnSteer {
+        provider_session_id: t.session.id.clone(), provider_thread_id: t.thread.id.clone(), provider_turn_id: t.turn.id.clone(), message_id: x.message.id.clone(),
+        model_selection: if picks { .Some(x.model_selection.clone()) } else { .None }, steer_follow_up_after_run_ordinal: .Some(next_run_ordinal(all.runs) - 1),
+    }))
+}
+
+/// Where a restarted turn runs, and what its new conversation is told.
+priv struct Restart {
+    thread: contracts.OrchestrationV2ProviderThread,
+    session: Option<contracts.OrchestrationEffectRequestV2ProviderTurnRestartSessionTransition> = .None,
+    handoff: Option<contracts.OrchestrationV2ContextHandoff> = .None,
+    transfer: Option<contracts.OrchestrationV2ContextTransfer> = .None,
+}
+
+/// The turn stops and starts again as a new attempt of the same run, with this message as its input.
+priv fn restart_with(mut d: db.Db, mut p: Plan, all: contracts.OrchestrationV2ThreadProjection, x: SteerMessage, t: Target, step: Option<orch_model.SelectionPlan>) needs { Decides } fails { Refusal, db.SqlError } {
+    let now = p.now
+    let to = x.model_selection.instance_id.clone()
+    let interrupted = t.run.active_attempt_id.clone() ?? fail p.refuse("Active run ${t.run.id.value} has no attempt to interrupt.")
+    let ordinal: i64 = 1
+    for a in all.attempts { if a.run_id == t.run.id { ordinal = std.num.max(ordinal, a.attempt_ordinal + 1) } }
+    let next = restart_place(mut d, mut p, all, x, t, step, ordinal)?
+    let attempt_id = contracts.RunAttemptId { value: orch_model.run_attempt_id(t.run.id.value, ordinal) }
+    let node_id = contracts.NodeId { value: orch_model.root_node_attempt_id(t.run.id.value, ordinal) }
+    let run = contracts.OrchestrationV2Run {
+        provider_instance_id: to.clone(), model_selection: x.model_selection.clone(), provider_thread_id: .Some(next.thread.id.clone()), root_node_id: .Some(node_id.clone()), active_attempt_id: .Some(attempt_id),
+        user_message_id: x.message.id.clone(), status: .Starting, context_handoff_id: match next.handoff { .Some(h) => .Some(h.id.clone()), .None => t.run.context_handoff_id.clone() }, ..t.run.clone()
+    }
+    let place = root_scope(run, thread_cwd(mut d, p, all.thread)?, now)
+
+    let old = Scope { node_id: .Some(t.root.clone()), ..run_scope(t.run, now) }
+    for a in all.attempts { if a.id == interrupted { p.run_attempt_updated(old, contracts.OrchestrationV2RunAttempt { status: .Superseded, completed_at: .Some(now), ..a.clone() }) } }
+    for n in all.nodes { if n.id == t.root { p.node_updated(old, contracts.OrchestrationV2ExecutionNode { status: .Interrupted, completed_at: .Some(now), ..n.clone() }) } }
+    if !same_selection(t.run.model_selection, x.model_selection) { select_on_thread(mut p, all.thread, x.model_selection, t.run.provider_instance_id != to) }
+    if next.session.is_some() { p.provider_thread_updated(Scope { thread_id: all.thread.id.clone(), driver: .Some(next.thread.driver.clone()), provider_instance_id: .Some(to.clone()), occurred_at: now }, next.thread) }
+    let s = run_scope(run, now)
+    if next.handoff is .Some(h) { p.context_handoff_updated(Scope { node_id: .None, ..s.clone() }, h) }
+    if next.transfer is .Some(f) { p.context_transfer_created(Scope { node_id: .None, ..s.clone() }, f) }
+    p.run_updated(s, run)
+    p.run_attempt_created(s, pending_attempt(run, next.thread.id, ordinal, .SteeringRestart))
+    p.node_updated(s, pending_root(run, .Some(place.clone())))
+    p.checkpoint_scope_created(s, place)
+    // The restart replaces the run's input, so a wake it was running can no longer be settled at its end.
+    // Its turn was running: the wake already landed.
+    if find_message(all.messages, t.run.user_message_id.value) is .Some(m) && m.delegated_completion.is_some() { let _ = accept_completion(mut d, mut p, all, m.id.value)? }
+
+    let at = next_item_ordinal(mut d, all)?
+    let landing = Landing { node: node_id, provider_thread: next.thread.id.clone(), instance_id: to.clone(), ordinal: at }
+    if next.handoff is .Some(h) {
+        let covered: Vec<contracts.OrchestrationV2Run> = [r.clone() for r in all.runs if r.ordinal >= h.covered_run_ordinals.from_ && r.ordinal <= h.covered_run_ordinals.to]
+        p.turn_item_updated(s, handoff_item(run, h, covered, "Provider handoff", at, now))
+        landing.ordinal = at + 1
+    } else {
+        // Measured on the runs as they were, so the rewritten run is not its own baseline.
+        landing.model_switch = model_switch_since(all, x.model_selection, .None)
+    }
+    land_message(mut d, mut p, all, x, t.run.id, landing)?
+    p.own_effect("provider-turn.restart:${t.turn.id.value}", all.thread.id.value, .ProviderTurnRestart(contracts.OrchestrationEffectRequestV2ProviderTurnRestart {
+        provider_session_id: t.session.id.clone(), provider_thread_id: t.thread.id.clone(), provider_turn_id: t.turn.id.clone(), interrupted_attempt_id: interrupted, run_id: t.run.id.clone(), session_transition: next.session.clone(),
+    }))
+}
+
+priv fn restart_place(mut d: db.Db, mut p: Plan, all: contracts.OrchestrationV2ThreadProjection, x: SteerMessage, t: Target, step: Option<orch_model.SelectionPlan>, attempt: i64) -> Restart needs { Decides } fails { Refusal, db.SqlError } {
+    let to = x.model_selection.instance_id.clone()
+    let moved = t.run.provider_instance_id != to
+    let resumes: bool = false
+    if moved && t.thread.native_thread_ref.is_some() {
+        let from = contracts.OrchestrationV2AppThread { model_selection: t.run.model_selection.clone(), ..all.thread.clone() }
+        resumes = plan_switch(p, from, all.provider_sessions, find_provider_thread(all.provider_threads, all.thread.active_provider_thread_id), x.model_selection)?.step is .RestartAndResume
+    }
+    if (moved && !resumes) || step == .Some(.CreateWithHandoff) { return restart_elsewhere(mut d, mut p, all, x, t, attempt)? }
+    if !resumes && step != .Some(.RestartSession) { return Restart { thread: t.thread.clone() } }
+    let session = contracts.ProviderSessionId { value: orch_model.new_provider_session_id(to.value, all.thread.id.value) }
+    Restart {
+        thread: contracts.OrchestrationV2ProviderThread { provider_instance_id: to, provider_session_id: .Some(session.clone()), status: .NotLoaded, updated_at: p.now, ..t.thread.clone() },
+        session: .Some(.Replace(contracts.OrchestrationEffectRequestV2ProviderTurnRestartSessionTransitionReplace { replacement_provider_session_id: session })),
+    }
+}
+
+/// Another conversation takes the run over and is handed what was said.
+priv fn restart_elsewhere(mut d: db.Db, mut p: Plan, all: contracts.OrchestrationV2ThreadProjection, x: SteerMessage, t: Target, attempt: i64) -> Restart needs { Decides } fails { Refusal, db.SqlError } {
+    let now = p.now
+    let id = all.thread.id.clone()
+    let to = x.model_selection.instance_id.clone()
+    let at = adapter_instance(p, to.value, .AsAdapter)?
+    let caps = adapter_capabilities(p, at, .AsAdapter)?
+    ensure_context_handoff(p, to.value, caps, false)?
+    let known: Option<contracts.OrchestrationV2ProviderThread> = .None
+    for k in root_threads_for(all, to.value) { if known.is_none() && k.id != t.thread.id { known = .Some(k.clone()) } }
+    let session: str = if known is .Some(k) && k.provider_session_id is .Some(s) { s.value.clone() } else { session_id_for(to.value, caps, id.value) }
+    let thread: contracts.OrchestrationV2ProviderThread = match known {
+        .Some(k) => contracts.OrchestrationV2ProviderThread { provider_session_id: .Some(contracts.ProviderSessionId { value: session }), last_run_ordinal: .Some(t.run.ordinal), updated_at: now, ..k.clone() }
+        .None => new_provider_thread(orch_model.provider_thread_id(at.driver, .None, "pending:${t.run.id.value}:attempt:$attempt"), at.driver, to, .Some(session), id, .Some(t.run.ordinal), now)
+    }
+    let transfer_id = contracts.ContextTransferId { value: orch_model.new_context_transfer_id(id.value, id.value, "provider_handoff") }
+    let boundary = context_boundary(all.runs, all.turn_items)
+    let since: Option<Vec<Option<str>>> = .None
+    if boundary > 0 {
+        let ids: Vec<Option<str>> = []
+        for r in all.runs { if r.ordinal >= boundary { ids.push(.Some(r.id.value.clone())) } }
+        since = .Some(ids)
+    }
+    let handoff = prepare_provider_handoff(p, HandoffTo { thread_id: id.clone(), run_id: t.run.id.clone(), provider_thread_id: thread.id.clone(), instance_id: to.clone() }, HandoffFrom {
+        transfer_id: .Some(transfer_id.clone()), provider_thread_ids: [t.thread.id.clone()], instance_id: t.run.provider_instance_id.value.clone(),
+        covered: contracts.OrchestrationV2ContextHandoffCoveredRunOrdinals { from_: std.num.max(1, boundary), to: t.run.ordinal }, items: handoff_items(mut d, p, id.value, since)?, runs: all.runs.clone(),
+    }, false)
+    let transfer = provider_handoff_transfer(all, transfer_id, handoff, t.run, .None, to, x.message.created_by, now)
+    Restart {
+        thread: contracts.OrchestrationV2ProviderThread { handoff_ids: with_handoff_id(thread.handoff_ids, .Some(handoff.id.clone())), ..thread },
+        session: .Some(.Detach(contracts.OrchestrationEffectRequestV2ProviderTurnRestartSessionTransitionDetach {})), handoff: .Some(handoff), transfer: .Some(transfer),
+    }
+}
+
+/// The record of a handoff inside one thread, already consumed by `h.target_run_id`. `source` is the last
+/// run it covers and `base` the last one the target had seen.
+pub fn provider_handoff_transfer(all: contracts.OrchestrationV2ThreadProjection, id: contracts.ContextTransferId, h: contracts.OrchestrationV2ContextHandoff, source: contracts.OrchestrationV2Run, base: Option<contracts.OrchestrationV2Run>, to: contracts.ProviderInstanceId, by: contracts.OrchestrationV2Actor, now: contracts.DateTime) -> contracts.OrchestrationV2ContextTransfer {
+    contracts.OrchestrationV2ContextTransfer {
+        id: id.clone(), type_: .ProviderHandoff, source_thread_id: all.thread.id.clone(), target_thread_id: all.thread.id.clone(), source_point: context_source_point(all, source),
+        base_point: match base { .Some(b) => .Some(context_source_point(all, b)), .None => .None }, source_provider_instance_id: .Some(source.provider_instance_id.clone()), target_provider_instance_id: .Some(to.clone()), target_run_id: .Some(h.target_run_id.clone()),
+        status: .Consumed, resolution: .Some(if h.strategy is .FullThreadSummary { .PortableContext(contracts.OrchestrationV2ContextTransferResolutionPortableContext { context_handoff_id: h.id.clone() }) } else { .DeltaContext(contracts.OrchestrationV2ContextTransferResolutionDeltaContext { context_handoff_id: h.id.clone() }) }),
+        created_by: by, error: .None, created_at: now, updated_at: now, consumed_at: .Some(now),
+    }
+}
+
+/// The timeline's divider for a handoff `run` starts with. `from` are the runs it tells of.
+pub fn handoff_item(run: contracts.OrchestrationV2Run, h: contracts.OrchestrationV2ContextHandoff, from: Vec<contracts.OrchestrationV2Run>, title: str, ordinal: i64, now: contracts.DateTime) -> contracts.OrchestrationV2TurnItem {
+    let instances: Vec<contracts.ProviderInstanceId> = []
+    let models: Vec<contracts.ModelSelection> = []
+    for r in from {
+        if !instances.contains(r.provider_instance_id) { instances.push(r.provider_instance_id.clone()) }
+        // The place of the first run with a model, the options of the last.
+        let m = r.model_selection
+        if models.find_index({ k => k.instance_id == m.instance_id && k.model == m.model }) is .Some(i) { models[i] = m.clone() } else { models.push(m.clone()) }
+    }
+    .Handoff(contracts.OrchestrationV2TurnItemHandoff {
+        id: contracts.TurnItemId { value: orch_model.run_signal_turn_item_id(run.id.value, "context-handoff:${h.id.value}") }, thread_id: run.thread_id.clone(), run_id: .Some(run.id.clone()), node_id: run.root_node_id.clone(),
+        provider_thread_id: run.provider_thread_id.clone(), provider_turn_id: .None, native_item_ref: .None, parent_item_id: .None, ordinal, status: .Completed, title: .Some(title.clone()), started_at: .Some(now), completed_at: .Some(now), updated_at: now,
+        context_handoff_id: h.id.clone(), from_provider_thread_ids: h.from_provider_thread_ids.clone(), to_provider_thread_id: h.to_provider_thread_id.clone(), from_provider_instance_ids: instances, to_provider_instance_id: run.provider_instance_id.clone(),
+        from_model_selections: .Some(models), to_model: .Some(run.model_selection.model.clone()), strategy: h.strategy, summary: .Some(h.summary_text.clone()),
+    })
+}
