@@ -432,6 +432,7 @@ repo's recorded fixtures through both servers. Left:
 - **Linked environments and a loaded thread**: TypeScript unloads an idle thread of a shared session when linked environments appear or go
   (`unloadForLinkedEnvironments`), so its tools match; here they change with the thread's next load.
 - **A thread moved to another session** (`awaitClosed`) is unloaded without waiting for the provider to close it.
+- **Kiro's title** of a turn stopped at once: Kiro sends another one after the stop, which TypeScript drops and this server keeps.
 - **Replay fixtures below the process** (Cursor's SDK, OpenCode's HTTP) and those that move the test clock do not run in `harness/replays`.
 - After a crash of OpenCode's server the next message fails once, in TypeScript too; after a Codex crash both leave the cut reply `running`.
 
