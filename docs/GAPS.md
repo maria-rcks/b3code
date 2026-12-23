@@ -59,3 +59,29 @@ Where `pkg/contracts` differs from the Effect schemas, or does not cover somethi
 - Effect RPC's envelope (request, chunk, exit) is not a schema here. Provider adapter events are TypeScript-only types in `apps/server`, as are its persistence row schemas: neither is generated.
 - The notification and background-task kind lists in `rewrite.blood` are written by hand; a new kind upstream must be added there (the corpus catches it).
 - Decoding is slower than `@derive(std.Json)` on the same struct (see docs/CONTRACTS.md). One pass could go by making the readers check punctuation themselves instead of validating the text first.
+
+## db (vendor/bsqlite/engine, pkg/db)
+
+Every statement the TypeScript server runs works, checked by replaying what its own tests sent to `node:sqlite`. SQL it
+does not use is refused with SQLite error 1 and a message, never ignored, except where noted:
+
+- **Temporary objects, views, `CREATE TABLE AS`, STRICT and generated columns, REINDEX, `RIGHT`/`FULL`/`NATURAL` joins,
+  column renames, conflict clauses inside table definitions.** Each needs its own parser and executor work; temporary
+  triggers would need a second in-memory schema. Only the TypeScript tests use any of them.
+- **ATTACH.** `t3 doctor` counts records left only in the old database with it. Here: open both files with `db.open` and
+  compare the ids. The doctor commands themselves are not ported.
+- **`printf`/`format`** and JSON5 input are unknown to the engine.
+- **`ANALYZE` does nothing** (the server deletes its statistics anyway); the planner always uses SQLite's no-statistics guesses.
+- **Accepted and ignored pragmas:** `cache_size`, `mmap_size`, `temp_store`, `journal_size_limit`, `checkpoint_fullfsync`,
+  `optimize`, `query_only`. So the log file keeps its largest size until the last close, and on macOS a checkpoint does not
+  flush the drive's cache.
+- **Foreign keys** are checked at the end of each statement; `DEFERRABLE INITIALLY DEFERRED` is treated as immediate, and
+  `SET DEFAULT` and `ON UPDATE` actions are refused. The schema has none.
+- **Windows** over grouped rows and frames other than the default, `ROWS UNBOUNDED PRECEDING` and the whole partition; `ORDER BY`
+  inside a recursive common table.
+- **FTS5** covers the server's one table shape (contentless, `contentless_delete=1`, trigram). A scan of the search table without
+  `MATCH`, ranking and auxiliary functions are refused. Segments merge whole at 16 rather than in small steps, so one commit
+  in many takes longer.
+- **Durability** was tested by killing the process, not by cutting power.
+- **Fairness.** A Blood writer that never pauses can starve a waiting `node:sqlite` writer past its 5 s timeout, because SQLite's
+  own retry sleeps up to 100 ms between tries. With 5 ms between transactions both made progress.
