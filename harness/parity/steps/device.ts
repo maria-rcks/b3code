@@ -1,6 +1,7 @@
 // Device support against stand-in tools: the RPCs, the state subscription, an SSH device host and
 // the hub proxy. Each group boots a server of its own on a fake machine (device/fixtures.ts).
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as path from "node:path";
@@ -369,6 +370,25 @@ export const deviceGroups: Group[] = [
         });
         side.check("subscribeDeviceState", "ssh statuses", true, { statuses: [...new Set(states.map((s) => s.hostStatuses?.box?.status ?? "none"))] });
         side.check("device.list", "the ssh host installed its tools", true, { installs: machine.calls("remote").filter((line) => line.startsWith("npm install")) });
+      }),
+  },
+  {
+    name: "device.cleanup",
+    run: (t) =>
+      onMachine(t, async (side, machine) => {
+        const projectId = await side.projectId();
+        await call(side, "device.configure", { enabled: true, agentAccessEnabled: true }, "for cleanup");
+        const command = (type: string, body: object) =>
+          side.call("orchestration.dispatchCommand", { type, commandId: randomUUID(), ...body }, { as: "device.close", label: `${type} for cleanup`, shape: true });
+        for (const [type, id] of [["thread.settle", "thread-settled"], ["thread.archive", "thread-archived"], ["thread.delete", "thread-deleted"]]) {
+          await command("thread.create", { createdBy: "user", creationSource: "web", threadId: id, projectId, title: id, modelSelection: { instanceId: "claudeAgent", model: "claude-haiku-4-5" }, runtimeMode: "full-access", interactionMode: "default", branch: null, worktreePath: null });
+          const states = await followed(side, async () => {
+            await call(side, "device.open", { threadId: id, deviceId: "Pixel_9", platform: "android" }, `open for ${type}`);
+            await command(type!, { threadId: id });
+            await sleep(1_500);
+          });
+          side.check("device.close", `${type} releases the claim`, states.at(-1)?.sessions.length === 0, { sessions: states.at(-1)?.sessions.map((s: any) => s.threadId), booted: states.at(-1)?.devices.map((d: any) => d.booted) });
+        }
       }),
   },
   {
