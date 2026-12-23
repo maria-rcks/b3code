@@ -2,6 +2,7 @@
 // parallel threads, approvals, a killed provider, restarts, wakes, live output and usage limits. `compaction`
 // takes three minutes and runs only when named.
 //   [PROVIDER=codex] node runs/scenarios.ts <server> [name...]
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -147,6 +148,20 @@ const expect = (what: string, got: unknown, wanted: unknown) => {
 };
 /** Makes the fake API call a tool. */
 const call = (tool: string, input: object) => `[[tool:${tool}:${Buffer.from(JSON.stringify(input)).toString("base64url")}]]`;
+const systemctl = (...args: string[]) =>
+  spawnSync("systemctl", ["--user", ...args], { encoding: "utf8", env: { ...process.env, XDG_RUNTIME_DIR: `/run/user/${process.getuid!()}` } }).stdout;
+/** Units of this server's agents, oldest first. */
+const scopeOf = (pid: number, agent: string) =>
+  descendants(pid)
+    .sort((a, b) => a - b)
+    .flatMap((child) => {
+      try {
+        return new RegExp(`(t3code-${agent}-[0-9a-f]{8}\\.scope)`).exec(fs.readFileSync(`/proc/${child}/cgroup`, "utf8"))?.[1] ?? [];
+      } catch {
+        return [];
+      }
+    })
+    .filter((unit, i, all) => all.indexOf(unit) === i);
 const outline = (world: World, threadId: string) =>
   world
     .rows("turn_items", threadId)
@@ -345,6 +360,46 @@ const scenarios: Record<string, (w: World) => Promise<string>> = {
     const second = await w.until("it goes on", () => w.rows("runs", t).find((r) => r.id !== first.id && TERMINAL_RUN.has(r.status)), 40_000);
     const early = Date.parse(second.requestedAt) < Date.parse(failure.resetAt);
     return `${first.status} ${failure?.class}; armed ${armed.autoResume}; ${early ? "TOO EARLY" : "resumed after the reset"}: ${second.status} ${second.usageLimitContinuationOfRunId === first.id}; ${outline(w, t)}`;
+  },
+  // Force stop ends a run whose agent may not listen; the thread goes on.
+  async forceStop(w) {
+    const t = await w.thread();
+    const a = await w.send(t, "[[slow:200:50]]");
+    await w.streaming(t, "para3");
+    const at = Date.now();
+    const result: any = await w.rpc.call("orchestration.forceStopThread", { threadId: t, runId: w.run(t, a).id });
+    const run = await w.ended(t, a);
+    const ms = Date.now() - at;
+    if (ms > 9_000) throw new Error(`it took ${ms} ms`);
+    let wrong = "accepted";
+    try {
+      await w.rpc.call("orchestration.forceStopThread", { threadId: t, runId: "run:none" });
+    } catch (error) {
+      wrong = /superseded/.exec(String(error))?.[0] ?? String(error).slice(0, 300);
+    }
+    const b = await w.send(t, "after the stop");
+    expect("next run", (await w.ended(t, b)).status, "completed");
+    await sleep(1000);
+    const said = w.rows("turn_items", t).filter((i) => i.type === "error").map((i) => i.failure.message);
+    return `${JSON.stringify(result.outcome)} run ${run.status}; errors ${JSON.stringify(said)}; another run: ${wrong}; ${outline(w, t)}`;
+  },
+  // A command uses more memory than its scope may: the agent dies alone, and the run says why.
+  async memory(w) {
+    const calm = await w.thread();
+    const c = await w.send(calm, "[[slow:120:50]]");
+    await w.streaming(calm, "para3");
+    const t = await w.thread();
+    const eat = "sleep 3; exec node --max-old-space-size=8000 -e 'const a=[];for(;;)a.push(Buffer.alloc(2e7,1))'";
+    const a = await w.send(t, `eat ${call("Bash", { command: eat, description: "eat memory", timeout: 60000 })}`);
+    await w.until("the command", () => w.rows("turn_items", t).find((i) => i.type === "command_execution"));
+    const unit = await w.until("the agent's scope", () => scopeOf(w.server.pid, "claude").at(-1));
+    systemctl("set-property", "--runtime", unit, "MemoryMax=700M", "MemorySwapMax=0");
+    const run = await w.ended(t, a, 60_000);
+    const failure = w.rows("turn_items", t).find((i) => i.type === "error")?.failure;
+    expect("the other thread", (await w.ended(calm, c)).status, "completed");
+    const b = await w.send(t, "after it");
+    expect("next run", (await w.ended(t, b)).status, "completed");
+    return `run ${run.status} ${JSON.stringify(failure)}; ${outline(w, t)}`;
   },
 };
 

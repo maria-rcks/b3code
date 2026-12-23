@@ -133,6 +133,7 @@ export const start = async (t: Target, apiPort: number, options: StartOptions = 
     PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
     HOME: home,
     USER: os.userInfo().username,
+    ...(process.env.SCOPES ? { XDG_RUNTIME_DIR: `/run/user/${process.getuid!()}` } : {}),
     SHELL: "/bin/bash",
     LANG: "C.UTF-8",
     TMPDIR: os.tmpdir(),
