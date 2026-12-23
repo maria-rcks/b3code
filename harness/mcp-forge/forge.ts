@@ -1,0 +1,78 @@
+// The checkout's fake GitHub (scripts/metrics/core/forge.ts) with fixed times, a failing check and the
+// answers of fakeExtra.ts, in its own process. Speaks as ../parity/forge.ts does; `log` prints the
+// writes it saw since the last time.
+import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Effect from "effect/Effect";
+import * as Path from "effect/Path";
+import * as fs from "node:fs";
+import * as readline from "node:readline";
+import { fileURLToPath } from "node:url";
+
+import { pullRequestDetail } from "../../metrics/core/fixture.ts";
+
+const original = fs.readFileSync(fileURLToPath(new URL("../../metrics/core/forge.ts", import.meta.url)), "utf8");
+const swap = (text: string, from: string, to: string) => {
+  if (!text.includes(from)) throw new Error(`the fake GitHub changed: ${from}`);
+  return text.replaceAll(from, to);
+};
+let text = swap(original, "Math.floor(now / 60_000)", "29_400_001");
+text = swap(text, "DateTime.makeUnsafe(now - offsetMinutes * 60_000)", "DateTime.makeUnsafe((29_400_001 - offsetMinutes) * 60_000)");
+text = swap(text, `                    {\n                      __typename: "StatusContext",`, `                    {
+                      __typename: "CheckRun", name: "broken", status: "COMPLETED", conclusion: "FAILURE", startedAt: at(2), completedAt: at(1),
+                      detailsUrl: \`https://\${host}/\${OWNER}/\${REPO}/actions/runs/77/job/11\`,
+                      checkSuite: { workflowRun: { event: "pull_request", runNumber: 77, workflow: { id: "W_broken", name: "Broken" } } },
+                    },
+                    {
+                      __typename: "StatusContext",`);
+text = swap(text, `        default:\n          return undefined;`, `        default: {
+          const extra = extraAnswer(operation, variable);
+          if (extra === undefined) return undefined;
+          for (const [key, value] of Object.entries(extra)) data[\`\${prefix}\${key}\`] = value;
+          break;
+        }`);
+text = swap(text, `      if (body === undefined) {`, `      const more: any = body === undefined ? extraRest(request.method, url.pathname.slice("/api/v3/".length), url.searchParams, pullRequests) : undefined;
+      if (more !== undefined) {
+        response = typeof more.text === "string" ? HttpServerResponse.text(more.text) : HttpServerResponse.jsonUnsafe(more, { status: request.method === "POST" ? 201 : 200 });
+      } else if (body === undefined) {`);
+text = swap(text, `import { run, ScenarioError }`, `import { extraAnswer, extraRest } from "./fakeExtra.ts";\nimport { run, ScenarioError }`);
+// github.com itself, whose API lives on a host of its own: nothing has to recognize an unknown forge.
+text = swap(text, `const HOST = "bench.test";`, `const HOST = "github.com";`);
+// A CA and a certificate it signed: the Blood server refuses one self-signed certificate used as both.
+const certificate = /  yield\* run\("openssl", \[[\s\S]*?\]\);\n/.exec(text);
+if (certificate === null) throw new Error("the fake GitHub makes its certificate another way");
+text = text.replace(certificate[0], `  const caFile = path.join(dir, "ca.pem");
+  yield* run("bash", ["-c", \`set -e
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=harness -keyout "\${dir}/ca.key" -out "\${caFile}"
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=\${HOST} -keyout "\${keyFile}" -out "\${dir}/leaf.csr"
+    printf 'subjectAltName=DNS:\${HOST},DNS:api.\${HOST}\\nbasicConstraints=critical,CA:FALSE\\n' > "\${dir}/leaf.ext"
+    openssl x509 -req -in "\${dir}/leaf.csr" -CA "\${caFile}" -CAkey "\${dir}/ca.key" -CAcreateserial -days 2 -extfile "\${dir}/leaf.ext" -out "\${certFile}"\`]);
+`);
+for (const use of ["NODE_EXTRA_CA_CERTS: certFile", "GIT_SSL_CAINFO: certFile", `"http.sslCAInfo", certFile`]) text = swap(text, use, use.replace("certFile", "caFile"));
+text = swap(text, "if (request.url !== `${HOST}:443`)", "if (request.url !== `${HOST}:443` && request.url !== `api.${HOST}:443`)");
+text = swap(text, `const url = new URL(request.url, "https://127.0.0.1");`, `const url = new URL(request.url, "https://127.0.0.1");
+    if ((request.headers.host ?? (request.headers as any)[":authority"] ?? "").startsWith("api.")) url.pathname = url.pathname === "/graphql" ? "/api/graphql" : \`/api/v3\${url.pathname}\`;`);
+text = swap(text, `      GH_TOKEN: "",`, `      GH_TOKEN: TOKEN,`);
+const file = fileURLToPath(new URL("./patched.ts", import.meta.url));
+fs.writeFileSync(file, text);
+const { serveFakeGitHub } = (await import(file)) as typeof import("../../metrics/core/forge.ts");
+
+Effect.gen(function* () {
+  const forge = yield* serveFakeGitHub({ detail: pullRequestDetail() });
+  const path = yield* Path.Path;
+  process.stdout.write(`${JSON.stringify({ env: forge.env, host: forge.host, dir: path.dirname(forge.env.GH_CONFIG_DIR) })}\n`);
+  const lines = readline.createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+  let seen = 0;
+  while (true) {
+    const next = yield* Effect.promise(() => lines.next());
+    if (next.done) return;
+    if (next.value === "log") {
+      const all = (forge as any).requests as Array<{ method: string; path: string; operation?: string; status: number }>;
+      process.stdout.write(`${JSON.stringify(all.slice(seen).map((r) => `${r.operation ?? `${r.method} ${r.path}`} ${r.status}`))}\n`);
+      seen = all.length;
+      continue;
+    }
+    yield* forge.setupProject(next.value);
+    process.stdout.write("done\n");
+  }
+}).pipe(Effect.scoped, Effect.provide(NodeServices.layer), NodeRuntime.runMain);

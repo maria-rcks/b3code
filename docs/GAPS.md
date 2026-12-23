@@ -484,6 +484,13 @@ Gaps in what is ported:
 - **Not ported around a call:** analytics, spans, tool result capture for adapters, elicitation
   (`input_required`), managed-policy runtime ceilings, `T3-Sender-Thread`, `T3-Link-Expires-At`.
 - **Credential endpoint** uses the configured port, so `--port 0` gives agents the wrong address.
+- **`pull_request_create`** makes the caller, thread and project checks and then answers that it does not run. It needs
+  `GitManager.createPullRequest` in `git_actions` (push, open with a given title and body, draft, private, labels, push
+  hook digests) and a way to ask the client for approval (`McpClientInput.ts`).
+- **A watched pull request wakes nobody**, and a new link's title, state and stack stay empty, until the watch and sync
+  reactors run: `watch_pull_request` records the watch exactly as TypeScript does.
+- **`write_pull_request_guides`** starts runs that fail until text generation provides `pull_requests.GuideWriter`.
+- **`pull_request_read`** reads the activity and the diff one after the other, not at once.
 
 ## workspace (files, listings, search)
 
