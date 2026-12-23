@@ -1,0 +1,249 @@
+/// One configured Codex instance and what the provider registry asks of it. Ports `CodexDriver.ts`
+/// for `setupMode: "existing"`; accounts T3 Code signs in itself are `codex_account`'s.
+///
+/// Covers [[Instance]], [[open_instance]], [[Instance.pending]], [[Instance.check]],
+/// [[Instance.usage]], [[Instance.skills]], [[Instance.redeem]], [[Instance.launch]], [[InstanceError]].
+namespace codex_host
+
+/// An instance as `settings.json` describes it, secrets filled in.
+pub struct InstanceInput {
+    pub id: str,
+    pub display_name: str = "",
+    pub accent_color: str = "",
+    pub enabled: bool = true,
+    pub vars: Vec<contracts.ProviderInstanceEnvironmentVariable> = [],
+    pub config: contracts.CodexSettings,
+}
+
+pub struct Instance {
+    pub id: str,
+    pub display_name: str,
+    pub accent_color: str,
+    /// Expanded binary, `CODEX_HOME` for the child or "", and arguments that include the shadow home's.
+    pub settings: contracts.CodexSettings,
+    pub layout: HomeLayout,
+    pub env: agentproc.Env,
+    /// The server's working directory, where probes run.
+    pub cwd: str,
+}
+
+@derive(Eq, Show)
+pub enum InstanceError {
+    Home(HomeError)
+    Codex(AppServerError)
+    TimedOut
+    /// The reset was applied, but fresh limits did not confirm it.
+    Unconfirmed
+}
+
+/// Lays out the home and resolves everything the instance runs with.
+pub fn open_instance(host: Host, input: InstanceInput) -> Instance needs { std.sys.Fs, std.Log } fails { HomeError } {
+    let env = instance_environment(input.vars, host.env, host.home)
+    let config = input.config.clone()
+    let inherited: str = env.get("CODEX_HOME") ?? ""
+    if is_blank(config.home_path) && !is_blank(inherited) { config.home_path = inherited }
+    let layout = resolve_home(config, host.home, host.cwd)
+    for entry in materialize_home(layout)? {
+        std.Log.warn("Codex shadow home still has thread writer locks; it will share them on a later setup.", [std.log.Field.Str("path", path_join(layout.account_home(), entry))])
+    }
+    let effective = contracts.CodexSettings {
+        enabled: input.enabled,
+        binary_path: expand_home(input.config.binary_path, host.home),
+        home_path: layout.effective.clone() ?? "",
+        launch_args: home_launch_args(layout, input.config.launch_args),
+        ..input.config.clone()
+    }
+    Instance { id: input.id.clone(), display_name: input.display_name.clone(), accent_color: input.accent_color.clone(), settings: effective, layout, env, cwd: host.cwd.clone() }
+}
+
+/// Adds who this is to a snapshot.
+priv fn Instance.stamp(i: Instance, mut p: contracts.ServerProvider) {
+    p.instance_id = contracts.ProviderInstanceId { value: i.id.clone() }
+    if !i.display_name.is_empty() { p.display_name = .Some(i.display_name.clone()) }
+    if !i.accent_color.is_empty() { p.accent_color = .Some(i.accent_color.clone()) }
+    p.continuation = .Some(contracts.ServerProviderContinuation { group_key: i.layout.continuation_key() })
+}
+
+/// The snapshot to show until the first check ends.
+pub fn Instance.pending(i: Instance, catalog: Option<Catalog>) -> contracts.ServerProvider needs { std.sys.Clock } {
+    let p = pending_provider(i.settings, core.now_iso())
+    apply_catalog(mut p, catalog)
+    i.stamp(mut p)
+    p
+}
+
+priv fn Instance.probe_input(i: Instance, env: agentproc.Env, cwd: str) -> ProbeInput {
+    ProbeInput { binary: i.settings.binary_path.clone(), home: i.settings.home_path.clone(), launch_args: resolve_launch_args(i.settings.launch_args, env), cwd: cwd.clone(), env: copy_env(env) }
+}
+
+/// Asks Codex for everything. Takes up to 20 seconds, or `T3CODE_CODEX_PROBE_TIMEOUT_MS`.
+pub fn Instance.check(i: Instance, catalog: Option<Catalog>) -> contracts.ServerProvider needs { Children, agentproc.Os, core.Bus, std.sys.Fs, std.sys.Clock, std.Log } {
+    let checked_at = core.now_iso()
+    let p = if i.settings.enabled { checked_provider(i.settings, checked_at, probe(i.probe_input(probe_environment(i.env), i.cwd)), .None) } else { pending_provider(i.settings, checked_at) }
+    apply_catalog(mut p, catalog)
+    i.stamp(mut p)
+    p
+}
+
+/// Starts Codex, asks, and hands the child over without waiting for it to end.
+pub fn probe(i: ProbeInput) -> CheckEnd needs { Children, agentproc.Os, core.Bus, std.sys.Fs, std.sys.Clock, std.Log } {
+    let started_ms = core.now_ms()
+    let deadline = mono_ms() + probe_timeout_ms(PROBE_TIMEOUT_MS, i.env).to_u64()
+    let opened = try AppServer.start(app_server_launch(i))
+    let child: Option<AppServer> = .None
+    let error: AppServerError = .InputEnded
+    match move opened {
+        .Ok(s) => child = .Some(s)
+        .Err(e) => error = e
+    }
+    if move child is .Some(s) {
+        let r = try run_probe(mut s, i, started_ms, deadline)
+        // A probe that got past the handshake leaves Codex's own startup work running.
+        Children.retire(move s, r is .Ok(.Some(_)))
+        match r {
+            .Ok(.Some(found)) => return .Found(found.clone())
+            .Ok(.None) => return .TimedOut
+            .Err(e) => error = e.clone()
+        }
+    }
+    let version: Option<str> = if error is .Spawn { .. } { .None } else { cli_version(i) }
+    .Failed { error, version }
+}
+
+/// Fresh limits, and the account they belong to.
+pub struct UsageRead {
+    pub limits: contracts.ServerProviderUsageLimits,
+    pub email: Option<str> = .None,
+    pub workspace_id: Option<str> = .None,
+    pub label: Option<str> = .None,
+}
+
+/// Reads usage alone, on the warm helper. `.None` when disabled or signed out.
+pub fn Instance.usage(i: Instance) -> Option<UsageRead> needs { Children, agentproc.Os, core.Bus, std.sys.Fs, std.sys.Clock } {
+    if !i.settings.enabled { return .None }
+    let checked_at = core.now_iso()
+    let input = i.probe_input(probe_environment(i.env), i.cwd)
+    let deadline = mono_ms() + probe_timeout_ms(PROBE_TIMEOUT_MS, i.env).to_u64()
+    let last: AppServerError = .InputEnded
+    for _ in 0u64..2 {
+        match (try read_usage(i.id, input, checked_at, deadline)) {
+            .Ok(r) => return r.clone()
+            .Err(e) => last = e.clone()
+        }
+    }
+    .Some(UsageRead { limits: unavailable_limits(checked_at, .ProbeFailed, .Some(limits_failure(last))) })
+}
+
+priv fn read_usage(owner: str, input: ProbeInput, checked_at: str, deadline: u64) -> Option<UsageRead> needs { Children, agentproc.Os, core.Bus, std.sys.Fs, std.sys.Clock } fails { AppServerError } {
+    let late = UsageRead { limits: unavailable_limits(checked_at, .ProbeFailed, .Some(NO_USAGE_ANSWER)) }
+    let .Some(l) = lease(owner, input, deadline)? else { return .Some(late) }
+    let r = try ask_usage(l, checked_at, deadline)
+    match r {
+        .Ok(found) => {
+            close_lease(l)
+            found.clone()
+        }
+        .Err(e) => {
+            abandon(owner, l)
+            fail e.clone()
+        }
+    }
+}
+
+priv fn ask_usage(l: Lease, checked_at: str, deadline: u64) -> Option<UsageRead> needs { Children, std.os.Libc, std.sys.Clock } fails { AppServerError } {
+    let late = UsageRead { limits: unavailable_limits(checked_at, .ProbeFailed, .Some(NO_USAGE_ANSWER)) }
+    let margin = deadline - DISCOVERY_MARGIN_MS
+    let account_id = Children.send(l.id, "account/read", "{}")?
+    let config_id = Children.send(l.id, "config/read", "{\"includeLayers\":false}")?
+    let .Some(reply) = l.reply(account_id, deadline)? else { return .Some(late) }
+    let account = read_account(reply)?
+    let config = try l.reply(config_id, std.num.min(margin, mono_ms() + CONFIG_TIMEOUT_MS))
+    if account.signed_out() { return .None }
+    let email = filled(account.email())
+    let .Ok(.Some(answer)) = config else {
+        return .Some(UsageRead { limits: unavailable_limits(checked_at, .ProbeFailed, .Some("Codex did not answer the config request.")), email })
+    }
+    if !spends_native_quota(account, member(answer, "config")) { return .Some(UsageRead { limits: unavailable_limits(checked_at, .Unsupported, .None), email }) }
+    let read = try l.call("account/rateLimits/read", "null", margin)
+    let why: str = NO_USAGE_ANSWER.clone()
+    match read {
+        .Ok(.Some(v)) => match (try check_limits(v)) {
+            .Ok(_) => return .Some(UsageRead {
+                limits: limits_from(v, checked_at), email, workspace_id: workspace_of(v),
+                label: account_label(account, member(member(v, "rateLimits"), "planType").as_str()),
+            })
+            .Err(e) => why = limits_failure(e)
+        }
+        .Ok(.None) => {}
+        .Err(e) => why = limits_failure(e)
+    }
+    .Some(UsageRead { limits: unavailable_limits(checked_at, .ProbeFailed, .Some(why)), email })
+}
+
+/// The skills Codex finds from `cwd`, scanned from disk again.
+pub fn Instance.skills(i: Instance, cwd: str) -> Vec<contracts.ServerProviderSkill> needs { Children, agentproc.Os, core.Bus, std.sys.Fs, std.sys.Clock } fails { InstanceError } {
+    let input = i.probe_input(probe_environment(i.env), i.cwd)
+    let deadline = mono_ms() + probe_timeout_ms(PROBE_TIMEOUT_MS, i.env).to_u64()
+    let last: AppServerError = .InputEnded
+    for _ in 0u64..2 {
+        match (try ask_skills(i.id, input, cwd, deadline)) {
+            .Ok(.Some(found)) => return found.clone()
+            .Ok(.None) => fail .TimedOut
+            .Err(e) => last = e.clone()
+        }
+    }
+    fail .Codex(last)
+}
+
+priv fn ask_skills(owner: str, input: ProbeInput, cwd: str, deadline: u64) -> Option<Vec<contracts.ServerProviderSkill>> needs { Children, agentproc.Os, core.Bus, std.sys.Fs, std.sys.Clock } fails { AppServerError } {
+    let .Some(l) = lease(owner, input, deadline)? else { return .None }
+    let r = try skills_on(l, cwd, deadline)
+    match r {
+        .Ok(found) => {
+            close_lease(l)
+            found.clone()
+        }
+        .Err(e) => {
+            abandon(owner, l)
+            fail e.clone()
+        }
+    }
+}
+
+priv fn skills_on(l: Lease, cwd: str, deadline: u64) -> Option<Vec<contracts.ServerProviderSkill>> needs { Children, std.os.Libc, std.sys.Clock } fails { AppServerError } {
+    let .Some(v) = l.call("skills/list", "{\"cwds\":[${std.json.encode(cwd.clone())}],\"forceReload\":true}", deadline)? else { return .None }
+    .Some(read_skills(v, cwd)?)
+}
+
+/// Spends one of the account's reset credits. The caller serializes by [[HomeLayout.account_home]] and
+/// repeats `key` until it has an outcome.
+pub fn Instance.redeem(i: Instance, key: str) -> contracts.ProviderConsumeResetCreditOutcome needs { Children, agentproc.Os, core.Bus, std.sys.Fs, std.sys.Clock } fails { InstanceError } {
+    let r = try i.redeem_once(key)
+    match r {
+        .Ok(.Some(outcome)) => outcome
+        .Ok(.None) => fail .TimedOut
+        .Err(e) => fail .Codex(e.clone())
+    }
+}
+
+const REDEEM_TIMEOUT_MS: u64 = 20_000
+
+priv fn Instance.redeem_once(i: Instance, key: str) -> Option<contracts.ProviderConsumeResetCreditOutcome> needs { Children, agentproc.Os, core.Bus, std.sys.Fs, std.sys.Clock } fails { AppServerError } {
+    let deadline = mono_ms() + REDEEM_TIMEOUT_MS
+    let s = AppServer.start(app_server_launch(i.probe_input(i.env, i.cwd)))?
+    let r = try consume(mut s, key, deadline)
+    Children.retire(move s, false)
+    match r { .Ok(v) => v, .Err(e) => fail e.clone() }
+}
+
+priv fn consume(mut s: AppServer, key: str, deadline: u64) -> Option<contracts.ProviderConsumeResetCreditOutcome> needs { agentproc.Os, std.sys.Clock } fails { AppServerError } {
+    let .Some(_) = s.initialize(deadline)? else { return .None }
+    let method = "account/rateLimitResetCredit/consume"
+    let .Some(v) = s.call(method, "{\"idempotencyKey\":${std.json.encode(key.clone())}}", deadline)? else { return .None }
+    let read = try contracts.decode<contracts.ProviderConsumeResetCreditOutcome>(std.bytes.of_str(member(v, "outcome").encode()))
+    let .Ok(outcome) = read else { fail invalid_payload(method) }
+    .Some(outcome)
+}
+
+/// How to start this instance's app-server for a session: what the adapter passes to `agentproc`.
+pub fn Instance.launch(i: Instance) -> Launch needs { core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } { app_server_launch(i.probe_input(i.env, i.cwd)) }
