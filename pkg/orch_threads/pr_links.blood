@@ -1,0 +1,418 @@
+/// Which pull request a thread's branch has (`ThreadPullRequestService.ts`): read after a thread's own
+/// events, for the recently settled ones once at start, and for the unsettled ones each minute.
+///
+/// Covers [[BranchPr]], [[PrLookup]], [[PrLookup.Live]], [[LinksState]], [[link_sync]].
+namespace orch_threads
+
+const BACKFILL_ATTEMPTS: u64 = 5
+const BACKFILL_THREADS: u64 = 64
+const LINKS_EVERY_MS: i64 = 60_000
+
+/// The branch's change request as discovery needs it.
+pub struct BranchPr {
+    pub number: i64,
+    pub url: str,
+    pub state: contracts.ChangeRequestState,
+    pub closed_at: Option<str> = .None,
+    pub merged_at: Option<str> = .None,
+    /// Canonical key of the repository the URL names.
+    pub repository_key: str = "",
+}
+
+/// What discovery asks of checkouts.
+pub shareable service PrLookup {
+    /// `.None` when the host could not be asked; `.Some(.None)` when the branch has none.
+    fn branch_pull_request(cwd: str, branch: str) -> Option<Option<BranchPr>>
+    /// Whether the user checked this pull request out on the branch.
+    fn checked_out(cwd: str, branch: str, url: str) -> bool
+    /// The checkout's branch and whether it is the default one; `.None` outside a repository.
+    fn local_branch(cwd: str) -> Option<(str, bool)>
+    fn repository(cwd: str, refresh: bool) -> Option<contracts.RepositoryIdentity>
+    /// Whether a sweep nobody waits for should run now.
+    fn opportunistic() -> bool
+}
+
+priv fn closed_time(x: Option<Option<str>>) -> Option<str> { match x { .Some(v) => v.clone(), .None => .None } }
+
+priv fn default_of(cwd: str, branch: str) -> bool needs { core.Bus, vcs.Lines, std.sys.Process, std.sys.Clock } {
+    let remote = vcs.primary_remote(vcs.remote_names(cwd)) ?? "origin"
+    match vcs.default_branch(cwd, remote) { .Some(d) => branch == d, .None => branch == "main" || branch == "master" }
+}
+
+priv fn look_up(cwd: str, branch: str) -> Option<Option<BranchPr>> needs { git_actions.Resolver, forge.Sources, core.Bus, vcs.Lines, std.sys.Process, std.sys.Clock } {
+    let .Some(h) = git_actions.resolved_host(cwd, branch) else { return .Some(.None) }
+    // The branch may publish under another name than the local one.
+    let head: str = vcs.config_value(cwd, "branch.$branch.merge")
+    if head.starts_with("refs/heads/") { head = head[11..head.len()].clone() } else { head = branch.clone() }
+    let found = match (try git_actions.branch_change(h, head, "all")) { .Ok(f) => f.clone(), .Err(_) => return .None }
+    let .Some(c) = found else { return .Some(.None) }
+    if !(c.state is .Open) && default_of(cwd, branch) { return .Some(.None) }
+    let key: str = match forge.parse_change_request_url(c.url) { .Some(p) => forge.canonical_repository_key(forge.repository_key_from_remote(p.repository_url)), .None => "" }
+    .Some(.Some(BranchPr { number: c.number, url: c.url.clone(), state: c.state, closed_at: closed_time(c.closed_at), merged_at: closed_time(c.merged_at), repository_key: key }))
+}
+
+pub layer PrLookup.Live: PrLookup needs { git_actions.Resolver, forge.Sources, projects.Identities, scheduled.BackgroundPolicy, core.Bus, vcs.Lines, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    fn branch_pull_request(cwd: str, branch: str) -> Option<Option<BranchPr>> { look_up(cwd, branch) }
+    fn checked_out(cwd: str, branch: str, url: str) -> bool { vcs.config_value(cwd, "branch.$branch.t3-pull-request") == url }
+    fn local_branch(cwd: str) -> Option<(str, bool)> {
+        let .Some(branch) = vcs.current_branch(cwd) else { return .None }
+        if branch.is_empty() { return .None }
+        .Some((branch.clone(), default_of(cwd, branch)))
+    }
+    fn repository(cwd: str, refresh: bool) -> Option<contracts.RepositoryIdentity> { projects.Identities.resolve(cwd, refresh) }
+    fn opportunistic() -> bool { scheduled.BackgroundPolicy.should_run_opportunistic() }
+}
+
+@derive(Copy)
+priv struct Recheck { priv at: i64, priv found: bool }
+
+priv struct Cached { priv until: i64, priv pr: Option<BranchPr> }
+
+pub struct LinksState {
+    priv backfill: Map<str, u64>,
+    priv rechecks: Map<str, Recheck>,
+    /// Lookups kept for a minute, five when there is none, as the git manager keeps them.
+    priv lookups: Map<str, Cached>,
+}
+
+pub fn new_links_state() -> LinksState { LinksState { backfill: Map.new(), rechecks: Map.new(), lookups: Map.new() } }
+
+priv fn copy_pr(p: Option<BranchPr>) -> Option<BranchPr> {
+    match p {
+        .Some(v) => .Some(BranchPr { number: v.number, url: v.url.clone(), state: v.state, closed_at: v.closed_at.clone(), merged_at: v.merged_at.clone(), repository_key: v.repository_key.clone() })
+        .None => .None
+    }
+}
+
+priv fn cached_lookup(mut s: LinksState, cwd: str, branch: str, refresh: bool) -> Option<Option<BranchPr>> needs { PrLookup, std.sys.Clock } {
+    let key = "$cwd\u{0}$branch"
+    let now = core.now_ms()
+    if !refresh && s.lookups.get_view(key) is .Some(c) && now < c.until { return .Some(copy_pr(c.pr)) }
+    let found = PrLookup.branch_pull_request(cwd, branch)
+    let .Some(pr) = found else { return .None }
+    if s.lookups.len() >= 2048 { s.lookups = Map.new() }
+    s.lookups.insert(key, Cached { until: now + (if pr.is_some() { 60_000 } else { 300_000 }), pr: copy_pr(pr) })
+    .Some(copy_pr(pr))
+}
+
+priv fn same_linked_pr(a: Option<contracts.ThreadLinkedPullRequest>, b: Option<contracts.ThreadLinkedPullRequest>) -> bool {
+    let .Some(x) = a else { return b.is_none() }
+    let .Some(y) = b else { return false }
+    x.project_id == y.project_id && jstext.lower(x.repository) == jstext.lower(y.repository) && x.number == y.number && x.url == y.url
+}
+
+priv fn predates(pr: BranchPr, created_ms: i64) -> bool {
+    let at: Option<str> = match pr.state { .Merged => pr.merged_at.clone(), .Closed => pr.closed_at.clone(), .Open => .None }
+    let .Some(t) = at else { return false }
+    iso_ms(t) < created_ms
+}
+
+priv fn matches_project(pr: BranchPr, identity: Option<contracts.RepositoryIdentity>) -> bool {
+    let .Some(i) = identity else { return false }
+    !pr.repository_key.is_empty() && pr.repository_key == forge.canonical_repository_key(i.canonical_key)
+}
+
+priv fn branch_link(t: contracts.OrchestrationV2AppThread) -> Option<contracts.ThreadLinkedPullRequest> { match t.branch_pull_request { .Some(v) => v.clone(), .None => .None } }
+priv fn linked_link(t: contracts.OrchestrationV2AppThread) -> Option<contracts.ThreadLinkedPullRequest> { match t.linked_pull_request { .Some(v) => v.clone(), .None => .None } }
+
+priv fn thread_links_of(t: contracts.OrchestrationV2AppThread) -> Vec<contracts.ThreadPullRequestLink> { forge.thread_pull_requests_of(t.pull_requests, linked_link(t)) }
+
+priv struct LinkSnapshot { priv threads: Vec<contracts.OrchestrationV2AppThread>, priv sequence: i64 }
+
+priv fn select_snapshot(mut d: db.Db, thread_id: Option<str>, unsettled_only: bool) -> LinkSnapshot needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let sql: str = "SELECT t.payload_json FROM orchestration_v2_projection_threads t WHERE t.deleted_at IS NULL"
+    let args: Vec<db.Value> = []
+    if thread_id is .Some(id) {
+        sql.push(" AND t.thread_id = ?")
+        args.push(db.text(id))
+    } else {
+        sql.push(" AND t.archived_at IS NULL")
+    }
+    if unsettled_only { sql.push(" AND json_extract(t.payload_json, '$$.settledAt') IS NULL AND json_extract(t.payload_json, '$$.settledOverride') IS NOT 'settled'") }
+    sql.push(" ORDER BY t.updated_at ASC, t.thread_id ASC")
+    let threads = decoded_threads(db.query(mut d, sql, args)?)
+    LinkSnapshot { threads, sequence: orch_core.latest_agent_sequence(mut d, .None)? }
+}
+
+priv fn snapshot_for(thread_id: Option<str>, unsettled_only: bool) -> Option<LinkSnapshot> needs { store.Store, std.Log, std.sys.Fs, std.sys.Clock } {
+    match (try store.read { mut d => select_snapshot(mut d, thread_id, unsettled_only)? }) {
+        .Ok(s) => .Some(LinkSnapshot { threads: s.threads.clone(), sequence: s.sequence })
+        .Err(e) => {
+            std.Log.warn("thread pull request refresh failed", [std.log.Field.Str("cause", e.message)])
+            .None
+        }
+    }
+}
+
+priv fn projects_by_id() -> Map<str, contracts.OrchestrationProjectShell> needs { orch_model.Records, std.Log } {
+    let out: Map<str, contracts.OrchestrationProjectShell> = Map.new()
+    match (try orch_model.Records.projects()) {
+        .Ok(all) => { for p in all { out.insert(p.id.value.clone(), p.clone()) } }
+        .Err(_) => std.Log.warn("could not list projects", [])
+    }
+    out
+}
+
+/// Threads whose worktree is gone fall back to the project root. A worktree folder can outlive its
+/// `.git`, and git there fails; an unreadable one keeps the worktree.
+priv fn lookup_cwd(t: contracts.OrchestrationV2AppThread, root: str) -> str needs { std.sys.Fs } {
+    let .Some(w) = t.worktree_path else { return root.clone() }
+    let present = match (try std.sys.Fs.stat(std.path.join(w, ".git"))) { .Ok(_) => true, .Err(e) => e.kind != .NotFound }
+    if present { w.clone() } else { root.clone() }
+}
+
+priv fn fail_backfill(mut s: LinksState, id: str) {
+    let .Some(left) = s.backfill.lookup(id) else { return }
+    if left <= 1 { let _ = s.backfill.remove(id) } else { s.backfill.insert(id.clone(), left - 1) }
+}
+
+priv fn finish_backfill(mut s: LinksState, group: Vec<contracts.OrchestrationV2AppThread>) { for t in group { let _ = s.backfill.remove(t.id.value) } }
+
+/// The branches a scheduled sweep looks up: every one that last had a pull request, and the few
+/// longest unread that had none and are due. `branches` are `(key, last activity)`.
+priv fn due_rechecks(mut s: LinksState, branches: Vec<(str, i64)>, now: i64) -> Set<str> {
+    let selected: Set<str> = Set.new()
+    let due: Vec<(str, i64, i64)> = []
+    for b in branches {
+        let seen = s.rechecks.lookup(b.0)
+        if seen is .Some(r) && r.found {
+            let _ = selected.insert(b.0.clone())
+            continue
+        }
+        let delay = std.num.min(std.num.max((now - b.1) / 12, 1_800_000), 86_400_000)
+        if seen is .Some(r) && now - r.at < delay { continue }
+        due.push((b.0.clone(), b.1, match seen { .Some(r) => r.at, .None => std.i64.MIN }))
+    }
+    due.sort_by { a, b => if a.2 == b.2 { b.1.cmp(a.1) } else { a.2.cmp(b.2) } }
+    for i in 0..std.num.min(due.len(), 4) {
+        // Stamped before the lookup, so one that keeps failing cannot hold a place in every sweep.
+        let _ = selected.insert(due[i].0.clone())
+        s.rechecks.insert(due[i].0.clone(), Recheck { at: now, found: false })
+    }
+    selected
+}
+
+priv struct Plan { priv thread: contracts.OrchestrationV2AppThread, priv branch: Option<contracts.ThreadLinkedPullRequest>, priv replacement: Option<contracts.ThreadLinkedPullRequest> = .None }
+
+priv struct Group { priv key: str, priv project: str, priv cwd: str, priv threads: Vec<contracts.OrchestrationV2AppThread> }
+
+priv fn terminal_summary(reference: contracts.ThreadLinkedPullRequest) -> Option<(str, bool)> needs { PrHost } {
+    let ref = contracts.PullRequestRef { project_id: reference.project_id.clone(), repository: reference.repository.clone(), number: reference.number }
+    match (try PrHost.summary(ref)) { .Ok(x) => .Some((x.head_branch.clone(), x.state is .Merged | .Closed)), .Err(_) => .None }
+}
+
+priv fn sync_group(mut s: LinksState, g: Group, project: contracts.OrchestrationProjectShell, refresh: bool, snapshot_sequence: i64, now: i64) needs { PrLookup, PrHost, orch_model.Orchestrator, orch_model.Records, std.Log, std.sys.Clock, std.sys.Random } {
+    let branch: Option<str> = g.threads[0].branch.clone()
+    let identity = PrLookup.repository(project.workspace_root, refresh)
+    let repository: Option<str> = match identity { .Some(i) => forge.repository_selector(i), .None => .None }
+    if branch.is_some() && repository.is_none() {
+        finish_backfill(mut s, g.threads)
+        return
+    }
+    let detected: Option<BranchPr> = .None
+    if branch is .Some(b) {
+        let .Some(found) = cached_lookup(mut s, g.cwd, b, refresh) else {
+            std.Log.warn("thread branch pull request lookup failed", [std.log.Field.Str("branch", b)])
+            for t in g.threads { fail_backfill(mut s, t.id.value) }
+            return
+        }
+        detected = copy_pr(found)
+        s.rechecks.insert(g.key.clone(), Recheck { at: now, found: detected.is_some() })
+    }
+    if detected is .Some(d) && !matches_project(d, identity) {
+        finish_backfill(mut s, g.threads)
+        return
+    }
+    let reference: Option<contracts.ThreadLinkedPullRequest> = .None
+    if detected is .Some(d) && repository is .Some(r) {
+        reference = .Some(contracts.ThreadLinkedPullRequest { project_id: project.id.clone(), repository: r.clone(), number: d.number, url: d.url.clone() })
+    }
+    // Only a new association is refused: a thread keeps one it already saved, and one the user checked
+    // out stays with the threads made for it, however long ago it closed.
+    let historical: Set<str> = Set.new()
+    if detected is .Some(d) {
+        for t in g.threads { if predates(d, t.created_at.epoch_ms) && !same_linked_pr(branch_link(t), reference) { let _ = historical.insert(t.id.value.clone()) } }
+    }
+    let drops = !historical.is_empty() && detected.is_some() && branch.is_some() && !PrLookup.checked_out(g.cwd, branch ?? "", match detected { .Some(d) => d.url.clone(), .None => "" })
+    let plans: Vec<Plan> = []
+    for t in g.threads {
+        let next: Option<contracts.ThreadLinkedPullRequest> = if drops && historical.contains(t.id.value) { .None } else { reference.clone() }
+        if next.is_none() && t.branch is .Some(tb) && t.worktree_path.is_none() && branch_link(t) is .Some(previous) {
+            let .Some(was) = terminal_summary(previous) else {
+                std.Log.warn("thread pull request discovery failed", [std.log.Field.Str("threadId", t.id.value)])
+                fail_backfill(mut s, t.id.value)
+                continue
+            }
+            if was.0 == tb && was.1 { next = .Some(previous.clone()) }
+        }
+        let replacement: Option<contracts.ThreadLinkedPullRequest> = .None
+        let open = match detected { .Some(d) => d.state is .Open, .None => false }
+        if (t.pull_requests.clone() ?? []).is_empty() && linked_link(t) is .Some(old) && open && reference.is_some() && !same_linked_pr(.Some(old.clone()), reference) {
+            let .Some(was) = terminal_summary(old) else {
+                std.Log.warn("thread pull request discovery failed", [std.log.Field.Str("threadId", t.id.value)])
+                fail_backfill(mut s, t.id.value)
+                continue
+            }
+            if was.1 { replacement = reference.clone() }
+        }
+        if same_linked_pr(branch_link(t), next) && replacement.is_none() {
+            let _ = s.backfill.remove(t.id.value)
+            continue
+        }
+        plans.push(Plan { thread: t.clone(), branch: next, replacement })
+    }
+    if plans.is_empty() { return }
+    // A detected pull request is confirmed against fresh git state before it is saved.
+    if detected is .Some(d) && branch is .Some(b) {
+        let confirmed = match cached_lookup(mut s, g.cwd, b, true) {
+            .Some(.Some(c)) => c.number == d.number && c.url == d.url && c.state == d.state && c.repository_key == d.repository_key && matches_project(c, PrLookup.repository(project.workspace_root, true))
+            _ => false
+        }
+        if !confirmed {
+            for p in plans { fail_backfill(mut s, p.thread.id.value) }
+            return
+        }
+    }
+    for p in plans {
+        let id: str = p.thread.id.value.clone()
+        // Discovery yields to network reads; the project is rechecked against a deletion or a move.
+        let same = match (try orch_model.Records.project(g.project)) { .Ok(.Some(current)) => current.workspace_root == project.workspace_root, _ => false }
+        if !same {
+            fail_backfill(mut s, id)
+            continue
+        }
+        let sent = send_reaction("thread pull request update failed", .ThreadPullRequestSync(contracts.OrchestrationV2CommandThreadPullRequestSync {
+            command_id: server_command_id("thread-pull-request", id), thread_id: p.thread.id.clone(), project_id: project.id.clone(), snapshot_sequence,
+            expected: contracts.OrchestrationV2CommandThreadPullRequestSyncExpected {
+                workspace_root: project.workspace_root.clone(), branch: p.thread.branch.clone(), worktree_path: p.thread.worktree_path.clone(),
+                linked_pull_request: linked_link(p.thread), branch_pull_request: branch_link(p.thread),
+            },
+            branch_pull_request: p.branch.clone(), linked_pull_request: p.replacement.clone(),
+        }))
+        if sent { let _ = s.backfill.remove(id) } else { fail_backfill(mut s, id) }
+    }
+}
+
+/// The tracked repositories a thread changed each have their own branch, so an open pull request there
+/// is linked like one the thread opened. Only a thread's own events ask.
+priv fn link_repositories(t: contracts.OrchestrationV2AppThread, project: contracts.OrchestrationProjectShell, mut s: LinksState, refresh: bool) needs { PrLookup, orch_model.Orchestrator, orch_model.Records, std.Log, std.sys.Clock, std.sys.Random } {
+    let tracked = project.tracked_folders.clone() ?? []
+    if tracked.is_empty() || t.archived_at.is_some() { return }
+    let all = match (try orch_model.Records.thread(t.id.value, [.CheckpointScopes], orch_model.Filter {})) { .Ok(p) => p.clone(), .Err(_) => return }
+    let cwds: Vec<str> = []
+    for scope in all.checkpoint_scopes {
+        let .Some(path) = scope.repository_path else { continue }
+        if tracked.any({ f => f.path == path }) && !cwds.contains(scope.cwd) { cwds.push(scope.cwd.clone()) }
+    }
+    for cwd in cwds {
+        let .Some(local) = PrLookup.local_branch(cwd) else { continue }
+        if local.1 { continue }
+        // A worktree thread's repositories are on its branch. A scope recorded before the thread moved
+        // still names the shared checkout, whose branch is someone else's.
+        if t.worktree_path.is_some() && t.branch != .Some(local.0.clone()) { continue }
+        let found = cached_lookup(mut s, cwd, local.0, refresh)
+        let .Some(.Some(pr)) = found else { continue }
+        if !(pr.state is .Open) { continue }
+        let .Some(parsed) = forge.parse_change_request_url(pr.url) else { continue }
+        let key = forge.normalize_thread_key(parsed.host, parsed.repository, parsed.number, .Some(pr.url.clone()), parsed.authority)
+        // A link the user removed from a stack stays as a tombstone and is not added back.
+        let text = forge.thread_key_text(key.host, key.repository, key.number)
+        if thread_links_of(t).any({ l => forge.thread_link_key(l) == text }) { continue }
+        let _ = send_reaction("repository pull request lookup failed", .ThreadPullRequestLink(contracts.OrchestrationV2CommandThreadPullRequestLink {
+            command_id: server_command_id("thread-repository-pull-request", t.id.value), thread_id: t.id.clone(), host: key.host.clone(), repository: key.repository.clone(), number: key.number, url: pr.url.clone(), source: .Created,
+        }))
+    }
+}
+
+/// One refresh: of one thread, or with `.None` a sweep. `backfill` is the start's extra pass over the
+/// most recently updated settled threads, since nothing records a lookup that found none.
+pub fn link_sync(mut s: LinksState, thread_id: Option<str>, refresh: bool, backfill: bool) needs { PrLookup, PrHost, orch_model.Orchestrator, orch_model.Records, store.Store, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let unsettled_only = thread_id.is_none() && !(backfill || !s.backfill.is_empty())
+    let .Some(snapshot) = snapshot_for(thread_id, unsettled_only) else { return }
+    let projects_ = projects_by_id()
+    // Subagent children refresh after their own runs; sweeping them costs a lookup each per minute.
+    let threads: Vec<contracts.OrchestrationV2AppThread> = [t.clone() for t in snapshot.threads if thread_id.is_some() || !(t.lineage.relationship_to_parent is .Some(.Subagent))]
+    let now = core.now_ms()
+    if backfill {
+        let candidates: Vec<(str, i64)> = [(t.id.value.clone(), t.updated_at.epoch_ms) for t in threads if t.archived_at.is_none() && t.branch.is_some() && !thread_is_unsettled(t) && branch_link(t).is_none()]
+        candidates.sort_by { a, b => b.1.cmp(a.1) }
+        for i in 0..std.num.min(candidates.len(), BACKFILL_THREADS) { s.backfill.insert(candidates[i].0.clone(), BACKFILL_ATTEMPTS) }
+    }
+    let visible: Set<str> = Set.new()
+    for t in threads { if t.branch.is_some() { let _ = visible.insert(t.id.value.clone()) } }
+    let checked: Vec<str> = match thread_id { .Some(id) => [id.clone()], .None => [k.clone() for k in s.backfill.keys()] }
+    for id in checked { if !visible.contains(id) { let _ = s.backfill.remove(id) } }
+    let groups: Vec<Group> = []
+    let at: Map<str, u64> = Map.new()
+    for t in threads {
+        if t.archived_at.is_some() { continue }
+        if !(thread_is_unsettled(t) || thread_id.is_some() || s.backfill.contains(t.id.value)) { continue }
+        if t.branch.is_none() && branch_link(t).is_none() { continue }
+        let root: str = match projects_.get_view(t.project_id.value) { .Some(p) => p.workspace_root.clone(), .None => "" }
+        let cwd = lookup_cwd(t, root)
+        let key = "${t.project_id.value}\u{0}$cwd\u{0}${t.branch.clone() ?? ""}"
+        let i: u64 = at.lookup(key) ?? groups.len()
+        if i == groups.len() {
+            at.insert(key.clone(), i)
+            groups.push(Group { key, project: t.project_id.value.clone(), cwd, threads: [] })
+        }
+        groups[i].threads.push(t.clone())
+    }
+    // A thread's own events and a backfill read at once; only scheduled sweeps wait.
+    let scheduled: Set<str> = Set.new()
+    let branches: Vec<(str, i64)> = []
+    if thread_id.is_none() {
+        for g in groups {
+            if g.threads[0].branch.is_none() || g.threads.any({ t => branch_link(t).is_some() || s.backfill.contains(t.id.value) }) { continue }
+            let _ = scheduled.insert(g.key.clone())
+            let latest: i64 = 0
+            for t in g.threads { latest = std.num.max(latest, t.updated_at.epoch_ms) }
+            branches.push((g.key.clone(), latest))
+        }
+    }
+    let due = due_rechecks(mut s, branches, now)
+    for g in groups {
+        if std.tasks.scope_cancelled() { return }
+        let .Some(project) = projects_.get_cloned(g.project) else {
+            finish_backfill(mut s, g.threads)
+            continue
+        }
+        if scheduled.contains(g.key) && !due.contains(g.key) { continue }
+        sync_group(mut s, g, project, refresh, snapshot.sequence, now)
+    }
+    if thread_id is .Some(id) {
+        for t in threads {
+            if t.id.value != id { continue }
+            if projects_.get_cloned(t.project_id.value) is .Some(project) { link_repositories(t, project, mut s, refresh) }
+        }
+    } else {
+        for k in s.rechecks.keys() { if !at.contains(k) { let _ = s.rechecks.remove(k) } }
+    }
+}
+
+/// The loop: one backfill at start, a sweep each minute and the threads asked for in between.
+pub fn links_forever() needs { ReactorMail, PrLookup, PrHost, orch_model.Orchestrator, orch_model.Records, store.Store, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let s = new_links_state()
+    link_sync(mut s, .None, false, true)
+    let next_sweep = core.now_ms() + LINKS_EVERY_MS
+    while !std.tasks.scope_cancelled() {
+        let now = core.now_ms()
+        if now >= next_sweep {
+            // The sweep only catches pull requests opened outside a turn, which nobody sees without
+            // a client. Thread events still refresh headless work.
+            if PrLookup.opportunistic() { link_sync(mut s, .None, false, false) }
+            next_sweep = core.now_ms() + LINKS_EVERY_MS
+            continue
+        }
+        let mail = ReactorMail.wait(.Links, std.num.min(next_sweep - now, 1000).to_u64())
+        // One lookup per thread for a burst of its events: `t` asks to read past the caches.
+        let ids: Vec<str> = []
+        let fresh: Set<str> = Set.new()
+        for item in mail {
+            let id = item[1..item.len()].clone()
+            if item.starts_with("t") { let _ = fresh.insert(id.clone()) }
+            if !ids.contains(id) { ids.push(id) }
+        }
+        for id in ids { link_sync(mut s, .Some(id.clone()), fresh.contains(id), false) }
+    }
+}
