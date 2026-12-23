@@ -1,0 +1,336 @@
+/// One command from receipt to commit. Decision, events, projections, effects and receipt share one
+/// transaction on the only writer, which is why no command takes a thread lock.
+///
+/// Covers [[Orchestrator.Live]], [[dispatch_now]].
+namespace orch_core
+
+pub layer Orchestrator.Live: orch_model.Orchestrator needs { Lane, orch_model.LiveSessions, store.Store, std.sys.Fs, std.sys.Clock } {
+    fn dispatch(command: contracts.OrchestrationV2ServerCommand) -> orch_model.Dispatched fails { orch_model.DispatchError } { send(command, .None)? }
+    fn dispatch_within(command: contracts.OrchestrationV2ServerCommand, limit: orch_model.ModeLimit) -> orch_model.Dispatched fails { orch_model.DispatchError } { send(command, .Some(limit))? }
+}
+
+/// A command as the lane runs it.
+pub struct Order { pub command: contracts.OrchestrationV2ServerCommand, pub limit: Option<orch_model.ModeLimit> = .None, pub probes: Probes = Probes {} }
+
+pub struct Decided { pub receipt: Receipt, pub events: Vec<contracts.OrchestrationV2StoredEvent> = [], pub replayed: bool = false }
+
+/// What the transaction of a command ends with. A refusal is an answer, not a failure: its receipt
+/// must commit.
+priv enum Verdict { Refused(Refusal), Done(Decided) }
+
+priv fn send(command: contracts.OrchestrationV2ServerCommand, limit: Option<orch_model.ModeLimit>) -> orch_model.Dispatched needs { Lane, orch_model.LiveSessions, store.Store, std.sys.Fs, std.sys.Clock } fails { orch_model.DispatchError } {
+    let probed = try probe(command)
+    match probed {
+        .Err(e) => fail database_error(command, e)
+        .Ok(probes) => match (try Lane.dispatch(Order { command: command.clone(), limit, probes: probes.clone() })) {
+            .Ok(x) => orch_model.Dispatched { sequence: x.receipt.sequence, events: x.events.clone(), replayed: x.replayed }
+            .Err(r) => fail r.error.clone()
+        }
+    }
+}
+
+/// Asks the sessions a command may close whether work still runs in them. Outside the transaction: the
+/// session's thread may itself be waiting to commit.
+priv fn probe(c: contracts.OrchestrationV2ServerCommand) -> Probes needs { orch_model.LiveSessions, store.Store, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let closes = c is .ThreadMetadataUpdate(_) | .ThreadWorkspaceMove(_) | .ThreadRuntimeModeSet(_) | .ThreadToolOverridesSet(_) | .ThreadModelSelectionSet(_) | .ProviderSwitch(_) | .MessageDispatch(_) | .ThreadProjectAdoptFolder(_)
+    if !closes { return Probes {} }
+    let id = orch_model.command_thread_id(c)
+    let rows = store.read { mut d => db.query(mut d, "SELECT s.provider_session_id, t.provider_thread_id FROM orchestration_v2_projection_provider_session_bindings AS b JOIN orchestration_v2_projection_provider_sessions AS s ON s.provider_session_id = b.provider_session_id LEFT JOIN orchestration_v2_projection_provider_threads AS t ON t.provider_session_id = s.provider_session_id AND t.thread_id = b.thread_id WHERE b.thread_id = ? AND s.status NOT IN ('stopped', 'error') ORDER BY s.provider_session_id", [db.text(id)])? }?
+    let out = Probes {}
+    let i: u64 = 0
+    while i < rows.len() {
+        let session = rows.text(i, 0)
+        let threads: Vec<str> = []
+        while i < rows.len() && rows.text(i, 0) == session {
+            if rows.opt_text(i, 1) is .Some(t) { threads.push(t.clone()) }
+            i += 1
+        }
+        if orch_model.LiveSessions.has_background_work(session, threads) == .Some(true) { out.busy_sessions.push(session) }
+    }
+    out
+}
+
+priv fn database_error(c: contracts.OrchestrationV2ServerCommand, e: db.SqlError) -> orch_model.DispatchError {
+    let p = new_plan(c, contracts.DateTime { epoch_ms: 0 })
+    let r = p.refuse(database_message(e))
+    orch_model.DispatchError { cause_tag: "SqlError", ..r.error.clone() }
+}
+
+/// `UserFacingErrors.ts`, by SQLite's primary code. An unreadable row keeps its own text.
+pub fn database_message(e: db.SqlError) -> str {
+    match e.code & 255 {
+        0 => e.message.clone()
+        5 => "The T3 Code server database is busy (SQLITE_BUSY). Wait a moment, then retry. If this keeps happening, check for another T3 Code process using the same data directory on the server."
+        6 => "The T3 Code server database is locked (SQLITE_LOCKED). Wait a moment, then retry. If this keeps happening, check the server logs for the process holding the database lock."
+        8 => "The T3 Code server database is read-only (SQLITE_READONLY). On the machine running the server, check that its data directory is writable and its disk is mounted read-write, then retry."
+        10 => "The T3 Code server could not read or write its database (SQLITE_IOERR). On the machine running the server, check free disk space and disk health, then retry. If it still fails, check the server logs."
+        11 => "The T3 Code server database appears damaged (SQLITE_CORRUPT). Preserve the server data directory and check the server logs before restoring a database backup."
+        13 => "The T3 Code server could not save this change because its database or disk is full (SQLITE_FULL). Free space on the machine running the server, then retry. If space is available, check the server logs for a database size limit."
+        14 => "The T3 Code server could not open a database file (SQLITE_CANTOPEN). On the machine running the server, check free disk space and that its data and temporary directories exist and are writable, then retry. If it still fails, check the server logs."
+        26 => "The T3 Code server could not read its database file (SQLITE_NOTADB). Preserve the server data directory and check the configured database path and server logs before restoring a database backup."
+        _ => "The T3 Code server could not complete this database request. Retry once; if it still fails, check the server logs for the database error."
+    }
+}
+
+priv fn new_plan(c: contracts.OrchestrationV2ServerCommand, now: contracts.DateTime) -> Plan {
+    Plan { command_id: orch_model.command_id(c), command_type: orch_model.command_type(c), now }
+}
+
+// ---- inside the lane ---------------------------------------------------------------------------
+
+/// Runs one command and the steps around it, each in its own transaction, holding the lane throughout.
+priv fn dispatch_now(bell: std.sync.Shared<std.sync.Mutex<Bell>>, mut hints: PromptHints, o: Order) -> Decided needs { store.Store, core.Bus, Effected, Decides } fails { Refusal } {
+    let c = o.command
+    let steps = steps_before(c)
+    if !steps.is_empty() {
+        match transact_with(bell, mut hints, .Look(o.clone()))? { .Some(.Refused(r)) => fail r.clone(), .Some(.Done(x)) => return x.clone(), .None => {} }
+        for s in steps { let _ = transact_with(bell, mut hints, .Step(s.clone()))? }
+    }
+    let ended = transact_with(bell, mut hints, .Command(o.clone()))? ?? .Refused(new_plan(c, now()).refuse("The command did not finish."))
+    match ended {
+        .Refused(r) => fail r.clone()
+        .Done(x) => {
+            for s in steps_after(c, x) { let _ = transact_with(bell, mut hints, .Step(s.clone()))? }
+            x.clone()
+        }
+    }
+}
+
+priv fn now() -> contracts.DateTime needs { std.sys.Clock } { contracts.DateTime { epoch_ms: core.now_ms() } }
+
+priv enum Job {
+    /// Only the checks that come before the steps: `.None` when the command may go on.
+    Look(Order),
+    Step(Step),
+    Command(Order),
+}
+
+priv fn transact_with(bell: std.sync.Shared<std.sync.Mutex<Bell>>, mut hints: PromptHints, job: Job) -> Option<Verdict> needs { store.Store, core.Bus, Effected, Decides } fails { Refusal } {
+    let ran = try store.write { mut d => run_job(mut d, mut hints, job)? }
+    match ran {
+        .Ok(x) => {
+            publish(bell, x.1, x.2)
+            x.0.clone()
+        }
+        .Err(e) => fail Refusal { error: job_error(job, e), recorded: false }
+    }
+}
+
+priv fn job_error(job: Job, e: db.SqlError) -> orch_model.DispatchError {
+    match job {
+        .Look(o) => database_error(o.command, e)
+        .Command(o) => database_error(o.command, e)
+        .Step(_) => orch_model.DispatchError { tag: .Dispatch, command_id: "", message: database_message(e), detail: database_message(e), cause_tag: "SqlError" }
+    }
+}
+
+/// `(verdict, what to publish, cancelled effects)`.
+priv fn run_job(mut d: db.Db, mut hints: PromptHints, job: Job) -> (Option<Verdict>, Pending, Vec<str>) needs { Decides } fails { db.SqlError } {
+    let pending = Pending {}
+    let cancelled: Vec<str> = []
+    let out: Option<Verdict> = .None
+    match job {
+        .Look(o) => out = look(mut d, o)?
+        .Step(s) => {
+            let p = Plan { now: now() }
+            match (try decide_step(mut d, mut p, s)) {
+                .Ok(_) => {
+                    let _ = append_all(mut d, mut hints, mut pending, .None, p.events, .None)?
+                    enqueue(mut d, p.effects)?
+                    pending.effects += p.effects.len()
+                }
+                .Err(.Database(e)) => fail e.clone()
+                // A step that cannot run leaves things as they are; the next event tries again.
+                .Err(.Refused(_)) => {}
+            }
+        }
+        .Command(o) => {
+            out = look(mut d, o)?
+            if out.is_none() { out = .Some(command_verdict(mut d, mut hints, mut pending, mut cancelled, o)?) }
+        }
+    }
+    finish(mut d, mut pending)?
+    (out, pending, cancelled)
+}
+
+priv enum Trouble { Refused(Refusal), Database(db.SqlError) }
+
+priv fn decide_step(mut d: db.Db, mut p: Plan, s: Step) needs { Decides } fails { Trouble } {
+    try { run_step(mut d, mut p, s)? } catch {
+        Refusal { error, recorded } => fail .Refused(Refusal { error, recorded })
+        db.SqlError { code, message } => fail .Database(db.SqlError { code, message })
+    }
+}
+
+priv fn decide_command(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2ServerCommand) needs { Decides } fails { Trouble } {
+    try { decide(mut d, mut p, c)? } catch {
+        Refusal { error, recorded } => fail .Refused(Refusal { error, recorded })
+        db.SqlError { code, message } => fail .Database(db.SqlError { code, message })
+    }
+}
+
+/// The stored answer of a used command id, or a refusal by the caller's mode limit.
+priv fn look(mut d: db.Db, o: Order) -> Option<Verdict> needs { std.sys.Fs, std.sys.Clock, orch_model.DecisionSettings } fails { db.SqlError } {
+    let c = o.command
+    let id = orch_model.command_id(c)
+    if receipt(mut d, id)? is .Some(r) { return .Some(replay(mut d, c, r)?) }
+    let thread_id = orch_model.command_thread_id(c)
+    if narrowed(o.limit) is .Some(limit) && find_thread(mut d, thread_id)? is .Some(t) {
+        if above_limit(new_plan(c, now()), limit, thread_id, t.runtime_mode, t.interaction_mode) is .Some(r) { return .Some(.Refused(r)) }
+    }
+    .None
+}
+
+priv fn replay(mut d: db.Db, c: contracts.OrchestrationV2ServerCommand, r: Receipt) -> Verdict needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let p = new_plan(c, now())
+    let thread_id = orch_model.command_thread_id(c)
+    if r.kind != "thread" { return .Refused(p.refuse("Conflicting receipt is not a thread command receipt.")) }
+    if !r.accepted {
+        let detail: str = (r.error ?? "Previously rejected.").clone()
+        let x = p.refusal(.CommandPreviouslyRejected, "Command ${p.command_id} was previously rejected: $detail")
+        x.error.detail = detail
+        return .Refused(x)
+    }
+    // A receipt only proves the command ran for the thread it names.
+    if r.aggregate_id != thread_id { return .Refused(p.refusal(.CommandIdConflict, "Command ${p.command_id} was already handled for thread ${r.aggregate_id} and cannot be replayed for $thread_id.")) }
+    let past = events(mut d, EventQuery { command_id: .Some(p.command_id.clone()), limit: 100_000 })?
+    .Done(Decided { receipt: r.clone(), events: past, replayed: true })
+}
+
+priv fn command_verdict(mut d: db.Db, mut hints: PromptHints, mut pending: Pending, mut cancelled: Vec<str>, o: Order) -> Verdict needs { Decides } fails { db.SqlError } {
+    let c = o.command
+    let p = new_plan(c, now())
+    p.limit = narrowed(o.limit)
+    p.probes = o.probes.clone()
+    let refused: Option<Refusal> = .None
+    match (try decide_command(mut d, mut p, c)) {
+        .Ok(_) => {}
+        .Err(.Database(e)) => fail e.clone()
+        .Err(.Refused(r)) => refused = .Some(r.clone())
+    }
+    if refused.is_none() { refused = above_ceiling(mut d, p)? }
+    if refused.is_none() && p.events.is_empty() && !p.may_be_empty { refused = .Some(p.refuse("Command produced no domain events.")) }
+    let base = Receipt { command_id: p.command_id.clone(), aggregate_id: orch_model.command_thread_id(c), command_type: p.command_type.clone(), accepted_at: core.iso(p.now.epoch_ms) }
+    if refused is .Some(r) {
+        if r.recorded { let _ = reject(mut d, Receipt { error: .Some(if r.error.detail.is_empty() { r.error.message.clone() } else { r.error.detail.clone() }), ..base.clone() })? }
+        let answer = r.clone()
+        // An edit that raced its run's start says so, for the client to keep the draft.
+        if r.recorded && c is .QueuedRunEdit(_) && r.error.tag is .Dispatch {
+            answer.error.tag = .CommandRejected
+            answer.error.message = "Orchestration command ${p.command_type} (${p.command_id}) was rejected before commit."
+        }
+        return .Refused(answer)
+    }
+    if p.events.is_empty() && p.effects.is_empty() {
+        // Still recorded: a repeat must not act on what appeared since.
+        let done = Receipt { sequence: latest_agent_sequence(mut d, .Some(base.aggregate_id.clone()))?, ..base.clone() }
+        let _ = reserve_receipt(mut d, done)?
+        return .Done(Decided { receipt: done })
+    }
+    let accepted_at = if p.events.is_empty() { p.now } else { orch_model.event_occurred_at(p.events[p.events.len() - 1]) }
+    let made = commit_command(mut d, mut hints, mut pending, CommandCommit {
+        receipt: Receipt { accepted_at: core.iso(accepted_at.epoch_ms), ..base.clone() },
+        events: p.events.clone(), effects: p.effects.clone(), cancel: p.cancel.clone(), delegated_completion_only_run: p.delegated_completion_only_run.clone(),
+    })?
+    cancelled = made.cancelled.clone()
+    let stored = made.receipt ?? base
+    if !stored.accepted { return replay(mut d, c, stored)? }
+    .Done(Decided { receipt: stored, events: if made.written.is_empty() { [] } else { made.written[0].events.clone() } })
+}
+
+// ---- mode limits -------------------------------------------------------------------------------
+
+pub fn runtime_rank(m: contracts.RuntimeMode) -> u64 { match m { .ApprovalRequired => 0, .AutoAcceptEdits => 1, .Auto => 2, .FullAccess => 3 } }
+priv fn interaction_rank(m: contracts.ProviderInteractionMode) -> u64 { match m { .Plan => 0, .Default => 1 } }
+
+/// A caller's limit, lowered to the organization's ceiling.
+priv fn narrowed(limit: Option<orch_model.ModeLimit>) -> Option<orch_model.ModeLimit> needs { orch_model.DecisionSettings } {
+    let .Some(l) = limit else { return .None }
+    if orch_model.DecisionSettings.ceiling() is .Some(c) && runtime_rank(l.runtime_mode) > runtime_rank(c.runtime_mode) { l.runtime_mode = c.runtime_mode }
+    .Some(l)
+}
+
+/// The refusal when these modes are above the caller's limit. Decisions that act on a second thread or
+/// a recorded turn check it with this too.
+pub fn above_limit(p: Plan, limit: orch_model.ModeLimit, thread_id: str, runtime: contracts.RuntimeMode, interaction: contracts.ProviderInteractionMode) -> Option<Refusal> {
+    if runtime_rank(runtime) <= runtime_rank(limit.runtime_mode) && interaction_rank(interaction) <= interaction_rank(limit.interaction_mode) { return .None }
+    let modes: str = "${contracts.encode(runtime)}/${contracts.encode(interaction)}".replace("\"", "")
+    let r = p.refusal(.ThreadAboveModeLimit, "Thread $thread_id now runs in $modes mode, above what this caller may change.")
+    r.recorded = false
+    .Some(r)
+}
+
+/// What the plan would start or allow above the organization's ceiling. Lowering a mode stays open.
+priv fn above_ceiling(mut d: db.Db, p: Plan) -> Option<Refusal> needs { std.sys.Fs, std.sys.Clock, orch_model.DecisionSettings } fails { db.SqlError } {
+    let .Some(ceiling) = orch_model.DecisionSettings.ceiling() else { return .None }
+    let modes: Map<str, contracts.RuntimeMode> = Map.new()
+    for e in p.events {
+        let id = orch_model.event_thread_id(e)
+        let set: Option<contracts.RuntimeMode> = match e {
+            .ThreadCreated(x) => .Some(x.payload.runtime_mode)
+            .ThreadArchived(x) => if x.type_ is .ThreadRuntimeModeUpdated { .Some(x.payload.runtime_mode) } else { .None }
+            _ => .None
+        }
+        if set is .Some(m) {
+            modes.insert(id.clone(), m)
+            if runtime_rank(m) > runtime_rank(ceiling.runtime_mode) { return .Some(ceiling_refusal(p, ceiling, false)) }
+        }
+        if e is .RunCreated(_) | .RunAttemptCreated(_) {
+            if !modes.contains(id) && find_thread(mut d, id)? is .Some(t) { modes.insert(id.clone(), t.runtime_mode) }
+            if modes.get_cloned(id) is .Some(m) && runtime_rank(m) > runtime_rank(ceiling.runtime_mode) { return .Some(ceiling_refusal(p, ceiling, true)) }
+        }
+    }
+    .None
+}
+
+/// `turn` says a turn was refused rather than a mode.
+pub fn ceiling_refusal(p: Plan, c: orch_model.ModeCeiling, turn: bool) -> Refusal {
+    let label: str = match c.runtime_mode { .ApprovalRequired => "Supervised", .AutoAcceptEdits => "Auto-accept edits", .Auto => "Auto", .FullAccess => "Full access" }
+    let text: str = "${c.organization} limits threads to $label."
+    if turn { text.push(" Switch this thread's mode to continue.") }
+    let r = p.refusal(.RuntimeModeAboveCeiling, text)
+    r.recorded = false
+    r
+}
+
+// ---- steps -------------------------------------------------------------------------------------
+
+/// The reaction to a run's end can lag behind a new message, so the queue moves first and the message
+/// waits behind it. A continuation resumes the ended run and must not be overtaken.
+priv fn steps_before(c: contracts.OrchestrationV2ServerCommand) -> Vec<Step> {
+    let .MessageDispatch(m) = c else { return [] }
+    if m.restart_continuation_of_run_id.is_some() || m.steer_follow_up_of_run_id.is_some() { return [] }
+    if !(m.dispatch_mode is .StartImmediately(_) | .QueueAfterActive(_) | .DeferStart(_)) { return [] }
+    let id = m.thread_id.value.clone()
+    [.RequeueUnreadSteers { thread_id: id.clone() }, .StartNextQueued(StartNext { thread_id: id, latest_run_ended: true })]
+}
+
+priv fn steps_after(c: contracts.OrchestrationV2ServerCommand, x: Decided) -> Vec<Step> needs { orch_model.DecisionSettings } {
+    let id = orch_model.command_thread_id(c)
+    let start: Option<StartNext> = match c {
+        .QueueResume(_) => .Some(StartNext { thread_id: id.clone(), user_started: true })
+        .QueuedRunStart(q) => .Some(StartNext { thread_id: id.clone(), user_started: true, queued_run_id: .Some(q.run_id.value.clone()) })
+        _ => .None
+    }
+    // A repeat of these still starts the queue; nothing else happens twice.
+    if x.replayed { return match start { .Some(s) => [.StartNextQueued(s.clone())], .None => [] } }
+    let claimed: bool = false
+    for e in x.events { if e.event is .SubagentUpdated(s) && s.payload.completion_delivery is .Some(cd) && cd.state is .Claimed { claimed = true } }
+    let offers = match c {
+        .NotificationDeliveryAccept(_) | .DelegatedTaskWakePolicy(_) | .DelegatedTaskRemoteComplete(_) => true
+        .MessageDispatch(_) | .QueuedMessagePromoteToSteer(_) => claimed
+        .DelegatedTaskCompletionDeliveryAcknowledge(a) => a.observed_by_run_id.is_none()
+        _ => false
+    }
+    let ended = match c {
+        .MessageDispatch(m) => m.steer_follow_up_of_run_id.is_some()
+        .ThreadHandoffUpdate(h) => h.expected is .Some(.Pending) && (h.handoff.is_none() || h.handoff is .Some(.Failed(_)))
+        _ => false
+    }
+    let out: Vec<Step> = []
+    if start is .Some(s) { out.push(.StartNextQueued(s.clone())) }
+    if c is .ThreadRuntimeModeSet(_) && orch_model.DecisionSettings.ceiling().is_some() { out.push(.StartNextQueued(StartNext { thread_id: id.clone() })) }
+    if offers { out.push(.OfferCompletions { thread_id: id.clone() }) }
+    if ended { out.push(.StartNextQueued(StartNext { thread_id: id.clone(), latest_run_ended: true })) }
+    out
+}

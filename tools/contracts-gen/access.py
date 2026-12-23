@@ -44,4 +44,18 @@ for union, fn, field, type_ in [("OrchestrationV2TurnItem", "item_with_ordinal",
     for v, s in variants(union):
         out.append(f"        .{v}(v) => .{v}(contracts.{s} {{ {field}: {field}{'.clone()' if type_ != 'i64' else ''}, ..v.clone() }})")
     out.append("    }\n}\n")
+# Which thread a command is dispatched on: `commandThreadId` in Orchestrator.ts.
+union = "OrchestrationV2ServerCommand"
+names = {v: n for n, v in re.findall(r'contracts\.tok\(tag, "([^"]+)"\) \{ return \.(\w+)\(', re.search(r"^impl contracts\.Codec for contracts\.%s \{\n(.*?)^\}" % union, text, re.S | re.M).group(1))}
+targets = {"ThreadFork", "ThreadMergeBack"}
+for fn, doc, value in [
+    ("command_id", "", lambda v, f: "v.command_id.value.clone()"),
+    ("command_type", "/// The wire name, such as `thread.pin`.", lambda v, f: '"%s"' % names[v]),
+    ("command_thread_id", "/// The thread whose receipt and events the command belongs to.", lambda v, f: "v.%s.value.clone()" % ("target_thread_id" if v in targets else "thread_id" if "thread_id" in f else "parent_thread_id")),
+]:
+    if doc: out.append(doc)
+    out.append(f"pub fn {fn}(x: contracts.{union}) -> str {{\n    match x {{")
+    for v, s in variants(union):
+        out.append(f"        .{v}({'_' if fn == 'command_type' else 'v'}) => {value(v, fields(s))}")
+    out.append("    }\n}\n")
 open("pkg/orch_model/access.blood", "w").write("\n".join(out))
