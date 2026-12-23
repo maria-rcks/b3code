@@ -61,7 +61,7 @@ waiting steer), and calls the `Effects` chain. Wrap the chain, match your reques
 | `provider-turn.*`, `provider-session.*`, `runtime-request.respond`, `provider-runtime.continue` | orch_run |
 | `checkpoint.capture` | orch_run finalizes the run and calls orch_threads for the capture |
 | `provider-thread.rollback`, `thread-title.generate`, `delegated-tasks.stop` | orch_threads |
-| `thread-content.purge` | orch_read |
+| `thread-content.purge` | orch_output (`Output.Effects`) |
 | `terminal.cleanup` | terminal; it also releases the thread's devices |
 | `preview.cleanup`, `attachment.cleanup` | preview |
 | `scheduled-tasks.cleanup` | workflows |
@@ -84,8 +84,12 @@ screens and tools show.
 | `EVENTS_TOPIC` | every committed `OrchestrationV2StoredEvent`; `seq` is its sequence |
 | `thread_topic(id)` | the same, one thread |
 | `PROJECTS_TOPIC` | every committed `ApplicationProjectEvent` |
-| `command_output_topic(thread, item)` | live command output deltas, never stored; orch_run publishes |
 | `suggestion_topic(thread)` | the predicted next prompt, never stored; orch_run publishes |
+
+Live command output has no topic of its own to publish to: whoever runs a command calls
+`orch_output.CommandOutput.append(thread, item, chunk)` for each raw chunk, escapes included, and `finish(thread, item)`
+right before it commits the settled item. `orch_output.Viewers.is_viewed(thread)` says whether a client has the thread open;
+a stream that shows a thread watches `orch_read.viewing_topic(thread)` to count as one.
 
 Publication follows commit order. A loop inside the server should not hold a feed: use
 `Commits.wait(after, timeout_ms)` and read from `Records.events`, which loses nothing when it falls behind.

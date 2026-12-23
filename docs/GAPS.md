@@ -507,3 +507,22 @@ Every operation of the two TypeScript trackers is ported. What differs:
 
 - paths.blood repeats `absolute_file_path_matches` and the yes or no of `parse_markdown_file_link`. Use those of pkg/file_links
   and delete it once that package is on main. text.blood has JavaScript's letter case, which jstext will have too.
+- **File paths.** `remarkLinkAbsoluteFilePaths` and the "is this a file" question of `resolveCodexFileCitationLink` need
+  `absolute_file_path_matches` and `parse_markdown_file_link` from `file_links`. Until that package is on main, a bare
+  `/tmp/a.ts` in prose stays text, and a citation of a relative path that is no file by its looks lacks the leading `./`.
+- **Letter case.** Identifiers use the simple case mappings of `std`, so `[ẞ]` does not find `[SS]: /url`. `jstext` has the full ones.
+## orch_output
+
+- **Thread transcript route.** Everything around the read is there (permission, V1 gate, both size checks, missing and deleted
+  threads), but reading a whole thread is `orch_model.Reads.projection`, which nothing implements yet, so an existing thread
+  answers 500 `orchestration_thread_snapshot_failed`. Swap `Histories.Unavailable` for `Histories.FromReads` in `orch_output.Live`
+  when it lands, then compare with `harness/reads/output.ts` (add an existing thread to its transcript cases).
+- **V1 transcripts.** `orch_read.Transcripts.Migrated` fails for a V1 thread whose messages are not imported yet, where TypeScript
+  imports them on that read. Needs `LegacyV1ThreadImporter` as a layer of the same service.
+- **`thread-content.purge`.** The handler (`Output.Effects`) is not in `orch_output.Live`: the server has no outbox worker and no
+  `orch_model.Effects.None` to wrap. Until then a deleted thread is purged by the next history pass, within six hours.
+- **Nobody appends live output yet**, and nothing watches `orch_read.viewing_topic`: `subscribeCommandOutput` shows stored output
+  until the provider hosts call `CommandOutput.append`.
+- **Causes.** The three error answers leave out `cause`; TypeScript sends its internal error text there.
+- **Text cut inside a surrogate pair** never holds half a character here. JavaScript can keep a lone half in the middle of a
+  final output of more than 256 K units that has no line break near the cut.

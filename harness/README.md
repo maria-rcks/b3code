@@ -48,6 +48,11 @@ harness/run.sh <vm> 'T3_BLOOD=~/t3-blood node policy.ts'   # both servers under 
 Compares starts, exit codes, refusals, what clients are told, effective settings, refused writes, the
 saved file and the `tailscale` commands run. `tools/policy/diff.sh ~/t3code` compares the rules alone on
 about 2300 generated policies and 12000 writes.
+## Reads over one database
+
+`reads/output.ts` fills a database with random turn items of every shape, starts both servers on copies of it and compares
+`getTurnItem`, `subscribeCommandOutput`, the preview theme stream and the transcript route, with bytes and latency:
+`harness/run.sh <vm> 'T3_BLOOD=~/t3-blood node reads/output.ts --items 600'`, about a minute.
 
 ## Benchmark
 
