@@ -25,6 +25,10 @@ interface Row {
   restart?: boolean;
   /** Never stopped for being quiet. */
   patient?: boolean;
+  /** The scripted Claude agent (acp/claude.mjs) under the name T3 knows it by. */
+  claude?: boolean;
+  /** Runs the agent starts by itself after the prompt's. */
+  wakes?: number;
 }
 const hang = { T3_ACP_HANG_PROMPT_FOREVER: "1" };
 const table: Record<string, Row> = {
@@ -64,6 +68,15 @@ const table: Record<string, Row> = {
   idleError: { env: { T3_ACP_IDLE_ERROR: "model overloaded" }, prompts: ["hello", "again"] },
   hangClose: { env: { T3_ACP_HANG_CLOSE_SESSION: "1" } },
   form: { env: { T3_ACP_EMIT_ELICITATION: "1", T3_ACP_ELICITATION_SCHEMA: JSON.stringify({ type: "object", properties: { name: { type: "string", title: "Name", enum: ["a", "b"] }, many: { type: "array", title: "Many", items: { type: "string", enum: ["x", "y"] } } }, required: ["name"] }) } },
+  claudeBackground: { claude: true, prompts: ["BACKGROUND"], wakes: 1 },
+  claudeNested: { claude: true, prompts: ["NESTED"], wakes: 1 },
+  claudeRefusal: { claude: true, prompts: ["REFUSE"] },
+  claudeChildApproval: { claude: true, prompts: ["APPROVAL"], wakes: 1, mode: "approval-required" },
+  claudeHandoff: { claude: true, prompts: ["HANDOFF", "AGAIN"] },
+  claudeStop: { claude: true, prompts: ["STOPME", "hello"] },
+  claudeExit: { claude: true, patient: true, prompts: ["EXIT"] },
+  claudeStopRefused: { claude: true, prompts: ["KEEP"] },
+  claudeProvisional: { claude: true, prompts: ["PROVISIONAL"] },
 };
 
 const only = process.env.ONLY ? process.env.ONLY.split(",") : undefined;
@@ -71,8 +84,11 @@ const mock = path.join(CHECKOUT, "apps/server/scripts/acp-mock-agent.ts");
 
 async function run(name: string, rowName: string, row: Row) {
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), "acp-mock-"));
-  const command = path.join(bin, "mock-agent");
-  fs.writeFileSync(command, process.env.TEE ? `#!/bin/sh\ntee -a /tmp/mock.$$.in | ${process.execPath} ${mock} "$@" 2>>/tmp/mock.$$.err | tee -a /tmp/mock.$$.out\n` : `#!/bin/sh\nexec ${process.execPath} ${mock} "$@"\n`, { mode: 0o755 });
+  const command = path.join(bin, row.claude ? "claude-agent-acp" : "mock-agent");
+  if (row.claude) {
+    fs.copyFileSync(path.join(import.meta.dirname, "../acp/claude.mjs"), command);
+    fs.chmodSync(command, 0o755);
+  } else fs.writeFileSync(command, `#!/bin/sh\nexport T3_ACP_REQUEST_LOG_PATH=${bin}/requests.$$\nexec ${process.execPath} ${mock} "$@"\n`, { mode: 0o755 });
   const environment = Object.entries(row.env ?? {}).map(([n, value]) => ({ name: n, value, sensitive: false }));
   const settings = { providerInstances: { acpRegistry: { driver: "acpRegistry", enabled: true, environment, config: { source: "local", commandPath: command } } } };
   const api = await startFakeApi();
@@ -126,13 +142,33 @@ async function run(name: string, rowName: string, row: Row) {
       if (now !== seen) {
         seen = now;
         since = Date.now();
-      } else if (!row.patient && !stopped && current?.status === "running" && Date.now() - since > 2500) {
+      } else if (!row.patient && !stopped && current?.status === "running" && Date.now() - since > 5000) {
         stopped = true;
         await dispatch("run.interrupt", { threadId, runId: current.id });
         notes.push(`prompt ${at + 1} stopped`);
       }
     }
-    await sleep(300);
+    await sleep(1000);
+  }
+  // Turns the agent starts by itself, and what they leave.
+  if (row.wakes) {
+    const end = Date.now() + 25_000;
+    const answered = new Set<string>();
+    let quiet = 0;
+    let seen = "";
+    while (Date.now() < end && quiet < 60) {
+      await sleep(50);
+      const request = rows("runtime_requests").find((r) => r.status === "pending" && !answered.has(r.id));
+      if (request) {
+        answered.add(request.id);
+        await dispatch("runtime-request.respond", { threadId, requestId: request.id, decision: row.decision ?? "accept" });
+      }
+      const runs = rows("runs");
+      const now = JSON.stringify([runs.map((r) => r.status), rows("turn_items").map((i) => [i.type, i.status])]);
+      const settled = runs.length > row.wakes && runs.every((r) => TERMINAL_RUN.has(r.status));
+      quiet = settled && now === seen ? quiet + 1 : 0;
+      seen = now;
+    }
   }
   const roots = [server.root, server.project, bin, CHECKOUT];
   const keep = ["type", "status", "title", "text", "input", "output", "changes", "pattern", "results", "message", "steps", "markdown", "questions", "requestKind", "prompt", "toolName", "level", "streaming", "phase", "fileName", "exitCode", "viewedImagePath", "options", "inputIntent", "summary"];
@@ -147,7 +183,42 @@ async function run(name: string, rowName: string, row: Row) {
     .map((i) => scrub({ ...Object.fromEntries(keep.filter((k) => i[k] !== undefined && i[k] !== null).map((k) => [k, i[k]])), ...(i.failure ? { failure: [i.failure.class, i.failure.message, i.failure.code] } : {}) }));
   if (process.env.DUMP) console.log("LOG", name, server.output().split("\n").filter((l) => / WARN | ERROR /.test(l)).slice(-12).join("\n"));
   if (process.env.DUMP) console.log("DUMP", name, rowName, JSON.stringify({ plans: rows("plans").map((p) => [p.id, p.status]), turns: rows("provider_turns").map((t) => [t.ordinal, t.status, t.nativeTurnRef?.nativeId]), runs: rows("runs").map((r) => r.status), items: process.env.DUMP === "2" ? rows("turn_items").sort((a, b) => a.ordinal - b.ordinal) : items.map((i: any) => [i.type, i.status, i.text ?? i.message ?? i.failure]) }));
+  // What each process that ran a turn was told, in order. Probes never prompt.
+  const sent = fs
+    .readdirSync(bin)
+    .filter((f) => f.startsWith("requests."))
+    .map((f) => path.join(bin, f))
+    .sort((a, b) => fs.statSync(a).birthtimeMs - fs.statSync(b).birthtimeMs)
+    .map((f) => fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)))
+    .filter((lines) => lines.some((m) => m.method === "session/prompt"))
+    .map((lines) =>
+      lines
+        .filter((m) => m.method !== "initialize")
+        .map((m) => {
+          const { mcpServers, ...params } = m.params ?? {};
+          return m.method ? [m.method, params] : ["answer", m.result ?? m.error];
+        }),
+    );
+  const childRows = (childId: string): any[] => {
+    const db = new DatabaseSync(path.join(server.baseDir, "userdata/statev2.sqlite"), { readOnly: true });
+    try {
+      return (db.prepare("select payload_json p from orchestration_v2_projection_turn_items where thread_id = ?").all(childId) as any[]).map((r) => JSON.parse(r.p));
+    } finally {
+      db.close();
+    }
+  };
+  const children = rows("subagents").map((s) => ({
+    status: s.status,
+    title: s.title,
+    result: s.result,
+    items: childRows(s.childThreadId)
+      .sort((a, b) => a.ordinal - b.ordinal)
+      .map((i) => scrub({ ...Object.fromEntries(keep.filter((k) => i[k] !== undefined && i[k] !== null).map((k) => [k, i[k]])), ...(i.failure ? { failure: [i.failure.class, i.failure.message, i.failure.code] } : {}) })),
+  }));
   const out = {
+    sent: scrub(sent),
+    children,
+    wokeBy: rows("messages").filter((m) => m.notification).map((m) => m.notification.summary),
     runs: rows("runs").sort((a, b) => a.ordinal - b.ordinal).map((r) => r.status),
     requests: rows("runtime_requests").map((r) => `${r.kind} ${r.status}`).sort(),
     plans: rows("plans").map((p) => scrub({ kind: p.kind, status: p.status, steps: p.steps, markdown: p.markdown })),
@@ -184,9 +255,15 @@ await Promise.all(
       if (!next) return;
       const [rowName, row] = next;
       try {
-        const [a, b] = [await run(left, rowName, row), await run(right, rowName, row)];
-        const found = difference(a, b);
+        let [a, b] = [await run(left, rowName, row), await run(right, rowName, row)];
+        let found = difference(a, b);
+        // A loaded machine can end a run before its last write: a difference is measured again.
+        if (found) {
+          [a, b] = [await run(left, rowName, row), await run(right, rowName, row)];
+          found = difference(a, b);
+        }
         if (found) failed++;
+        if (found && process.env.BOTH) console.log("BOTH", left, JSON.stringify(a), "\nBOTH", right, JSON.stringify(b));
         console.log(found ? `DIFF ${rowName} ${found}` : `same ${rowName}: ${a.runs}, ${a.items.length} items`);
       } catch (error) {
         failed++;

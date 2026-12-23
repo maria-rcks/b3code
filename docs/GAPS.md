@@ -426,19 +426,13 @@ Gaps in what is ported:
 ## orch_run (sessions, turns, recovery)
 
 The turn scenarios of `harness/runs/scenarios.ts` store the same items as the TypeScript server for Claude, Codex, OpenCode, OpenCode 2,
-Pi, Muse and Replay. Not ported:
+Pi, Muse and Replay. `harness/lifecycle-cross.ts` compares whole sequences of commands and turns, `harness/replays/run.ts` the TypeScript
+repo's recorded fixtures through both servers. Left:
 
-- **`/logout`** as a message starts an ordinary turn; TypeScript signs the provider out and records a command. Needs the accounts of `providers`.
-- **A worktree that was deleted** is not checked out again when the next turn starts: the run fails with the missing folder's message
-  (`restoreMissingWorktree`). `pkg/folders/restore.blood` has the pieces.
-- **Composer context and citations** (`composerContextReferences.ts`, `assistantCitations.ts`): the prompt is the message's text, without the
-  records quotes and element picks refer to.
-- **Extra folders of a project** are not in the runtime policy, so agents hear of the main folder only.
-- **Retry stall**: a provider that keeps announcing a retry for 15 minutes is not ended; Claude's own watchdog covers Claude.
-- **Reset time from a usage hub** when a proxied CLI drops it (`usageLimitResets.resetAt`): such a run is not armed to go on.
-- **Images inside tool output** are stored as they come; TypeScript moves their bytes out (`toolOutputImageBytes.ts`).
-- **Unloading one idle thread** of a session several threads share: the session ends as a whole after two idle minutes.
-- **Run metrics** (`RunMetrics.ts`): no counters or queue-wait times.
+- **Linked environments and a loaded thread**: TypeScript unloads an idle thread of a shared session when linked environments appear or go
+  (`unloadForLinkedEnvironments`), so its tools match; here they change with the thread's next load.
+- **A thread moved to another session** (`awaitClosed`) is unloaded without waiting for the provider to close it.
+- **Replay fixtures below the process** (Cursor's SDK, OpenCode's HTTP) and those that move the test clock do not run in `harness/replays`.
 - After a crash of OpenCode's server the next message fails once, in TypeScript too; after a Codex crash both leave the cut reply `running`.
 
 ## orch_core
