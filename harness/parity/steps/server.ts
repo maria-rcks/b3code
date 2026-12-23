@@ -141,14 +141,15 @@ export const serverGroups: Group[] = [
       await t.call("provider.auth.logout", { instanceId });
       await t.stream("provider.auth.subscribe", { instanceId }, {});
       await t.call("provider.chatgpt.reconnect-profile", { instanceId, methodId: "m" });
-      await t.denied("provider.chatgpt.import-profile", {
-        instanceId,
-        profile: {
-          registration: { clientId: "c" },
-          credentials: { clientId: "c", accessToken: "a", refreshToken: null, idToken: "i", issuer: "x", expiresAt: 1, earliestRefreshAt: null, scopes: [], subject: "s", email: null },
-        },
+      // TypeScript decodes before it checks the scope, so only a well-formed profile tests the scope alike.
+      const profile = (clientId: string) => ({
+        registration: { clientId },
+        credentials: { clientId, accessToken: "a", refreshToken: null, idToken: "i", issuer: "x", expiresAt: 1, earliestRefreshAt: null, scopes: [], subject: "s", email: null },
       });
-      await t.stream("provider.chatgpt.handoff.subscribe", { instanceId, environmentId: "e", attemptId: "a", returnUrl: "http://localhost", profile: null }, {});
+      await t.denied("provider.chatgpt.import-profile", { instanceId, profile: profile("oaiapp_c") });
+      await t.call("provider.chatgpt.import-profile", { instanceId, profile: profile("oaiapp_c") }, { label: "unknown instance" });
+      await t.call("provider.chatgpt.import-profile", { instanceId, profile: profile("c") }, { label: "malformed" });
+      await t.stream("provider.chatgpt.handoff.subscribe", { instanceId, environmentId: "e", attemptId: "a", returnUrl: "http://localhost", profile: null }, { fold: (item) => item.state?.phase ?? item.phase });
       await t.call("provider.consumeResetCredit", { instanceId });
       await t.denied("provider.install.start", { instanceId: "codex" });
       await t.call("provider.install.cancel", { instanceId, operationId: "o" });
