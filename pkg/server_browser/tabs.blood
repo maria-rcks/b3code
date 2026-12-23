@@ -1,0 +1,542 @@
+/// A preview session's page: made when the session opens, set up as Playwright sets one up, and
+/// torn down with it.
+///
+/// Covers [[tab_key]], [[ensure_tab]], [[drop_tab]], [[apply_setting]], [[apply_rendering]],
+/// [[apply_zoom]], [[broadcast_viewport]], [[live_snapshot]], [[fixed_size]].
+namespace server_browser
+
+const AGENT_TAB_LIMIT: u64 = 8
+const SERVER_TAB_LIMIT: u64 = 32
+const FILL_WIDTH: i64 = 1280
+const FILL_HEIGHT: i64 = 800
+const CLOSE_GRACE_MS: i64 = 5_000
+
+const TITLE_SCRIPT: str = "(() => { if (window !== window.top) return; let last = document.title, head, root, title; const changed = () => { if (document.title !== last) { last = document.title; globalThis.__t3TitleChanged?.(''); } }; const observer = new MutationObserver(() => { changed(); if (head !== document.head || root !== document.documentElement || title !== document.querySelector('title')) observe(); }); const observe = () => { observer.disconnect(); observer.observe(document, { childList: true }); root = document.documentElement; head = document.head; title = document.querySelector('title'); if (root) observer.observe(root, { childList: true }); if (head) observer.observe(head, { subtree: true, childList: true, characterData: true }); if (title && !head?.contains(title)) { observer.observe(title, { subtree: true, childList: true, characterData: true }); for (let a = title.parentElement; a; a = a.parentElement) observer.observe(a, { childList: true }); } }; observe(); })()"
+
+// Chromium shares its clipboard across contexts; real copy and cut keys are captured in a world
+// the page cannot reach.
+const CLIPBOARD_SCRIPT: str = "(() => { let keying = false; const copies = []; addEventListener('keydown', (event) => { if (!event.isTrusted || event.altKey || event.ctrlKey === event.metaKey) return; const key = event.key.toLowerCase(); if (key !== 'c' && key !== 'x') return; keying = true; copies.push({ at: Date.now(), text: '' }); setTimeout(() => { keying = false; }); }, true); const selection = () => { let field = document.activeElement; while (field?.shadowRoot?.activeElement) field = field.shadowRoot.activeElement; if ((field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) && field.selectionStart !== null) return field.value.slice(field.selectionStart, field.selectionEnd ?? field.selectionStart); return String(document.getSelection() ?? ''); }; const record = (text) => { const copy = copies.at(-1); if (copy) copy.text = String(text ?? '').slice(0, 1048576); }; const snapshot = (event) => { if (keying && event.isTrusted) record(selection()); }; const replace = (event) => { if (keying && event.isTrusted && event.defaultPrevented) record(event.clipboardData?.getData('text/plain')); }; for (const type of ['copy', 'cut']) { addEventListener(type, snapshot, true); addEventListener(type, replace); } globalThis.takeCopy = (since, until) => { while (copies.length > 0 && copies[0].at < since) copies.shift(); return copies[0] && copies[0].at <= until ? copies.shift().text : ''; }; })();"
+pub const CLIPBOARD_WORLD: str = "t3-preview-clipboard"
+
+pub fn tab_key(thread_id: str, tab_id: str) -> str { "$thread_id\n$tab_id" }
+
+pub fn live_snapshot(thread_id: str, tab_id: str) -> Option<contracts.PreviewSessionSnapshot> needs { preview.Sessions } {
+    for s in preview.Sessions.list(thread_id).sessions {
+        if s.tab_id == tab_id && s.runtime is .Some(r) && r is .Server { return .Some(s.clone()) }
+    }
+    .None
+}
+
+pub fn fixed_size(setting: contracts.PreviewViewportSetting) -> Option<(i64, i64)> {
+    match setting {
+        .Fill(_) => .None
+        .Freeform(f) => .Some((f.width, f.height))
+        .Preset(p) => .Some((p.width, p.height))
+    }
+}
+
+pub fn setting_json(setting: contracts.PreviewViewportSetting) -> str { contracts.encode<contracts.PreviewViewportSetting>(setting) }
+
+priv struct Size { width: i64, height: i64, zoom: f64, desktop: bool, found: bool }
+
+priv fn size_now(s: State, key: str) -> Size {
+    match (s.tabs.get_view(key)) {
+        .Some(t) => Size { width: t.width, height: t.height, zoom: t.zoom, desktop: t.desktop, found: true }
+        .None => Size { width: 0, height: 0, zoom: 1.0, desktop: false, found: false }
+    }
+}
+
+priv fn size_of_tab(key: str) -> Size needs { World } {
+    let out = Size { width: 0, height: 0, zoom: 1.0, desktop: false, found: false }
+    World.with({ mut s => out = size_now(s, key) })
+    out
+}
+
+priv fn whole_pixels(n: f64) -> i64 { std.num.max(1, (n + 0.5).to_i64()) }
+
+/// The CSS size pages lay out in.
+pub fn layout_size(key: str) -> (i64, i64) needs { Io } {
+    let size = size_of_tab(key)
+    if size.desktop {
+        let measured = try measure_desktop(key)
+        if measured is .Ok(m) { return m }
+        return (size.width, size.height)
+    }
+    (whole_pixels(size.width.to_f64() / size.zoom), whole_pixels(size.height.to_f64() / size.zoom))
+}
+
+priv fn keep_size(mut s: State, key: str, width: i64, height: i64) {
+    with_tab(mut s.tabs, key, { mut t =>
+        t.width = width
+        t.height = height
+        t.measured = true
+    })
+}
+
+/// A desktop page's size, read where page script cannot override it.
+pub fn measure_desktop(key: str) -> (i64, i64) needs { Io } fails { Fault } {
+    let w = main_world(key)?
+    let answer = session_call(key, w.session, "Runtime.evaluate", "{\"expression\":\"({ width: innerWidth, height: innerHeight })\",\"contextId\":${w.context},\"returnByValue\":true}", 1_000)?
+    let value = at(at(answer, "result"), "value")
+    let width = int_at(value, "width")
+    let height = int_at(value, "height")
+    if width <= 0 || height <= 0 { fail fault("The desktop page has no size.") }
+    World.with({ mut s => keep_size(mut s, key, width, height) })
+    (width, height)
+}
+
+pub fn emulate_viewport(key: str) needs { Io } fails { Fault } {
+    let size = size_of_tab(key)
+    if !size.found || size.desktop { return }
+    let width: i64 = size.width
+    let height: i64 = size.height
+    let scale = 2.0
+    if size.zoom != 1.0 {
+        width = whole_pixels(size.width.to_f64() / size.zoom)
+        height = whole_pixels(size.height.to_f64() / size.zoom)
+        scale = 2.0 * size.zoom
+    }
+    let _ = tab_call(key, "Emulation.setDeviceMetricsOverride", "{\"mobile\":false,\"width\":$width,\"height\":$height,\"deviceScaleFactor\":${number(scale)},\"screenWidth\":$width,\"screenHeight\":$height}")?
+}
+
+priv fn push_viewport(mut s: State, key: str, width: i64, height: i64) needs { agentproc.WakeSys } {
+    let .Some(t) = s.tabs.get_view(key) else { return }
+    let ids: Vec<str> = t.viewers.clone()
+    for id in ids { offer(mut s, id, .State { slot: "viewport", json: "{\"type\":\"viewport\",\"width\":$width,\"height\":$height}" }) }
+}
+
+pub fn broadcast_viewport(key: str) needs { Io } {
+    if !size_of_tab(key).found { return }
+    let size = layout_size(key)
+    World.with({ mut s => push_viewport(mut s, key, size.0, size.1) })
+}
+
+priv fn newest_request(s: State, key: str) -> Option<(i64, i64)> {
+    let .Some(t) = s.tabs.get_view(key) else { return .None }
+    let best: u64 = 0
+    let size: Option<(i64, i64)> = .None
+    for id in t.viewers {
+        if s.viewers.get_view(id) is .Some(v) && v.requested_order > best {
+            best = v.requested_order
+            size = .Some((v.requested_width, v.requested_height))
+        }
+    }
+    size
+}
+
+priv fn remember_setting(mut s: State, key: str, setting: contracts.PreviewViewportSetting) {
+    with_tab(mut s.tabs, key, { mut t => t.setting = setting.clone() })
+}
+
+/// Gives the page the size its setting asks for; fill follows the newest viewer.
+pub fn apply_setting(key: str, setting: contracts.PreviewViewportSetting) needs { Io } fails { Fault } {
+    let requested: Option<(i64, i64)> = .None
+    World.with({ mut s =>
+        remember_setting(mut s, key, setting)
+        requested = newest_request(s, key)
+    })
+    if size_of_tab(key).desktop {
+        let offered: Option<(i64, i64)> = match setting { .Fill(_) => requested, _ => .None }
+        desktop_viewer_size(key, offered)
+        return
+    }
+    let size = fixed_size(setting) ?? requested ?? (FILL_WIDTH, FILL_HEIGHT)
+    World.with({ mut s => keep_size(mut s, key, size.0, size.1) })
+    emulate_viewport(key)?
+    broadcast_viewport(key)
+}
+
+priv struct Look { scheme: str, zoom: f64, desktop: bool, found: bool }
+
+priv fn look_of(s: State, key: str) -> Look {
+    match (s.tabs.get_view(key)) {
+        .Some(t) => Look { scheme: t.color_scheme.clone(), zoom: t.zoom, desktop: t.desktop, found: true }
+        .None => Look { scheme: "system", zoom: 1.0, desktop: false, found: false }
+    }
+}
+
+priv fn keep_look(mut s: State, key: str, scheme: str, zoom: f64) {
+    with_tab(mut s.tabs, key, { mut t =>
+        t.color_scheme = scheme.clone()
+        t.zoom = zoom
+    })
+}
+
+/// The colour scheme and zoom the session records.
+pub fn apply_rendering(key: str, snapshot: contracts.PreviewSessionSnapshot) needs { Io } fails { Fault } {
+    let json = parse(contracts.encode<contracts.PreviewSessionSnapshot>(snapshot))
+    let scheme: str = opt_text_at(json, "colorScheme") ?? "system"
+    let zoom = num_at(json, "zoomFactor", 1.0)
+    let now = Look { scheme: "system", zoom: 1.0, desktop: false, found: false }
+    World.with({ mut s => now = look_of(s, key) })
+    if !now.found { return }
+    if scheme != now.scheme {
+        let value: str = if scheme == "system" { "" } else { scheme.clone() }
+        let _ = tab_call(key, "Emulation.setEmulatedMedia", "{\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":${quoted(value)}}]}")?
+    }
+    let zoomed = zoom != now.zoom && !now.desktop
+    World.with({ mut s => keep_look(mut s, key, scheme, if now.desktop { now.zoom } else { zoom }) })
+    if zoomed {
+        emulate_viewport(key)?
+        broadcast_viewport(key)
+    }
+}
+
+// ---- creating
+
+priv fn open_count(s: State) -> u64 {
+    let n = s.tabs.len()
+    for k in s.pending.keys_view() { if !s.tabs.contains(k) { n += 1 } }
+    n
+}
+
+priv fn agent_count(s: State, agent: str) -> u64 {
+    let n: u64 = 0
+    for k in s.tabs.keys_view() { if s.tabs.get_view(k) is .Some(t) && t.control.agent == .Some(agent.clone()) { n += 1 } }
+    for k in s.pending.keys_view() { if !s.tabs.contains(k) && s.pending.get_view(k) is .Some(a) && a == agent { n += 1 } }
+    n
+}
+
+pub fn server_full(s: State) -> bool { open_count(s) >= SERVER_TAB_LIMIT }
+
+pub fn agent_full(s: State, agent: str) -> bool { agent_count(s, agent) >= AGENT_TAB_LIMIT }
+
+pub fn tab_limit_fault() -> Fault {
+    fault("Too many server browser tabs are open ($AGENT_TAB_LIMIT per agent session, $SERVER_TAB_LIMIT per server). Close one with t3_preview_close or reuse one from preview_status tabs.", INTERRUPTED, "\"tabLimit\"")
+}
+
+priv struct Where { browser: u64 = 0, context: str = "", isolated: bool = false, product: str = "", user_agent: str = "" }
+
+priv fn shared_context(s: State, name: str) -> str { s.contexts.lookup(name) ?? "" }
+
+priv fn keep_context(mut s: State, name: str, context: str) { s.contexts.insert(name.clone(), context.clone()) }
+
+priv fn downloads_root() -> str needs { core.Config } { std.path.join(root_dir(), "downloads") }
+
+priv fn prepare_context(browser: u64, context: str) needs { Io, core.Config, std.sys.Fs } fails { CdpError } {
+    let where_: str = if context.is_empty() { "" } else { ",\"browserContextId\":${quoted(context)}" }
+    let _ = call(browser, "", "Browser.grantPermissions", "{\"permissions\":[\"clipboardSanitizedWrite\"]$where_}")?
+    let incoming = std.path.join(downloads_root(), "incoming")
+    let _ = try std.sys.Fs.make_dir_all(incoming)
+    let _ = call(browser, "", "Browser.setDownloadBehavior", "{\"behavior\":\"allowAndName\",\"downloadPath\":${quoted(incoming)},\"eventsEnabled\":true$where_}")?
+}
+
+/// The browser and context a tab of this session lives in. An agent's tab with no profile, and an
+/// incognito one, keep nothing.
+priv fn place(snapshot: contracts.PreviewSessionSnapshot) -> Where needs { Io, core.Config, std.sys.Fs, std.sys.Random, core.Spawner } fails { CdpError } {
+    let profile: str = snapshot.profile_id ?? "default"
+    let isolated = (snapshot.automation_owner.is_some() && snapshot.profile_id.is_none()) || snapshot.profile_id == .Some(INCOGNITO)
+    let launched = acquire(if isolated { "shared" } else { "profile:$profile" })?
+    let out = Where { browser: launched.id, isolated, product: launched.product.clone(), user_agent: launched.user_agent.clone() }
+    if isolated {
+        // An agent's own context; incognito tabs share one per tab too, as an isolation key does.
+        out.context = text_at(call(launched.id, "", "Target.createBrowserContext", "{\"disposeOnDetach\":false}")?, "browserContextId")
+        prepare_context(launched.id, out.context)?
+        return out
+    }
+    let name = "${launched.id}:$profile"
+    let known: str = ""
+    World.with({ mut s => known = shared_context(s, name) })
+    if known.is_empty() {
+        prepare_context(launched.id, "")?
+        World.with({ mut s => keep_context(mut s, name, "default") })
+    }
+    out
+}
+
+priv fn keep_adopted(mut s: State, key: str) -> Option<Adopted> { s.adopted.remove(key) }
+
+priv fn claim_target(mut s: State, target: str) { let _ = s.attached.remove(target) }
+
+priv fn install_tab(mut s: State, key: str, tab: Tab) {
+    s.sessions.insert(tab.session.clone(), key.clone())
+    s.tabs.insert(key.clone(), tab.clone())
+    s.ref_sequence += 1
+}
+
+priv fn main_frame_of(mut s: State, key: str, frame: std.json.Value) {
+    let id = text_at(frame, "id")
+    let url = "${text_at(frame, "url")}${text_at(frame, "urlFragment")}"
+    let loader = text_at(frame, "loaderId")
+    with_tab(mut s.tabs, key, { mut t =>
+        if frame_index(t, id).is_none() {
+            t.frames.push(Frame { id: id.clone(), parent: "", session: t.session.clone(), seq: 0, url: url.clone(), loader: loader.clone() })
+        }
+    })
+}
+
+/// Chrome's own name in the user agent and the client hints, which sites compare.
+priv fn chrome_identity(product: str, user_agent: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(slash) = try product.find("/") else { return .None }
+    let name = product[0..slash]
+    if name != "Chrome" && name != "HeadlessChrome" { return .None }
+    let full: str = product[slash + 1..product.len()].clone()
+    let major: str = full.split(".")[0].clone()
+    let agent = present(user_agent, major)
+    let brands = "[{\"brand\":\"Chromium\",\"version\":\"$major\"},{\"brand\":\"Google Chrome\",\"version\":\"$major\"},{\"brand\":\"Not A(Brand\",\"version\":\"99\"}]"
+    let fulls = "[{\"brand\":\"Chromium\",\"version\":\"$full\"},{\"brand\":\"Google Chrome\",\"version\":\"$full\"},{\"brand\":\"Not A(Brand\",\"version\":\"99.0.0.0\"}]"
+    let release: str = file_text("/proc/sys/kernel/osrelease").trim().clone()
+    let arm = file_text("/proc/sys/kernel/arch").starts_with("aarch64")
+    let arch: str = if arm { "arm" } else { "x86" }
+    .Some("{\"userAgent\":${quoted(agent)},\"userAgentMetadata\":{\"brands\":$brands,\"fullVersionList\":$fulls,\"platform\":\"Linux\",\"platformVersion\":${quoted(release)},\"architecture\":\"$arch\",\"bitness\":\"64\",\"model\":\"\",\"mobile\":false,\"wow64\":false}}")
+}
+
+priv fn present(user_agent: str, major: str) -> str {
+    let .Ok(start) = try user_agent.find("HeadlessChrome/") else { return user_agent.clone() }
+    let end = start + 15
+    while end < user_agent.len() && ((user_agent.byte(end) >= '0' && user_agent.byte(end) <= '9') || user_agent.byte(end) == '.') { end += 1 }
+    let head: str = user_agent[0..start].clone()
+    let tail: str = user_agent[end..user_agent.len()].clone()
+    "${head}Chrome/$major.0.0.0$tail"
+}
+
+priv fn set_up_session(key: str, place_: Where, desktop: bool, adopted: bool) needs { Io, std.sys.Fs } fails { Fault } {
+    let _ = tab_call(key, "Page.enable", "{}")?
+    let tree = tab_call(key, "Page.getFrameTree", "{}")?
+    let frame = at(at(tree, "frameTree"), "frame")
+    World.with({ mut s => main_frame_of(mut s, key, frame) })
+    for method in ["Runtime.enable", "Log.enable", "Network.enable", "Inspector.enable"] { let _ = tab_call(key, method, "{}")? }
+    let _ = tab_call(key, "Page.setLifecycleEventsEnabled", "{\"enabled\":true}")?
+    if !desktop {
+        let _ = tab_call(key, "Target.setAutoAttach", "{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true}")?
+        let _ = tab_call(key, "Emulation.setFocusEmulationEnabled", "{\"enabled\":true}")?
+        let _ = tab_call(key, "Page.setInterceptFileChooserDialog", "{\"enabled\":true}")?
+    }
+    // Desktop tabs keep the desktop shell's own handling of HTTP auth.
+    let auth: str = if desktop { "" } else { "{\"urlPattern\":\"*\",\"resourceType\":\"Document\",\"requestStage\":\"Request\"}," }
+    let _ = tab_call(key, "Fetch.enable", "{\"patterns\":[$auth{\"urlPattern\":\"*/api/assets/*\",\"resourceType\":\"Document\",\"requestStage\":\"Response\"}],\"handleAuthRequests\":${!desktop}}")?
+    // The desktop's page is already a normal browser.
+    if !desktop && chrome_identity(place_.product, place_.user_agent) is .Some(identity) { let _ = tab_call(key, "Emulation.setUserAgentOverride", identity)? }
+    let _ = tab_call(key, "Runtime.addBinding", "{\"name\":\"$TITLE_BINDING\",\"executionContextName\":\"t3-preview-title\"}")?
+    let _ = tab_call(key, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quoted(TITLE_SCRIPT)},\"worldName\":\"t3-preview-title\",\"runImmediately\":true}")?
+    if !desktop {
+        let _ = tab_call(key, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quoted(CLIPBOARD_SCRIPT)},\"worldName\":\"$CLIPBOARD_WORLD\",\"runImmediately\":true}")?
+        emulate_viewport(key)?
+    }
+    let _ = tab_call(key, "Runtime.runIfWaitingForDebugger", "{}")?
+    let _ = adopted
+}
+
+priv struct Made { target: str, session: str }
+
+priv fn new_page(browser: u64, context: str) -> Made needs { Io } fails { CdpError } {
+    let where_: str = if context.is_empty() || context == "default" { "" } else { ",\"browserContextId\":${quoted(context)}" }
+    let made = try call(browser, "", "Target.createTarget", "{\"url\":\"about:blank\"$where_}")
+    let target: str = match made { .Ok(m) => text_at(m, "targetId"), .Err(e) => fail CdpError { reason: e.reason.clone(), timeout: e.timeout } }
+    let session = await_attached(target)?
+    Made { target, session }
+}
+
+priv fn pending_closed(mut s: State, key: str) -> bool {
+    let rest: Vec<str> = []
+    let found = false
+    for k in s.closed_pending { if k == key { found = true } else { rest.push(k.clone()) } }
+    s.closed_pending = rest
+    found
+}
+
+priv fn start_navigation(key: str, url: str) needs { Io } {
+    let h = try handle_of(key)
+    let .Ok(tab) = h else { return }
+    post(tab.browser, tab.session, "Page.navigate", "{\"url\":${quoted(url)}}")
+}
+
+priv fn set_up_tab(snapshot: contracts.PreviewSessionSnapshot, crashed_url: str) needs { Io, core.Config, std.sys.Fs, std.sys.Random, core.Spawner, preview.Sessions } fails { Fault } {
+    let thread: str = snapshot.thread_id.clone()
+    let tab_id: str = snapshot.tab_id.clone()
+    let key = tab_key(thread, tab_id)
+    let adopted: Option<Adopted> = .None
+    World.with({ mut s => adopted = keep_adopted(mut s, key) })
+    let desktop = adopted.is_none() && desktop_renders(snapshot)
+    // Otherwise a desktop that attaches late, or has no channel to draw it, shows its own page.
+    if !desktop { let _ = try preview.Sessions.mark_headless(thread, tab_id) }
+    let where_ = Where {}
+    let made = Made { target: "", session: "" }
+    if desktop {
+        where_.browser = desktop_connect(key)?
+    } else if adopted is .Some(popup) {
+        where_.browser = popup.browser
+        where_.context = popup.context.clone()
+        let version = try call(popup.browser, "", "Browser.getVersion", "{}")
+        if version is .Ok(v) {
+            where_.product = text_at(v, "product")
+            where_.user_agent = text_at(v, "userAgent")
+        }
+        made = Made { target: popup.target.clone(), session: popup.session.clone() }
+        World.with({ mut s => claim_target(mut s, popup.target) })
+    } else {
+        let placed = try place(snapshot)
+        match placed {
+            .Ok(p) => where_ = Where { browser: p.browser, context: p.context.clone(), isolated: p.isolated, product: p.product.clone(), user_agent: p.user_agent.clone() }
+            .Err(e) => fail fault(e.reason)
+        }
+        let page = try new_page(where_.browser, where_.context)
+        match page {
+            .Ok(p) => made = Made { target: p.target.clone(), session: p.session.clone() }
+            .Err(e) => {
+                release_browser(where_.browser)
+                fail fault(e.reason)
+            }
+        }
+    }
+    let now = core.now_ms()
+    let initial = parse(contracts.encode<contracts.PreviewSessionSnapshot>(snapshot))
+    let nav = at(initial, "navStatus")
+    let crash: Option<LoadError> = if !desktop && adopted.is_none() && text_at(nav, "_tag") == "LoadFailed" {
+        .Some(LoadError { url: text_at(nav, "url"), code: int_at(nav, "code"), description: text_at(nav, "description") })
+    } else { .None }
+    let setting: contracts.PreviewViewportSetting = snapshot.viewport ?? .Fill(contracts.PreviewViewportSettingFill {})
+    let size = fixed_size(setting) ?? (FILL_WIDTH, FILL_HEIGHT)
+    let tab = Tab {
+        thread_id: thread.clone(),
+        tab_id: tab_id.clone(),
+        browser: where_.browser,
+        target: made.target.clone(),
+        session: made.session.clone(),
+        context: if where_.isolated { where_.context.clone() } else { "" },
+        desktop,
+        profile_id: snapshot.profile_id.clone(),
+        opener: match adopted { .Some(a) => .Some(a.opener.clone()), .None => .None },
+        created_at: now,
+        used_at: now,
+        control: Control { agent: snapshot.automation_owner.clone() },
+        utility: Map.new(),
+        requests: Map.new(),
+        refs: Map.new(),
+        setting: setting.clone(),
+        width: size.0,
+        height: size.1,
+        crash,
+        crashed_url: crashed_url.clone(),
+        intercepting_files: !desktop,
+    }
+    World.with({ mut s => install_tab(mut s, key, tab) })
+    set_up_session(key, where_, desktop, adopted.is_some())?
+    World.with({ mut s => invalidate_refs(mut s, key) })
+    apply_rendering(key, snapshot)?
+    let closed = false
+    World.with({ mut s => closed = pending_closed(mut s, key) })
+    if closed { fail fault("The server preview tab does not exist.", TAB_NOT_FOUND) }
+    if desktop { report_current(key) }
+    // Desktop and popup pages load on their own, except a PDF that started before interception.
+    if text_at(nav, "_tag") == "Loading" && adopted.is_none() && (!desktop || text_at(nav, "url").contains("/api/assets/")) {
+        track_navigation(key)
+        start_navigation(key, text_at(nav, "url"))
+    }
+    changed()
+}
+
+priv fn report_current(key: str) needs { World, agentproc.WakeSys } {
+    World.with({ mut s => report_loaded(mut s, key) })
+}
+
+priv struct Slot { have: bool = false, opening: bool = false }
+
+priv fn reserve(mut s: State, key: str, agent: str) -> Slot {
+    if s.tabs.contains(key) { return Slot { have: true } }
+    if s.pending.contains(key) && s.pending.get_view(key) is .Some(a) && a.starts_with("opening:") { return Slot { opening: true } }
+    s.pending.insert(key.clone(), "opening:$agent")
+    Slot {}
+}
+
+priv fn unreserve(mut s: State, key: str) {
+    let _ = s.pending.remove(key)
+    let _ = pending_closed(mut s, key)
+}
+
+priv struct Making { done: bool = false, opening: bool = false }
+
+priv fn making(s: State, key: str) -> Making {
+    let opening = s.pending.contains(key)
+    Making { done: s.tabs.contains(key) && !opening, opening }
+}
+
+/// The tab for a session, made if it has none. Callers that arrive while it is being made wait for
+/// the same one.
+pub fn ensure_tab(snapshot: contracts.PreviewSessionSnapshot, crashed_url: str = "") needs { Io, core.Config, std.sys.Fs, std.sys.Random, core.Spawner, preview.Sessions } fails { Fault } {
+    let key = tab_key(snapshot.thread_id, snapshot.tab_id)
+    let slot = Slot {}
+    let agent: str = snapshot.automation_owner.clone() ?? ""
+    World.with({ mut s => slot = reserve(mut s, key, agent) })
+    if slot.have { return }
+    if slot.opening {
+        let w = watch()
+        defer unwatch(w)
+        loop {
+            let now = Making {}
+            World.with({ mut s => now = making(s, key) })
+            if now.done { return }
+            if !now.opening { fail fault("The server preview browser could not start.") }
+            pause(w.fd, 100)
+        }
+    }
+    let done = try set_up_tab(snapshot, crashed_url)
+    World.with({ mut s => unreserve(mut s, key) })
+    changed()
+    if done is .Err(e) {
+        // An unpublished tab is in no list, so nothing else would ever close it.
+        drop_tab(key, false, false)
+        fail fault(e.message, e.tag, e.detail)
+    }
+}
+
+// ---- dropping
+
+priv struct Gone {
+    found: bool = false,
+    browser: u64 = 0,
+    session: str = "",
+    target: str = "",
+    context: str = "",
+    desktop: bool = false,
+    stuck: bool = false,
+    thread_id: str = "",
+    tab_id: str = "",
+}
+
+priv fn remove_tab(mut s: State, key: str, reconnect: bool, open: bool) -> Gone needs { agentproc.WakeSys } {
+    let .Some(t) = s.tabs.get_view(key) else { return Gone {} }
+    let gone = Gone { found: true, browser: t.browser, session: t.session.clone(), target: t.target.clone(), context: t.context.clone(), desktop: t.desktop, stuck: t.dialog.is_some() || t.crash.is_some(), thread_id: t.thread_id.clone(), tab_id: t.tab_id.clone() }
+    let ids: Vec<str> = t.viewers.clone()
+    // A desktop page outlives the connection unless its session closed with it.
+    let ending: str = if (gone.desktop || reconnect) && open { "reconnect" } else { "gone" }
+    for id in ids { offer(mut s, id, .End { code: if ending == "gone" { 4404 } else { 1012 } }) }
+    close_control(mut s, key)
+    let _ = s.tabs.remove(key)
+    s.sessions.insert(gone.session.clone(), "closing")
+    gone
+}
+
+pub fn download_dir(key: str) -> str needs { core.Config } {
+    std.path.join(downloads_root(), assets.sha256_hex(std.bytes.of_str(key.replace("\n", "\x00")).view_of()))
+}
+
+/// Takes the tab's page down. `close_session` closes the preview session too.
+pub fn drop_tab(key: str, close_session: bool, reopening: bool) needs { Io, core.Config, std.sys.Fs, preview.Sessions } {
+    drop_recording(key)
+    let gone = Gone {}
+    let open = !close_session
+    World.with({ mut s => gone = remove_tab(mut s, key, reopening, open) })
+    if !gone.found { return }
+    if gone.desktop {
+        desktop_release(key)
+    } else {
+        close_page(gone)
+        release_browser(gone.browser)
+    }
+    let _ = try std.sys.Fs.remove_tree(download_dir(key))
+    changed()
+    if close_session { preview.Sessions.close(gone.thread_id, .Some(gone.tab_id.clone())) }
+}
+
+priv fn close_page(gone: Gone) needs { Io } {
+    // A crashed page or one with a dialog never answers `beforeunload`.
+    if gone.stuck {
+        let _ = try call(gone.browser, "", "Target.closeTarget", "{\"targetId\":${quoted(gone.target)}}", 5_000)
+    } else {
+        let closing = try call(gone.browser, gone.session, "Page.close", "{}", 5_000)
+        // A renderer that never finishes unloading would outlive its tab.
+        if closing is .Err(_) { let _ = try call(gone.browser, "", "Target.closeTarget", "{\"targetId\":${quoted(gone.target)}}", 5_000) }
+    }
+    if !gone.context.is_empty() { post(gone.browser, "", "Target.disposeBrowserContext", "{\"browserContextId\":${quoted(gone.context)}}") }
+}

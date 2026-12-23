@@ -1,0 +1,687 @@
+/// `/api/preview-stream/*` (`ServerBrowserStream.ts`): the viewer socket, downloads and file
+/// picker uploads. One loop carries every viewer: a frame goes out when the link can take it, only
+/// the newest waits behind it, and Chrome is acknowledged no faster than it should capture.
+///
+/// Covers [[Arrival]], [[Arrivals]], [[carry_viewers]], [[Stream.Sockets]], [[Stream.Http]].
+namespace server_browser
+
+const STREAM_LOOP: str = "server_browser.stream"
+const SOCKET: str = "preview.stream"
+const MAX_SOCKET_BUFFER_BYTES: u64 = 8_388_608
+const MAX_INPUT_FRAME: u64 = 4_194_304
+/// Chrome sends its next frame once one is acknowledged, so this spacing caps viewers near 30 fps.
+const ACK_INTERVAL_MS: i64 = 33
+const DEFAULT_QUALITY: u64 = 70
+const UPLOAD_MAX_BYTES: u64 = 104_857_600
+const UPLOAD_MAX_FILES: u64 = 20
+const MAX_INBOX: u64 = 256
+
+pub struct Joining {
+    priv thread_id: str,
+    priv tab_id: str,
+    priv can_operate: bool,
+    priv max_width: u64,
+    priv max_height: u64,
+    priv quality: u64,
+    priv auth_session: str,
+}
+
+pub struct Arrival {
+    priv fd: i32,
+    priv rx: std.bytes.Bytes,
+    priv join: Joining,
+}
+
+/// Sockets on their way to the stream loop.
+pub struct Arrivals {
+    pub next: u64 = 1,
+    pub held: Map<u64, Joining>,
+    pub arrived: Vec<Arrival> = [],
+    pub running: bool = false,
+    /// Wakes the loop, or -1.
+    pub wake: i32 = -1,
+}
+
+priv fn copy_join(j: Joining) -> Joining { Joining { thread_id: j.thread_id.clone(), tab_id: j.tab_id.clone(), can_operate: j.can_operate, max_width: j.max_width, max_height: j.max_height, quality: j.quality, auth_session: j.auth_session.clone() } }
+
+priv fn keep(mut s: State, join: Joining) -> u64 {
+    if s.stream.held.len() >= 32 {
+        let oldest = s.stream.held.keys()[0]
+        let _ = s.stream.held.shift_remove(oldest)
+    }
+    let id = s.stream.next
+    s.stream.next += 1
+    s.stream.held.insert(id, copy_join(join))
+    id
+}
+
+priv fn hold(join: Joining) -> u64 needs { World } {
+    let id: u64 = 0
+    World.with({ mut s => id = keep(mut s, join) })
+    id
+}
+
+priv struct Queued { found: bool = false, start: bool = false, wake: i32 = -1 }
+
+priv fn queue_socket(mut s: State, ticket: u64, fd: i32, rx: std.bytes.Bytes) -> Queued {
+    let .Some(join) = s.stream.held.shift_remove(ticket) else { return Queued {} }
+    s.stream.arrived.push(Arrival { fd, rx: rx.clone(), join: copy_join(join) })
+    let start = !s.stream.running
+    s.stream.running = true
+    Queued { found: true, start, wake: s.stream.wake }
+}
+
+priv fn arrive(ticket: u64, fd: i32, move rx: std.bytes.Bytes) needs { Io, core.Spawner, std.sys.Net } {
+    let queued = Queued {}
+    World.with({ mut s => queued = queue_socket(mut s, ticket, fd, rx) })
+    if !queued.found { return shut(fd) }
+    if queued.start { core.Spawner.start(STREAM_LOOP, "") } else { agentproc.wake_ring(queued.wake) }
+}
+
+priv struct Pipe {
+    id: str,
+    fd: i32,
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    sent: u64 = 0,
+    window: FrameWindow,
+    /// The newest frame not yet sent: its bytes in base64 and Chrome's number.
+    pending: str = "",
+    pending_ack: i64 = -1,
+    has_pending: bool = false,
+    /// Chrome's number for each unacked frame on the wire, -1 once released.
+    held: Vec<i64> = [],
+    /// Numbers to acknowledge to Chrome, with when.
+    due: Vec<(i64, i64)> = [],
+    next_ack_at: i64 = 0,
+    auth_session: str,
+    closing: bool = false,
+    dead: bool = false,
+}
+
+priv fn shut(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn blocked(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .WouldBlock => true
+        .Other { code } => code == std.os.EINTR || code == std.os.EAGAIN
+        _ => false
+    }
+}
+
+priv fn drain(mut p: Pipe) needs { std.sys.Net } {
+    while p.sent < p.tx.len() {
+        let f = std.os.from_raw(p.fd)
+        let put = try std.sys.Net.send_from(f, p.tx, p.sent)
+        let _ = std.os.into_raw(move f)
+        match put {
+            .Ok(n) => p.sent += n
+            .Err(e) => {
+                if !blocked(e) { p.dead = true }
+                return
+            }
+        }
+    }
+    p.tx.clear()
+    p.sent = 0
+    if p.closing { p.dead = true }
+}
+
+priv fn message(mut p: Pipe, opcode: u8, payload: [u8]) {
+    // A viewer that stopped reading is dropped rather than buffered for.
+    if p.tx.len() - p.sent + payload.len() + 14 > MAX_SOCKET_BUFFER_BYTES {
+        p.dead = true
+        return
+    }
+    if p.sent > 0 && p.sent == p.tx.len() {
+        p.tx.clear()
+        p.sent = 0
+    }
+    http.ws_encode_frame_into(mut p.tx, true, opcode, payload, .None)
+}
+
+priv fn text_message(mut p: Pipe, json: str) { message(mut p, http.WS_OPCODE_TEXT, std.bytes.of_str(json).view_of()) }
+
+priv fn close_socket(mut p: Pipe, code: u16, reason: str) {
+    if p.closing { return }
+    let body: Vec<u8> = [(code >> 8).to_u8(), (code & 255).to_u8()]
+    for i in 0..reason.len() { body.push(reason.byte(i)) }
+    message(mut p, http.WS_OPCODE_CLOSE, body.view_of())
+    p.closing = true
+}
+
+priv fn ack_later(mut p: Pipe, frame: i64, now: i64) {
+    if frame < 0 { return }
+    let when: i64 = if p.next_ack_at > now { p.next_ack_at } else { now }
+    p.next_ack_at = when + ACK_INTERVAL_MS
+    p.due.push((when, frame))
+}
+
+priv fn send_frame(mut p: Pipe, data: str, ack: i64, now: i64) {
+    let .Ok(jpeg) = try std.enc.base64_decode_vec(std.bytes.of_str(data).view_of(), .Standard) else { return ack_later(mut p, ack, now) }
+    // Viewers ack every binary message and cannot decode an empty one, so it paints nothing and
+    // its ack times the link without an image on it.
+    if p.window.idle() {
+        p.window.sent(now, true)
+        let nothing: Vec<u8> = []
+        message(mut p, http.WS_OPCODE_BINARY, nothing.view_of())
+    }
+    p.window.sent(now, false)
+    // On a fast link Chrome is released at once: waiting for the viewer would cap capture at the
+    // frames Chrome leaves unacked per round trip.
+    let release = p.window.fast()
+    p.held.push(if release { -1 } else { ack })
+    message(mut p, http.WS_OPCODE_BINARY, jpeg.view_of())
+    if release { ack_later(mut p, ack, now) }
+}
+
+priv fn put(mut p: Pipe, out: Outbound, now: i64) {
+    match out {
+        .Picture { data, ack } => {
+            // A waiting frame is older, so a newer one replaces it and never follows it.
+            if p.has_pending { ack_later(mut p, p.pending_ack, now) }
+            if p.window.can_send(now) {
+                p.has_pending = false
+                p.pending = ""
+                send_frame(mut p, data, ack, now)
+            } else {
+                p.pending = data.clone()
+                p.pending_ack = ack
+                p.has_pending = true
+            }
+        }
+        .Message { json } => text_message(mut p, json)
+        .State { json, .. } => text_message(mut p, json)
+        .End { code } => close_socket(mut p, code, if code == 4404 { "tab closed" } else if code == 1012 { "reconnect" } else if code == 4503 { "{\"need\":\"sandbox\",\"command\":\"sudo npx t3 browser setup\"}" } else { "" })
+    }
+}
+
+priv fn viewer_ack(mut p: Pipe, now: i64) {
+    if p.window.acked(now) == .Some(true) {
+        let first: Option<i64> = (try p.held.remove(0)).ok()
+        if first is .Some(frame) { ack_later(mut p, frame, now) }
+    }
+    if p.has_pending && p.window.can_send(now) {
+        let data: str = std.mem.take(mut p.pending)
+        p.has_pending = false
+        send_frame(mut p, data, p.pending_ack, now)
+    }
+}
+
+/// Adjacent pointer moves and wheel turns merge, so a slow page sees where the pointer is now.
+priv fn merge_key(message: std.json.Value) -> str {
+    let kind = text_at(message, "type")
+    if kind == "mouse" && text_at(message, "action") == "move" && text_at(message, "button") == "none" && int_at(message, "buttons") == 0 { return "hover:${int_at(message, "modifiers")}" }
+    if kind == "wheel" {
+        // A reversal stays separate, so scrolling clamped at an edge behaves as if unmerged.
+        let x = num_at(message, "deltaX")
+        let y = num_at(message, "deltaY")
+        let sx: i64 = if x > 0.0 { 1 } else if x < 0.0 { -1 } else { 0 }
+        let sy: i64 = if y > 0.0 { 1 } else if y < 0.0 { -1 } else { 0 }
+        return "wheel:${number(num_at(message, "x"))}:${number(num_at(message, "y"))}:${int_at(message, "modifiers")}:$sx:$sy"
+    }
+    ""
+}
+
+priv fn queue_input(mut s: State, id: str, line: str) needs { agentproc.WakeSys } {
+    let next = parse(line)
+    let key = merge_key(next)
+    let merged: str = line.clone()
+    with_viewer(mut s, id, { mut v =>
+        if !key.is_empty() && !v.inbox.is_empty() {
+            let last = v.inbox.len() - 1
+            let waiting = parse(v.inbox[last])
+            if merge_key(waiting) == key {
+                if text_at(next, "type") == "wheel" {
+                    merged = "{\"type\":\"wheel\",\"x\":${number(num_at(next, "x"))},\"y\":${number(num_at(next, "y"))},\"modifiers\":${int_at(next, "modifiers")},\"deltaX\":${number(num_at(waiting, "deltaX") + num_at(next, "deltaX"))},\"deltaY\":${number(num_at(waiting, "deltaY") + num_at(next, "deltaY"))}}"
+                }
+                v.inbox[last] = merged.clone()
+                return
+            }
+        }
+        if v.inbox.len() < MAX_INBOX { v.inbox.push(merged.clone()) }
+    })
+    let waiting = false
+    if s.viewers.get_view(id) is .Some(v) { waiting = !v.busy && v.inbox.len() == 1 }
+    if waiting { add_job(mut s, Job { kind: "input", tab: id.clone() }) }
+}
+
+/// Replies and takeover must reach the page while an earlier action is still waiting on it.
+priv fn urgent(kind: str) -> bool { kind == "dialog" || kind == "takeControl" || kind == "releaseControl" }
+
+priv fn incoming(mut p: Pipe, line: str, now: i64) needs { Io } {
+    let value = parse(line)
+    let kind = text_at(value, "type")
+    if kind == "ack" { return viewer_ack(mut p, now) }
+    let id: str = p.id.clone()
+    if urgent(kind) {
+        let text: str = line.clone()
+        World.with({ mut s => add_job(mut s, Job { kind: "urgent", tab: id.clone(), a: text.clone() }) })
+    } else {
+        World.with({ mut s => queue_input(mut s, id, line) })
+    }
+}
+
+priv fn read_socket(mut p: Pipe, now: i64) needs { Io, std.sys.Net } {
+    let f = std.os.from_raw(p.fd)
+    let got = try std.sys.Net.recv_upto(f, mut p.rx, 65_536)
+    let _ = std.os.into_raw(move f)
+    match got {
+        .Ok(n) => if n == 0 { p.dead = true }
+        .Err(e) => if !blocked(e) { p.dead = true }
+    }
+    decode_frames(mut p, now)
+}
+
+priv fn decode_frames(mut p: Pipe, now: i64) needs { Io } {
+    let at: u64 = 0
+    let lines: Vec<str> = []
+    while at < p.rx.len() {
+        match http.ws_decode_frame(p.rx.view_range(at, p.rx.len()), MAX_INPUT_FRAME) {
+            .Incomplete => break
+            .TooLarge { .. } => {
+                p.dead = true
+                break
+            }
+            .Malformed => {
+                p.dead = true
+                break
+            }
+            .Frame { frame, consumed } => {
+                at += consumed
+                match frame.opcode {
+                    1 | 2 => lines.push(std.text.from_utf8_lossy(frame.payload.view_of()))
+                    8 => p.closing = true
+                    9 => message(mut p, http.WS_OPCODE_PONG, frame.payload.view_of())
+                    _ => {}
+                }
+            }
+        }
+    }
+    if at > 0 { p.rx.consume(at) }
+    for line in lines { incoming(mut p, line, now) }
+}
+
+priv struct Drained {
+    out: Vec<Outbound> = [],
+    gone: bool = false,
+}
+
+priv fn take_out(mut s: State, id: str) -> Drained {
+    if !s.viewers.contains(id) { return Drained { gone: true } }
+    let out: Vec<Outbound> = []
+    with_viewer(mut s, id, { mut v => out = std.mem.take(mut v.out) })
+    Drained { out }
+}
+
+/// A burst that ended: go back to full quality and send what may have been dropped.
+priv fn settle(mut s: State, id: str, now: i64) -> i64 needs { agentproc.WakeSys } {
+    let next: i64 = 0
+    let still = false
+    let restart = false
+    with_viewer(mut s, id, { mut v =>
+        if v.settle_at == 0 { return }
+        if v.settle_at > now {
+            next = v.settle_at
+            return
+        }
+        v.settle_at = 0
+        if !v.motion && !v.may_have_dropped { return }
+        v.may_have_dropped = false
+        if v.motion {
+            v.motion = false
+            v.recent = []
+            restart = true
+        }
+        still = true
+    })
+    if restart { restart_viewer(mut s, id) }
+    if still { add_job(mut s, Job { kind: "still", tab: id.clone() }) }
+    next
+}
+
+priv fn restart_viewer(mut s: State, id: str) {
+    let .Some(v) = s.viewers.get_view(id) else { return }
+    let browser = v.browser
+    let session: str = v.session.clone()
+    let params = screencast_params(v)
+    let _ = send_in(mut s, browser, session, "Page.stopScreencast", "{}")
+    let _ = send_in(mut s, browser, session, "Page.startScreencast", params)
+}
+
+priv fn pace(mut s: State, id: str, frames: [i64]) {
+    let .Some(v) = s.viewers.get_view(id) else { return }
+    let browser = v.browser
+    let session: str = v.session.clone()
+    for f in frames { acknowledge(mut s, id, browser, session, f) }
+}
+
+priv fn add_viewer(mut s: State, id: str, join: Joining, bell: i32) needs { agentproc.WakeSys } {
+    s.viewers.insert(id.clone(), Viewer { id: id.clone(), tab: "", can_operate: join.can_operate, max_width: join.max_width, max_height: join.max_height, quality: join.quality, bell })
+    add_job(mut s, Job { kind: "attach", tab: id.clone(), a: tab_key(join.thread_id, join.tab_id) })
+}
+
+priv fn close_viewer(mut s: State, id: str) needs { agentproc.WakeSys } {
+    with_viewer(mut s, id, { mut v =>
+        v.inbox = []
+        v.bell = -1
+    })
+    add_job(mut s, Job { kind: "detach", tab: id.clone() })
+}
+
+/// Moves what is queued for one viewer onto its socket and answers when it next has something due.
+priv fn serve(mut p: Pipe, now: i64) -> i64 needs { Io, std.sys.Net } {
+    let drained = Drained {}
+    let id: str = p.id.clone()
+    let settle_at: i64 = 0
+    World.with({ mut s =>
+        drained = take_out(mut s, id)
+        settle_at = settle(mut s, id, now)
+    })
+    if drained.gone { close_socket(mut p, 4404, "tab closed") }
+    for out in drained.out { put(mut p, out, now) }
+    let ready: Vec<i64> = []
+    let later: Vec<(i64, i64)> = []
+    for d in p.due { if d.0 <= now { ready.push(d.1) } else { later.push((d.0, d.1)) } }
+    p.due = later
+    if !ready.is_empty() {
+        World.with({ mut s => pace(mut s, id, ready.view_of()) })
+        ring_hub()
+    }
+    drain(mut p)
+    let next = settle_at
+    for d in p.due { if next == 0 || d.0 < next { next = d.0 } }
+    next
+}
+
+priv fn interest(p: Pipe) -> std.sys.Interest {
+    let bits = std.sys.Interest.of(.Readable)
+    if p.sent < p.tx.len() { bits = bits.with(.Writable) }
+    bits
+}
+
+priv fn take_arrivals(mut s: State, wake: i32) -> Vec<Arrival> {
+    s.stream.wake = wake
+    std.mem.take(mut s.stream.arrived)
+}
+
+priv fn retire(mut s: State) -> bool {
+    if !s.stream.arrived.is_empty() { return false }
+    s.stream.running = false
+    s.stream.wake = -1
+    true
+}
+
+priv fn admit(mut poll: std.sys.Poller, mut pipes: Map<u64, Pipe>, move arrivals: Vec<Arrival>, mut next: u64, wake: i32) needs { Io, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    for a in move arrivals {
+        let Arrival { fd, rx, join } = move a
+        let number_ = next
+        next += 1
+        if (try std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: number_ }, std.sys.Interest.of(.Readable))) is .Err(_) {
+            shut(fd)
+            continue
+        }
+        let id = core.uuid()
+        let auth: str = join.auth_session.clone()
+        let j = copy_join(join)
+        World.with({ mut s => add_viewer(mut s, id, j, wake) })
+        pipes.insert(number_, Pipe { id, fd, rx: move rx, tx: std.bytes.Bytes.new(), window: FrameWindow {}, auth_session: auth })
+    }
+}
+
+priv fn with_pipe(mut pipes: Map<u64, Pipe>, id: u64, f: (mut Pipe) -> ()) {
+    if pipes.index_of_opt(id) is .Some(at) {
+        let all: [Pipe] = pipes.values_view_mut()
+        f(mut all[at])
+    }
+}
+
+priv fn drop_pipe(mut poll: std.sys.Poller, mut pipes: Map<u64, Pipe>, number_: u64) needs { Io, std.sys.Net, std.sys.Poll } {
+    let .Some(p) = pipes.shift_remove(number_) else { return }
+    let _ = try std.sys.Poll.deregister(mut poll, p.fd)
+    shut(p.fd)
+    let id: str = p.id.clone()
+    World.with({ mut s => close_viewer(mut s, id) })
+}
+
+priv fn carry_all(wake: i32) needs { Io, std.sys.Net, std.sys.Poll, std.sys.Random, preview.TunnelRules } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    let _ = std.sys.Poll.register(mut poll, wake, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let pipes: Map<u64, Pipe> = Map.new()
+    let next: u64 = 1
+    let checked = core.now_ms()
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let arrivals: Vec<Arrival> = []
+        World.with({ mut s => arrivals = take_arrivals(mut s, wake) })
+        admit(mut poll, mut pipes, move arrivals, mut next, wake)
+        let done = false
+        if pipes.is_empty() { World.with({ mut s => done = retire(mut s) }) }
+        if done { break }
+        let now = core.now_ms()
+        let soonest = now + 1_000
+        let dead: Vec<u64> = []
+        for number_ in pipes.keys() {
+            with_pipe(mut pipes, number_, { mut p =>
+                let due = serve(mut p, now)
+                if due > 0 && due < soonest { soonest = due }
+                if p.dead { dead.push(number_) } else {
+                    let _ = try std.sys.Poll.modify(mut poll, p.fd, std.sys.Token { raw: number_ }, interest(p))
+                }
+            })
+        }
+        for number_ in dead { drop_pipe(mut poll, mut pipes, number_) }
+        events.clear()
+        let wait = std.num.max(1, soonest - core.now_ms()).to_u64() * 1_000_000
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(wait))?
+        agentproc.wake_clear(wake)
+        let at_time = core.now_ms()
+        for ev in events {
+            if ev.token.raw == 0 { continue }
+            if ev.readable || ev.hangup { with_pipe(mut pipes, ev.token.raw, { mut p => read_socket(mut p, at_time) }) }
+        }
+        if at_time - checked >= 1_000 {
+            checked = at_time
+            for number_ in pipes.keys() {
+                with_pipe(mut pipes, number_, { mut p =>
+                    if !preview.TunnelRules.session_live(p.auth_session) { p.dead = true }
+                })
+            }
+        }
+    }
+    std.sys.Poll.close(mut poll)?
+}
+
+priv fn stop_running(mut s: State) {
+    s.stream.running = false
+    s.stream.wake = -1
+}
+
+/// The loop: serves viewers until none is left.
+pub fn carry_viewers() needs { Io, std.sys.Net, std.sys.Poll, std.sys.Random, preview.TunnelRules, std.Log } {
+    let wake = agentproc.wake_open()
+    if (try carry_all(wake)) is .Err(e) {
+        let why = e.kind.message()
+        std.Log.error("the preview stream stopped", [std.log.Field.Str("error", why)])
+        World.with({ mut s => stop_running(mut s) })
+    }
+    agentproc.wake_close(wake)
+}
+
+priv fn int_param(req: http.Request, name: str, fallback: u64, max: u64) -> u64 {
+    let .Some(text) = web.query(req, name) else { return fallback }
+    let parsed: Option<f64> = (try std.num.parse_f64(text)).ok()
+    let .Some(n) = parsed else { return fallback }
+    if !(n > 0.0) { return fallback }
+    std.num.min((n + 0.5).to_u64(), max)
+}
+
+priv fn open_stream(req: http.Request) -> web.Verdict needs { World, auth.Auth, std.Log, std.sys.Random } {
+    let upgrade = std.text.eq_ignore_ascii_case(req.header("upgrade") ?? "", "websocket")
+    if !upgrade { return .Refused(http.Response.text(404, "Not Found")) }
+    let session: core.Session = match (try auth.authenticate_upgrade(req, "media")) {
+        .Ok(s) => s.clone()
+        .Err(e) => return .Refused(auth.refusal(e, .InternalError))
+    }
+    if !session.has("orchestration:read") { return .Refused(web.scope_required("orchestration:read")) }
+    let thread: str = web.query(req, "threadId") ?? ""
+    let tab: str = web.query(req, "tabId") ?? ""
+    if thread.is_empty() || tab.is_empty() { return .Refused(http.Response.text(404, "Not Found")) }
+    let interactive = web.query(req, "interactive") != .Some("false")
+    .Accepted(hold(Joining {
+        thread_id: thread,
+        tab_id: tab,
+        can_operate: session.has("preview:operate") && interactive,
+        max_width: int_param(req, "maxWidth", 1280, 7_680),
+        max_height: int_param(req, "maxHeight", 800, 4_320),
+        quality: std.num.max(1, int_param(req, "quality", DEFAULT_QUALITY, 100)),
+        auth_session: session.id.clone(),
+    }))
+}
+
+pub layer Stream.Sockets: web.Sockets needs { web.Sockets, Io, core.Spawner, auth.Auth, std.sys.Net, std.sys.Random, std.Log } {
+    fn list(mut out: web.SocketTable) {
+        out.add("/api/preview-stream/ws", SOCKET)
+        web.Sockets.list(mut out)
+    }
+    fn open(name: str, req: http.Request) -> web.Verdict {
+        if name == SOCKET { open_stream(req) } else { web.Sockets.open(name, req) }
+    }
+    fn take(name: str, ticket: u64, fd: i32, move rx: std.bytes.Bytes) {
+        if name == SOCKET { arrive(ticket, fd, move rx) } else { web.Sockets.take(name, ticket, fd, move rx) }
+    }
+}
+
+// ---- downloads and uploads
+
+priv struct Stored { path: str = "", name: str = "" }
+
+priv fn find_download(s: State, key: str, id: str) -> Stored {
+    let .Some(t) = s.tabs.get_view(key) else { return Stored {} }
+    for d in t.downloads { if d.id == id { return Stored { path: d.path.clone(), name: d.file_name.clone() } } }
+    Stored {}
+}
+
+priv fn refuse(req: http.Request, scope: str) -> Option<http.Response> needs { auth.Auth, std.Log, std.sys.Random } {
+    match (try auth.authenticate_upgrade(req, "media")) {
+        .Ok(session) => if session.has(scope) { .None } else { .Some(web.scope_required(scope)) }
+        .Err(e) => .Some(auth.refusal(e, .InternalError))
+    }
+}
+
+priv fn key_of(req: http.Request) -> str { tab_key(web.query(req, "threadId") ?? "", web.query(req, "tabId") ?? "") }
+
+priv fn download(req: http.Request) -> http.Outcome needs { World, auth.Auth, web.Bodies, std.sys.Fs, std.Log, std.sys.Random } {
+    if refuse(req, "orchestration:read") is .Some(no) { return .Reply(no) }
+    let key = key_of(req)
+    let id: str = web.query(req, "id") ?? ""
+    let found = Stored {}
+    World.with({ mut s => found = find_download(s, key, id) })
+    if found.path.is_empty() { return .Reply(http.Response.text(404, "Not Found")) }
+    let head = req.method() is .Head
+    assets.serve(assets.FileAsset { path: found.path.clone(), download: true, file_name: .Some(found.name.clone()) }, assets.Ask { head, range: req.header("range"), if_range: req.header("if-range").is_some() })
+}
+
+priv struct Part { name: str, mime: str, data: str }
+
+/// The files of a `multipart/form-data` body.
+priv fn parts_of(body: [u8], boundary: str) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let marker = std.bytes.of_str("--$boundary")
+    let starts: Vec<u64> = []
+    if marker.len() <= body.len() {
+        for i in 0..body.len() - marker.len() + 1 {
+            if body[i] != marker[0] { continue }
+            let same = true
+            for j in 1..marker.len() { if same && body[i + j] != marker[j] { same = false } }
+            if same { starts.push(i) }
+        }
+    }
+    for n in 1..starts.len() {
+        let from = starts[n - 1] + marker.len() + 2
+        let to = starts[n] - 2
+        if from >= to || out.len() >= UPLOAD_MAX_FILES { continue }
+        let split: u64 = from
+        while split + 3 < to && !(body[split] == '\r' && body[split + 1] == '\n' && body[split + 2] == '\r' && body[split + 3] == '\n') { split += 1 }
+        if split + 3 >= to { continue }
+        let head = std.text.from_utf8_lossy(body[from..split])
+        let name: str = ""
+        let mime: str = "application/octet-stream"
+        let is_file = false
+        for line in head.split("\r\n") {
+            let low = std.text.ascii_lower_str(line)
+            if low.starts_with("content-disposition:") && line.contains("filename=\"") {
+                let after = line.split("filename=\"")
+                if after.len() > 1 {
+                    name = after[1].split("\"")[0].clone()
+                    is_file = true
+                }
+            }
+            if low.starts_with("content-type:") { mime = line[13..line.len()].trim().clone() }
+        }
+        if is_file { out.push(Part { name, mime, data: std.enc.base64_str(body[split + 4..to], .Standard) }) }
+    }
+    out
+}
+
+priv struct Offered { found: bool = false, backend: i64 = 0, session: str = "", frame: str = "", multiple: bool = false }
+
+priv fn offered(s: State, key: str, chooser: str) -> Offered {
+    let .Some(t) = s.tabs.get_view(key) else { return Offered {} }
+    let .Some(c) = t.chooser else { return Offered {} }
+    if c.id != chooser || c.offered_to.is_empty() || t.control.owner != .Some(c.offered_to.clone()) { return Offered {} }
+    Offered { found: true, backend: c.backend_node, session: c.session.clone(), frame: c.frame.clone(), multiple: c.multiple }
+}
+
+const SET_FILES: str = "function(node, files) { return this.setInputFiles(node, files); }"
+
+priv fn answer_chooser(key: str, chooser: str, files: Vec<Part>) -> bool needs { Io } fails { Fault } {
+    let open = Offered {}
+    World.with({ mut s => open = offered(s, key, chooser) })
+    if !open.found { return false }
+    if !files.is_empty() {
+        let world = utility(key, open.frame)?
+        let resolved = session_call(key, world.session, "DOM.resolveNode", "{\"backendNodeId\":${open.backend},\"executionContextId\":${world.context}}")?
+        let payloads: Vec<str> = []
+        let limit: u64 = if open.multiple { files.len() } else { 1 }
+        for i in 0..limit { payloads.push("{\"name\":${quoted(files[i].name)},\"mimeType\":${quoted(files[i].mime)},\"buffer\":\"${files[i].data}\"}") }
+        let _ = invoke(key, world.session, world.injected, SET_FILES, [object_arg(text_at(at(resolved, "object"), "objectId")), value_arg("[${std.text.join(payloads, ",")}]")])?
+    }
+    World.with({ mut s => close_chooser(mut s, key, chooser) })
+    true
+}
+
+priv fn receive_upload(mut req: http.Request) -> http.Response needs { Io, auth.Auth, std.Log, std.sys.Random } {
+    if refuse(req, "preview:operate") is .Some(no) { return no }
+    let kind: str = req.header("content-type") ?? ""
+    let found = kind.split("boundary=")
+    if found.len() < 2 { return http.Response.text(400, "Bad Request") }
+    let boundary: str = found[1].split(";")[0].trim().replace("\"", "")
+    let files = parts_of(req.body_bytes(), boundary)
+    let key = key_of(req)
+    let chooser: str = web.query(req, "chooser") ?? ""
+    let done = try answer_chooser(key, chooser, files)
+    match done {
+        .Ok(true) => http.Response.empty(204)
+        _ => http.Response.text(409, "The page's file picker is no longer open.")
+    }
+}
+
+pub layer Stream.Http: web.Routes needs { web.Routes, Io, auth.Auth, web.Bodies, std.sys.Fs, std.Log, std.sys.Random } {
+    fn list(mut out: web.Table) {
+        out.add(.Get, "/api/preview-stream/download", "preview.download")
+        out.add(.Head, "/api/preview-stream/download", "preview.download")
+        out.add(.Post, "/api/preview-stream/upload", "preview.upload", UPLOAD_MAX_BYTES)
+        web.Routes.list(mut out)
+    }
+    fn handle(name: str, mut req: http.Request) -> http.Outcome {
+        match name {
+            "preview.download" => download(req)
+            "preview.upload" => .Reply(receive_upload(mut req))
+            _ => web.Routes.handle(name, mut req)
+        }
+    }
+}

@@ -1,0 +1,432 @@
+/// What events ask for that needs answers from the browser, run by a few workers: reporting a tab's
+/// state, popups, crashes, file pickers, downloads, the manager's events and viewers' input.
+///
+/// Covers [[work]].
+namespace server_browser
+
+const PAGE_DOWNLOAD_LIMIT: u64 = 20
+const DOWNLOAD_MAX_BYTES: u64 = 1_073_741_824
+
+priv fn take_job(mut s: State) -> Option<Job> {
+    let .Ok(job) = try s.jobs.remove(0) else { return .None }
+    .Some(job.clone())
+}
+
+priv fn register_bell(mut s: State, fd: i32) { s.job_bells.push(fd) }
+
+/// One worker. Runs for as long as the server.
+pub fn work() needs { Io, core.Config, core.Spawner, std.sys.Fs, std.sys.Random, preview.Sessions, std.tasks.Tasks, std.Log } {
+    let bell = agentproc.wake_open()
+    World.with({ mut s => register_bell(mut s, bell) })
+    loop {
+        if (try std.tasks.sleep(std.time.millis(0))) is .Err(_) { return }
+        let job: Option<Job> = .None
+        World.with({ mut s => job = take_job(mut s) })
+        match job {
+            .Some(j) => run_job(j)
+            .None => pause(bell, 500)
+        }
+    }
+}
+
+priv fn run_job(job: Job) needs { Io, core.Config, core.Spawner, std.sys.Fs, std.sys.Random, preview.Sessions, std.Log } {
+    match (job.kind) {
+        "report" => report_job(job.a)
+        "loaded" => loaded(job.tab)
+        "manager" => manager(job.a)
+        "resized" => {
+            broadcast_viewport(job.tab)
+        }
+        "popup" => popup(job.a, job.b, job.n.to_u64())
+        "crash" => crash(job.tab)
+        "chooser" => chooser(job)
+        "download" => downloaded_job(job.a, job.b)
+        "gone" => drop_tab(job.tab, true, false)
+        "browser-gone" => browser_gone(job.n.to_u64())
+        "sweep" => {
+            sweep_idle()
+        }
+        "attach" => attach_viewer(job.tab, job.a)
+        "detach" => detach_viewer(job.tab)
+        "still" => push_still(job.tab)
+        "input" => input(job.tab)
+        "urgent" => viewer_message(job.tab, job.a)
+        "attached" => reconnect(job.tab)
+        "clear" => clear(job.a, job.n.to_u64())
+        _ => {}
+    }
+}
+
+priv fn report_job(body: str) needs { preview.Sessions, std.Log } {
+    let decoded = try contracts.decode<contracts.PreviewReportStatusInput>(std.bytes.of_str(body).view_of())
+    match decoded {
+        // The session may be gone already.
+        .Ok(input) => { let _ = try preview.Sessions.report_server(input) }
+        .Err(_) => std.Log.warn("a preview status could not be written", [])
+    }
+}
+
+priv struct Shown { generation: u64 = 0, url: str = "", failed: bool = false, loading: bool = false, found: bool = false }
+
+priv fn page_now(s: State, key: str) -> Shown {
+    let .Some(t) = s.tabs.get_view(key) else { return Shown {} }
+    Shown { generation: t.navigation_generation, url: page_url(t), failed: t.load_error.is_some(), loading: t.loading, found: true }
+}
+
+priv fn titled(mut s: State, key: str, before: Shown, title: str, back: bool, forward: bool) needs { agentproc.WakeSys } {
+    let now = page_now(s, key)
+    // A navigation that started and failed during the read leaves the URL unchanged.
+    if !now.found || now.generation != before.generation || now.failed != before.failed || now.loading || now.url != before.url { return }
+    with_tab(mut s.tabs, key, { mut t =>
+        t.title = title.clone()
+        t.history_back = back
+        t.history_forward = forward
+    })
+    report(mut s, key, "{\"_tag\":\"Success\",\"url\":${quoted(clip16(without_data(now.url), 2_048))},\"title\":${quoted(title)}}")
+}
+
+priv fn loaded(key: str) needs { Io } {
+    let before = Shown {}
+    World.with({ mut s => before = page_now(s, key) })
+    // Chromium's error page loads after the failure and must not clear it.
+    if !before.found || before.url == "about:blank" || before.url.starts_with("chrome-error://") { return }
+    let h = try handle_of(key)
+    let .Ok(tab) = h else { return }
+    let read = try call(tab.browser, tab.session, "Runtime.evaluate", "{\"expression\":\"document.title\",\"returnByValue\":true}", 2_000, key)
+    let title: str = match read { .Ok(a) => at(at(a, "result"), "value").as_str() ?? "", .Err(_) => "" }
+    let history = try call(tab.browser, tab.session, "Page.getNavigationHistory", "{}", 2_000, key)
+    let back = false
+    let forward = false
+    if history is .Ok(found) {
+        let index = int_at(found, "currentIndex")
+        back = index > 0
+        forward = index < items_at(found, "entries").len().to_i64() - 1
+    }
+    World.with({ mut s => titled(mut s, key, before, clip16(title, 512), back, forward) })
+}
+
+priv fn has_tab(s: State, key: str) -> (bool, bool) { (s.tabs.contains(key), s.pending.contains(key)) }
+
+priv fn close_pending(mut s: State, key: str) { s.closed_pending.push(key.clone()) }
+
+/// The preview manager's events: a tab the user opened, closed, resized or adjusted.
+priv fn manager(json: str) needs { Io, core.Config, std.sys.Fs, std.sys.Random, core.Spawner, preview.Sessions, std.Log } {
+    let event = parse(json)
+    let kind = text_at(event, "type")
+    let thread = text_at(event, "threadId")
+    let tab = text_at(event, "tabId")
+    let key = tab_key(thread, tab)
+    let has_ = (false, false)
+    World.with({ mut s => has_ = has_tab(s, key) })
+    if kind == "opened" {
+        let snapshot = at(event, "snapshot")
+        if text_at(snapshot, "runtime") != "server" { return }
+        if has(snapshot, "automationOwner") && !has_.0 { return }
+        if has_.0 || has_.1 { return }
+        if live_snapshot(thread, tab) is .Some(found) {
+            if (try ensure_tab(found)) is .Err(e) { std.Log.warn("server preview tab failed to start", [std.log.Field.Str("error", e.message)]) }
+        }
+        return
+    }
+    if kind == "closed" {
+        if !has_.0 && has_.1 { World.with({ mut s => close_pending(mut s, key) }) }
+        if has_.0 { drop_tab(key, false, false) }
+        return
+    }
+    if kind != "resized" || !has_.0 { return }
+    let snapshot = live_snapshot(thread, tab)
+    let .Some(found) = snapshot else { return }
+    let request = at(event, "request")
+    if (try enter(key, .System)) is .Err(_) { return }
+    let setting: contracts.PreviewViewportSetting = found.viewport ?? .Fill(contracts.PreviewViewportSettingFill {})
+    let changed_size = false
+    World.with({ mut s => changed_size = differs(s, key, setting) })
+    let done = try apply_adjustment(key, found, setting, changed_size, request)
+    if done is .Err(e) { std.Log.warn("server preview could not apply a tab setting", [std.log.Field.Str("error", e.message)]) }
+    leave(key)
+}
+
+priv fn differs(s: State, key: str, setting: contracts.PreviewViewportSetting) -> bool {
+    match (s.tabs.get_view(key)) { .Some(t) => setting_json(t.setting) != setting_json(setting), .None => false }
+}
+
+priv fn apply_adjustment(key: str, snapshot: contracts.PreviewSessionSnapshot, setting: contracts.PreviewViewportSetting, resize: bool, request: std.json.Value) needs { Io } fails { Fault } {
+    if resize { apply_setting(key, setting)? }
+    apply_rendering(key, snapshot)?
+    if text_at(request, "clear") == "cookies" { let _ = tab_call(key, "Network.clearBrowserCookies", "{}")? }
+    if text_at(request, "clear") == "cache" { let _ = tab_call(key, "Network.clearBrowserCache", "{}")? }
+    if bool_at(request, "hardReload") {
+        let h = handle_of(key)?
+        stop_unresponsive(h.browser, h.session, 1_000)
+        let _ = tab_call(key, "Page.reload", "{\"ignoreCache\":true}")?
+    }
+}
+
+// ---- popups
+
+priv struct Opener { key: str = "", thread_id: str = "", tab_id: str = "", agent: Option<str> = .None, profile: Option<str> = .None, scheme: str = "system", owner: str = "", closing: bool = false, context: str = "" }
+
+priv fn opener_of(s: State, target: str) -> Opener {
+    for k in s.tabs.keys_view() {
+        let .Some(t) = s.tabs.get_view(k) else { continue }
+        if t.target == target { return Opener { key: k.clone(), thread_id: t.thread_id.clone(), tab_id: t.tab_id.clone(), agent: t.control.agent.clone(), profile: t.profile_id.clone(), scheme: t.color_scheme.clone(), owner: t.control.owner.clone() ?? "", closing: t.closing, context: t.context.clone() } }
+    }
+    Opener {}
+}
+
+priv fn attached_of(s: State, target: str) -> (str, str) {
+    match (s.attached.get_view(target)) { .Some(a) => (a.session.clone(), a.url.clone()), .None => ("", "") }
+}
+
+priv fn adopt_later(mut s: State, key: str, adopted: Adopted) {
+    s.adopted.insert(key.clone(), Adopted { target: adopted.target.clone(), session: adopted.session.clone(), opener: adopted.opener.clone(), browser: adopted.browser, context: adopted.context.clone() })
+}
+
+priv fn took(mut s: State, browser: u64) {
+    if s.browsers.index_of_opt(browser) is .Some(at) {
+        let all: [BrowserProc] = s.browsers.values_view_mut()
+        all[at].users += 1
+    }
+}
+
+priv fn tell_popup(mut s: State, viewer: str, tab_id: str) needs { agentproc.WakeSys } {
+    offer(mut s, viewer, .Message { json: "{\"type\":\"popup\",\"tabId\":${quoted(tab_id)}}" })
+}
+
+/// A popup becomes a tab of its opener's thread and keeps `window.opener`, so sign-in popups can
+/// report back.
+priv fn popup(target: str, opener_target: str, browser: u64) needs { Io, core.Config, std.sys.Fs, std.sys.Random, core.Spawner, preview.Sessions, std.Log } {
+    let opener = Opener {}
+    let attached = ("", "")
+    World.with({ mut s =>
+        opener = opener_of(s, opener_target)
+        attached = attached_of(s, target)
+    })
+    if attached.0.is_empty() { return }
+    if opener.key.is_empty() || opener.closing {
+        post(browser, "", "Target.closeTarget", "{\"targetId\":${quoted(target)}}")
+        return
+    }
+    let url: str = attached.1.clone()
+    let web_url = url.starts_with("http:") || url.starts_with("https:")
+    let scheme: str = if opener.scheme == "system" { "" } else { ",\"colorScheme\":${quoted(opener.scheme)}" }
+    let profile: str = if opener.profile is .Some(p) { ",\"profileId\":${quoted(p)}" } else { "" }
+    let address: str = if web_url { ",\"url\":${quoted(url)}" } else { "" }
+    let reveal_: str = if opener.agent.is_some() { ",\"reveal\":false" } else { "" }
+    let json = "{\"threadId\":${quoted(opener.thread_id)},\"runtime\":\"server\"$address$profile$scheme$reveal_}"
+    let decoded = try contracts.decode<contracts.PreviewOpenInput>(std.bytes.of_str(json).view_of())
+    let .Ok(input) = decoded else {
+        post(browser, "", "Target.closeTarget", "{\"targetId\":${quoted(target)}}")
+        return
+    }
+    let made = try preview.Sessions.open_owned(input, opener.agent)
+    let .Ok(snapshot) = made else {
+        post(browser, "", "Target.closeTarget", "{\"targetId\":${quoted(target)}}")
+        return
+    }
+    let key = tab_key(snapshot.thread_id, snapshot.tab_id)
+    World.with({ mut s =>
+        took(mut s, browser)
+        adopt_later(mut s, key, Adopted { target: target.clone(), session: attached.0.clone(), opener: opener.tab_id.clone(), browser, context: opener.context.clone() })
+    })
+    if (try ensure_tab(snapshot)) is .Err(e) {
+        std.Log.warn("a popup could not become a tab", [std.log.Field.Str("error", e.message)])
+        preview.Sessions.close(snapshot.thread_id, .Some(snapshot.tab_id.clone()))
+        post(browser, "", "Target.closeTarget", "{\"targetId\":${quoted(target)}}")
+        return
+    }
+    if opener.agent.is_none() && !opener.owner.is_empty() {
+        World.with({ mut s => tell_popup(mut s, opener.owner, snapshot.tab_id) })
+    }
+}
+
+// ---- crashes
+
+priv struct Dead { found: bool = false, desktop: bool = false, url: str = "", thread_id: str = "", tab_id: str = "" }
+
+priv fn dead_of(mut s: State, key: str) -> Dead {
+    let .Some(t) = s.tabs.get_view(key) else { return Dead {} }
+    let dead = Dead { found: true, desktop: t.desktop, url: page_url(t), thread_id: t.thread_id.clone(), tab_id: t.tab_id.clone() }
+    let shown = clip16(without_data(dead.url), 2_048)
+    with_tab(mut s.tabs, key, { mut t => t.crash = .Some(LoadError { url: shown.clone(), code: -2, description: "Page crashed" }) })
+    dead
+}
+
+/// A crashed page cannot be reloaded in place, so a fresh one takes over its tab.
+priv fn crash(key: str) needs { Io, core.Config, std.sys.Fs, std.sys.Random, core.Spawner, preview.Sessions, std.Log } {
+    let dead = Dead {}
+    World.with({ mut s => dead = dead_of(mut s, key) })
+    if !dead.found { return }
+    if dead.desktop { return drop_tab(key, true, false) }
+    // The session must name the crash before a new page reads it, or it would load the URL again.
+    let status = "{\"threadId\":${quoted(dead.thread_id)},\"tabId\":${quoted(dead.tab_id)},\"navStatus\":${failed_status(dead.url, -2, "Page crashed")},\"canGoBack\":false,\"canGoForward\":false}"
+    report_job(status)
+    drop_tab(key, false, true)
+    let .Some(snapshot) = live_snapshot(dead.thread_id, dead.tab_id) else { return }
+    if (try ensure_tab(snapshot, dead.url)) is .Err(e) { std.Log.warn("a crashed preview tab could not reopen", [std.log.Field.Str("error", e.message)]) }
+}
+
+priv fn browser_gone(id: u64) needs { Io, core.Config, std.sys.Fs, preview.Sessions } {
+    drop_browser_tabs(id)
+    World.with({ mut s => s.closes.push(id) })
+    ring_hub()
+}
+
+priv fn reconnect(key: str) needs { Io, core.Config, std.sys.Fs, std.sys.Random, core.Spawner, preview.Sessions } {
+    let has_ = (false, false)
+    World.with({ mut s => has_ = has_tab(s, key) })
+    if has_.0 || has_.1 { return }
+    let parts = key.split("\n")
+    if parts.len() < 2 { return }
+    if live_snapshot(parts[0].clone(), parts[1].clone()) is .Some(snapshot) { let _ = try ensure_tab(snapshot) }
+}
+
+// ---- file pickers and downloads
+
+priv fn offer_chooser(mut s: State, key: str, c: FileChooser, fresh: str) needs { agentproc.WakeSys } {
+    close_chooser(mut s, key, "")
+    with_tab(mut s.tabs, key, { mut t => t.chooser = .Some(FileChooser { id: c.id.clone(), backend_node: c.backend_node, frame: c.frame.clone(), session: c.session.clone(), multiple: c.multiple, accept: c.accept.clone() }) })
+    push_chooser(mut s, key, fresh)
+}
+
+priv fn chooser(job: Job) needs { Io, std.sys.Random } {
+    let parts = job.b.split(" ")
+    if parts.len() < 2 { return }
+    let session: str = parts[1].clone()
+    let h = try handle_of(job.tab)
+    let .Ok(tab) = h else { return }
+    let resolved = try call(tab.browser, session, "DOM.resolveNode", "{\"backendNodeId\":${job.n}}", 5_000, job.tab)
+    let .Ok(node) = resolved else { return }
+    let object = text_at(at(node, "object"), "objectId")
+    let read = try call(tab.browser, session, "Runtime.callFunctionOn", "{\"objectId\":${quoted(object)},\"functionDeclaration\":\"function() { return this.getAttribute('accept') ?? ''; }\",\"returnByValue\":true}", 5_000, job.tab)
+    let .Ok(answer) = read else { return }
+    let accept: str = at(at(answer, "result"), "value").as_str() ?? ""
+    let id = core.uuid()
+    let fresh = core.uuid()
+    let found = FileChooser { id, backend_node: job.n, frame: job.a.clone(), session, multiple: parts[0] == "selectMultiple", accept: clip16(accept, 1_024) }
+    World.with({ mut s => offer_chooser(mut s, job.tab, found, fresh) })
+    changed()
+}
+
+priv struct Arrived { key: str = "", url: str = "", name: str = "", navigation: u64 = 0 }
+
+priv fn claim_download(mut s: State, guid: str) -> Arrived {
+    let out = Arrived {}
+    for k in s.tabs.keys_view() {
+        let .Some(t) = s.tabs.get_view(k) else { continue }
+        for d in t.pending_downloads { if d.guid == guid { out = Arrived { key: k.clone(), url: d.url.clone(), name: d.name.clone(), navigation: d.navigation } } }
+    }
+    if !out.key.is_empty() {
+        with_tab(mut s.tabs, out.key, { mut t =>
+            let rest: Vec<PendingDownload> = []
+            for d in t.pending_downloads { if d.guid != guid { rest.push(PendingDownload { guid: d.guid.clone(), url: d.url.clone(), name: d.name.clone(), navigation: d.navigation }) } }
+            t.pending_downloads = rest
+        })
+    }
+    out
+}
+
+priv fn keep_download(mut s: State, key: str, download: Download, navigation: u64) -> Vec<str> needs { agentproc.WakeSys } {
+    let evicted: Vec<str> = []
+    let viewer: str = ""
+    let shown_in_tab = false
+    with_tab(mut s.tabs, key, { mut t =>
+        t.downloads.push(Download { id: download.id.clone(), file_name: download.file_name.clone(), path: download.path.clone(), size: download.size, url: download.url.clone(), completed_at: download.completed_at.clone() })
+        while t.downloads.len() > PAGE_DOWNLOAD_LIMIT {
+            let .Ok(old) = try t.downloads.remove(0) else { break }
+            evicted.push(old.path.clone())
+        }
+        shown_in_tab = navigation != 0 && navigation == t.navigation_generation && page_url(t) == "about:blank"
+        viewer = t.control.owner.clone() ?? ""
+    })
+    if !shown_in_tab && !viewer.is_empty() {
+        offer(mut s, viewer, .Message { json: "{\"type\":\"download\",\"id\":${quoted(download.id)},\"fileName\":${quoted(download.file_name)},\"sizeBytes\":${download.size}}" })
+    }
+    evicted
+}
+
+priv fn settle_download(mut s: State, key: str, arrived: Arrived, offered: str) needs { agentproc.WakeSys } {
+    if arrived.navigation != 0 { settle_aborted(mut s, key, arrived.navigation, arrived.url, offered) }
+}
+
+priv fn downloaded_job(guid: str, state: str) needs { Io, core.Config, std.sys.Fs, std.sys.Random, std.Log } {
+    let arrived = Arrived {}
+    World.with({ mut s => arrived = claim_download(mut s, guid) })
+    let incoming = std.path.join(root_dir(), "downloads/incoming/$guid")
+    if arrived.key.is_empty() || state != "completed" || guid.contains("/") || guid.contains("..") {
+        if !guid.contains("/") && !guid.contains("..") { let _ = try std.sys.Fs.remove(incoming) }
+        if !arrived.key.is_empty() { World.with({ mut s => settle_download(mut s, arrived.key, arrived, "") }) }
+        return
+    }
+    let dir = download_dir(arrived.key)
+    let id = core.uuid()
+    let path = std.path.join(dir, id)
+    let made = try std.sys.Fs.make_dir_all(dir)
+    if made is .Err(_) || !set_mode(dir, 448) || (try std.sys.Fs.rename(incoming, path)) is .Err(_) {
+        std.Log.warn("server preview download failed", [])
+        World.with({ mut s => settle_download(mut s, arrived.key, arrived, "") })
+        return
+    }
+    let _ = set_mode(path, 384)
+    let size: u64 = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) { .Ok(s) => s.len, .Err(_) => 0 }
+    if size > DOWNLOAD_MAX_BYTES {
+        let _ = try std.sys.Fs.remove(path)
+        World.with({ mut s => settle_download(mut s, arrived.key, arrived, "") })
+        return
+    }
+    let name: str = if arrived.name.is_empty() { "download" } else { clip16(arrived.name, 255) }
+    let download = Download { id: id.clone(), file_name: name.clone(), path, size, url: clip16(without_data(arrived.url), 2_048), completed_at: core.now_iso() }
+    let evicted: Vec<str> = []
+    let offered = ",\"download\":{\"id\":${quoted(id)},\"fileName\":${quoted(name)}}"
+    World.with({ mut s =>
+        evicted = keep_download(mut s, arrived.key, download, arrived.navigation)
+        settle_download(mut s, arrived.key, arrived, offered)
+    })
+    for old in evicted { let _ = try std.sys.Fs.remove(old) }
+    changed()
+}
+
+// ---- viewers
+
+priv struct Next { line: str = "", more: bool = false }
+
+priv fn next_input(mut s: State, id: str, first: bool) -> Next {
+    let out = Next {}
+    with_viewer(mut s, id, { mut v =>
+        // One worker at a time has a viewer, which keeps its input in order.
+        if first && v.busy { return }
+        if v.inbox.is_empty() {
+            v.busy = false
+            return
+        }
+        v.busy = true
+        let taken = try v.inbox.remove(0)
+        if taken is .Ok(line) {
+            out.line = line.clone()
+            out.more = true
+        }
+    })
+    out
+}
+
+priv fn input(id: str) needs { Io, preview.Sessions, std.sys.Random } {
+    let first = true
+    loop {
+        let next = Next {}
+        World.with({ mut s => next = next_input(mut s, id, first) })
+        first = false
+        if !next.more { return }
+        viewer_message(id, next.line)
+    }
+}
+
+priv fn answer_clear(mut s: State, ticket: u64, why: str) needs { agentproc.WakeSys } {
+    s.cleared.insert(ticket, why.clone())
+    wake_watchers(s)
+}
+
+priv fn clear(profile_id: str, ticket: u64) needs { Io, core.Config, std.sys.Fs, preview.Sessions } {
+    let done = try clear_profile(profile_id)
+    let why: str = match done { .Ok(_) => "", .Err(e) => e.reason.clone() }
+    World.with({ mut s => answer_clear(mut s, ticket, why) })
+}

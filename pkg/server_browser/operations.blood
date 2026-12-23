@@ -1,0 +1,978 @@
+/// The automation host (`ServerBrowser.runOperation`): one request from a provider's tools, run on
+/// the caller's thread, answered as the broker's wire response would read.
+///
+/// Covers [[Ask]], [[Reply]], [[automate]], [[tab_status]], [[drop_browser_tabs]],
+/// [[resolve_dialog]], [[navigate_tab]], [[sweep_idle]].
+namespace server_browser
+
+const NAVIGATION_TIMEOUT_MS: i64 = 15_000
+const REVEAL_VIEWER_WAIT_MS: i64 = 1_000
+const REVEAL_DESKTOP_WAIT_MS: i64 = 3_000
+const AGENT_TAB_IDLE_MS: i64 = 1_800_000
+const ACTION_TIMELINE_LIMIT: u64 = 50
+const NOT_VISIBLE: str = "No client has this tab on screen: the user is not looking at this thread, or its browser panel shows something else. The tab stays in this thread's browser panel. If the user should see it, tell them to open it there; opening it again will not show it."
+const RECORDING_NOT_ACTIVE: str = "PreviewAutomationRecordingNotActiveError"
+const TAB_REQUIRED: str = "Multiple tabs belong to this agent session. Pass a tabId from preview_open or preview_status tabs."
+
+/// `PreviewAutomationRequest`.
+pub struct Ask {
+    pub thread_id: str,
+    pub tab_id: Option<str> = .None,
+    pub tab_id_explicit: bool = false,
+    pub agent_session_id: str = "",
+    /// `status`, `open`, `navigate`, `snapshot`, `click`, ...
+    pub operation: str,
+    /// The operation's input, as JSON.
+    pub input: str = "{}",
+    pub timeout_ms: i64 = 15_000,
+}
+
+/// `PreviewAutomationResponse`: `result` is JSON, or empty for no value.
+pub struct Reply {
+    pub ok: bool,
+    pub result: str = "",
+    pub tag: str = "",
+    pub message: str = "",
+    pub detail: str = "",
+}
+
+priv fn refused_control(message: str, reason: str) -> Fault { fault(message, INTERRUPTED, quoted(reason)) }
+
+priv fn no_session() -> Fault { refused_control("The agent session is missing. Reconnect the provider.", "interrupted") }
+
+priv fn dialog_pending() -> Fault { refused_control("A browser dialog is pending. Read preview_status and use preview_dialog first.", "dialogPending") }
+
+priv fn human() -> Fault { refused_control("A human controls this tab.", "humanControl") }
+
+// ---- which tab
+
+priv fn thread_tabs(s: State, thread_id: str) -> Vec<str> {
+    let prefix = "$thread_id\n"
+    let out: Vec<str> = []
+    for k in s.tabs.keys_view() { if k.starts_with(prefix) && !s.pending.contains(k) { out.push(k.clone()) } }
+    out
+}
+
+priv fn tab_visible(s: State, t: Tab, shown: bool) -> bool { !t.viewers.is_empty() || (t.desktop && shown) }
+
+/// The agent's newest tab, else a visible one, else the one used last.
+priv fn latest(s: State, thread_id: str, agent: str) -> str {
+    let best: str = ""
+    let best_at: i64 = -1
+    for k in thread_tabs(s, thread_id) {
+        if s.tabs.get_view(k) is .Some(t) && t.control.agent == .Some(agent.clone()) && t.created_at > best_at {
+            best = k.clone()
+            best_at = t.created_at
+        }
+    }
+    if !best.is_empty() { return best }
+    let best_visible = false
+    let best_used: i64 = -1
+    for k in thread_tabs(s, thread_id) {
+        let .Some(t) = s.tabs.get_view(k) else { continue }
+        let seen = tab_visible(s, t, true)
+        if best.is_empty() || (seen && !best_visible) || (seen == best_visible && t.used_at > best_used) {
+            best = k.clone()
+            best_visible = seen
+            best_used = t.used_at
+        }
+    }
+    best
+}
+
+priv fn owned_count(s: State, thread_id: str, agent: str) -> u64 {
+    let n: u64 = 0
+    for k in thread_tabs(s, thread_id) { if s.tabs.get_view(k) is .Some(t) && t.control.agent == .Some(agent.clone()) { n += 1 } }
+    n
+}
+
+// ---- status
+
+pub fn load_error_of(s: State, key: str, reported: Option<LoadError>) -> Option<LoadError> {
+    let .Some(t) = s.tabs.get_view(key) else { return .None }
+    if t.crash is .Some(c) { return .Some(LoadError { url: c.url.clone(), code: c.code, description: c.description.clone() }) }
+    if !page_url(t).starts_with("chrome-error://") { return .None }
+    // A desktop failure from before the server connected is superseded by any navigation seen.
+    if t.load_error.is_none() && t.desktop && t.navigation_generation == 0 {
+        return match reported { .Some(r) => .Some(LoadError { url: without_data(r.url), code: r.code, description: r.description.clone() }), .None => .None }
+    }
+    match (t.load_error) { .Some(e) => .Some(LoadError { url: e.url.clone(), code: e.code, description: e.description.clone() }), .None => .None }
+}
+
+priv fn load_error_json(e: LoadError) -> str {
+    "{\"url\":${quoted(e.url)},\"code\":${e.code},\"description\":${quoted(e.description)}}"
+}
+
+priv fn status_url(t: Tab, error: Option<LoadError>) -> Option<str> {
+    if error is .Some(e) { return .Some(e.url.clone()) }
+    let url = without_data(page_url(t))
+    if url == "about:blank" { .None } else { .Some(url.clone()) }
+}
+
+priv fn owner_of(t: Tab) -> str {
+    if t.control.owner.is_some() { "human" } else if t.control.agent.is_some() { "agent" } else { "unclaimed" }
+}
+
+priv fn optional(value: Option<str>) -> str { match value { .Some(v) => quoted(v), .None => "null" } }
+
+priv fn status_body(s: State, key: str, agent: str, title: str, shown: bool, reported: Option<LoadError>) -> str {
+    let .Some(t) = s.tabs.get_view(key) else {
+        return "{\"available\":true,\"visible\":false,\"tabId\":null,\"url\":null,\"title\":null,\"loading\":false,${profile_status(s)}}"
+    }
+    let error = load_error_of(s, key, reported)
+    let url = status_url(t, error)
+    let seen = tab_visible(s, t, shown)
+    let why: str = if seen { "" } else { ",\"notVisibleReason\":${quoted(NOT_VISIBLE)}" }
+    let failure: str = match error { .Some(e) => ",\"loadError\":${load_error_json(e)}", .None => "" }
+    let name: str = if title.is_empty() || url.is_none() || t.dialog.is_some() { "null" } else { quoted(title) }
+    let chooser: str = match (t.chooser) { .Some(c) => "{\"multiple\":${c.multiple},\"accept\":${quoted(c.accept)}}", .None => "null" }
+    let viewport: str = if !t.desktop || t.measured { ",\"viewport\":{\"width\":${t.width},\"height\":${t.height}}" } else { "" }
+    let tabs: Vec<str> = []
+    for other in thread_tabs(s, t.thread_id) {
+        let .Some(c) = s.tabs.get_view(other) else { continue }
+        let opener: str = match (c.opener) { .Some(o) => ",\"openerTabId\":${quoted(o)}", .None => "" }
+        let profile: str = match (c.profile_id) { .Some(p) => ",\"profileId\":${quoted(p)}", .None => "" }
+        let its = load_error_of(s, other, .None)
+        tabs.push("{\"tabId\":${quoted(c.tab_id)},\"url\":${optional(status_url(c, its))}$opener,\"owner\":\"${owner_of(c)}\",\"ownedByCaller\":${c.control.agent == .Some(agent.clone())},\"visible\":${tab_visible(s, c, true)}$profile}")
+    }
+    let downloads: Vec<str> = []
+    for d in t.downloads { downloads.push("{\"fileName\":${quoted(d.file_name)},\"path\":${quoted(d.path)},\"sizeBytes\":${d.size},\"url\":${quoted(d.url)},\"completedAt\":${quoted(d.completed_at)}}") }
+    "{\"available\":true,\"visible\":$seen$why,\"tabId\":${quoted(t.tab_id)},\"url\":${optional(url)},\"title\":$name,\"loading\":${t.loading}$failure,\"control\":{\"owner\":\"${owner_of(t)}\",\"ownedByCaller\":${t.control.agent == .Some(agent.clone())},\"generation\":${t.control.epoch}},\"dialog\":${dialog_json(t.dialog)},\"fileChooser\":$chooser,\"viewportSetting\":${setting_json(t.setting)}$viewport,\"tabs\":[${std.text.join(tabs, ",")}],${profile_status(s)},\"downloads\":[${std.text.join(downloads, ",")}]}"
+}
+
+priv struct Read { desktop: bool = false, dialog: bool = false, found: bool = false, target: str = "", browser: u64 = 0, stale: bool = false }
+
+priv fn read_of(s: State, key: str) -> Read {
+    let .Some(t) = s.tabs.get_view(key) else { return Read {} }
+    Read { desktop: t.desktop, dialog: t.dialog.is_some(), found: true, target: t.target.clone(), browser: t.browser, stale: t.desktop && !t.measured }
+}
+
+/// The title as the page has it now, read within a quarter second.
+priv fn read_title(key: str) -> str needs { Io } {
+    let h = try handle_of(key)
+    let .Ok(tab) = h else { return "" }
+    let done = try call(tab.browser, tab.session, "Runtime.evaluate", "{\"expression\":\"document.title\",\"returnByValue\":true}", 250)
+    match done { .Ok(a) => at(at(a, "result"), "value").as_str() ?? "", .Err(_) => "" }
+}
+
+pub fn tab_status(key: str, agent: str) -> str needs { Io, core.Config, std.sys.Fs } {
+    load_profiles()
+    let read = Read {}
+    World.with({ mut s => read = read_of(s, key) })
+    let title: str = if read.found && !read.dialog { read_title(key) } else { "" }
+    if read.found && read.stale && !read.dialog { let _ = try measure_desktop(key) }
+    let shown = read.desktop && desktop_shown(key)
+    let reported = desktop_load_failure(key)
+    let out: str = ""
+    World.with({ mut s => out = status_body(s, key, agent, title, shown, reported) })
+    out
+}
+
+// ---- navigation
+
+priv struct Readiness { generation: u64 = 0, loader: str = "", committed: bool = false, ready: bool = false, auth: bool = false, dialog: bool = false, error: str = "", download: bool = false, gone: bool = false }
+
+priv fn page_of(s: State, key: str, loader: str, dom: bool) -> Readiness {
+    let .Some(t) = s.tabs.get_view(key) else { return Readiness { gone: true } }
+    let out = Readiness { dialog: t.dialog.is_some(), auth: match (t.dialog) { .Some(d) => d.kind == "auth", .None => false } }
+    if t.frames.is_empty() { return out }
+    let f = main_frame(t)
+    out.committed = t.frames[f].loader == loader || t.load_error.is_some()
+    out.ready = out.committed && (if dom { t.frames[f].dcl || t.frames[f].load } else { t.frames[f].load })
+    out.download = !t.pending_downloads.is_empty()
+    out
+}
+
+priv fn load_fault(e: LoadError) -> Fault {
+    let url = e.url.split("?")[0].split("#")[0].clone()
+    let at_sign = url.split("@")
+    let clean: str = if at_sign.len() > 1 && url.contains("://") { "${url.split("://")[0]}://${at_sign[at_sign.len() - 1]}" } else { url.clone() }
+    let shown = without_data(clean)
+    fault("Navigation to $shown failed: ${e.description}", EXECUTION, "{\"url\":${quoted(shown)},\"code\":${e.code},\"description\":${quoted(e.description)}}")
+}
+
+priv fn failure_of(s: State, key: str, reported: Option<LoadError>) -> Option<LoadError> { load_error_of(s, key, reported) }
+
+/// Fails when the tab shows the browser's error page.
+pub fn assert_navigation_succeeded(key: str) needs { World } fails { Fault } {
+    let reported = desktop_load_failure(key)
+    let error: Option<LoadError> = .None
+    World.with({ mut s => error = failure_of(s, key, reported) })
+    if error is .Some(e) { fail load_fault(e) }
+}
+
+priv fn begin_navigation(mut s: State, key: str) {
+    with_tab(mut s.tabs, key, { mut t =>
+        t.load_error = .None
+        t.requested = true
+    })
+}
+
+priv fn downloaded(url: str) -> Fault {
+    fault("$url is a file this browser cannot show, so it was downloaded instead. preview_status lists it under downloads.")
+}
+
+priv fn goto_timeout(timeout: i64) -> Fault {
+    fault("page.goto: Timeout ${timeout}ms exceeded.", TIMEOUT, "{\"timeoutMs\":$timeout}")
+}
+
+/// `page.goto(url, { waitUntil: "commit" })`, then the readiness asked for.
+pub fn navigate_tab(key: str, url: str, readiness: str, timeout: i64) needs { Io } fails { Fault } {
+    let started = core.now_ms()
+    let h = handle_of(key)?
+    let dialog_open = dialog_waiting(key)
+    if !dialog_open { stop_unresponsive(h.browser, h.session, timeout / 2) }
+    World.with({ mut s => begin_navigation(mut s, key) })
+    let left = std.num.max(1, timeout - (core.now_ms() - started)).to_u64()
+    let done = try call(h.browser, h.session, "Page.navigate", "{\"url\":${quoted(url)}}", left, key)
+    let answer = match done {
+        .Ok(a) => a.clone()
+        .Err(e) => {
+            if e.timeout { fail goto_timeout(timeout) }
+            fail fault("Navigation to $url failed: ${net_error(e.reason).0}")
+        }
+    }
+    // A sign-in prompt holds its navigation, so waiting for one ends when the prompt shows.
+    if answer.is_null() { return }
+    let error = text_at(answer, "errorText")
+    if !error.is_empty() {
+        if bool_at(answer, "isDownload") || (error.contains("ERR_ABORTED") && download_follows(key, url)) { fail downloaded(url) }
+        fail fault("Navigation to $url failed: ${net_error(error).0}")
+    }
+    if bool_at(answer, "isDownload") { fail downloaded(url) }
+    let loader = text_at(answer, "loaderId")
+    if readiness == "none" {
+        if !loader.is_empty() { track_navigation(key) }
+        return
+    }
+    if !loader.is_empty() { wait_ready(key, url, loader, readiness == "domContentLoaded", started, timeout)? }
+    assert_navigation_succeeded(key)?
+}
+
+priv fn download_follows(key: str, url: str) -> bool needs { Io } {
+    let w = watch()
+    defer unwatch(w)
+    let until = core.now_ms() + 1_000
+    loop {
+        let found = false
+        World.with({ mut s => found = has_download(s, key, url) })
+        if found { return true }
+        if core.now_ms() >= until { return false }
+        pause(w.fd, 50)
+    }
+}
+
+priv fn has_download(s: State, key: str, url: str) -> bool {
+    match (s.tabs.get_view(key)) {
+        .Some(t) => {
+            for d in t.pending_downloads { if d.url == url { return true } }
+            for d in t.downloads { if d.url == url { return true } }
+            false
+        }
+        .None => false
+    }
+}
+
+priv fn wait_ready(key: str, url: str, loader: str, dom: bool, started: i64, timeout: i64) needs { Io } fails { Fault } {
+    let w = watch()
+    defer unwatch(w)
+    loop {
+        let now = Readiness {}
+        World.with({ mut s => now = page_of(s, key, loader, dom) })
+        if now.gone { fail fault("The preview tab closed.") }
+        if now.ready || now.auth || now.dialog { return }
+        let elapsed = core.now_ms() - started
+        if elapsed >= timeout {
+            // Once the target commits, a stalled subresource only delays readiness.
+            if now.committed { return }
+            fail goto_timeout(timeout)
+        }
+        pause(w.fd, 50)
+    }
+}
+
+// ---- dialogs
+
+priv fn pending_dialog(s: State, key: str) -> Option<Dialog> {
+    match (s.tabs.get_view(key)) {
+        .Some(t) => match (t.dialog) { .Some(d) => .Some(Dialog { kind: d.kind.clone(), message: d.message.clone(), default_value: d.default_value.clone(), auth_challenge_id: d.auth_challenge_id.clone(), request_id: d.request_id.clone(), session: d.session.clone() }), .None => .None }
+        .None => .None
+    }
+}
+
+priv fn closed_dialog(mut s: State, key: str, kind: str, challenge: str) needs { agentproc.WakeSys } {
+    with_tab(mut s.tabs, key, { mut t =>
+        if t.dialog is .Some(d) && d.kind == kind && d.auth_challenge_id == challenge {
+            t.dialog = .None
+            t.measured = false
+        }
+    })
+    invalidate_refs(mut s, key)
+    broadcast_control(mut s, key)
+}
+
+pub struct Response {
+    pub accept: bool,
+    pub prompt_text: Option<str> = .None,
+    pub auth_challenge_id: str = "",
+    pub username: str = "",
+    pub password: str = "",
+}
+
+pub fn resolve_dialog(key: str, response: Response) needs { Io } fails { Fault } {
+    let found: Option<Dialog> = .None
+    World.with({ mut s => found = pending_dialog(s, key) })
+    let .Some(dialog) = found else { fail fault("No dialog is pending.") }
+    if dialog.auth_challenge_id != response.auth_challenge_id { fail fault("The browser dialog has changed. Read its current status before responding.") }
+    let h = handle_of(key)?
+    if dialog.kind == "auth" {
+        // A wrong password is challenged again at once, so it is cleared first. Credentials go
+        // straight to Chromium and are never stored.
+        World.with({ mut s => closed_dialog(mut s, key, "auth", dialog.auth_challenge_id) })
+        let reply: str = if response.accept { "{\"response\":\"ProvideCredentials\",\"username\":${quoted(response.username)},\"password\":${quoted(response.password)}}" } else { "{\"response\":\"CancelAuth\"}" }
+        let _ = session_call(key, dialog.session, "Fetch.continueWithAuth", "{\"requestId\":${quoted(dialog.request_id)},\"authChallengeResponse\":$reply}")?
+    } else {
+        let prompt: str = if response.prompt_text is .Some(p) { ",\"promptText\":${quoted(p)}" } else if response.accept && dialog.kind == "prompt" { ",\"promptText\":${quoted(dialog.default_value)}" } else { "" }
+        let done = try call(h.browser, dialog.session, "Page.handleJavaScriptDialog", "{\"accept\":${response.accept}$prompt}")
+        if done is .Err(e) { fail fault("dialog.${if response.accept { "accept" } else { "dismiss" }}: ${e.reason}") }
+        World.with({ mut s => closed_dialog(mut s, key, dialog.kind, "") })
+    }
+    changed()
+}
+
+// ---- tabs
+
+priv fn browser_tabs(s: State, id: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in s.tabs.keys_view() { if s.tabs.get_view(k) is .Some(t) && t.browser == id { out.push(k.clone()) } }
+    out
+}
+
+/// A browser that went away takes its tabs with it.
+pub fn drop_browser_tabs(id: u64) needs { Io, core.Config, std.sys.Fs, preview.Sessions } {
+    let keys: Vec<str> = []
+    World.with({ mut s => keys = browser_tabs(s, id) })
+    for k in keys { drop_tab(k, true, false) }
+}
+
+priv fn idle_tabs(s: State, now: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in s.tabs.keys_view() {
+        if s.tabs.get_view(k) is .Some(t) && t.control.agent.is_some() && !tab_visible(s, t, true) && t.used_at < now - AGENT_TAB_IDLE_MS { out.push(k.clone()) }
+    }
+    out
+}
+
+/// Desktop browsing bypasses the server's idle signals, so only headless tabs are closed here.
+pub fn sweep_idle() needs { Io, core.Config, std.sys.Fs, preview.Sessions } {
+    let keys: Vec<str> = []
+    let now = core.now_ms()
+    World.with({ mut s => keys = idle_tabs(s, now) })
+    for k in keys {
+        let desktop = false
+        World.with({ mut s => desktop = read_of(s, k).desktop })
+        if !desktop { drop_tab(k, true, false) }
+    }
+}
+
+priv fn longest_idle(s: State, now: i64) -> str {
+    let best: str = ""
+    let at_time: i64 = std.i64.MAX
+    for k in idle_tabs(s, now) {
+        if s.tabs.get_view(k) is .Some(t) && t.used_at < at_time {
+            best = k.clone()
+            at_time = t.used_at
+        }
+    }
+    best
+}
+
+priv struct Capacity { full: bool = false, reclaim: str = "" }
+
+priv fn capacity(s: State, agent: str, now: i64) -> Capacity {
+    let server = server_full(s)
+    let mine = agent_full(s, agent)
+    let reclaim: str = if server && !mine { longest_idle(s, now) } else { "" }
+    Capacity { full: server || mine, reclaim }
+}
+
+/// Room for one more agent tab, taking it from the desktop's longest idle one if that is all that
+/// is in the way.
+priv fn make_room(agent: str) needs { Io, core.Config, std.sys.Fs, preview.Sessions } fails { Fault } {
+    for _ in 0..32 {
+        let now = core.now_ms()
+        let has = Capacity {}
+        World.with({ mut s => has = capacity(s, agent, now) })
+        if !has.full { return }
+        if has.reclaim.is_empty() { fail tab_limit_fault() }
+        drop_tab(has.reclaim, true, false)
+    }
+    fail tab_limit_fault()
+}
+
+priv fn setting_of(input: std.json.Value) -> contracts.PreviewViewportSetting fails { Fault } {
+    let mode = text_at(input, "mode")
+    if mode == "fill" { return .Fill(contracts.PreviewViewportSettingFill {}) }
+    let json: str = if mode == "preset" && has(input, "preset") {
+        let preset = text_at(input, "preset")
+        let .Some(size) = preset_size(preset) else { fail fault("Unknown preview viewport preset: $preset") }
+        let orientation = text_at(input, "orientation")
+        let portrait_native = size.1 >= size.0
+        let swap = (orientation == "landscape" && portrait_native) || (orientation == "portrait" && !portrait_native)
+        "{\"_tag\":\"preset\",\"width\":${if swap { size.1 } else { size.0 }},\"height\":${if swap { size.0 } else { size.1 }},\"presetId\":${quoted(preset)}}"
+    } else {
+        if !has(input, "width") || !has(input, "height") { fail fault("Custom preview viewport requires width and height") }
+        "{\"_tag\":\"freeform\",\"width\":${int_at(input, "width")},\"height\":${int_at(input, "height")}}"
+    }
+    match (try contracts.decode<contracts.PreviewViewportSetting>(std.bytes.of_str(json).view_of())) {
+        .Ok(v) => v.clone()
+        .Err(_) => fail fault("Invalid preview viewport")
+    }
+}
+
+priv fn preset_size(id: str) -> Option<(i64, i64)> {
+    match id {
+        "iphone-se" => .Some((375, 667))
+        "iphone-xr" => .Some((414, 896))
+        "iphone-12-pro" => .Some((390, 844))
+        "iphone-14-pro-max" => .Some((430, 932))
+        "pixel-7" => .Some((412, 915))
+        "samsung-galaxy-s8-plus" => .Some((360, 740))
+        "samsung-galaxy-s20-ultra" => .Some((412, 915))
+        "ipad-mini" => .Some((768, 1024))
+        "ipad-air" => .Some((820, 1180))
+        "ipad-pro" => .Some((1024, 1366))
+        "surface-pro-7" => .Some((912, 1368))
+        "surface-duo" => .Some((540, 720))
+        "galaxy-z-fold-5" => .Some((344, 882))
+        "asus-zenbook-fold" => .Some((853, 1280))
+        "samsung-galaxy-a51-71" => .Some((412, 914))
+        "nest-hub" => .Some((1024, 600))
+        "nest-hub-max" => .Some((1280, 800))
+        _ => .None
+    }
+}
+
+priv fn navigation_url(input: std.json.Value) -> str fails { Fault } {
+    let raw: str = if opt_text_at(input, "url") is .Some(u) { u.clone() } else {
+        let target = at(input, "target")
+        if text_at(target, "kind") == "url" { text_at(target, "url") } else {
+            let path = text_at(target, "path")
+            let protocol: str = opt_text_at(target, "protocol") ?? "http"
+            let slash: str = if path.starts_with("/") || path.is_empty() { "" } else { "/" }
+            return "$protocol://localhost:${int_at(target, "port")}$slash$path"
+        }
+    }
+    normalized(raw)?
+}
+
+priv fn normalized(raw: str) -> str fails { Fault } {
+    match (try preview.normalize_url(raw)) { .Ok(u) => u.clone(), .Err(_) => fail fault("Invalid preview URL") }
+}
+
+// ---- the action timeline
+
+priv fn begin_action(mut s: State, key: str, id: str, action: str, now: str) {
+    with_tab(mut s.tabs, key, { mut t =>
+        t.timeline.push(Action { id: id.clone(), action: action.clone(), status: "running", started_at: now.clone() })
+        if t.timeline.len() > ACTION_TIMELINE_LIMIT { let _ = try t.timeline.remove(0) }
+    })
+}
+
+priv fn end_action(mut s: State, key: str, id: str, error: str, now: str) {
+    with_tab(mut s.tabs, key, { mut t =>
+        for i in 0..t.timeline.len() {
+            if t.timeline[i].id != id { continue }
+            t.timeline[i].status = if error.is_empty() { "succeeded" } else { "failed" }
+            t.timeline[i].completed_at = now.clone()
+            t.timeline[i].error = first_line(error)
+        }
+    })
+}
+
+priv fn act_of(key: str, operation: str, input: std.json.Value, budget: i64) -> str needs { Io, std.sys.Fs } fails { Fault } {
+    match operation {
+        "click" => {
+            do_click(key, input, budget)?
+            ""
+        }
+        "hover" => {
+            do_hover(key, input)?
+            ""
+        }
+        "select" => do_select(key, input)?
+        "drag" => {
+            do_drag(key, input)?
+            ""
+        }
+        "upload" => {
+            upload(key, input)?
+            ""
+        }
+        "type" => {
+            do_type(key, input, budget)?
+            ""
+        }
+        "press" => {
+            do_press(key, input)?
+            ""
+        }
+        "scroll" => {
+            do_scroll(key, input)?
+            ""
+        }
+        _ => fail fault("Unsupported operation")
+    }
+}
+
+priv fn recorded(key: str, operation: str, input: std.json.Value, budget: i64) -> str needs { Io, std.sys.Fs, std.sys.Random } fails { Fault } {
+    let id = core.uuid()
+    let started = core.now_iso()
+    World.with({ mut s => begin_action(mut s, key, id, operation, started) })
+    let done = try act_of(key, operation, input, budget)
+    let error: str = match done { .Ok(_) => "", .Err(e) => e.message.clone() }
+    let ended = core.now_iso()
+    World.with({ mut s => end_action(mut s, key, id, error, ended) })
+    match done { .Ok(result) => result.clone(), .Err(e) => fail fault(e.message, e.tag, e.detail) }
+}
+
+// ---- upload
+
+priv struct Picker { backend: i64 = 0, session: str = "", multiple: bool = false, found: bool = false, id: str = "" }
+
+priv fn picker_of(s: State, key: str) -> Picker {
+    let .Some(t) = s.tabs.get_view(key) else { return Picker {} }
+    match (t.chooser) {
+        .Some(c) => Picker { backend: c.backend_node, session: c.session.clone(), multiple: c.multiple, found: true, id: c.id.clone() }
+        .None => Picker {}
+    }
+}
+
+priv fn upload(key: str, input: std.json.Value) needs { Io, std.sys.Fs } fails { Fault } {
+    let paths = texts_at(input, "paths")
+    for p in paths { if !p.starts_with("/") { fail fault("Upload paths must be absolute: $p") } }
+    if selector_in(key, input)? is .Some(selector) {
+        do_upload(key, selector, paths.view_of(), int_at(input, "timeoutMs", 15_000))?
+        return
+    }
+    let open = Picker {}
+    World.with({ mut s => open = picker_of(s, key) })
+    if !open.found { fail fault("No file picker is open. Click the page's upload control first, or pass the file input's locator.") }
+    if paths.len() > 1 && !open.multiple { fail fault("This file picker accepts one file.") }
+    if !paths.is_empty() {
+        check_files(paths.view_of(), "fileChooser.setFiles")?
+        set_files(key, open.session, "\"backendNodeId\":${open.backend}", paths.view_of())?
+    }
+    World.with({ mut s => close_chooser(mut s, key, open.id) })
+}
+
+// ---- the request
+
+priv fn operate(key: str, ask: Ask, input: std.json.Value, deadline: i64) -> str needs { Io, core.Config, core.Spawner, std.sys.Fs, std.sys.Random, preview.Sessions } fails { Fault } {
+    let op = ask.operation
+    match op {
+        "navigate" => {
+            let url = navigation_url(input)?
+            let id = core.uuid()
+            let started = core.now_iso()
+            World.with({ mut s => begin_action(mut s, key, id, "navigate", started) })
+            let done = try navigate_tab(key, url, opt_text_at(input, "readiness") ?? "load", int_at(input, "timeoutMs", ask.timeout_ms))
+            let error: str = match done { .Ok(_) => "", .Err(e) => e.message.clone() }
+            let ended = core.now_iso()
+            World.with({ mut s => end_action(mut s, key, id, error, ended) })
+            if done is .Err(e) { fail fault(e.message, e.tag, e.detail) }
+            tab_status(key, ask.agent_session_id)
+        }
+        "resize" => resize(key, input)?
+        "setColorScheme" => {
+            let scheme = text_at(input, "colorScheme")
+            set_scheme(key, scheme)?
+            "{\"tabId\":${quoted(tab_id_of(key))},\"colorScheme\":${quoted(scheme)}}"
+        }
+        "snapshot" => do_snapshot(key, SnapshotInput { full: bool_at(input, "fullScreenshot"), pixels: bool_at(input, "pixelsRequired", true) })?
+        "evaluate" => do_evaluate(key, input, ask.timeout_ms)?
+        "waitFor" => {
+            do_wait_for(key, input)?
+            ""
+        }
+        "recordingStart" => {
+            let started = start_recording(key)?
+            "{\"tabId\":${quoted(tab_id_of(key))},\"recording\":true,\"startedAt\":${quoted(started)}}"
+        }
+        "click" | "type" => recorded(key, op, input, std.num.max(1, deadline - core.now_ms()))?
+        _ => recorded(key, op, input, 15_000)?
+    }
+}
+
+priv fn id_of(s: State, key: str) -> str {
+    match (s.tabs.get_view(key)) { .Some(t) => t.tab_id.clone(), .None => "" }
+}
+
+priv fn tab_id_of(key: str) -> str needs { World } {
+    let id: str = ""
+    World.with({ mut s => id = id_of(s, key) })
+    id
+}
+
+priv fn thread_of(s: State, key: str) -> (str, str) {
+    match (s.tabs.get_view(key)) { .Some(t) => (t.thread_id.clone(), t.tab_id.clone()), .None => ("", "") }
+}
+
+priv fn resize(key: str, input: std.json.Value) -> str needs { Io, preview.Sessions } fails { Fault } {
+    let setting = setting_of(input)?
+    let ids: (str, str) = ("", "")
+    World.with({ mut s => ids = thread_of(s, key) })
+    let done = try preview.Sessions.resize(contracts.PreviewResizeInput { thread_id: contracts.ThreadId { value: ids.0.clone() }, tab_id: ids.1.clone(), viewport: setting.clone() })
+    if done is .Err(_) { fail fault("The server preview tab does not exist.", TAB_NOT_FOUND) }
+    apply_setting(key, setting)?
+    let size: (i64, i64) = (0, 0)
+    World.with({ mut s => size = size_in(s, key) })
+    let read = Read {}
+    World.with({ mut s => read = read_of(s, key) })
+    if !read.desktop { return "{\"tabId\":${quoted(ids.1)},\"setting\":${setting_json(setting)},\"viewport\":{\"width\":${size.0},\"height\":${size.1}}}" }
+    // The desktop draws the new size after the session update; a capture makes it paint.
+    let _ = try capture_screenshot(read.browser, handle_of(key)?.session, "jpeg", 1, 1_000)
+    let measured = try measure_desktop(key)
+    let wanted = fixed_size(setting)
+    let viewport: str = match measured {
+        .Ok(m) => {
+            if wanted is .Some(w) && (m.0 != w.0 || m.1 != w.1) { fail fault("The desktop did not draw the page at the new size. Show or restore the T3 Code window and try again.") }
+            ",\"viewport\":{\"width\":${m.0},\"height\":${m.1}}"
+        }
+        .Err(_) => ""
+    }
+    "{\"tabId\":${quoted(ids.1)},\"setting\":${setting_json(setting)}$viewport}"
+}
+
+priv fn size_in(s: State, key: str) -> (i64, i64) {
+    match (s.tabs.get_view(key)) { .Some(t) => (t.width, t.height), .None => (0, 0) }
+}
+
+priv fn set_scheme(key: str, scheme: str) needs { Io, preview.Sessions } fails { Fault } {
+    let ids: (str, str) = ("", "")
+    World.with({ mut s => ids = thread_of(s, key) })
+    let json = "{\"threadId\":${quoted(ids.0)},\"tabId\":${quoted(ids.1)},\"colorScheme\":${quoted(scheme)}}"
+    let decoded = try contracts.decode<contracts.PreviewAdjustInput>(std.bytes.of_str(json).view_of())
+    let .Ok(input) = decoded else { fail fault("Invalid color scheme") }
+    let done = try preview.Sessions.adjust(input)
+    match done {
+        .Ok(snapshot) => apply_rendering(key, snapshot)?
+        .Err(_) => fail fault("The server preview tab does not exist.", TAB_NOT_FOUND)
+    }
+}
+
+priv fn may_act(s: State, key: str, agent: str) -> bool {
+    match (s.tabs.get_view(key)) { .Some(t) => t.control.agent.is_none() || t.control.agent == .Some(agent.clone()), .None => false }
+}
+
+priv struct Now { agent_owns: bool = false, can_act: bool = false, dialog: bool = false, epoch: u64 = 0, unclaimed: bool = false, controlled: bool = false, exists: bool = false }
+
+priv fn now_of(s: State, key: str, agent: str) -> Now {
+    let .Some(t) = s.tabs.get_view(key) else { return Now {} }
+    Now { agent_owns: t.control.agent == .Some(agent.clone()), can_act: (t.control.agent.is_none() || t.control.agent == .Some(agent.clone())) && t.control.owner.is_none(), dialog: t.dialog.is_some(), epoch: t.control.epoch, unclaimed: t.control.agent.is_none(), controlled: t.control.owner.is_some(), exists: true }
+}
+
+priv fn now(key: str, agent: str) -> Now needs { World } {
+    let out = Now {}
+    World.with({ mut s => out = now_of(s, key, agent) })
+    out
+}
+
+priv fn is_read(operation: str) -> bool { operation == "status" || operation == "snapshot" || operation == "waitFor" }
+
+priv fn set_operating(mut s: State, key: str, on: bool) {
+    with_tab(mut s.tabs, key, { mut t => t.agent_operating = on })
+}
+
+/// The session's tab for an id, made if the session is there and its page is not.
+priv fn find_tab(thread_id: str, tab_id: str) -> str needs { Io, core.Config, std.sys.Fs, std.sys.Random, core.Spawner, preview.Sessions } {
+    let key = tab_key(thread_id, tab_id)
+    let exists = false
+    World.with({ mut s => exists = s.tabs.contains(key) && !s.pending.contains(key) })
+    if exists { return key }
+    let .Some(snapshot) = live_snapshot(thread_id, tab_id) else { return "" }
+    match (try ensure_tab(snapshot)) { .Ok(_) => key.clone(), .Err(_) => "" }
+}
+
+priv fn not_found() -> Fault { fault("No server preview tab is open for this thread. Call preview_open first.", TAB_NOT_FOUND) }
+
+priv fn require_tab(ask: Ask) -> str needs { Io, core.Config, std.sys.Fs, std.sys.Random, core.Spawner, preview.Sessions } fails { Fault } {
+    if ask.agent_session_id.is_empty() { fail no_session() }
+    let owned: u64 = 0
+    World.with({ mut s => owned = owned_count(s, ask.thread_id, ask.agent_session_id) })
+    if !ask.tab_id_explicit && owned > 1 { fail refused_control(TAB_REQUIRED, "tabRequired") }
+    let key: str = ""
+    match (ask.tab_id) {
+        .None => World.with({ mut s => key = latest(s, ask.thread_id, ask.agent_session_id) })
+        .Some(id) => key = find_tab(ask.thread_id, id)
+    }
+    if key.is_empty() { fail not_found() }
+    let allowed = false
+    World.with({ mut s => allowed = may_act(s, key, ask.agent_session_id) })
+    if !is_read(ask.operation) && !allowed { fail refused_control("This tab belongs to another agent session. You can read it, but open your own tab to act.", "agentMismatch") }
+    key
+}
+
+priv fn closing_session(key: str) needs { Io, core.Config, std.sys.Fs, preview.Sessions } {
+    let ids: (str, str) = ("", "")
+    World.with({ mut s => ids = thread_of(s, key) })
+    drop_tab(key, false, false)
+    preview.Sessions.close(ids.0, .Some(ids.1.clone()))
+}
+
+priv struct Opened { key: str = "", existing: bool = false }
+
+priv fn session_runtime(thread_id: str, tab_id: str) -> str needs { preview.Sessions } {
+    for s in preview.Sessions.list(thread_id).sessions {
+        if s.tab_id == tab_id { return if s.runtime is .Some(r) && r is .Server { "server" } else { "desktop" } }
+    }
+    ""
+}
+
+priv fn new_tab(ask: Ask, url: Option<str>, profile: Option<str>) -> str needs { Io, core.Config, std.sys.Fs, std.sys.Random, core.Spawner, preview.Sessions } fails { Fault } {
+    make_room(ask.agent_session_id)?
+    let input = contracts.PreviewOpenInput {
+        thread_id: contracts.ThreadId { value: ask.thread_id.clone() },
+        url: url.clone(),
+        profile_id: profile.clone(),
+        runtime: .Some(.Server),
+        reveal: .Some(false),
+    }
+    let made = try preview.Sessions.open_owned(input, .Some(ask.agent_session_id.clone()))
+    let snapshot = match made { .Ok(s) => s.clone(), .Err(_) => fail fault("Invalid preview URL") }
+    let done = try ensure_tab(snapshot)
+    if done is .Err(e) {
+        preview.Sessions.close(ask.thread_id, .Some(snapshot.tab_id.clone()))
+        fail fault(e.message, e.tag, e.detail)
+    }
+    tab_key(ask.thread_id, snapshot.tab_id)
+}
+
+priv fn resolve_open_profile(s: State, requested: Option<str>) -> Result<Option<str>, Fault> { resolve_profile(s, requested) }
+
+priv fn load_tracked(key: str, url: str, timeout: i64) needs { Io } fails { Fault } {
+    // The first page load: its errors fail the open, and a slow one only delays it.
+    let w = watch()
+    defer unwatch(w)
+    let until = core.now_ms() + timeout
+    loop {
+        let state = First {}
+        World.with({ mut s => state = first_of(s, key) })
+        if state.gone || state.done || state.auth || core.now_ms() >= until { break }
+        pause(w.fd, 50)
+    }
+    let downloading = false
+    World.with({ mut s => downloading = has_download(s, key, url) })
+    if downloading { fail downloaded(url) }
+    assert_navigation_succeeded(key)?
+}
+
+priv struct First { done: bool = false, auth: bool = false, gone: bool = false }
+
+priv fn first_of(s: State, key: str) -> First {
+    let .Some(t) = s.tabs.get_view(key) else { return First { gone: true } }
+    let auth = match (t.dialog) { .Some(_) => true, .None => false }
+    if t.frames.is_empty() { return First { auth } }
+    let f = main_frame(t)
+    let loaded = t.navigation_generation > 0 && !t.loading && (t.frames[f].load || t.load_error.is_some())
+    First { done: loaded || t.load_error.is_some() || !t.pending_downloads.is_empty() || !t.downloads.is_empty(), auth }
+}
+
+priv fn dialog_kind(s: State, key: str) -> str {
+    match (s.tabs.get_view(key)) { .Some(t) => match (t.dialog) { .Some(d) => d.kind.clone(), .None => "" }, .None => "" }
+}
+
+priv fn reveal(key: str, ask: Ask, force: bool, deadline: i64) needs { Io, preview.Sessions } fails { Fault } {
+    let ids: (str, str) = ("", "")
+    World.with({ mut s => ids = thread_of(s, key) })
+    let done = try preview.Sessions.request_reveal(ids.0, ids.1, force)
+    if done is .Err(_) { fail fault("The server preview tab does not exist.", TAB_NOT_FOUND) }
+    if !force { return }
+    let read = Read {}
+    World.with({ mut s => read = read_of(s, key) })
+    if read.desktop {
+        let left = std.num.min(REVEAL_DESKTOP_WAIT_MS, deadline - core.now_ms())
+        desktop_await_shown(key, std.num.max(0, left))
+        return
+    }
+    let w = watch()
+    defer unwatch(w)
+    let until = core.now_ms() + std.num.min(REVEAL_VIEWER_WAIT_MS, deadline - core.now_ms())
+    loop {
+        let watched = false
+        World.with({ mut s => watched = has_viewer(s, key) })
+        if watched || core.now_ms() >= until { return }
+        pause(w.fd, 50)
+    }
+}
+
+priv fn has_viewer(s: State, key: str) -> bool {
+    match (s.tabs.get_view(key)) { .Some(t) => !t.viewers.is_empty(), .None => true }
+}
+
+priv fn open_operation(ask: Ask, input: std.json.Value, deadline: i64) -> str needs { Io, core.Config, std.sys.Fs, std.sys.Random, core.Spawner, preview.Sessions } fails { Fault } {
+    if ask.agent_session_id.is_empty() { fail no_session() }
+    let url: Option<str> = match (opt_text_at(input, "url")) { .Some(u) => .Some(normalized(u)?), .None => .None }
+    let reuse = bool_at(input, "reuseExistingTab", true)
+    let owned: u64 = 0
+    World.with({ mut s => owned = owned_count(s, ask.thread_id, ask.agent_session_id) })
+    if reuse && !ask.tab_id_explicit && owned > 1 { fail refused_control("Multiple tabs are open. Pass tabId or reuseExistingTab=false.", "tabRequired") }
+    let found: str = ""
+    if reuse && ask.tab_id is .Some(id) { found = find_tab(ask.thread_id, id) }
+    // The agent's own tab is reused without being named.
+    if reuse && ask.tab_id.is_none() {
+        World.with({ mut s => found = latest(s, ask.thread_id, ask.agent_session_id) })
+    }
+    if reuse && ask.tab_id_explicit && found.is_empty() {
+        let desktop = session_runtime(ask.thread_id, ask.tab_id.clone() ?? "") == "desktop"
+        fail if desktop {
+            fault("This tab belongs to the desktop runtime. This environment's server browser cannot control desktop tabs. Omit tabId to open a server tab instead.")
+        } else {
+            fault("The requested server preview tab does not exist.", TAB_NOT_FOUND)
+        }
+    }
+    // Reusing another session's tab takes its explicit id.
+    let existing = !found.is_empty() && (ask.tab_id_explicit || now(found, ask.agent_session_id).agent_owns)
+    let timeout = std.num.min(ask.timeout_ms, NAVIGATION_TIMEOUT_MS)
+    let key: str = if existing { found.clone() } else {
+        load_profiles()
+        let chosen: Result<Option<str>, Fault> = .Ok(.None)
+        let requested = opt_text_at(input, "profileId")
+        World.with({ mut s => chosen = resolve_open_profile(s, requested) })
+        let profile: Option<str> = match chosen { .Ok(p) => p.clone(), .Err(e) => fail fault(e.message, e.tag, e.detail) }
+        sweep_idle()
+        new_tab(ask, url, profile)?
+    }
+    if existing && now(key, ask.agent_session_id).dialog { fail dialog_pending() }
+    enter(key, .Agent { id: ask.agent_session_id.clone() }, deadline)?
+    let done = try after_open(key, ask, input, url, existing, timeout, deadline)
+    leave(key)
+    match done { .Ok(out) => out.clone(), .Err(e) => fail fault(e.message, e.tag, e.detail) }
+}
+
+priv fn after_open(key: str, ask: Ask, input: std.json.Value, url: Option<str>, existing: bool, timeout: i64, deadline: i64) -> str needs { Io, core.Config, std.sys.Fs, std.sys.Random, preview.Sessions } fails { Fault } {
+    let kind: str = ""
+    World.with({ mut s => kind = dialog_kind(s, key) })
+    if !kind.is_empty() && (existing || kind != "auth") { fail dialog_pending() }
+    if existing {
+        if url is .Some(u) { navigate_tab(key, u, "load", timeout)? }
+    } else if url is .Some(u) {
+        let done = try load_tracked(key, u, timeout)
+        if done is .Err(e) {
+            // A failed open returns no tab id; a leftover hidden tab would block later reuse.
+            if !e.message.contains("was downloaded instead") { closing_session(key) }
+            fail fault(e.message, e.tag, e.detail)
+        }
+    }
+    let show: Option<bool> = if has(input, "open") { .Some(bool_at(input, "open")) } else if has(input, "show") { .Some(bool_at(input, "show")) } else { .None }
+    if show != .Some(false) { reveal(key, ask, show == .Some(true), deadline)? }
+    tab_status(key, ask.agent_session_id)
+}
+
+priv fn recording_targets(s: State, thread_id: str, agent: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in thread_tabs(s, thread_id) {
+        if s.tabs.get_view(k) is .Some(t) && (t.control.agent.is_none() || t.control.agent == .Some(agent.clone())) && (t.recording.is_some() || t.recording_starting) { out.push(k.clone()) }
+    }
+    out
+}
+
+priv fn stop_operation(ask: Ask) -> str needs { Io, core.Config, std.sys.Fs, std.sys.Random } fails { Fault } {
+    let owned: u64 = 0
+    World.with({ mut s => owned = owned_count(s, ask.thread_id, ask.agent_session_id) })
+    if !ask.tab_id_explicit && owned > 1 { fail refused_control(TAB_REQUIRED, "tabRequired") }
+    let recordings: Vec<str> = []
+    let newest: str = ""
+    World.with({ mut s =>
+        recordings = recording_targets(s, ask.thread_id, ask.agent_session_id)
+        newest = latest(s, ask.thread_id, ask.agent_session_id)
+    })
+    let target: str = match (ask.tab_id) { .Some(id) => tab_key(ask.thread_id, id), .None => newest }
+    let key: str = if recordings.contains(target) { target.clone() } else if !ask.tab_id_explicit && recordings.len() == 1 { recordings[0].clone() } else { "" }
+    if key.is_empty() { fail fault("No recording is active for this thread.", RECORDING_NOT_ACTIVE) }
+    let id = tab_id_of(key)
+    // A stop cannot act twice, and dropping a late one would leave the capture running.
+    enter(key, .Agent { id: ask.agent_session_id.clone() })?
+    let done = try stop_recording(key, id)
+    leave(key)
+    match done { .Ok(out) => out.clone(), .Err(e) => fail fault(e.message, e.tag, e.detail) }
+}
+
+priv fn run(ask: Ask, deadline: i64) -> str needs { Io, core.Config, core.Spawner, std.sys.Fs, std.sys.Random, preview.Sessions } fails { Fault } {
+    let input = parse(ask.input)
+    match (ask.operation) {
+        "status" => {
+            let key: str = ""
+            match (ask.tab_id) {
+                .None => World.with({ mut s => key = latest(s, ask.thread_id, ask.agent_session_id) })
+                .Some(id) => key = tab_key(ask.thread_id, id)
+            }
+            tab_status(key, ask.agent_session_id)
+        }
+        "open" => open_operation(ask, input, deadline)?
+        "recordingStop" => stop_operation(ask)?
+        _ => on_tab(ask, input, deadline)?
+    }
+}
+
+priv fn on_tab(ask: Ask, input: std.json.Value, deadline: i64) -> str needs { Io, core.Config, core.Spawner, std.sys.Fs, std.sys.Random, preview.Sessions } fails { Fault } {
+    let key = require_tab(ask)?
+    let agent: str = ask.agent_session_id.clone()
+    let state = now(key, agent)
+    // Closing must unblock an action waiting on a dialog, without queueing behind it.
+    if ask.operation == "close" {
+        if state.unclaimed { fail refused_control("This tab has no agent owner. Ask the user to close it in the browser panel.", "unclaimedTab") }
+        if state.controlled { fail human() }
+        closing_session(key)
+        return "{}"
+    }
+    // Dialogs are resolved outside the queue, which a waiting click holds.
+    if ask.operation == "dialog" {
+        if state.controlled { fail human() }
+        let response = Response { accept: bool_at(input, "accept"), prompt_text: opt_text_at(input, "promptText"), auth_challenge_id: text_at(input, "authChallengeId") }
+        let kind: str = ""
+        World.with({ mut s => kind = dialog_kind(s, key) })
+        if kind == "auth" && response.accept { fail refused_control("Enter HTTP sign-in credentials in the Browser panel.", "dialogPending") }
+        resolve_dialog(key, response)?
+        return tab_status(key, agent)
+    }
+    if is_read(ask.operation) && !state.agent_owns && !state.can_act {
+        if state.dialog { fail refused_control("A browser dialog is pending. Read preview_status.", "dialogPending") }
+        return operate(key, ask, input, deadline)?
+    }
+    enter(key, .Agent { id: agent.clone() }, deadline)?
+    let done = try acting(key, ask, input, deadline)
+    World.with({ mut s => set_operating(mut s, key, false) })
+    let after = now(key, agent)
+    leave(key)
+    match done { .Ok(out) => out.clone(), .Err(e) => fail fault(e.message, e.tag, e.detail) }
+}
+
+priv fn acting(key: str, ask: Ask, input: std.json.Value, deadline: i64) -> str needs { Io, core.Config, core.Spawner, std.sys.Fs, std.sys.Random, preview.Sessions } fails { Fault } {
+    let state = now(key, ask.agent_session_id)
+    if state.dialog { fail dialog_pending() }
+    let read = is_read(ask.operation)
+    World.with({ mut s => set_operating(mut s, key, !read) })
+    operate(key, ask, input, deadline)?
+}
+
+priv fn touched(mut s: State, ask: Ask, now_ms: i64) {
+    for k in thread_tabs(s, ask.thread_id) {
+        with_tab(mut s.tabs, k, { mut t =>
+            if t.control.agent == .Some(ask.agent_session_id.clone()) || ask.tab_id == .Some(t.tab_id.clone()) { t.used_at = now_ms }
+        })
+    }
+}
+
+/// Runs one request, on a thread that may block for its timeout.
+pub fn automate(ask: Ask) -> Reply needs { Io, core.Config, core.Spawner, std.sys.Fs, std.sys.Random, preview.Sessions } {
+    let deadline = core.now_ms() + ask.timeout_ms
+    let done = try run(ask, deadline)
+    let now_ms = core.now_ms()
+    World.with({ mut s => touched(mut s, ask, now_ms) })
+    match done {
+        .Ok(result) => Reply { ok: true, result: result.clone() }
+        .Err(e) => Reply { ok: false, tag: e.tag.clone(), message: e.message.clone(), detail: e.detail.clone() }
+    }
+}
+

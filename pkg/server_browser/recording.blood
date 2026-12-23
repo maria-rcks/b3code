@@ -1,0 +1,448 @@
+/// Recordings: a screencast of the tab encoded by `MediaRecorder` in a scratch page, saved as a
+/// pending attachment under the server's base dir and claimed by the thread that asked.
+///
+/// Covers [[start_recording]], [[stop_recording]], [[recording_frame]], [[encode_frames]],
+/// [[drop_recording]], [[claim_recording]], [[MAX_RECORDING_BYTES]].
+namespace server_browser
+
+pub const MAX_RECORDING_BYTES: u64 = 52_428_800
+const ENCODE_LOOP: str = "server_browser.encode"
+const QUALITY: u64 = 90
+const DEFAULT_FRAME_RATE: u64 = 30
+const NOT_ACTIVE: str = "PreviewAutomationRecordingNotActiveError"
+const TOO_LARGE_RECORDING: str = "PreviewAutomationRecordingTooLargeError"
+const SCREENCAST: str = "{\"format\":\"jpeg\",\"quality\":90,\"everyNthFrame\":1}"
+
+/// A page of its own in a fresh context of the shared browser.
+pub struct Scratch {
+    pub browser: u64,
+    pub session: str,
+    pub target: str,
+    pub context: str,
+}
+
+priv fn claim_attached(mut s: State, target: str) -> Option<str> {
+    let got = s.attached.remove(target)
+    match got { .Some(a) => .Some(a.session.clone()), .None => .None }
+}
+
+/// The session of a target once the browser attached it.
+pub fn await_attached(target: str) -> str needs { Io } fails { CdpError } {
+    let w = watch()
+    defer unwatch(w)
+    let deadline = core.now_ms() + 10_000
+    loop {
+        let found: Option<str> = .None
+        World.with({ mut s => found = claim_attached(mut s, target) })
+        if found is .Some(session) { return session.clone() }
+        if core.now_ms() >= deadline { fail CdpError { reason: "the browser did not attach to a new page", timeout: true } }
+        pause(w.fd, 100)
+    }
+}
+
+pub fn scratch_page() -> Scratch needs { Io, core.Config, std.sys.Fs, std.sys.Random, core.Spawner } fails { CdpError } {
+    let browser = acquire("shared")?
+    let made = try open_scratch(browser.id)
+    match made {
+        .Ok(page) => Scratch { browser: browser.id, session: page.session.clone(), target: page.target.clone(), context: page.context.clone() }
+        .Err(e) => {
+            release_browser(browser.id)
+            fail CdpError { reason: e.reason.clone(), timeout: e.timeout }
+        }
+    }
+}
+
+priv fn open_scratch(browser: u64) -> Scratch needs { Io } fails { CdpError } {
+    let context = text_at(call(browser, "", "Target.createBrowserContext", "{\"disposeOnDetach\":true}")?, "browserContextId")
+    let target = text_at(call(browser, "", "Target.createTarget", "{\"url\":\"about:blank\",\"browserContextId\":${quoted(context)}}")?, "targetId")
+    let session = await_attached(target)?
+    let _ = call(browser, session, "Runtime.runIfWaitingForDebugger", "{}")?
+    Scratch { browser, session, target, context }
+}
+
+pub fn close_scratch(browser: u64, context: str) needs { Io } {
+    post(browser, "", "Target.disposeBrowserContext", "{\"browserContextId\":${quoted(context)}}")
+    release_browser(browser)
+}
+
+priv fn scratch_eval(browser: u64, session: str, expression: str, timeout_ms: u64) -> std.json.Value needs { Io } fails { Fault } {
+    let done = try call(browser, session, "Runtime.evaluate", "{\"expression\":${quoted(expression)},\"returnByValue\":true,\"awaitPromise\":true}", timeout_ms)
+    let answer = match done { .Ok(a) => a.clone(), .Err(e) => fail fault(e.reason, if e.timeout { TIMEOUT } else { EXECUTION }) }
+    if has(answer, "exceptionDetails") {
+        let details = at(answer, "exceptionDetails")
+        fail fault(first_line(text_at(at(details, "exception"), "description")))
+    }
+    at(at(answer, "result"), "value")
+}
+
+priv struct Rec {
+    found: bool = false,
+    id: u64 = 0,
+    browser: u64 = 0,
+    encoder: str = "",
+    context: str = "",
+    session: str = "",
+    started_at: str = "",
+    starting: bool = false,
+    busy: u64 = 0,
+    frame: str = "",
+    width: f64 = 0.0,
+    refused: bool = false,
+}
+
+priv fn scratch_browser(s: State, key: str) -> u64 {
+    for id in s.browsers.keys_view() {
+        if s.browsers.get_view(id) is .Some(b) && b.key == key && b.dead.is_none() { return id }
+    }
+    0
+}
+
+priv fn recording_of(s: State, key: str) -> Rec {
+    let .Some(t) = s.tabs.get_view(key) else { return Rec {} }
+    let shared = scratch_browser(s, "shared")
+    match (t.recording) {
+        .Some(r) => Rec { found: true, id: r.id, browser: shared, encoder: r.encoder_session.clone(), context: r.encoder_context.clone(), session: r.session.clone(), started_at: r.started_at.clone(), starting: t.recording_starting, busy: r.busy, frame: "", width: r.width, refused: r.refused }
+        .None => Rec { starting: t.recording_starting }
+    }
+}
+
+priv fn current(key: str) -> Rec needs { World } {
+    let r = Rec {}
+    World.with({ mut s => r = recording_of(s, key) })
+    r
+}
+
+priv fn begin_start(mut s: State, key: str) -> bool {
+    let mine = false
+    with_tab(mut s.tabs, key, { mut t =>
+        if t.recording.is_none() && !t.recording_starting {
+            t.recording_starting = true
+            mine = true
+        }
+    })
+    mine
+}
+
+priv fn end_start(mut s: State, key: str) {
+    with_tab(mut s.tabs, key, { mut t => t.recording_starting = false })
+}
+
+priv fn install_recording(mut s: State, key: str, rec: Recording) -> bool {
+    let installed = false
+    with_tab(mut s.tabs, key, { mut t =>
+        if !t.closing {
+            t.recording = .Some(rec.clone())
+            installed = true
+        }
+    })
+    if installed { s.sessions.insert(rec.session.clone(), "rec:$key") }
+    installed
+}
+
+priv fn frame_rate(s: State) -> u64 {
+    if s.profiles.frame_rate > 0 { s.profiles.frame_rate } else { DEFAULT_FRAME_RATE }
+}
+
+priv fn number_recording(mut s: State) -> u64 {
+    s.recordings += 1
+    s.recordings
+}
+
+priv fn width_of(s: State, key: str) -> i64 {
+    match (s.tabs.get_view(key)) { .Some(t) => t.width, .None => 1280 }
+}
+
+priv fn prepare_recording(key: str, page: Scratch) needs { Io, core.Config, core.Spawner } fails { Fault } {
+    let rate: u64 = 0
+    World.with({ mut s => rate = frame_rate(s) })
+    let script = RECORDER_SCRIPT.replace("__FRAME_RATE__", "$rate").replace("__MAX_BYTES__", "$MAX_RECORDING_BYTES")
+    let _ = scratch_eval(page.browser, page.session, script, 30_000)?
+    let h = handle_of(key)?
+    // Seeds an idle page, so an immediate stop has a frame to encode.
+    let first = capture_screenshot(h.browser, h.session, "jpeg", QUALITY, 3_000)?
+    let width: i64 = 0
+    World.with({ mut s => width = width_of(s, key) })
+    let _ = scratch_eval(page.browser, page.session, "__t3Recorder.frame(\"$first\", $width)", 30_000)?
+    let target = tab_target(key)?
+    let attached = try call(h.browser, "", "Target.attachToTarget", "{\"targetId\":${quoted(target)},\"flatten\":true}")
+    let session = match attached { .Ok(a) => text_at(a, "sessionId"), .Err(e) => fail fault(e.reason) }
+    let id: u64 = 0
+    World.with({ mut s => id = number_recording(mut s) })
+    let installed = false
+    World.with({ mut s => installed = install_recording(mut s, key, Recording { id, encoder_session: page.session.clone(), encoder_target: page.target.clone(), encoder_context: page.context.clone(), session: session.clone(), started_at: core.now_iso(), width: width.to_f64() }) })
+    if !installed { fail fault("The tab closed while the recording started.") }
+    let started = try call(h.browser, session, "Page.startScreencast", SCREENCAST)
+    if started is .Err(e) { fail fault(e.reason) }
+    core.Spawner.start(ENCODE_LOOP, key)
+}
+
+priv fn target_of(s: State, key: str) -> str {
+    match (s.tabs.get_view(key)) { .Some(t) => t.target.clone(), .None => "" }
+}
+
+priv fn tab_target(key: str) -> str needs { World } fails { Fault } {
+    let target: str = ""
+    World.with({ mut s => target = target_of(s, key) })
+    if target.is_empty() { fail fault("The preview tab closed.") }
+    target
+}
+
+/// Answers when the recording started.
+pub fn start_recording(key: str) -> str needs { Io, core.Config, core.Spawner, std.sys.Fs, std.sys.Random } fails { Fault } {
+    lock_capture(key)?
+    let done = try start_locked(key)
+    unlock_capture(key)
+    match done { .Ok(at_time) => at_time.clone(), .Err(e) => fail fault(e.message, e.tag, e.detail) }
+}
+
+priv fn start_locked(key: str) -> str needs { Io, core.Config, core.Spawner, std.sys.Fs, std.sys.Random } fails { Fault } {
+    let existing = current(key)
+    if existing.found { return existing.started_at.clone() }
+    let mine = false
+    World.with({ mut s => mine = begin_start(mut s, key) })
+    if !mine { fail fault("A recording is already starting.") }
+    let made = try scratch_page()
+    let page = match made {
+        .Ok(p) => Scratch { browser: p.browser, session: p.session.clone(), target: p.target.clone(), context: p.context.clone() }
+        .Err(e) => {
+            World.with({ mut s => end_start(mut s, key) })
+            fail fault(e.reason)
+        }
+    }
+    let prepared = try prepare_recording(key, page)
+    World.with({ mut s => end_start(mut s, key) })
+    if prepared is .Err(e) {
+        drop_recording(key)
+        close_scratch(page.browser, page.context)
+        fail fault(e.message, e.tag, e.detail)
+    }
+    current(key).started_at
+}
+
+priv fn take_frame(mut s: State, key: str) -> Rec {
+    let r = Rec {}
+    with_tab(mut s.tabs, key, { mut t =>
+        if t.recording is .Some(rec) {
+            r.found = true
+            r.id = rec.id
+            let next = rec.clone()
+            if !next.frame.is_empty() && !next.paused {
+                r.frame = std.mem.take(mut next.frame)
+                r.width = next.width
+                next.busy = 1
+            } else {
+                next.busy = 0
+            }
+            r.busy = next.busy
+            r.encoder = next.encoder_session.clone()
+            t.recording = .Some(next)
+        }
+    })
+    r.browser = scratch_browser(s, "shared")
+    r
+}
+
+priv fn refuse_frames(mut s: State, key: str) {
+    with_tab(mut s.tabs, key, { mut t =>
+        if t.recording is .Some(rec) {
+            let next = rec.clone()
+            next.refused = true
+            next.busy = 0
+            next.frame = ""
+            t.recording = .Some(next)
+        }
+    })
+}
+
+/// Hands the newest frame to the encoder, one at a time: a slow encoder skips to it rather than
+/// holding the capture back.
+pub fn encode_frames(key: str) needs { Io } {
+    let w = watch()
+    defer unwatch(w)
+    let mine: u64 = 0
+    let encoding = false
+    loop {
+        let r = Rec {}
+        World.with({ mut s => r = take_frame(mut s, key) })
+        if !r.found || (mine != 0 && r.id != mine) { return }
+        mine = r.id
+        if r.frame.is_empty() {
+            // Tells a waiting stop that the last frame is in.
+            if encoding { changed() }
+            encoding = false
+            pause(w.fd, 250)
+            continue
+        }
+        encoding = true
+        let accepted = try scratch_eval(r.browser, r.encoder, "__t3Recorder.frame(\"${r.frame}\", ${number(r.width)})", 10_000)
+        if accepted is .Ok(v) && v.as_bool() == .Some(false) {
+            World.with({ mut s => refuse_frames(mut s, key) })
+            let h = try handle_of(key)
+            if h is .Ok(tab) { post(tab.browser, current(key).session, "Page.stopScreencast", "{}") }
+        }
+    }
+}
+
+/// A screencast frame: acknowledged at once, kept until the encoder takes it.
+pub fn recording_frame(mut s: State, key: str, p: std.json.Value) {
+    let session = int_at(p, "sessionId")
+    let data = text_at(p, "data")
+    let metadata = at(p, "metadata")
+    let target: str = ""
+    let browser: u64 = 0
+    with_tab(mut s.tabs, key, { mut t =>
+        if t.recording is .Some(rec) {
+            let next = rec.clone()
+            if !next.refused { next.frame = data.clone() }
+            next.width = if t.width > 0 { t.width.to_f64() } else { num_at(metadata, "deviceWidth") }
+            target = next.session.clone()
+            browser = t.browser
+            t.recording = .Some(next)
+        }
+    })
+    if !target.is_empty() { let _ = send_in(mut s, browser, target, "Page.screencastFrameAck", "{\"sessionId\":$session}") }
+}
+
+priv fn take_recording(mut s: State, key: str) -> Rec {
+    let r = Rec {}
+    with_tab(mut s.tabs, key, { mut t =>
+        if t.recording is .Some(rec) {
+            r.found = true
+            r.context = rec.encoder_context.clone()
+            r.session = rec.session.clone()
+            r.browser = t.browser
+            t.recording = .None
+        }
+    })
+    if r.found { let _ = s.sessions.remove(r.session) }
+    r
+}
+
+/// Ends a recording without saving it.
+pub fn drop_recording(key: str) needs { Io } {
+    let r = Rec {}
+    World.with({ mut s => r = take_recording(mut s, key) })
+    if !r.found { return }
+    post(r.browser, "", "Target.detachFromTarget", "{\"sessionId\":${quoted(r.session)}}")
+    let shared: u64 = 0
+    World.with({ mut s => shared = scratch_browser(s, "shared") })
+    if shared != 0 { close_scratch(shared, r.context) }
+    changed()
+}
+
+const SETTLE_ANIMATIONS: str = "(async () => { const paint = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); await paint(); await Promise.allSettled(document.getAnimations().filter(animation => animation.playState === 'running' && animation.effect?.getComputedTiming().iterations !== Infinity).map(animation => animation.finished)); await paint(); })()"
+
+priv fn encoder_idle(key: str) needs { Io } {
+    let w = watch()
+    defer unwatch(w)
+    let until = core.now_ms() + 2_000
+    while current(key).busy != 0 && core.now_ms() < until { pause(w.fd, 10) }
+}
+
+priv fn closing_of(s: State, key: str) -> bool {
+    match (s.tabs.get_view(key)) { .Some(t) => t.closing || t.dialog.is_some(), .None => true }
+}
+
+/// A screencast can miss the last paint when the page goes idle.
+priv fn final_frame(key: str, r: Rec) needs { Io } {
+    let skip = false
+    World.with({ mut s => skip = closing_of(s, key) })
+    if skip { return }
+    let h = try handle_of(key)
+    let .Ok(tab) = h else { return }
+    let settled = try call(tab.browser, tab.session, "Runtime.evaluate", "{\"expression\":${quoted(SETTLE_ANIMATIONS)},\"awaitPromise\":true}", 1_000)
+    if settled is .Err(_) { return }
+    let taken = try capture_screenshot(tab.browser, tab.session, "jpeg", QUALITY, 3_000)
+    let .Ok(frame) = taken else { return }
+    let width: i64 = 0
+    World.with({ mut s => width = width_of(s, key) })
+    let _ = try scratch_eval(r.browser, r.encoder, "__t3Recorder.frame(\"$frame\", $width)", 2_000)
+}
+
+priv fn save(r: Rec, path: str, count: u64, bytes: u64) needs { Io, std.sys.Fs } fails { Fault } {
+    let staged = "$path.partial"
+    let opened = try std.sys.Fs.open(staged, .ReadWriteCreateTrunc)
+    let fd: std.os.Fd = match move opened { .Ok(f) => move f, .Err(_) => fail fault("The recording could not be saved.") }
+    defer std.sys.close_quiet(move fd)
+    let written: u64 = 0
+    for index in 0..count {
+        let chunk = scratch_eval(r.browser, r.encoder, "__t3Recorder.chunk($index)", 30_000)?
+        let .Ok(data) = try std.enc.base64_decode_vec(std.bytes.of_str(chunk.as_str() ?? "").view_of(), .Standard) else { fail fault("The recording transfer is incomplete.") }
+        written += data.len()
+        if (try std.sys.Fs.write_all(fd, data.view_of())) is .Err(_) { fail fault("The recording could not be saved.") }
+    }
+    if written != bytes { fail fault("The recording transfer is incomplete.") }
+    if (try std.sys.Fs.rename(staged, path)) is .Err(_) { fail fault("The recording could not be saved.") }
+}
+
+priv fn finish_recording(key: str, r: Rec, tab_id: str) -> str needs { Io, core.Config, std.sys.Fs, std.sys.Random } fails { Fault } {
+    let h = handle_of(key)?
+    let stopped = try call(h.browser, r.session, "Page.stopScreencast", "{}", 2_000)
+    if stopped is .Err(e) && e.timeout { fail fault("The recording's screencast stop timed out; the recording was discarded.") }
+    encoder_idle(key)
+    final_frame(key, r)
+    let result = scratch_eval(r.browser, r.encoder, "__t3Recorder.stop()", 60_000)?
+    let mime = text_at(result, "mimeType")
+    let count = int_at(result, "count").to_u64()
+    let bytes = int_at(result, "bytes").to_u64()
+    // Checked before the transfer, so an oversized video never lands in this process.
+    if bytes > MAX_RECORDING_BYTES { fail fault("The recording is larger than the attachment limit.", TOO_LARGE_RECORDING) }
+    if mime.is_empty() || bytes == 0 { fail fault("The recording captured no frames.") }
+    let extension: str = if mime.starts_with("video/mp4") { "mp4" } else { "webm" }
+    let id = assets.pending_id(.Some(extension.clone()))
+    let dir = core.Config.paths().attachments_dir
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { fail fault("The recording could not be saved.") }
+    let path = std.path.join(dir, "$id.$extension")
+    let saved = try save(r, path, count, bytes)
+    if saved is .Err(e) {
+        let _ = try std.sys.Fs.remove("$path.partial")
+        fail fault(e.message, e.tag, e.detail)
+    }
+    let kind: str = mime.split(";")[0].clone()
+    "{\"id\":\"$id\",\"tabId\":${quoted(tab_id)},\"path\":${quoted(path)},\"mimeType\":${quoted(kind)},\"sizeBytes\":$bytes,\"createdAt\":${quoted(core.now_iso())},\"uploadedAttachmentId\":\"$id\"}"
+}
+
+/// Encodes what is left and writes the video. The recording is gone whether this works or not.
+pub fn stop_recording(key: str, tab_id: str) -> str needs { Io, core.Config, std.sys.Fs, std.sys.Random } fails { Fault } {
+    lock_capture(key)?
+    let r = current(key)
+    if !r.found {
+        unlock_capture(key)
+        fail fault("No recording is active for this tab.", NOT_ACTIVE)
+    }
+    let done = try finish_recording(key, r, tab_id)
+    drop_recording(key)
+    unlock_capture(key)
+    match done { .Ok(json) => json.clone(), .Err(e) => fail fault(e.message, e.tag, e.detail) }
+}
+
+priv fn transfer_error() -> Fault { fault("The recording could not be transferred.", "PreviewAutomationRecordingTransferError") }
+
+priv fn whole_file(path: str, size: u64) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) { .Ok(s) => s.kind is .File && s.len == size, .Err(_) => false }
+}
+
+/// Moves a pending recording to the thread's own attachment (`claimPreviewRecording`) and answers
+/// the artifact the agent sees.
+pub fn claim_recording(thread_id: str, response: str) -> str needs { core.Config, std.sys.Fs } fails { Fault } {
+    let artifact = parse(response)
+    let uploaded = text_at(artifact, "uploadedAttachmentId")
+    if uploaded.is_empty() { fail fault("The desktop app must be updated to send recordings.", "PreviewAutomationRecordingDesktopUpdateRequiredError") }
+    let size = int_at(artifact, "sizeBytes").to_u64()
+    let extension: str = if uploaded.ends_with("-mp4") { "mp4" } else if uploaded.ends_with("-webm") { "webm" } else { "" }
+    let .Some(segment) = assets.thread_segment(thread_id) else { fail transfer_error() }
+    // `pending-<uuid>-<extension>`, and nothing that could name another folder.
+    if extension.is_empty() || !uploaded.starts_with("pending-") || uploaded.len() != 8 + 36 + 1 + extension.len() || uploaded.contains("/") || uploaded.contains(".") { fail transfer_error() }
+    let uuid: str = uploaded[8..44].clone()
+    if size == 0 || size > MAX_RECORDING_BYTES { fail transfer_error() }
+    let dir = core.Config.paths().attachments_dir
+    let from = std.path.join(dir, "$uploaded.$extension")
+    let id = "$segment-$uuid-$extension"
+    let to = std.path.join(dir, "$id.$extension")
+    if whole_file(from, size) {
+        if (try std.sys.Fs.rename(from, to)) is .Err(_) { fail transfer_error() }
+    } else if !whole_file(to, size) {
+        fail transfer_error()
+    }
+    "{\"id\":${quoted(id)},\"tabId\":${quoted(text_at(artifact, "tabId"))},\"path\":${quoted(to)},\"mimeType\":${quoted(text_at(artifact, "mimeType"))},\"sizeBytes\":$size,\"createdAt\":${quoted(text_at(artifact, "createdAt"))}}"
+}

@@ -1,0 +1,407 @@
+/// `preview_snapshot`: the page's state, Playwright's ARIA tree across its frames, a screenshot
+/// capped at 1280 pixels wide, and what was logged. Password and CSS-masked values are read
+/// before and after the tree and hidden wherever they appear.
+///
+/// Covers [[do_snapshot]], [[capture_screenshot]], [[png_size]], [[with_screencasts_paused]],
+/// [[lock_capture]], [[unlock_capture]].
+namespace server_browser
+
+const SNAPSHOT_TIMEOUT_MS: i64 = 10_000
+const SCREENSHOT_TIMEOUT_MS: u64 = 3_000
+const FRAME_ANSWER_MS: u64 = 1_000
+const MAX_SCREENSHOT_WIDTH: f64 = 1280.0
+const RENDER_SCALE: f64 = 2.0
+
+const DOTTED: str = "(() => { const values = []; const visit = (root) => { for (const element of root.querySelectorAll('*')) { if (element.shadowRoot) visit(element.shadowRoot); const field = element.localName === 'input' || element.localName === 'textarea'; if (!field && !element.isContentEditable) continue; const dots = getComputedStyle(element).getPropertyValue('-webkit-text-security'); if (element.type !== 'password' && (dots === 'none' || dots === '')) continue; for (const value of field ? [element.value, element.defaultValue] : [element.textContent ?? '']) values.push(value, value.replace(/[\\u200b\\u00ad]/g, '').trim().replace(/\\s+/g, ' ')); } }; visit(document); return [...new Set(values.filter((value) => value.trim()))]; })()"
+const STATE: str = "(() => ({ url: location.href, title: document.title, loading: document.readyState !== 'complete', visibleText: document.body?.innerText || '' }))()"
+const TREE: str = "function(element) { return this.ariaSnapshotJSON(element, { mode: 'ai', boxes: true }); }"
+const BODY: str = "function() { return this.querySelectorAll(this.parseSelector('body,frameset'), document)[0] ?? null; }"
+const SHRINK: str = "async function (png, width, height) { const bytes = Uint8Array.from(atob(png), (char) => char.charCodeAt(0)); const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' })); const canvas = document.createElementNS('http://www.w3.org/1999/xhtml', 'canvas'); canvas.width = width; canvas.height = height; const context = canvas.getContext('2d'); context.imageSmoothingQuality = 'high'; context.drawImage(bitmap, 0, 0, width, height); bitmap.close(); return canvas.toDataURL('image/png').slice('data:image/png;base64,'.length); }"
+const METRICS: str = "({ ratio: devicePixelRatio, width: innerWidth, height: innerHeight })"
+
+priv fn page_changed() -> Fault { fault("The page changed while capturing its snapshot. Take another snapshot.") }
+
+priv fn snapshot_timeout(stage: str) -> Fault {
+    fault("Snapshot capture timed out after ${SNAPSHOT_TIMEOUT_MS}ms. Try the snapshot again.", TIMEOUT, "{\"timeoutMs\":$SNAPSHOT_TIMEOUT_MS,\"pendingStages\":[\"$stage\"]}")
+}
+
+priv fn locked(mut s: State, key: str) -> (bool, bool) {
+    let got = (false, false)
+    with_tab(mut s.tabs, key, { mut t =>
+        if t.closing { got = (false, true) } else if !t.capture_locked {
+            t.capture_locked = true
+            got = (true, false)
+        }
+    })
+    if !s.tabs.contains(key) { return (false, true) }
+    got
+}
+
+/// One capture of a tab at a time: two screencast pauses would resume each other early.
+pub fn lock_capture(key: str) needs { Io } fails { Fault } {
+    let w = watch()
+    defer unwatch(w)
+    loop {
+        let got = (false, false)
+        World.with({ mut s => got = locked(mut s, key) })
+        if got.0 { return }
+        if got.1 { fail fault("The preview tab closed.") }
+        pause(w.fd, 100)
+    }
+}
+
+pub fn unlock_capture(key: str) needs { Io } {
+    World.with({ mut s => with_tab(mut s.tabs, key, { mut t => t.capture_locked = false }) })
+    changed()
+}
+
+priv fn word(bytes: Vec<u8>, at: u64) -> u64 { (bytes[at].to_u64() << 24) | (bytes[at + 1].to_u64() << 16) | (bytes[at + 2].to_u64() << 8) | bytes[at + 3].to_u64() }
+
+/// A PNG's width and height from its header.
+pub fn png_size(base64: str) -> (u64, u64) {
+    if base64.len() < 32 { return (0, 0) }
+    let .Ok(header) = try std.enc.base64_decode_vec(std.bytes.of_str(base64[0..32].clone()).view_of(), .Standard) else { return (0, 0) }
+    if header.len() < 24 { return (0, 0) }
+    (word(header, 16), word(header, 20))
+}
+
+priv fn jpeg_size(base64: str) -> (u64, u64) fails { Fault } {
+    let .Ok(bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(base64).view_of(), .Standard) else { fail fault("Invalid JPEG screenshot.") }
+    let at: u64 = 2
+    while at + 4 <= bytes.len() {
+        if bytes[at] != 255 { fail fault("Invalid JPEG screenshot.") }
+        while at + 1 < bytes.len() && bytes[at] == 255 { at += 1 }
+        let marker = bytes[at]
+        at += 1
+        if marker == 217 || marker == 218 { break }
+        if marker == 1 || (marker >= 208 && marker <= 215) { continue }
+        if at + 2 > bytes.len() { break }
+        let length = (bytes[at].to_u64() << 8) | bytes[at + 1].to_u64()
+        if length < 2 || at + length > bytes.len() { break }
+        if marker >= 192 && marker <= 207 && marker != 196 && marker != 200 && marker != 204 {
+            if length < 7 { break }
+            let height = (bytes[at + 3].to_u64() << 8) | bytes[at + 4].to_u64()
+            let width = (bytes[at + 5].to_u64() << 8) | bytes[at + 6].to_u64()
+            return (width, height)
+        }
+        at += length
+    }
+    fail fault("Invalid JPEG screenshot.")
+}
+
+/// `Page.captureScreenshot`. A hidden desktop page can leave it pending for good.
+pub fn capture_screenshot(browser: u64, session: str, format: str, quality: u64, timeout_ms: u64) -> str needs { Io } fails { Fault } {
+    let quality_param: str = if quality > 0 { ",\"quality\":$quality" } else { "" }
+    let done = try call(browser, session, "Page.captureScreenshot", "{\"format\":\"$format\"$quality_param,\"captureBeyondViewport\":false}", timeout_ms)
+    match done {
+        .Ok(a) => text_at(a, "data")
+        .Err(e) => {
+            if e.timeout { fail fault("The browser is not producing screenshot frames. For a desktop tab, show or restore the T3 Code window and try again.") }
+            fail fault(e.reason)
+        }
+    }
+}
+
+priv fn casts(s: State, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(t) = s.tabs.get_view(key) else { return out }
+    for id in t.viewers { if s.viewers.get_view(id) is .Some(v) && !v.session.is_empty() { out.push("v${v.session}") } }
+    if t.recording is .Some(r) { out.push("r${r.session}") }
+    out
+}
+
+priv fn mark_paused(mut s: State, key: str, paused: bool) {
+    with_tab(mut s.tabs, key, { mut t =>
+        if paused { t.capturing += 1 } else if t.capturing > 0 { t.capturing -= 1 }
+    })
+}
+
+/// Stops every screencast of the tab around a capture, which otherwise competes with it.
+pub fn pause_screencasts(key: str) needs { Io } {
+    let list: Vec<str> = []
+    World.with({ mut s =>
+        mark_paused(mut s, key, true)
+        list = casts(s, key)
+    })
+    let h = try handle_of(key)
+    let .Ok(tab) = h else { return }
+    for one in list {
+        let session: str = one[1..one.len()].clone()
+        let _ = try call(tab.browser, session, "Page.stopScreencast", "{}", 2_000)
+    }
+}
+
+pub fn resume_screencasts(key: str) needs { Io } {
+    World.with({ mut s =>
+        mark_paused(mut s, key, false)
+        restart_screencasts(mut s, key)
+    })
+    ring_hub()
+}
+
+priv struct Metrics { scale: f64, width: f64, height: f64 }
+
+priv fn server_size(s: State, key: str) -> Option<(bool, f64, f64)> {
+    match (s.tabs.get_view(key)) { .Some(t) => .Some((t.desktop, t.width.to_f64(), t.height.to_f64())), .None => .None }
+}
+
+priv fn metrics_of(key: str) -> Metrics needs { Io } fails { Fault } {
+    let found: Option<(bool, f64, f64)> = .None
+    World.with({ mut s => found = server_size(s, key) })
+    let .Some(tab) = found else { fail fault("The preview tab closed.") }
+    if !tab.0 { return Metrics { scale: RENDER_SCALE, width: tab.1, height: tab.2 } }
+    // A desktop page renders at its display's ratio, which its zoom is part of.
+    let w = main_world(key)?
+    let layout = tab_call(key, "Page.getLayoutMetrics", "{}")?
+    let zoom = num_at(at(layout, "cssVisualViewport"), "zoom", 1.0)
+    let answer = session_call(key, w.session, "Runtime.evaluate", "{\"expression\":${quoted(METRICS)},\"contextId\":${w.context},\"returnByValue\":true}")?
+    let page = at(at(answer, "result"), "value")
+    Metrics { scale: num_at(page, "ratio", 1.0) / zoom, width: num_at(page, "width") * zoom, height: num_at(page, "height") * zoom }
+}
+
+priv fn frame_ids(s: State, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(t) = s.tabs.get_view(key) else { return out }
+    for f in t.frames { if !f.detached { out.push(f.id.clone()) } }
+    out
+}
+
+priv struct Secrets {
+    /// Per frame, in order: its values as JSON, or empty when it did not answer.
+    frames: Vec<str> = [],
+    all: Vec<str> = [],
+}
+
+priv fn frame_secrets(key: str, frame: str) -> str needs { Io } fails { Fault } {
+    let w = utility(key, frame)?
+    let answer = session_call(key, w.session, "Runtime.evaluate", "{\"expression\":${quoted(DOTTED)},\"contextId\":${w.context},\"returnByValue\":true}", FRAME_ANSWER_MS)?
+    if has(answer, "exceptionDetails") { fail page_changed() }
+    at(at(answer, "result"), "value").encode()
+}
+
+priv fn read_secrets(key: str) -> Secrets needs { Io } fails { Fault } {
+    let frames: Vec<str> = []
+    World.with({ mut s => frames = frame_ids(s, key) })
+    let main = main_frame_id(key)
+    let out = Secrets {}
+    for frame in frames {
+        match (try frame_secrets(key, frame)) {
+            .Ok(values) => {
+                out.frames.push("$frame $values")
+                for v in items(parse(values)) { out.all.push(v.as_str() ?? "") }
+            }
+            .Err(_) => {
+                if frame == main { fail page_changed() }
+                out.frames.push("$frame ")
+            }
+        }
+    }
+    out
+}
+
+priv struct Tree { nodes: str, refs: Vec<str> }
+
+priv fn frame_tree(key: str, frame: str, budget_ms: u64) -> Tree needs { Io } fails { Fault } {
+    let w = utility(key, frame)?
+    let body = invoke(key, w.session, w.injected, BODY, [], false)?
+    if text_at(body, "subtype") != "node" { fail page_changed() }
+    let taken = value_of(invoke(key, w.session, w.injected, TREE, [object_arg(text_at(body, "objectId"))], true, "", budget_ms)?)
+    let depths = at(taken, "iframeDepths")
+    let refs: Vec<str> = []
+    for r in texts_at(taken, "iframeRefs") { if has(depths, r) { refs.push(r.clone()) } }
+    Tree { nodes: at(taken, "json").encode(), refs }
+}
+
+/// The frame an iframe's ref in `parent`'s tree shows.
+priv fn child_frame(key: str, parent: str, ref: str) -> str needs { Io } fails { Fault } {
+    let w = utility(key, parent)?
+    let element = invoke(key, w.session, w.injected, "function(selector) { return this.querySelectorAll(this.parseSelector(selector), document)[0] ?? null; }", [text_arg("aria-ref=$ref")], false)?
+    if text_at(element, "subtype") != "node" { fail page_changed() }
+    let node = session_call(key, w.session, "DOM.describeNode", "{\"objectId\":${quoted(text_at(element, "objectId"))}}")?
+    text_at(at(node, "node"), "frameId")
+}
+
+/// Appends `"ref":tree` for every iframe below `frame`, depth first.
+priv fn child_trees(key: str, frame: str, refs: [str], mut out: Vec<str>, budget_ms: u64, depth: u64) needs { Io } {
+    if depth > 8 { return }
+    for ref in refs {
+        let done = try child_frame(key, frame, ref)
+        let .Ok(child) = done else { continue }
+        let taken = try frame_tree(key, child, budget_ms)
+        let .Ok(tree) = taken else { continue }
+        out.push("${quoted(ref)}:${tree.nodes}")
+        child_trees(key, child, tree.refs.view_of(), mut out, budget_ms, depth + 1)
+    }
+}
+
+priv fn aria_tree(key: str, budget_ms: u64) -> str needs { Io } fails { Fault } {
+    let main = main_frame_id(key)
+    let tree = frame_tree(key, main, budget_ms)?
+    let children: Vec<str> = []
+    child_trees(key, main, tree.refs.view_of(), mut children, budget_ms, 0)
+    let done = on_library(key, "function(tree, frames) { return this.render(this.mergeFrames(tree, frames)); }", [value_arg(tree.nodes), value_arg("{${std.text.join(children, ",")}}")])?
+    value_of(done).as_str() ?? ""
+}
+
+pub struct SnapshotInput {
+    pub full: bool,
+    pub pixels: bool,
+}
+
+priv fn failed_load(s: State, key: str) -> Option<LoadError> { load_error_of(s, key, .None) }
+
+priv fn begin_turn(mut s: State, key: str) -> u64 {
+    let turn: u64 = 0
+    with_tab(mut s.tabs, key, { mut t =>
+        t.snapshot_turn += 1
+        turn = t.snapshot_turn
+    })
+    turn
+}
+
+priv struct Generation { ref_generation: str, turn: u64 }
+
+priv fn generation_of(s: State, key: str) -> Generation {
+    match (s.tabs.get_view(key)) { .Some(t) => Generation { ref_generation: t.ref_generation.clone(), turn: t.snapshot_turn }, .None => Generation { ref_generation: "", turn: 0 } }
+}
+
+priv fn keep_refs(mut s: State, key: str, refs: std.json.Value, generation: str) -> bool {
+    let kept = false
+    with_tab(mut s.tabs, key, { mut t =>
+        if t.ref_generation == generation {
+            kept = true
+            for pair in ref_pairs(refs) { t.refs.insert(pair.0.clone(), pair.1.clone()) }
+        }
+    })
+    kept
+}
+
+priv fn ref_pairs(refs: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match refs {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { out.push((keys.get(i).clone(), values.get(i).as_str() ?? "")) }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn diagnostics(s: State, key: str) -> str {
+    let .Some(t) = s.tabs.get_view(key) else { return "\"consoleEntries\":[],\"networkEntries\":[],\"actionTimeline\":[]" }
+    let actions: Vec<str> = []
+    for a in t.timeline {
+        let done: str = if a.completed_at.is_empty() { "" } else { ",\"completedAt\":${quoted(a.completed_at)}" }
+        let error: str = if a.error.is_empty() { "" } else { ",\"error\":${quoted(a.error)}" }
+        actions.push("{\"id\":${quoted(a.id)},\"action\":${quoted(a.action)},\"status\":${quoted(a.status)},\"startedAt\":${quoted(a.started_at)}$done$error}")
+    }
+    "\"consoleEntries\":[${std.text.join(t.console, ",")}],\"networkEntries\":[${std.text.join(t.network, ",")}],\"actionTimeline\":[${std.text.join(actions, ",")}]"
+}
+
+priv fn state_of_page(key: str) -> std.json.Value needs { Io } fails { Fault } {
+    let answer = tab_call(key, "Runtime.evaluate", "{\"expression\":${quoted(STATE)},\"returnByValue\":true}")?
+    at(at(answer, "result"), "value")
+}
+
+priv fn shrink(key: str, png: str, scale: f64) -> str needs { Io } fails { Fault } {
+    let size = png_size(png)
+    let width = (size.0.to_f64() * scale + 0.5).to_u64()
+    let height = (size.1.to_f64() * scale + 0.5).to_u64()
+    let done = on_library(key, SHRINK, [text_arg(png), value_arg("$width"), value_arg("$height")])?
+    value_of(done).as_str() ?? ""
+}
+
+priv struct Shot {
+    screenshot: str,
+    full: str = "",
+}
+
+priv fn take_picture(key: str, input: SnapshotInput, scale: f64) -> Shot needs { Io } fails { Fault } {
+    let h = handle_of(key)?
+    if !input.pixels {
+        let data = capture_screenshot(h.browser, h.session, "jpeg", 10, SCREENSHOT_TIMEOUT_MS)?
+        let size = jpeg_size(data)?
+        let width: u64 = if scale < 1.0 { (size.0.to_f64() * scale + 0.5).to_u64() } else { size.0 }
+        let height: u64 = if scale < 1.0 { (size.1.to_f64() * scale + 0.5).to_u64() } else { size.1 }
+        return Shot { screenshot: "{\"width\":$width,\"height\":$height}" }
+    }
+    let png = capture_screenshot(h.browser, h.session, "png", 0, SCREENSHOT_TIMEOUT_MS)?
+    let out: str = if scale < 1.0 { shrink(key, png, scale)? } else { png.clone() }
+    let size = png_size(out)
+    let full: str = ""
+    if input.full && scale < 1.0 {
+        let whole = png_size(png)
+        full = ",\"fullScreenshot\":{\"data\":\"$png\",\"width\":${whole.0},\"height\":${whole.1}}"
+    }
+    Shot { screenshot: "{\"mimeType\":\"image/png\",\"data\":\"$out\",\"width\":${size.0},\"height\":${size.1}}", full }
+}
+
+priv fn capture(key: str, input: SnapshotInput, deadline: i64) -> str needs { Io } fails { Fault } {
+    let metrics = metrics_of(key)?
+    if core.now_ms() >= deadline { fail snapshot_timeout("metrics") }
+    let scale = if MAX_SCREENSHOT_WIDTH / (metrics.width * metrics.scale) < 1.0 { MAX_SCREENSHOT_WIDTH / (metrics.width * metrics.scale) } else { 1.0 }
+    World.with({ mut s => invalidate_refs(mut s, key) })
+    let generation = Generation { ref_generation: "", turn: 0 }
+    World.with({ mut s => generation = generation_of(s, key) })
+    let before = read_secrets(key)?
+    let page = state_of_page(key)?
+    let picture = take_picture(key, input, scale)?
+    let left = std.num.max(1, deadline - core.now_ms() - 2_000).to_u64()
+    let tree = aria_tree(key, left)?
+    let after = read_secrets(key)?
+    if after.frames != before.frames { fail page_changed() }
+    let raw = "{\"tree\":${quoted(tree)},\"visibleText\":${quoted(text_at(page, "visibleText"))},\"url\":${quoted(text_at(page, "url"))},\"values\":${quoted_list(after.all.view_of())},\"generation\":${quoted(generation.ref_generation)}}"
+    let redacted = value_of(on_library(key, "function(input) { return this.redact(input); }", [value_arg(raw)])?)
+    let kept = false
+    let logs: str = ""
+    World.with({ mut s =>
+        kept = keep_refs(mut s, key, at(redacted, "refs"), generation.ref_generation)
+        logs = diagnostics(s, key)
+    })
+    if !kept { fail page_changed() }
+    let failure: Option<LoadError> = .None
+    World.with({ mut s => failure = failed_load(s, key) })
+    let url: str = text_at(redacted, "url")
+    let error: str = ""
+    if failure is .Some(e) {
+        url = e.url.clone()
+        error = ",\"loadError\":{\"url\":${quoted(e.url)},\"code\":${e.code},\"description\":${quoted(e.description)}}"
+    }
+    "{\"url\":${quoted(url)},\"title\":${quoted(text_at(page, "title"))},\"loading\":${bool_at(page, "loading")},\"visibleText\":${quoted(text_at(redacted, "visibleText"))},\"accessibilityTree\":${quoted(text_at(redacted, "accessibilityTree"))},$logs,\"screenshot\":${picture.screenshot}${picture.full}$error}"
+}
+
+priv fn classified(e: Fault) -> Fault {
+    if e.message.contains("A password field holds a value too long") { return fault("A password field holds a value too long to hide, so no snapshot was taken.") }
+    if e.tag == TIMEOUT { return snapshot_timeout("accessibility tree") }
+    e.clone()
+}
+
+/// The snapshot as JSON. A first attempt the page changed under is made once more.
+pub fn do_snapshot(key: str, input: SnapshotInput) -> str needs { Io } fails { Fault } {
+    lock_capture(key)?
+    pause_screencasts(key)
+    let done = try capture_twice(key, input)
+    resume_screencasts(key)
+    unlock_capture(key)
+    match done {
+        .Ok(json) => json.clone()
+        .Err(e) => fail classified(e)
+    }
+}
+
+priv fn capture_twice(key: str, input: SnapshotInput) -> str needs { Io } fails { Fault } {
+    let deadline = core.now_ms() + SNAPSHOT_TIMEOUT_MS
+    let turn: u64 = 0
+    World.with({ mut s => turn = begin_turn(mut s, key) })
+    let first = try capture(key, input, deadline)
+    match first {
+        .Ok(json) => json.clone()
+        .Err(e) => {
+            let latest = Generation { ref_generation: "", turn: 0 }
+            World.with({ mut s => latest = generation_of(s, key) })
+            if core.now_ms() >= deadline || latest.turn != turn || e.message.contains("password field") { fail fault(e.message, e.tag, e.detail) }
+            drop_utility(key, main_frame_id(key))
+            capture(key, input, deadline)?
+        }
+    }
+}

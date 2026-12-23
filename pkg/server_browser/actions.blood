@@ -1,0 +1,808 @@
+/// The agent's page actions (`ServerBrowserPage.ts`) with Playwright's waiting: an element is
+/// looked up again until it can take the action, scrolled into view, checked for being the hit
+/// target, and only then given trusted input.
+///
+/// Covers [[Deadline]], [[scroll_into_view]], [[target_point]], [[do_click]], [[do_hover]],
+/// [[do_type]], [[do_press]], [[do_select]], [[do_drag]], [[do_upload]], [[do_scroll]],
+/// [[do_evaluate]], [[do_wait_for]], [[show_pointer]], [[stop_unresponsive]].
+namespace server_browser
+
+const DEFAULT_TIMEOUT_MS: i64 = 15_000
+const WAIT_POLL_MS: u64 = 100
+const MAX_EVALUATION_BYTES: u64 = 64_000
+const BACKOFF: [u64; 6] = [0, 20, 50, 100, 100, 500]
+
+const CHECK: str = "async function(node, states, frameVisible) { return (await this.checkElementStates(node, states, frameVisible)) ?? null; }"
+const SCROLL_WAY: str = "function(node, block) { if (!node.isConnected) return 'error:notconnected'; if (node.nodeType === 1) node.scrollIntoView({ block, inline: block, behavior: 'instant' }); return 'done'; }"
+const INNER_SIZE: str = "function() { return { width: innerWidth, height: innerHeight }; }"
+const HIT: str = "function(node, action, point) { return this.setupHitTargetInterceptor(node, action, point, false); }"
+const HIT_STOP: str = "function() { return this.stop(); }"
+const BOX: str = "function(node) { const style = getComputedStyle(node); return { left: parseInt(style.borderLeftWidth, 10) + parseInt(style.paddingLeft, 10), top: parseInt(style.borderTopWidth, 10) + parseInt(style.paddingTop, 10) }; }"
+
+pub struct Deadline {
+    pub at: i64,
+    /// What Playwright would have been given.
+    pub timeout: i64,
+}
+
+pub fn deadline_in(ms: i64) -> Deadline needs { std.sys.Clock } { Deadline { at: core.now_ms() + ms, timeout: ms } }
+
+priv fn remaining(d: Deadline) -> i64 needs { std.sys.Clock } { std.num.max(1, d.at - core.now_ms()) }
+
+priv fn selector_of(input: std.json.Value) -> Option<str> {
+    if opt_text_at(input, "locator") is .Some(l) { return .Some(l.clone()) }
+    opt_text_at(input, "selector")
+}
+
+pub fn selector_in(key: str, input: std.json.Value) -> Option<str> needs { World } fails { Fault } {
+    let .Some(raw) = selector_of(input) else { return .None }
+    .Some(target_selector(key, raw)?)
+}
+
+priv fn pause_ms(ms: u64) needs { Io } {
+    if ms == 0 { return }
+    let fd = agentproc.wake_open()
+    pause(fd, ms)
+    agentproc.wake_close(fd)
+}
+
+/// How one attempt on an element ended.
+priv struct Attempt {
+    done: bool = false,
+    /// Why to look again, as Playwright's call log words it.
+    because: str = "",
+}
+
+priv fn again(why: str) -> Attempt { Attempt { because: why.clone() } }
+
+priv fn finished() -> Attempt { Attempt { done: true } }
+
+pub enum Act {
+    ScrollIntoView
+    Box
+    Click { button: str, count: u64 }
+    Hover
+    MoveAndDown
+    MoveAndUp
+}
+
+priv struct Point {
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+}
+
+pub struct Done {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub has_box: bool = false,
+}
+
+priv fn checked(key: str, found: Found, states: str) -> Attempt needs { Io } fails { Fault } {
+    let answer = invoke(key, found.session, found.injected, CHECK, [object_arg(found.object), value_arg(states), value_arg("${found.visible_frame}")])?
+    let result = value_of(answer)
+    if result.as_str() is .Some(s) {
+        return if s == "error:notconnected" { again("element was detached from the DOM, retrying") } else { again("element is ${s}") }
+    }
+    if result.is_object() { return again("element is not ${text_at(result, "missingState")}") }
+    finished()
+}
+
+/// The CDP scroll Playwright tries first; then `scrollIntoView` with each alignment in turn.
+priv fn scroll(key: str, found: Found, retry: u64) -> Attempt needs { Io } fails { Fault } {
+    let way = retry % 4
+    if way == 0 {
+        let done = try session_call(key, found.session, "DOM.scrollIntoViewIfNeeded", "{\"objectId\":${quoted(found.object)}}")
+        return match done {
+            .Ok(_) => finished()
+            .Err(e) => if e.message.contains("does not have a layout object") { again("element is not visible") } else if e.message.contains("is detached") { again("element was detached from the DOM, retrying") } else { finished() }
+        }
+    }
+    let block: str = if way == 1 { "end" } else if way == 2 { "center" } else { "start" }
+    let answer = invoke(key, found.session, found.injected, SCROLL_WAY, [object_arg(found.object), text_arg(block)])?
+    if value_of(answer).as_str() == .Some("done") { finished() } else { again("element was detached from the DOM, retrying") }
+}
+
+priv fn rect_of(points: [std.json.Value]) -> (f64, f64, f64, f64) {
+    let min_x = 1.0e18
+    let min_y = 1.0e18
+    let max_x = -1.0e18
+    let max_y = -1.0e18
+    for i in 0..points.len() / 2 {
+        let x = points[i * 2].as_f64() ?? 0.0
+        let y = points[i * 2 + 1].as_f64() ?? 0.0
+        if x < min_x { min_x = x }
+        if x > max_x { max_x = x }
+        if y < min_y { min_y = y }
+        if y > max_y { max_y = y }
+    }
+    (min_x, min_y, max_x - min_x, max_y - min_y)
+}
+
+priv fn quads_of(key: str, session: str, object: str) -> Vec<std.json.Value> needs { Io } {
+    let answer = try session_call(key, session, "DOM.getContentQuads", "{\"objectId\":${quoted(object)}}")
+    match answer { .Ok(a) => items_at(a, "quads"), .Err(_) => [] }
+}
+
+priv fn owns_session(s: State, key: str, frame: str) -> (str, str) {
+    let .Some(t) = s.tabs.get_view(key) else { return ("", "") }
+    let .Some(at) = frame_index(t, frame) else { return ("", "") }
+    let parent: str = t.frames[at].parent.clone()
+    if parent.is_empty() { return ("", "") }
+    let .Some(above) = frame_index(t, parent) else { return ("", "") }
+    if t.frames[above].session == t.frames[at].session { return (parent, "") }
+    (parent, t.frames[above].session.clone())
+}
+
+/// Where an out-of-process frame's own coordinates start in the page.
+priv fn frame_offset(key: str, frame: str) -> Point needs { Io } fails { Fault } {
+    let total = Point {}
+    let current: str = frame.clone()
+    loop {
+        let above = ("", "")
+        World.with({ mut s => above = owns_session(s, key, current) })
+        if above.0.is_empty() { return total }
+        if !above.1.is_empty() {
+            let owner = session_call(key, above.1, "DOM.getFrameOwner", "{\"frameId\":${quoted(current)}}")?
+            let model = session_call(key, above.1, "DOM.getBoxModel", "{\"backendNodeId\":${int_at(owner, "backendNodeId")}}")?
+            let content = items_at(at(model, "model"), "content")
+            if content.len() == 8 {
+                total.x += content[0].as_f64() ?? 0.0
+                total.y += content[1].as_f64() ?? 0.0
+            }
+        }
+        current = above.0.clone()
+    }
+}
+
+/// `boundingBox()`, or `.has_box` false for an element without one.
+priv fn bounding_box(key: str, found: Found) -> Done needs { Io } fails { Fault } {
+    let quads = quads_of(key, found.session, found.object)
+    if quads.is_empty() { return Done {} }
+    let box_ = try session_call(key, found.session, "DOM.getBoxModel", "{\"objectId\":${quoted(found.object)}}")
+    let points: Vec<std.json.Value> = match box_ { .Ok(b) => items_at(at(b, "model"), "border"), .Err(_) => [] }
+    if points.len() != 8 { return Done {} }
+    let r = rect_of(points.view_of())
+    let offset = frame_offset(key, found.frame)?
+    Done { x: r.0 + offset.x + r.2 / 2.0, y: r.1 + offset.y + r.3 / 2.0, has_box: true }
+}
+
+priv fn rounded(n: f64) -> f64 { (n * 100.0).to_i64().to_f64() / 100.0 }
+
+priv struct Clickable { attempt: Attempt, point: Point }
+
+/// The middle of the first quad of the element that is inside the viewport.
+priv fn clickable_point(key: str, found: Found) -> Clickable needs { Io } fails { Fault } {
+    let quads = quads_of(key, found.session, found.object)
+    if quads.is_empty() { return Clickable { attempt: again("element is not visible"), point: Point {} } }
+    let size = value_of(invoke(key, found.session, found.injected, INNER_SIZE, [])?)
+    let offset = frame_offset(key, found.frame)?
+    let width = num_at(size, "width")
+    let height = num_at(size, "height")
+    for quad in quads {
+        let raw = items(quad)
+        if raw.len() != 8 { continue }
+        let xs: Vec<f64> = []
+        let ys: Vec<f64> = []
+        for i in 0..4 {
+            let x = raw[i * 2].as_f64() ?? 0.0
+            let y = raw[i * 2 + 1].as_f64() ?? 0.0
+            xs.push(if x < 0.0 { 0.0 } else if x > width { width } else { x })
+            ys.push(if y < 0.0 { 0.0 } else if y > height { height } else { y })
+        }
+        let area = 0.0
+        for i in 0..4 {
+            let j = (i + 1) % 4
+            area += (xs[i] * ys[j] - xs[j] * ys[i]) / 2.0
+        }
+        if area < 0.0 { area = -area }
+        if area <= 0.99 { continue }
+        let x = (xs[0] + xs[1] + xs[2] + xs[3]) / 4.0 + offset.x
+        let y = (ys[0] + ys[1] + ys[2] + ys[3]) / 4.0 + offset.y
+        return Clickable { attempt: finished(), point: Point { x: rounded(x), y: rounded(y) } }
+    }
+    Clickable { attempt: again("element is outside of the viewport"), point: Point {} }
+}
+
+priv struct Guard { attempt: Attempt, object: str = "" }
+
+/// Fails the press when something else would receive it, and keeps the page's own handlers from
+/// seeing one that lands elsewhere.
+priv fn guard(key: str, found: Found, kind: str, point: Point) -> Guard needs { Io } fails { Fault } {
+    let offset = frame_offset(key, found.frame)?
+    // A frame below the main one is hit-tested in its own coordinates by the injected script.
+    let inside: str = "{\"x\":${number(point.x - offset.x)},\"y\":${number(point.y - offset.y)}}"
+    let main = found.frame == main_frame_id(key)
+    let hit: str = if main { inside } else { "null" }
+    let answer = invoke(key, found.session, found.injected, HIT, [object_arg(found.object), text_arg(kind), value_arg(hit)], false)?
+    if opt_text_at(answer, "value") is .Some(why) {
+        if why == "error:notconnected" { return Guard { attempt: again("element was detached from the DOM, retrying") } }
+        return Guard { attempt: again("${why} intercepts pointer events") }
+    }
+    Guard { attempt: finished(), object: text_at(answer, "objectId") }
+}
+
+priv fn release_guard(key: str, session: str, object: str) -> Attempt needs { Io } {
+    if object.is_empty() || dialog_waiting(key) { return finished() }
+    let answer = try invoke(key, session, object, HIT_STOP, [], true, "", 2_000)
+    match answer {
+        // The press navigated or removed the page: it was delivered.
+        .Err(_) => finished()
+        .Ok(a) => {
+            let v = value_of(a)
+            if v.as_str() == .Some("done") || v.is_null() { finished() } else { again("${text_at(v, "hitTargetDescription")} intercepts pointer events") }
+        }
+    }
+}
+
+priv fn perform(key: str, act: Act, point: Point) needs { Io } fails { Fault } {
+    match act {
+        .Click { button, count } => mouse_click(key, point.x, point.y, button, count)?
+        .Hover => mouse_move(key, point.x, point.y)?
+        .MoveAndDown => {
+            mouse_move(key, point.x, point.y)?
+            mouse_down(key, "left", 1)?
+        }
+        .MoveAndUp => drag_to(key, point.x, point.y)?
+        _ => {}
+    }
+}
+
+priv fn pointer_action(key: str, found: Found, act: Act, retry: u64) -> Attempt needs { Io } fails { Fault } {
+    let states: str = match act { .Click { .. } => "[\"visible\",\"enabled\",\"stable\"]", _ => "[\"visible\",\"stable\"]" }
+    if found.frame != main_frame_id(key) { let _ = scroll(key, found, retry)? }
+    let ready = checked(key, found, states)?
+    if !ready.done { return ready }
+    let scrolled = scroll(key, found, retry)?
+    if !scrolled.done { return scrolled }
+    let where = clickable_point(key, found)?
+    if !where.attempt.done { return again(where.attempt.because) }
+    let kind: str = match act { .Hover => "hover", .MoveAndUp => "drag", _ => "mouse" }
+    let held = guard(key, found, kind, where.point)?
+    if !held.attempt.done { return again(held.attempt.because) }
+    perform(key, act, where.point)?
+    let released = release_guard(key, found.session, held.object)
+    if !released.done { return released }
+    wait_for_navigation(key)
+    finished()
+}
+
+priv fn asked(s: State, key: str) -> bool {
+    match (s.tabs.get_view(key)) { .Some(t) => t.requested && t.dialog.is_none(), .None => false }
+}
+
+/// An action that started a navigation returns once it committed.
+priv fn wait_for_navigation(key: str) needs { Io } {
+    let w = watch()
+    defer unwatch(w)
+    let until = core.now_ms() + 10_000
+    loop {
+        let waiting = false
+        World.with({ mut s => waiting = asked(s, key) })
+        if !waiting || core.now_ms() >= until { return }
+        pause(w.fd, 50)
+    }
+}
+
+priv struct Progress {
+    last: str = "",
+}
+
+priv fn attempt(key: str, found: Found, act: Act, retry: u64, mut out: Done) -> Attempt needs { Io } fails { Fault } {
+    match act {
+        .Box => {
+            out = bounding_box(key, found)?
+            finished()
+        }
+        .ScrollIntoView => {
+            let ready = checked(key, found, "[\"stable\"]")?
+            if !ready.done { return ready }
+            scroll(key, found, retry)?
+        }
+        _ => pointer_action(key, found, act, retry)?
+    }
+}
+
+priv fn api_name(act: Act) -> str {
+    match act {
+        .ScrollIntoView => "locator.scrollIntoViewIfNeeded"
+        .Box => "locator.boundingBox"
+        .Click { .. } => "locator.click"
+        .Hover => "locator.hover"
+        _ => "locator.dragTo"
+    }
+}
+
+priv fn timed_out(api: str, d: Deadline, because: str) -> Fault {
+    let reason: str = if because.starts_with("element is ") { " Playwright last saw: $because." } else { "" }
+    fault("$api: Timeout ${d.timeout}ms exceeded.$reason", TIMEOUT, "{\"timeoutMs\":${d.timeout}}")
+}
+
+/// Runs `act` on the element `selector` names, waiting until `d` for it to exist and take it.
+pub fn on_element(key: str, selector: str, act: Act, d: Deadline) -> Done needs { Io } fails { Fault } {
+    let api = api_name(act)
+    let out = Done {}
+    let retry: u64 = 0
+    let tries: u64 = 0
+    let because: str = ""
+    loop {
+        if tries > 0 && core.now_ms() >= d.at { fail timed_out(api, d, because) }
+        pause_ms(std.num.min(BACKOFF[std.num.min(tries, 5)], remaining(d).to_u64()))
+        tries += 1
+        let found = resolve(key, selector, true, api)?
+        let .Some(element) = found else { continue }
+        if !element.visible_frame {
+            because = "element is inside a hidden frame, retrying"
+            continue
+        }
+        let done = try attempt(key, element, act, retry, mut out)
+        match done {
+            .Ok(a) => {
+                if a.done { return out }
+                because = a.because.clone()
+                retry += 1
+            }
+            .Err(e) => {
+                if !stale(e) { fail fault(e.message, e.tag, e.detail) }
+                drop_utility(key, element.frame)
+            }
+        }
+    }
+}
+
+priv fn point_of(key: str, selector: Option<str>, input: std.json.Value, d: Deadline) -> Done needs { Io, World } fails { Fault } {
+    let .Some(s) = selector else { return Done { x: num_at(input, "x"), y: num_at(input, "y"), has_box: true } }
+    let _ = on_element(key, s, .ScrollIntoView, deadline_in(remaining(d)))?
+    let box_ = on_element(key, s, .Box, deadline_in(remaining(d)))?
+    if box_.has_box { return box_ }
+    Done { x: viewport_of(key).0 / 2.0, y: viewport_of(key).1 / 2.0, has_box: true }
+}
+
+priv fn size_of(s: State, key: str) -> (f64, f64) {
+    match (s.tabs.get_view(key)) { .Some(t) => (t.width.to_f64(), t.height.to_f64()), .None => (0.0, 0.0) }
+}
+
+priv fn viewport_of(key: str) -> (f64, f64) needs { World } {
+    let size = (0.0, 0.0)
+    World.with({ mut s => size = size_of(s, key) })
+    size
+}
+
+/// The agent's cursor, on viewers, the recording and the desktop.
+pub fn show_pointer(key: str, x: f64, y: f64, click: bool) needs { Io } {
+    let watched = false
+    World.with({ mut s => watched = announce_pointer(mut s, key, x, y, false) })
+    desktop_pointer(key, "move", x, y)
+    if !watched { return }
+    pause_ms(160)
+    if !click { return }
+    World.with({ mut s => let _ = announce_pointer(mut s, key, x, y, true) })
+    desktop_pointer(key, "click", x, y)
+    pause_ms(40)
+}
+
+/// The selector quoted and capped, for a warning that survives a truncated reply.
+priv fn target_name(selector: str) -> str {
+    let full = quoted(selector)
+    if full.len() > 200 { "${clip16(full, 200)}..." } else { full }
+}
+
+/// A timed-out click may still have happened, so say what to check (`namedTargetTimeout`).
+priv fn named_timeout(key: str, raw: str, selector: str, e: Fault) -> Fault needs { Io } {
+    if e.tag != TIMEOUT { return e.clone() }
+    let target = target_name(raw)
+    let count = try match_count(key, selector, "locator.count")
+    let reason: str = match count {
+        .Err(_) => "The click may have happened; check the page before retrying. Whether $target still matches an element is unknown."
+        .Ok(n) => if n == 0 {
+            "The click may have happened and removed its target or navigated; check the page before retrying. No element matches $target after the timeout; take a fresh snapshot and use its locator."
+        } else {
+            "The click may have happened; check the page before retrying. $target still matches an element after the timeout."
+        }
+    }
+    let saw: str = match (try e.message.find(" Playwright last saw:")) { .Ok(i) => e.message[i..e.message.len()].clone(), .Err(_) => "" }
+    let message = "$reason$saw"
+    fault(message, TIMEOUT, "{\"reason\":${quoted(message)}}")
+}
+
+priv fn click_target(key: str, selector: Option<str>, input: std.json.Value, d: Deadline) needs { Io } fails { Fault } {
+    let point = point_of(key, selector, input, d)?
+    show_pointer(key, point.x, point.y, true)
+    let button: str = opt_text_at(input, "button") ?? "left"
+    let count = int_at(input, "clickCount", 1).to_u64()
+    match selector {
+        .None => {
+            mouse_click(key, point.x, point.y, button, count)?
+        }
+        .Some(s) => { let _ = on_element(key, s, .Click { button: button.clone(), count }, deadline_in(remaining(d)))? }
+    }
+}
+
+pub fn do_click(key: str, input: std.json.Value, budget_ms: i64) needs { Io } fails { Fault } {
+    let selector = selector_in(key, input)?
+    let d = deadline_in(int_at(input, "timeoutMs", budget_ms))
+    match (try click_target(key, selector, input, d)) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let .Some(s) = selector else { fail fault(e.message, e.tag, e.detail) }
+            let named = named_timeout(key, selector_of(input) ?? "", s, e)
+            fail fault(named.message, named.tag, named.detail)
+        }
+    }
+}
+
+pub fn do_hover(key: str, input: std.json.Value) needs { Io } fails { Fault } {
+    let selector = selector_in(key, input)?
+    let d = deadline_in(int_at(input, "timeoutMs", DEFAULT_TIMEOUT_MS))
+    let point = point_of(key, selector, input, d)?
+    show_pointer(key, point.x, point.y, false)
+    match selector {
+        .None => mouse_move(key, num_at(input, "x"), num_at(input, "y"))?
+        .Some(s) => { let _ = on_element(key, s, .Hover, deadline_in(remaining(d)))? }
+    }
+}
+
+// ---- typing
+
+const FOCUS: str = "function(node) { let element = node ?? document.activeElement; if (!node) { while (element?.shadowRoot?.activeElement) element = element.shadowRoot.activeElement; if (element && ['IFRAME', 'FRAME', 'FENCEDFRAME', 'OBJECT', 'EMBED'].includes(element.tagName)) return false; } if (element == null) return false; const nonText = ['button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit']; const textControl = element.tagName === 'TEXTAREA' || (element.tagName === 'INPUT' && !nonText.includes(element.type ?? 'text')); if (!(textControl || element.isContentEditable) || element.disabled || element.readOnly) return false; element.focus?.(); const active = element.getRootNode().activeElement; return active != null && (active === element || element.contains(active)); }"
+const VALUE_ONLY: str = "function(target) { const element = target.tagName === 'INPUT' ? target : target.closest('label')?.control; return element?.tagName === 'INPUT' && ['color', 'date', 'datetime-local', 'month', 'range', 'time', 'week'].includes(element.type ?? ''); }"
+const FILL: str = "async function(node, value, frameVisible) { const state = await this.checkElementStates(node, ['visible', 'enabled', 'editable'], frameVisible); if (state) return state; return this.fill(node, value); }"
+
+/// Waits until `d` for the element, then calls `function(element)` in its world.
+priv fn on_found(key: str, selector: str, api: str, d: Deadline) -> Found needs { Io } fails { Fault } {
+    let tries: u64 = 0
+    loop {
+        if tries > 0 && core.now_ms() >= d.at { fail timed_out(api, d, "") }
+        pause_ms(std.num.min(BACKOFF[std.num.min(tries, 5)], remaining(d).to_u64()))
+        tries += 1
+        let found = resolve(key, selector, true, api)?
+        if found is .Some(element) { return element.clone() }
+    }
+}
+
+/// `locator.fill(value)`.
+priv fn fill(key: str, selector: str, value: str, d: Deadline) needs { Io } fails { Fault } {
+    let tries: u64 = 0
+    let because: str = ""
+    loop {
+        if tries > 0 && core.now_ms() >= d.at { fail timed_out("locator.fill", d, because) }
+        let element = on_found(key, selector, "locator.fill", d)?
+        pause_ms(std.num.min(BACKOFF[std.num.min(tries, 5)], remaining(d).to_u64()))
+        tries += 1
+        let answer = invoke(key, element.session, element.injected, FILL, [object_arg(element.object), text_arg(value), value_arg("${element.visible_frame}")], true, "locator.fill")?
+        let result = value_of(answer)
+        if result.as_str() == .Some("done") { return }
+        if result.as_str() == .Some("needsinput") {
+            if value.is_empty() { press_keys(key, "Delete")? } else { insert_text(key, value)? }
+            return
+        }
+        because = if result.is_object() { "element is not ${text_at(result, "missingState")}" } else { "element is not visible" }
+    }
+}
+
+priv fn page_focus(key: str) -> bool needs { Io } fails { Fault } {
+    let answer = on_library(key, "function() { return ($FOCUS)(null); }", [])?
+    value_of(answer).as_bool() ?? false
+}
+
+priv fn type_keys(key: str, text: str, d: Deadline) needs { Io } fails { Fault } {
+    let typed: u64 = 0
+    let piece: str = ""
+    let count: u64 = 0
+    let breaks: str = ""
+    for c in text.chars() {
+        let is_break = c == 10 || c == 13
+        if is_break {
+            typed = type_piece(key, piece, typed, text, d)?
+            piece = ""
+            count = 0
+            std.text.push_scalar(mut breaks, c)
+            continue
+        }
+        if !breaks.is_empty() {
+            typed = break_piece(key, breaks, typed, text, d)?
+            breaks = ""
+        }
+        std.text.push_scalar(mut piece, c)
+        count += 1
+        if count == 64 {
+            typed = type_piece(key, piece, typed, text, d)?
+            piece = ""
+            count = 0
+        }
+    }
+    if !piece.is_empty() { let _ = type_piece(key, piece, typed, text, d)? }
+    if !breaks.is_empty() { let _ = break_piece(key, breaks, typed, text, d)? }
+}
+
+priv fn length16(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += if c >= 65536 { 2 } else { 1 } }
+    n
+}
+
+priv fn stopped(typed: u64, text: str, d: Deadline) -> Fault {
+    let reason = "Typing stopped after $typed of ${length16(text)} characters, which the field now holds. Type the rest in another call or raise timeoutMs."
+    fault(reason, TIMEOUT, "{\"timeoutMs\":${d.timeout},\"reason\":${quoted(reason)}}")
+}
+
+priv fn type_piece(key: str, piece: str, typed: u64, text: str, d: Deadline) -> u64 needs { Io } fails { Fault } {
+    if piece.is_empty() { return typed }
+    if core.now_ms() >= d.at { fail stopped(typed, text, d) }
+    type_text(key, piece)?
+    typed + length16(piece)
+}
+
+// Line breaks stay text: Enter would submit the form.
+priv fn break_piece(key: str, piece: str, typed: u64, text: str, d: Deadline) -> u64 needs { Io } fails { Fault } {
+    if core.now_ms() >= d.at { fail stopped(typed, text, d) }
+    insert_text(key, piece)?
+    typed + piece.len()
+}
+
+priv fn focus_element(key: str, selector: str, d: Deadline) -> bool needs { Io } fails { Fault } {
+    let element = on_found(key, selector, "locator.evaluate", d)?
+    let answer = invoke(key, element.session, element.injected, "function(node) { return ($FOCUS)(node); }", [object_arg(element.object)], true, "locator.evaluate")?
+    value_of(answer).as_bool() ?? false
+}
+
+priv fn takes_value_only(key: str, selector: str, d: Deadline) -> bool needs { Io } fails { Fault } {
+    let element = on_found(key, selector, "locator.evaluate", d)?
+    let answer = invoke(key, element.session, element.injected, "function(node) { return ($VALUE_ONLY)(node); }", [object_arg(element.object)], true, "locator.evaluate")?
+    value_of(answer).as_bool() ?? false
+}
+
+priv fn not_editable() -> Fault {
+    fault("The target is not an enabled text field, so no text was typed.", NOT_EDITABLE)
+}
+
+pub fn do_type(key: str, input: std.json.Value, budget_ms: i64) needs { Io } fails { Fault } {
+    let d = deadline_in(int_at(input, "timeoutMs", budget_ms))
+    let selector = selector_in(key, input)?
+    let text = text_at(input, "text")
+    let clear = bool_at(input, "clear")
+    if selector is .Some(s) && clear {
+        // Pickers and sliders take a value only from fill, and some reject an empty one.
+        if takes_value_only(key, s, d)? {
+            fill(key, s, text, d)?
+            return
+        }
+        fill(key, s, "", d)?
+        type_keys(key, text, d)?
+        return
+    }
+    let focused: bool = match selector {
+        .None => page_focus(key)?
+        .Some(s) => focus_element(key, s, d)?
+    }
+    if !focused { fail not_editable() }
+    if clear {
+        press_keys(key, "Control+a")?
+        press_keys(key, "Delete")?
+    }
+    type_keys(key, text, d)?
+}
+
+pub fn do_press(key: str, input: std.json.Value) needs { Io } fails { Fault } {
+    let parts = texts_at(input, "modifiers")
+    parts.push(text_at(input, "key"))
+    press_keys(key, std.text.join(parts, "+"))?
+}
+
+// ---- select, drag, upload, scroll
+
+const OPTIONS: str = "function(element) { return element.tagName === 'SELECT' ? Array.from(element.options, ({ value, label }) => ({ value, label: label.trim() })) : null; }"
+const SELECT: str = "async function(node, values, frameVisible) { const state = await this.checkElementStates(node, ['visible', 'enabled'], frameVisible); if (state) return state; return this.selectOptions(node, values.map((v) => ({ valueOrLabel: v }))); }"
+
+priv fn choose(options: [std.json.Value], entry: str) -> str {
+    for o in options { if text_at(o, "value") == entry { return text_at(o, "value") } }
+    let wanted = entry.trim()
+    for o in options { if text_at(o, "label") == wanted { return text_at(o, "value") } }
+    entry.clone()
+}
+
+/// Answers `{"selected":[...]}`.
+pub fn do_select(key: str, input: std.json.Value) -> str needs { Io } fails { Fault } {
+    let .Some(selector) = selector_in(key, input)? else { fail fault("This element is not a <select>. Click a custom dropdown, then click its option.", NOT_EDITABLE) }
+    let d = deadline_in(int_at(input, "timeoutMs", DEFAULT_TIMEOUT_MS))
+    let element = on_found(key, selector, "locator.evaluate", d)?
+    let listed = value_of(invoke(key, element.session, element.injected, OPTIONS, [object_arg(element.object)], true, "locator.evaluate")?)
+    if listed.is_null() { fail fault("This element is not a <select>. Click a custom dropdown, then click its option.", NOT_EDITABLE) }
+    let options = items(listed)
+    let values: Vec<str> = []
+    for entry in texts_at(input, "values") { values.push(choose(options.view_of(), entry)) }
+    let tries: u64 = 0
+    let because: str = ""
+    loop {
+        if tries > 0 && core.now_ms() >= d.at { fail timed_out("locator.selectOption", d, because) }
+        let target = on_found(key, selector, "locator.selectOption", d)?
+        pause_ms(std.num.min(BACKOFF[std.num.min(tries, 5)], remaining(d).to_u64()))
+        tries += 1
+        let answer = invoke(key, target.session, target.injected, SELECT, [object_arg(target.object), value_arg(quoted_list(values.view_of())), value_arg("${target.visible_frame}")], true, "locator.selectOption")?
+        let result = value_of(answer)
+        if result.is_array() { return "{\"selected\":${result.encode()}}" }
+        if result.is_object() { because = "element is not ${text_at(result, "missingState")}" }
+    }
+}
+
+priv fn dragged(s: State, key: str) -> str {
+    match (s.tabs.get_view(key)) { .Some(t) => t.drag.clone(), .None => "" }
+}
+
+priv fn clear_drag(mut s: State, key: str) { with_tab(mut s.tabs, key, { mut t => t.drag = "" }) }
+
+priv fn drag_data(key: str) -> str needs { World } {
+    let data: str = ""
+    World.with({ mut s => data = dragged(s, key) })
+    data
+}
+
+priv fn drag_event(key: str, kind: str, x: f64, y: f64, data: str) needs { Io } fails { Fault } {
+    let _ = tab_call(key, "Input.dispatchDragEvent", "{\"type\":\"$kind\",\"x\":${number(x)},\"y\":${number(y)},\"data\":$data}")?
+}
+
+/// Moves to the drop point in five steps; an HTML5 drag, which Chrome hands to the automation,
+/// is then dropped there.
+priv fn drag_to(key: str, x: f64, y: f64) needs { Io } fails { Fault } {
+    mouse_move(key, x, y, 5, "left")?
+    let data = drag_data(key)
+    if data.is_empty() {
+        mouse_up(key, "left", 1)?
+        return
+    }
+    drag_event(key, "dragEnter", x, y, data)?
+    drag_event(key, "dragOver", x, y, data)?
+    drag_event(key, "drop", x, y, data)?
+    World.with({ mut s => clear_drag(mut s, key) })
+    mouse_up(key, "left", 1)?
+}
+
+pub fn do_drag(key: str, input: std.json.Value) needs { Io } fails { Fault } {
+    let d = deadline_in(int_at(input, "timeoutMs", DEFAULT_TIMEOUT_MS))
+    let source = target_selector(key, text_at(input, "source"))?
+    let target = target_selector(key, text_at(input, "target"))?
+    let from = point_of(key, .Some(source.clone()), input, d)?
+    show_pointer(key, from.x, from.y, false)
+    World.with({ mut s => clear_drag(mut s, key) })
+    let _ = tab_call(key, "Input.setInterceptDrags", "{\"enabled\":true}")?
+    let done = try drag_between(key, source, target, d)
+    let _ = try tab_call(key, "Input.setInterceptDrags", "{\"enabled\":false}")
+    if done is .Err(e) { fail fault(e.message, e.tag, e.detail) }
+}
+
+priv fn drag_between(key: str, source: str, target: str, d: Deadline) needs { Io } fails { Fault } {
+    let _ = on_element(key, source, .MoveAndDown, deadline_in(remaining(d)))?
+    let end = try on_element(key, target, .Box, deadline_in(remaining(d)))
+    if end is .Ok(box_) && box_.has_box { show_pointer(key, box_.x, box_.y, false) }
+    let _ = on_element(key, target, .MoveAndUp, deadline_in(remaining(d)))?
+}
+
+const FILE_INPUT: str = "function(node, multiple) { const element = this.retarget(node, 'follow-label'); if (!element) return null; if (element.tagName !== 'INPUT') throw this.createStacklessError('Node is not an HTMLInputElement'); if (multiple && !element.multiple && !element.webkitdirectory) throw this.createStacklessError('Non-multiple file input can only accept single file'); if (element.webkitdirectory) throw this.createStacklessError('[webkitdirectory] input requires passing a path to a directory'); return element; }"
+
+pub fn check_files(paths: [str], api: str) needs { std.sys.Fs } fails { Fault } {
+    for p in paths {
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))) is .Err(_) {
+            fail fault("$api: ENOENT: no such file or directory, stat '$p'")
+        }
+    }
+}
+
+pub fn set_files(key: str, session: str, target: str, paths: [str]) needs { Io } fails { Fault } {
+    let _ = session_call(key, session, "DOM.setFileInputFiles", "{$target,\"files\":${quoted_list(paths)}}")?
+}
+
+/// `locator.setInputFiles`.
+pub fn do_upload(key: str, selector: str, paths: [str], timeout_ms: i64) needs { Io, std.sys.Fs } fails { Fault } {
+    let d = deadline_in(timeout_ms)
+    check_files(paths, "locator.setInputFiles")?
+    let element = on_found(key, selector, "locator.setInputFiles", d)?
+    let answer = invoke(key, element.session, element.injected, FILE_INPUT, [object_arg(element.object), value_arg("${paths.len() > 1}")], false, "locator.setInputFiles")?
+    if text_at(answer, "subtype") != "node" { fail fault("locator.setInputFiles: Element is not attached to the DOM") }
+    set_files(key, element.session, "\"objectId\":${quoted(text_at(answer, "objectId"))}", paths)?
+}
+
+pub fn do_scroll(key: str, input: std.json.Value) needs { Io } fails { Fault } {
+    let delta_x = num_at(input, "deltaX")
+    let delta_y = num_at(input, "deltaY")
+    let .Some(selector) = selector_in(key, input)? else {
+        let _ = main_evaluate(key, "scrollBy(${number(delta_x)}, ${number(delta_y)})")?
+        return
+    }
+    let element = on_found(key, selector, "locator.evaluate", deadline_in(30_000))?
+    let _ = invoke(key, element.session, element.injected, "function(node, x, y) { node.scrollBy(x, y); }", [object_arg(element.object), value_arg(number(delta_x)), value_arg(number(delta_y))])?
+}
+
+priv fn main_evaluate(key: str, expression: str) -> std.json.Value needs { Io } fails { Fault } {
+    let h = handle_of(key)?
+    let done = try call(h.browser, h.session, "Runtime.evaluate", "{\"expression\":${quoted(expression)},\"returnByValue\":true}", 30_000, key)
+    let answer = match done { .Ok(a) => a.clone(), .Err(e) => fail fault(e.reason) }
+    if answer.is_null() { return .Null }
+    remote_value(answer, "page.evaluate")?
+}
+
+// ---- evaluate and wait
+
+priv fn run_script(key: str, params: str, deadline: Deadline) -> std.json.Value needs { Io } fails { Fault } {
+    let h = handle_of(key)?
+    let done = try call(h.browser, h.session, "Runtime.evaluate", params, remaining(deadline).to_u64())
+    match done {
+        .Ok(a) => a.clone()
+        .Err(e) => {
+            if !e.timeout { fail fault(e.reason) }
+            // Stops a busy script; an awaited promise is abandoned and settles unread.
+            post(h.browser, h.session, "Runtime.terminateExecution", "{}")
+            fail fault("Evaluation did not finish within ${deadline.timeout}ms and was stopped.", TIMEOUT)
+        }
+    }
+}
+
+priv fn unparsed(answer: std.json.Value) -> bool {
+    if !has(answer, "exceptionDetails") { return false }
+    let details = at(answer, "exceptionDetails")
+    text_at(at(details, "exception"), "className") == "SyntaxError" && has(details, "scriptId") && !has(details, "stackTrace")
+}
+
+/// The expression's value as JSON, run in the page's own world.
+pub fn do_evaluate(key: str, input: std.json.Value, timeout_ms: i64) -> str needs { Io } fails { Fault } {
+    let expression = text_at(input, "expression")
+    let awaits = bool_at(input, "awaitPromise", true)
+    let params = "{\"expression\":${quoted(expression)},\"awaitPromise\":$awaits,\"returnByValue\":true"
+    let d = deadline_in(timeout_ms)
+    let answer = run_script(key, "$params}", d)?
+    // The console's mode allows top-level await but returns a trailing promise unawaited, so it
+    // only retries what the parser refused.
+    if unparsed(answer) && expression.contains("await") { answer = run_script(key, "$params,\"replMode\":true}", d)? }
+    if has(answer, "exceptionDetails") {
+        let details = at(answer, "exceptionDetails")
+        let description = text_at(at(details, "exception"), "description")
+        fail fault(if description.is_empty() { text_at(details, "text") } else { description })
+    }
+    let result = at(answer, "result")
+    let value: std.json.Value = if has(result, "value") { at(result, "value") } else if has(result, "description") { .Str(text_at(result, "description")) } else { .Null }
+    let encoded = value.encode()
+    if encoded.len() > MAX_EVALUATION_BYTES {
+        fail fault("Evaluation result is ${encoded.len()} bytes; the limit is $MAX_EVALUATION_BYTES.", TOO_LARGE, "{\"maximumBytes\":$MAX_EVALUATION_BYTES}")
+    }
+    encoded
+}
+
+priv fn url_of(s: State, key: str) -> str {
+    match (s.tabs.get_view(key)) { .Some(t) => page_url(t), .None => "" }
+}
+
+priv fn url_holds(key: str, part: str) -> bool needs { World } {
+    let url: str = ""
+    World.with({ mut s => url = url_of(s, key) })
+    url.contains(part)
+}
+
+priv fn text_holds(key: str, text: str) -> bool needs { Io } {
+    // A navigation can destroy the context mid-check; that counts as not yet.
+    let h = try handle_of(key)
+    let .Ok(tab) = h else { return false }
+    let expression = "(document.body?.innerText ?? \"\").includes(${quoted(text)})"
+    let done = try call(tab.browser, tab.session, "Runtime.evaluate", "{\"expression\":${quoted(expression)},\"returnByValue\":true}", 2_000)
+    match done { .Ok(a) => at(at(a, "result"), "value").as_bool() ?? false, .Err(_) => false }
+}
+
+pub fn do_wait_for(key: str, input: std.json.Value) needs { Io } fails { Fault } {
+    let timeout_ms = int_at(input, "timeoutMs", DEFAULT_TIMEOUT_MS)
+    let selector = selector_in(key, input)?
+    let text = opt_text_at(input, "text")
+    let part = opt_text_at(input, "urlIncludes")
+    let d = deadline_in(timeout_ms)
+    loop {
+        let holds = true
+        if selector is .Some(s) && match_count(key, s, "locator.count")? == 0 { holds = false }
+        if holds && text is .Some(t) && !text_holds(key, t) { holds = false }
+        if holds && part is .Some(u) && !url_holds(key, u) { holds = false }
+        if holds { return }
+        if core.now_ms() >= d.at { fail fault("Waited ${timeout_ms}ms without every condition holding.", TIMEOUT) }
+        pause_ms(std.num.min(WAIT_POLL_MS, remaining(d).to_u64()))
+    }
+}
+
+/// A same-site navigation reuses the renderer, so it never commits while a page script holds it.
+pub fn stop_unresponsive(browser: u64, session: str, budget_ms: i64) needs { Io } {
+    let done = try call(browser, session, "Runtime.evaluate", "{\"expression\":\"0\"}", std.num.min(budget_ms, 1_000).to_u64())
+    if done is .Err(e) && e.timeout { post(browser, session, "Runtime.terminateExecution", "{}") }
+}
