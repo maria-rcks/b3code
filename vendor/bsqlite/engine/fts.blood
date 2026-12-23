@@ -277,29 +277,141 @@ priv fn ma_phrase(mut g: Eng, mut m: MatchParse) -> str fails { Error } {
     out
 }
 
-/// Rowids holding a phrase, with each occurrence's start position.
-priv fn ma_find(mut g: Eng, sh: FtsShadows, segs: [FtsSeg], phrase: str) -> (Vec<FtsTokenHit>, u64) needs { std.sys.Fs } fails { Error } {
+/// One token's rows in rowid order. Row i's positions are pos[from[i]..from[i + 1]].
+priv struct FtsPosts { priv rows: Vec<i64>, priv from: Vec<u32>, priv pos: Vec<u32> }
+
+/// Add one token's entries from one segment. With `only`, rows outside that
+/// sorted list are passed over without decoding their positions.
+priv fn posts_scan(mut p: Pager, sh: FtsShadows, seg: FtsSeg, key: [u8], only: Option<[i64]>, mut out: FtsPosts, mut d: Decode) needs { std.sys.Fs } fails { Error } {
+    if seg.pgno_first == 0 || seg.pgno_first > seg.pgno_last { return }
+    let pg = fts_idx_seek_pg(mut p, sh, seg, key, mut d)?
+    let page = fts_load_leaf(mut p, sh, seg.segid, pg, mut d)?
+    let ti: u64 = 0
+    let term: Vec<u8> = []
+    let (at, end) = (0u64, 0u64)
+    loop {
+        while ti >= page.offs.len() {
+            if pg >= seg.pgno_last { return }
+            pg += 1
+            page = fts_load_leaf(mut p, sh, seg.segid, pg, mut d)?
+            ti = 0
+            term.clear()
+        }
+        let (from, next) = fts_decode_term_hdr(page, ti, mut term)?
+        let o = std.slice.cmp<u8>(term.view_of(), key)
+        if o is .Greater { return }
+        if o is .Equal { at = from; end = next; break }
+        ti += 1
+    }
+    let tomb = fts_tomb_cache_new(seg)
+    let more = ti + 1 == page.offs.len() && pg < seg.pgno_last
+    let dr = FtsDocReader { segid: seg.segid, pgno_last: seg.pgno_last, pg, page: move page, pos: at, end, can_continue: more, on_cont: false, cont_roff: 0 }
+    let (first, row, k, held) = (true, 0i64, 0u64, 0u64)
+    let spill: Vec<u8> = []
+    while fts_dr_ensure(mut p, sh, mut dr, mut d)? {
+        let abs = first || dr.on_cont && dr.pos == dr.cont_roff
+        let delta = posts_varint(mut p, sh, mut dr, mut d)?
+        let id = if abs { delta.to_i64() } else { row.wrapping_add(delta.to_i64()) }
+        if !first && id <= row { fail Error.Corrupt }
+        if dr.on_cont && abs { dr.on_cont = false }
+        row = id
+        first = false
+        let size = posts_varint(mut p, sh, mut dr, mut d)?
+        let n = size >> 1
+        if n == 0 && size & 1 == 0 || n > MAX_RETAINED { fail Error.Corrupt }
+        let want = true
+        if only is .Some(list) {
+            while k < list.len && list[k] < id { k += 1 }
+            if k >= list.len { return }
+            want = list[k] == id
+        }
+        if want && tomb.n_pg != 0 && fts_tomb_is_deleted(mut p, sh, mut tomb, id, mut held, mut d)? { want = false }
+        if want {
+            if out.pos.len() + n > MAX_RETAINED / 8 { fail Error.ResourceLimit }
+            out.rows.push(id)
+            out.from.push(out.pos.len().to_u32())
+            if dr.pos + n <= dr.end { posts_decode(dr.page.bytes.view_of()[dr.pos..dr.pos + n], mut out.pos)?; dr.pos += n; continue }
+            spill.clear()
+            fts_dr_bytes(mut p, sh, mut dr, n, true, mut spill, mut d)?
+            posts_decode(spill.view_of(), mut out.pos)?
+        } else if dr.pos + n <= dr.end { dr.pos += n }
+        else { fts_dr_bytes(mut p, sh, mut dr, n, false, mut spill, mut d)? }
+    }
+}
+@inline
+priv fn posts_varint(mut p: Pager, sh: FtsShadows, mut dr: FtsDocReader, mut d: Decode) -> u64 needs { std.sys.Fs } fails { Error } {
+    if dr.pos + 9 <= dr.end {
+        let c = dr.page.bytes[dr.pos]
+        if c < 0x80 { dr.pos += 1; return c.to_u64() }
+        let (v, next) = page_varint(dr.page.bytes.view_of(), dr.pos)
+        dr.pos = next
+        return v
+    }
+    fts_dr_varint(mut p, sh, mut dr, mut d)?
+}
+/// Token offsets of the only column.
+priv fn posts_decode(b: [u8], mut out: Vec<u32>) fails { Error } {
+    let (at, pos) = (0u64, 0u64)
+    while at < b.len {
+        let v = b[at].to_u64()
+        if v < 0x80 { at += 1 } else { let (w, next) = page_varint(b, at); if next == 0 { fail Error.Corrupt }; v = w; at = next }
+        if v < 2 || pos + v > 0xffff_ffff { fail Error.Corrupt }
+        pos += v - 2
+        out.push(pos.to_u32())
+    }
+}
+
+/// One token's live rows over all segments, the newest entry of a row deciding.
+priv fn posts_of(mut p: Pager, sh: FtsShadows, segs: [FtsSeg], key: [u8], only: Option<[i64]>, mut d: Decode) -> FtsPosts needs { std.sys.Fs } fails { Error } {
+    let all = FtsPosts { rows: [], from: [], pos: [] }
+    for i in 0..segs.len { posts_scan(mut p, sh, segs[i], key, only, mut all, mut d)? }
+    all.from.push(all.pos.len().to_u32())
+    let clean = true
+    for i in 0..all.rows.len() { if i != 0 && all.rows[i] <= all.rows[i - 1] || all.from[i] == all.from[i + 1] { clean = false; break } }
+    if clean { return all }
+    // Entries were added newest segment first, so a stable sort keeps the newest in front.
+    let order: Vec<u32> = [i.to_u32() for i in 0..all.rows.len()]
+    order.sort_by { a, b => if all.rows[a] == all.rows[b] { a.cmp(b) } else { all.rows[a].cmp(all.rows[b]) } }
+    let out = FtsPosts { rows: [], from: [], pos: [] }
+    let last: Option<i64> = .None
+    for i in order {
+        let id = all.rows[i]
+        if last is .Some(x) && x == id { continue }
+        last = .Some(id)
+        let (a, b) = (all.from[i].to_u64(), all.from[i + 1].to_u64())
+        if a == b { continue }
+        out.rows.push(id)
+        out.from.push(out.pos.len().to_u32())
+        for k in a..b { out.pos.push(all.pos[k]) }
+    }
+    out.from.push(out.pos.len().to_u32())
+    out
+}
+
+/// Rows holding a phrase, with each occurrence's start position.
+priv fn ma_find(mut g: Eng, sh: FtsShadows, segs: [FtsSeg], phrase: str) -> (FtsPosts, u64) needs { std.sys.Fs } fails { Error } {
     let terms: Vec<str> = []
     trigrams(phrase, mut terms)
-    if terms.len() == 0 { return ([], 0) }
-    let acc = fts_lookup_token(mut g.pager, sh, segs, terms[0], false, .None, true, mut g.dec)?
+    if terms.len() == 0 { return (FtsPosts { rows: [], from: [0], pos: [] }, 0) }
+    let acc = posts_of(mut g.pager, sh, segs, terms[0], .None, mut g.dec)?
     for k in 1..terms.len() {
-        if acc.len() == 0 { break }
-        let next = fts_lookup_token(mut g.pager, sh, segs, terms[k], false, .None, true, mut g.dec)?
-        let out: Vec<FtsTokenHit> = []
+        if acc.rows.len() == 0 { break }
+        let next = posts_of(mut g.pager, sh, segs, terms[k], .Some(acc.rows.view_of()), mut g.dec)?
+        let out = FtsPosts { rows: [], from: [], pos: [] }
         let j: u64 = 0
-        for h in acc {
-            while j < next.len() && next[j].rowid < h.rowid { j += 1 }
-            if j >= next.len() { break }
-            if next[j].rowid != h.rowid { continue }
-            let keep: Vec<u64> = []
-            let i: u64 = 0
-            for p in h.positions {
-                while i < next[j].positions.len() && next[j].positions[i] < p + k { i += 1 }
-                if i < next[j].positions.len() && next[j].positions[i] == p + k { keep.push(p) }
+        for h in 0..acc.rows.len() {
+            while j < next.rows.len() && next.rows[j] < acc.rows[h] { j += 1 }
+            if j >= next.rows.len() { break }
+            if next.rows[j] != acc.rows[h] { continue }
+            let (i, end, at) = (next.from[j].to_u64(), next.from[j + 1].to_u64(), out.pos.len())
+            for x in acc.from[h]..acc.from[h + 1] {
+                let p = acc.pos[x]
+                while i < end && next.pos[i].to_u64() < p.to_u64() + k { i += 1 }
+                if i < end && next.pos[i].to_u64() == p.to_u64() + k { out.pos.push(p) }
             }
-            if keep.len() != 0 { out.push(FtsTokenHit { rowid: h.rowid, positions: move keep }) }
+            if out.pos.len() != at { out.rows.push(acc.rows[h]); out.from.push(at.to_u32()) }
         }
+        out.from.push(out.pos.len().to_u32())
         acc = move out
     }
     (acc, terms.len())
@@ -320,7 +432,7 @@ priv fn ma_atom(mut g: Eng, sh: FtsShadows, segs: [FtsSeg], mut m: MatchParse) -
         ma_space(mut m)
         if m.at < m.text.len() && m.text.byte(m.at) == '(' {
             m.at += 1
-            let (sets, sizes): (Vec<Vec<FtsTokenHit>>, Vec<u64>) = ([], [])
+            let (sets, sizes): (Vec<FtsPosts>, Vec<u64>) = ([], [])
             let near: u64 = 10
             loop {
                 ma_space(mut m)
@@ -338,37 +450,39 @@ priv fn ma_atom(mut g: Eng, sh: FtsShadows, segs: [FtsSeg], mut m: MatchParse) -
     let p = ma_phrase(mut g, mut m)?
     let (hits, n) = ma_find(mut g, sh, segs, p)?
     if n == 0 { return .None }
-    .Some([h.rowid for h in hits])
+    .Some(hits.rows)
 }
 
 /// Rows where every phrase starts within `near` tokens of the others' ends.
-priv fn near_rows(sets: [Vec<FtsTokenHit>], sizes: [u64], near: u64) -> Vec<i64> {
+priv fn near_rows(sets: [FtsPosts], sizes: [u64], near: u64) -> Vec<i64> {
     let out: Vec<i64> = []
     let at: Vec<u64> = Vec.filled(sets.len, 0u64)
-    for h in sets[0] {
+    for h in 0..sets[0].rows.len() {
+        let id = sets[0].rows[h]
+        at[0] = h
         let all = true
         for s in 1..sets.len {
-            while at[s] < sets[s].len() && sets[s][at[s]].rowid < h.rowid { at[s] += 1 }
-            if at[s] >= sets[s].len() { return out }
-            if sets[s][at[s]].rowid != h.rowid { all = false }
+            while at[s] < sets[s].rows.len() && sets[s].rows[at[s]] < id { at[s] += 1 }
+            if at[s] >= sets[s].rows.len() { return out }
+            if sets[s].rows[at[s]] != id { all = false }
         }
         if !all { continue }
-        let idx: Vec<u64> = Vec.filled(sets.len, 0u64)
-        let top = h.positions[0].to_i64()
+        let idx: Vec<u64> = [sets[s].from[at[s]].to_u64() for s in 0..sets.len]
+        let top = sets[0].pos[idx[0]].to_i64()
         let found = false
         let done = false
         while !done {
             let ok = true
             for s in 0..sets.len {
-                let pos: [u64] = if s == 0 { h.positions } else { sets[s][at[s]].positions }
+                let end = sets[s].from[at[s] + 1].to_u64()
                 let low = top - sizes[s].to_i64() - near.to_i64()
-                while idx[s] < pos.len && pos[idx[s]].to_i64() < low { idx[s] += 1; ok = false }
-                if idx[s] >= pos.len { done = true; ok = false; break }
-                if pos[idx[s]].to_i64() > top { top = pos[idx[s]].to_i64(); ok = false }
+                while idx[s] < end && sets[s].pos[idx[s]].to_i64() < low { idx[s] += 1; ok = false }
+                if idx[s] >= end { done = true; ok = false; break }
+                if sets[s].pos[idx[s]].to_i64() > top { top = sets[s].pos[idx[s]].to_i64(); ok = false }
             }
             if ok { found = true; done = true }
         }
-        if found { out.push(h.rowid) }
+        if found { out.push(id) }
     }
     out
 }
