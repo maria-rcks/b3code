@@ -1,0 +1,408 @@
+/// One run while its provider works (`RunExecutionService.startRootRun` after the start). It takes
+/// the session's events that belong to it, stores them, follows children and background work that
+/// outlive the root turn, and settles the run once.
+///
+/// Everything here runs on the session's thread, or on the timer thread while no event is handled.
+///
+/// Covers [[Run]], [[Run.new]], [[Run.on_event]], [[Run.flush_idle]].
+namespace orch_run
+
+pub struct RunStart {
+    pub app_thread: contracts.OrchestrationV2AppThread,
+    pub session_id: str,
+    pub run: contracts.OrchestrationV2Run,
+    pub root_node: contracts.OrchestrationV2ExecutionNode,
+    pub scope: contracts.OrchestrationV2CheckpointScope,
+    pub provider_thread: contracts.OrchestrationV2ProviderThread,
+    pub attempt: contracts.OrchestrationV2RunAttempt,
+    pub provider_turn_ordinal: i64,
+    /// `responseStreamingMode: "turn"`: show replies only when they are complete.
+    pub whole_replies: bool = false,
+    pub related_threads: Vec<str> = [],
+    pub related_provider_threads: Vec<str> = [],
+    /// Background items an earlier run left running, `(item, run)`.
+    pub inherited: Vec<(str, str)> = [],
+}
+
+/// Work of this run's subagents that is still open, to end it with the run.
+pub struct OpenWork {
+    pub subagents: std.OrderedMap<str, contracts.OrchestrationV2Subagent>,
+    /// Subagent id -> its item in the parent's thread.
+    pub items: std.OrderedMap<str, contracts.OrchestrationV2TurnItem>,
+    pub child_items: std.OrderedMap<str, contracts.OrchestrationV2TurnItem>,
+    pub nodes: std.OrderedMap<str, contracts.OrchestrationV2ExecutionNode>,
+    /// Kept after a subagent ends, so its thread's open nodes can still be matched.
+    pub linked: Set<str>,
+}
+
+pub fn OpenWork.new() -> OpenWork {
+    OpenWork { subagents: std.OrderedMap.new(), items: std.OrderedMap.new(), child_items: std.OrderedMap.new(), nodes: std.OrderedMap.new(), linked: Set.new() }
+}
+pub fn OpenWork.any(w: OpenWork) -> bool { w.subagents.len() + w.items.len() + w.child_items.len() + w.nodes.len() > 0 }
+
+@derive(Copy, Eq, Show)
+pub enum End { Completed, Interrupted, Cancelled, Failed }
+
+/// Both `turn.terminal` shapes.
+pub struct Terminal {
+    pub provider_turn_id: str,
+    pub end: End,
+    pub reason: Option<str> = .None,
+    pub broken: bool = false,
+    pub prompt_dropped: bool = false,
+    pub children_continue: bool = false,
+    pub failure: Option<contracts.OrchestrationV2ProviderFailure> = .None,
+    pub failure_ordinal: i64 = 0,
+    pub failure_item_id: Option<str> = .None,
+}
+
+pub struct Run {
+    pub start: RunStart,
+    pub routing: Routing,
+    pub streaming: Streaming,
+    /// The latest event of each message whose text is held back.
+    priv held: Map<str, contracts.ProviderAdapterV2Event>,
+    priv reserved: Set<str>,
+    pub terminal: Option<Terminal> = .None,
+    pub finalized: bool = false,
+    /// A newer run took the provider thread's row.
+    priv owner_lost: bool = false,
+    priv ownership_checked: bool = false,
+    priv background_turns: Set<str>,
+    priv child_turns: Set<str>,
+    /// Subagent -> the thread that started it.
+    priv child_subagents: Map<str, str>,
+    priv background_items: Set<str>,
+    priv inherited: Map<str, str>,
+    pub open: OpenWork,
+    /// Tool calls on the root thread that only the live process can end.
+    pub root_calls: Set<str>,
+    priv root_pending: bool = false,
+    priv child_pending: Set<str>,
+    pub thread: contracts.OrchestrationV2ProviderThread,
+    pub root_turn: Option<contracts.OrchestrationV2ProviderTurn> = .None,
+    pub last_ordinal: i64,
+    /// Handoffs written into the prompt, restored when the provider drops it.
+    pub inline_handoffs: Vec<contracts.OrchestrationV2ContextHandoff> = [],
+}
+
+pub fn Run.new(move s: RunStart) -> Run {
+    let routing = Routing.new(s.run.thread_id.value, s.run.id.value, s.attempt.id.value, s.provider_thread.id.value)
+    for t in s.related_threads { let _ = routing.threads.insert(t.clone()) }
+    for t in s.related_provider_threads { let _ = routing.provider_threads.insert(t.clone()) }
+    if s.attempt.provider_turn_id is .Some(t) {
+        routing.turns.insert(t.value.clone(), s.provider_thread.id.value.clone())
+        routing.root_turn = .Some(t.value.clone())
+    }
+    let items: Set<str> = Set.new()
+    let inherited: Map<str, str> = Map.new()
+    for (item, run) in s.inherited {
+        routing.inherited.insert(item.clone(), run.clone())
+        inherited.insert(item.clone(), run.clone())
+        let _ = items.insert(item.clone())
+    }
+    let thread = s.provider_thread.clone()
+    let last_ordinal = s.provider_turn_ordinal * 100
+    let whole = s.whole_replies
+    Run {
+        start: move s, routing, streaming: Streaming.new(whole), held: Map.new(), reserved: Set.new(), background_turns: Set.new(), child_turns: Set.new(),
+        child_subagents: Map.new(), background_items: items, inherited, open: OpenWork.new(), root_calls: Set.new(), child_pending: Set.new(), thread, last_ordinal,
+    }
+}
+
+pub fn Run.thread_id(t: Run) -> str { t.start.run.thread_id.value.clone() }
+pub fn Run.run_id(t: Run) -> str { t.start.run.id.value.clone() }
+pub fn Run.attempt_id(t: Run) -> str { t.start.attempt.id.value.clone() }
+
+priv fn Run.origin(t: Run) -> Origin {
+    Origin { session_id: t.start.session_id.clone(), instance_id: t.start.run.provider_instance_id.value.clone(), thread_id: t.thread_id(), run_id: .Some(t.run_id()), node_id: .Some(t.start.root_node.id.value.clone()) }
+}
+
+pub fn Run.current(t: Run, status: contracts.OrchestrationV2RunStatus) -> orch_model.Guard {
+    .RunCurrent { thread_id: t.thread_id(), run_id: t.run_id(), attempt_id: t.attempt_id(), status, unless_interrupt: .None }
+}
+
+/// Whether this attempt still is the run's, in one of `statuses`.
+pub fn Run.is_current(t: Run, statuses: Vec<contracts.OrchestrationV2RunStatus>) -> bool needs { orch_model.Records } fails { Broken } {
+    let got = match (try orch_model.Records.run(t.start.run.thread_id.value, t.start.run.id.value)) { .Ok(r) => r.clone(), .Err(e) => fail read_broken(e) }
+    let .Some(run) = got else { return false }
+    let same = match run.active_attempt_id { .Some(a) => a.value == t.start.attempt.id.value, .None => false }
+    same && statuses.any { s => s == run.status }
+}
+
+/// What one event led to.
+@derive(Eq, Show)
+pub struct Outcome {
+    /// Nothing more can arrive for this run.
+    pub done: bool = false,
+    /// The turn started after a Stop settled the run: interrupt this provider turn.
+    pub interrupt: Option<str> = .None,
+    /// The run settled with this event.
+    pub settled: bool = false,
+}
+
+// ---- text --------------------------------------------------------------------------------------
+
+/// Key, text and whether it still streams, of an event the streaming filter looks at.
+priv fn streamed(e: contracts.ProviderAdapterV2Event) -> Option<(str, str, bool)> {
+    match e {
+        .MessageUpdated(x) => if x.message.role is .Assistant { .Some(("m:${x.message.id.value}", x.message.text.clone(), x.message.streaming)) } else { .None }
+        .TurnItemUpdated(x) => match x.turn_item {
+            .AssistantMessage(i) => .Some(("i:${i.id.value}", i.text.clone(), i.streaming))
+            .Reasoning(i) => .Some(("i:${i.id.value}", i.text.clone(), i.streaming))
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn with_text(e: contracts.ProviderAdapterV2Event, text: str) -> contracts.ProviderAdapterV2Event {
+    match e {
+        .MessageUpdated(x) => .MessageUpdated(contracts.ProviderAdapterV2EventMessageUpdated { message: contracts.OrchestrationV2ConversationMessage { text: text.clone(), ..x.message.clone() }, ..x.clone() })
+        .TurnItemUpdated(x) => {
+            let item: contracts.OrchestrationV2TurnItem = match x.turn_item {
+                .AssistantMessage(i) => .AssistantMessage(contracts.OrchestrationV2TurnItemAssistantMessage { text: text.clone(), ..i.clone() })
+                .Reasoning(i) => .Reasoning(contracts.OrchestrationV2TurnItemReasoning { text: text.clone(), ..i.clone() })
+                _ => x.turn_item.clone()
+            }
+            .TurnItemUpdated(contracts.ProviderAdapterV2EventTurnItemUpdated { turn_item: item, ..x.clone() })
+        }
+        _ => e.clone()
+    }
+}
+
+/// The event to store now, if any.
+priv fn Run.filtered(mut t: Run, e: contracts.ProviderAdapterV2Event, now: i64) -> Option<contracts.ProviderAdapterV2Event> {
+    if e is .NodeUpdated(x) && x.node.kind is .AssistantMessage && x.node.status is .Running { return .None }
+    let .Some(s) = streamed(e) else { return .Some(e.clone()) }
+    let verdict = t.streaming.filter(s.0, s.1, s.2, now)
+    if t.streaming.is_held(s.0) { t.held.insert(s.0.clone(), e.clone()) } else { let _ = t.held.remove(s.0) }
+    match verdict { .Whole => .Some(e.clone()), .Prefix(n) => .Some(with_text(e, s.1[0..n].clone())), .Hold => .None }
+}
+
+pub fn Run.next_flush_at(t: Run) -> Option<i64> { if t.finalized && !t.open.any() { .None } else { t.streaming.next_flush_at() } }
+
+/// Stores the text of messages that went quiet.
+pub fn Run.flush_idle(mut t: Run, now: contracts.DateTime) needs { orch_model.Records, orch_model.EventSink, std.sys.Random } fails { Broken } {
+    let batch = Batch {}
+    for key in t.streaming.take_due(now.epoch_ms) {
+        let .Some(e) = t.held.remove(key) else { continue }
+        let thread: str = match e { .MessageUpdated(x) => x.message.thread_id.value.clone(), .TurnItemUpdated(x) => head(x.turn_item).thread_id, _ => "" }
+        // Settling the root run closed its messages; only children may still stream.
+        if t.finalized && thread == t.start.run.thread_id.value { continue }
+        if !t.routing.accept(e) { continue }
+        let _ = t.store(e, now, mut batch)?
+        t.track(e, true)
+    }
+    batch.flush()?
+}
+
+// ---- storing -----------------------------------------------------------------------------------
+
+/// `(key, size)` of an event whose earlier unsaved snapshots it replaces.
+priv fn snapshot_key(e: contracts.ProviderAdapterV2Event) -> Option<(str, u64)> {
+    match e {
+        .NodeUpdated(x) => .Some(("n:${x.node.id.value}", 512))
+        .MessageUpdated(x) => .Some(("m:${x.message.id.value}", x.message.text.len() + 512))
+        .TurnItemUpdated(x) => .Some(("i:${head(x.turn_item).id}", contracts.encode(x.turn_item).len()))
+        .PlanUpdated(x) => .Some(("p:${match x.plan { .ProposedPlan(p) => p.id.value.clone(), .TodoList(p) => p.id.value.clone() }}", 2048))
+        _ => .None
+    }
+}
+
+/// Stores one event. The count is what was written, `1` for a queued snapshot.
+fn Run.store(mut t: Run, e: contracts.ProviderAdapterV2Event, now: contracts.DateTime, mut batch: Batch) -> u64 needs { orch_model.Records, orch_model.EventSink, std.sys.Random } fails { Broken } {
+    let key = snapshot_key(e)
+    // Reading what an earlier event of this batch wrote needs that write done.
+    let reads_own = match e { .NodeUpdated(_) => true, .PlanUpdated(_) => true, .MessageUpdated(_) => false, .TurnItemUpdated(_) => false, _ => true }
+    if reads_own && (match key { .Some(k) => batch.holds(k.0), .None => true }) { batch.flush()? }
+    let events = match (try normalize(t.origin(), e, now)) { .Ok(v) => v.clone(), .Err(x) => fail read_broken(x) }
+    if events.is_empty() { return 0 }
+    let w = orch_model.Write { events, keep_answered_questions: true }
+    if key is .Some(k) && t.terminal.is_none() {
+        batch.add(k.0, k.1, move w)?
+        return 1
+    }
+    batch.flush()?
+    let root = match e { .ProviderThreadUpdated(x) => x.provider_thread.id.value == t.start.provider_thread.id.value, _ => false }
+    if root {
+        w.guard = if t.terminal.is_some() {
+            .ProviderThreadOwner { provider_thread_id: t.start.provider_thread.id.value.clone(), run_id: t.run_id(), attempt_id: t.attempt_id(), last_run_ordinal: t.start.run.ordinal }
+        } else { t.current(.Running) }
+    }
+    if e is .SteerUpdated(x) && x.status is .Completed && x.at_prompt_start { w.move_turn_item_to_end = .Some(orch_model.user_turn_item_id(x.message_id.value)) }
+    let done = match (try orch_model.EventSink.write(w)) { .Ok(d) => d.clone(), .Err(x) => fail sink_broken(x) }
+    if root && t.terminal.is_some() && !done.committed { t.owner_lost = true }
+    if done.committed { done.events.len() } else { 0 }
+}
+
+// ---- events ------------------------------------------------------------------------------------
+
+/// Handles one event of the session. `.None` when it is not this run's.
+pub fn Run.on_event(mut t: Run, e: contracts.ProviderAdapterV2Event, now: contracts.DateTime, mut batch: Batch) -> Option<Outcome> needs { orch_model.Records, orch_model.EventSink, Positions, std.sys.Random } fails { Broken } {
+    let child_before: Option<str> = match e { .SubagentUpdated(x) => match x.subagent.child_thread_id { .Some(c) => if t.routing.threads.contains(c.value) { .Some(c.value.clone()) } else { .None }, .None => .None }, _ => .None }
+    let mine = t.routing.accept(e)
+    if child_before is .Some(c) && !t.routing.threads.contains(c) {
+        if e is .SubagentUpdated(x) { t.hand_over(x.subagent.id.value, c) }
+    }
+    if !mine { return .None }
+    let out = Outcome {}
+    let root_turn: Option<contracts.OrchestrationV2ProviderTurn> = match e {
+        .ProviderTurnUpdated(x) => {
+            let own = match x.provider_turn.run_attempt_id { .Some(a) => a.value == t.start.attempt.id.value, .None => false }
+            if own && x.provider_turn.provider_thread_id.value == t.start.provider_thread.id.value { .Some(x.provider_turn.clone()) } else { .None }
+        }
+        _ => .None
+    }
+    if root_turn.is_some() { t.root_turn = root_turn.clone() }
+    let shown = t.filtered(e, now.epoch_ms)
+    let stored: u64 = 0
+    if shown is .Some(s) {
+        stored = t.store(s, now, mut batch)?
+        if root_turn is .Some(turn) && !turn_ended(turn.status) && !t.ownership_checked {
+            t.ownership_checked = true
+            // Stop plans from stored turns. With this turn stored, a Stop either saw it or already
+            // settled the run, and then nobody else will stop the turn.
+            batch.flush()?
+            if !(t.is_current([.Running])?) { out.interrupt = .Some(turn.id.value.clone()) }
+        }
+    } else if e is .TurnItemUpdated(x) {
+        // Held text writes nothing, so its item would land behind items that began after it.
+        let h = head(x.turn_item)
+        if !t.reserved.contains(h.id) {
+            batch.flush()?
+            Positions.reserve(h.thread_id, h.id, h.run_id)?
+            let _ = t.reserved.insert(h.id.clone())
+        }
+    }
+    match e {
+        .ProviderThreadUpdated(x) => {
+            if x.provider_thread.id.value == t.start.provider_thread.id.value {
+                if stored > 0 {
+                    t.thread = x.provider_thread.clone()
+                    t.root_pending = (x.pending_background_work ?? false) || !x.provider_thread.pending_background_tasks.is_empty()
+                }
+            } else if x.pending_background_work is .Some(p) {
+                if p { let _ = t.child_pending.insert(x.provider_thread.id.value.clone()) } else { let _ = t.child_pending.remove(x.provider_thread.id.value) }
+            }
+        }
+        .TurnItemUpdated(x) => {
+            let h = head(x.turn_item)
+            if h.provider_turn_id.is_some() && h.provider_turn_id == t.routing.root_turn && h.ordinal > t.last_ordinal { t.last_ordinal = h.ordinal }
+        }
+        .BackgroundWorkUpdated(x) => { if x.pending { let _ = t.background_turns.insert(x.provider_turn_id.value.clone()) } else { let _ = t.background_turns.remove(x.provider_turn_id.value) } }
+        .TurnTerminal(x) => {
+            t.terminal = .Some(Terminal {
+                provider_turn_id: x.provider_turn_id.value.clone(), end: match x.status { .Completed => .Completed, .Interrupted => .Interrupted, .Cancelled => .Cancelled },
+                reason: x.reason.clone(), broken: x.thread_disposition is .Broken, prompt_dropped: x.prompt_dropped,
+            })
+            t.finalize(now)?
+            out.settled = true
+        }
+        .TurnTerminal2(x) => {
+            t.terminal = .Some(Terminal {
+                provider_turn_id: x.provider_turn_id.value.clone(), end: .Failed, broken: x.thread_disposition is .Broken, prompt_dropped: x.prompt_dropped,
+                children_continue: x.child_turns_continue, failure: .Some(x.failure.clone()), failure_ordinal: x.failure_item_ordinal,
+                failure_item_id: match x.failure_item_id { .Some(i) => .Some(i.value.clone()), .None => .None },
+            })
+            t.finalize(now)?
+            out.settled = true
+        }
+        _ => {}
+    }
+    t.track(e, shown.is_some())
+    out.done = t.is_done()
+    .Some(out)
+}
+
+/// Another run resumed the subagent: its work is no longer this run's to end.
+priv fn Run.hand_over(mut t: Run, subagent_id: str, child: str) {
+    let gone: Vec<str> = [subagent_id.clone()]
+    for (id, s) in t.open.subagents.entries() { if s.thread_id.value == child { gone.push(id.clone()) } }
+    let items: Vec<str> = []
+    for (id, i) in t.open.child_items.entries() { if head(i).thread_id == child { items.push(id.clone()) } }
+    for i in items {
+        let _ = t.open.child_items.remove(i)
+        let _ = t.background_items.remove(i)
+    }
+    if t.open.items.remove(subagent_id) is .Some(i) { let _ = t.background_items.remove(head(i).id) }
+    for (id, n) in t.open.nodes.entries() { if id == subagent_id || n.thread_id.value == child { let _ = t.open.nodes.remove(id) } }
+    for id in gone { let _ = t.open.subagents.remove(id) }
+    let _ = t.open.linked.remove(child)
+    for (id, thread) in t.child_subagents.entries() { if thread == child || gone.contains(id) { let _ = t.child_subagents.remove(id) } }
+    for turn in t.child_turns.items() { if !t.routing.turns.contains(turn) { let _ = t.child_turns.remove(turn) } }
+    for turn in t.background_turns.items() { if !t.routing.turns.contains(turn) { let _ = t.background_turns.remove(turn) } }
+    for id in t.child_pending.items() { if !t.routing.provider_threads.contains(id) { let _ = t.child_pending.remove(id) } }
+}
+
+/// Follows what must end before this run stops listening, and what must be ended with it.
+priv fn Run.track(mut t: Run, e: contracts.ProviderAdapterV2Event, deliverable: bool) {
+    let run_id = t.run_id()
+    let root_thread = t.thread_id()
+    match e {
+        .ProviderTurnUpdated(x) => {
+            let root = (match x.provider_turn.run_attempt_id { .Some(a) => a.value == t.start.attempt.id.value, .None => false }) || t.routing.root_turn == .Some(x.provider_turn.id.value.clone())
+            if root { return }
+            if turn_ended(x.provider_turn.status) { let _ = t.child_turns.remove(x.provider_turn.id.value) } else { let _ = t.child_turns.insert(x.provider_turn.id.value.clone()) }
+        }
+        .SubagentUpdated(x) => {
+            let s = x.subagent
+            let of_run = match s.run_id { .Some(r) => r.value == run_id, .None => false }
+            let of_child = t.routing.owns_child(s.thread_id.value)
+            let active = work_active(s.status)
+            if of_run || of_child {
+                if active { t.child_subagents.insert(s.id.value.clone(), s.thread_id.value.clone()) } else { let _ = t.child_subagents.remove(s.id.value) }
+            }
+            // A nested native subagent is recorded on the child thread without a run; it dies with this run too.
+            if of_run || (of_child && s.run_id.is_none() && s.origin is .ProviderNative) {
+                if s.child_thread_id is .Some(c) { let _ = t.open.linked.insert(c.value.clone()) }
+                if active { t.open.subagents.insert(s.id.value.clone(), s.clone()) } else { let _ = t.open.subagents.remove(s.id.value) }
+            }
+        }
+        .NodeUpdated(x) => {
+            let n = x.node
+            let of_run = match n.run_id { .Some(r) => r.value == run_id, .None => false }
+            let of_child = t.routing.owns_child(n.thread_id.value) && (n.run_id.is_none() || of_run)
+            if !(n.kind is .Subagent && of_run) && !of_child { return }
+            if node_active(n.status) { t.open.nodes.insert(n.id.value.clone(), n.clone()) } else { let _ = t.open.nodes.remove(n.id.value) }
+        }
+        .TurnItemUpdated(x) => {
+            let h = head(x.turn_item)
+            let of_run = h.run_id == .Some(run_id.clone())
+            let of_child = t.routing.owns_child(h.thread_id)
+            let kept = h.thread_id == root_thread && h.run_id.is_some() && t.inherited.lookup(h.id) == h.run_id
+            let active = work_active(h.status)
+            if background_capable(h.kind) && (of_run || of_child || kept) {
+                if active { let _ = t.background_items.insert(h.id.clone()) } else { let _ = t.background_items.remove(h.id) }
+                if h.thread_id == root_thread && h.kind != "subagent" {
+                    if active { let _ = t.root_calls.insert(h.id.clone()) } else { let _ = t.root_calls.remove(h.id) }
+                }
+            }
+            if of_child && (h.run_id.is_none() || of_run) && deliverable {
+                if active { t.open.child_items.insert(h.id.clone(), x.turn_item.clone()) } else { let _ = t.open.child_items.remove(h.id) }
+            }
+            if of_run && x.turn_item is .Subagent(i) {
+                if i.child_thread_id is .Some(c) { let _ = t.open.linked.insert(c.value.clone()) }
+                if active { t.open.items.insert(i.subagent_id.value.clone(), x.turn_item.clone()) } else { let _ = t.open.items.remove(i.subagent_id.value) }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The root ended and so did every child it drives.
+pub fn Run.agents_settled(t: Run) -> bool {
+    let .Some(end) = t.terminal else { return false }
+    if end.end != .Completed && !end.children_continue { return true }
+    t.background_turns.is_empty() && t.child_turns.is_empty() && t.child_subagents.is_empty()
+}
+
+/// Whether no event can matter any more. An adapter says that background work remains by the flag or
+/// the roster of its thread snapshot, which is in order with the events here; a probe would not be.
+priv fn Run.is_done(t: Run) -> bool {
+    if !t.agents_settled() { return false }
+    let .Some(end) = t.terminal else { return false }
+    if end.end != .Completed && !end.children_continue { return end.end != .Failed || t.owner_lost || !t.root_pending }
+    if !t.background_items.is_empty() || !t.child_pending.is_empty() { return false }
+    t.owner_lost || !t.root_pending
+}
