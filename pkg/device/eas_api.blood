@@ -1,0 +1,393 @@
+/// Expo's GraphQL API for Expo Simulators sessions (`ExpoApi.ts`), the credential every request
+/// carries, and the preview host each session runs.
+///
+/// Expo's address is a constant, as in TypeScript. Both servers take a fake through `HTTPS_PROXY` and
+/// `NODE_EXTRA_CA_CERTS` (`tools/fake-expo.mjs`).
+///
+/// Covers [[Credential]], [[CredentialFault]], [[expo_credential]], [[ExpoFault]], [[expo_session]],
+/// [[expo_create]], [[expo_active]], [[expo_stop]], [[expo_account]], [[PreviewFault]].
+namespace device
+
+const EXPO_GRAPHQL_URL: str = "https://api.expo.dev/graphql"
+const EXPO_TIMEOUT_MS: u64 = 30_000
+const PREVIEW_TIMEOUT_MS: u64 = 20_000
+
+/// What an Expo Simulators host talks to and waits on.
+pub bundle EasWorld = { forge.Net, secrets.Resolver, core.Config, EasPace, std.sys.Fs, std.sys.Random, std.Log, std.tasks.Tasks }
+
+/// The clock and the pauses between polls, so tests need not wait minutes.
+pub shareable service EasPace {
+    fn now_ms() -> i64
+    /// Waits. `false` when the task was cancelled, at once or while waiting.
+    fn rest(ms: u64) -> bool
+}
+
+pub layer EasPace.Live: EasPace needs { std.sys.Clock } {
+    fn now_ms() -> i64 { core.now_ms() }
+    fn rest(ms: u64) -> bool {
+        let until = std.sys.Clock.now() + ms * 1_000_000
+        loop {
+            // Under `defer` this answers `false`: cleanup runs to its end.
+            if std.tasks.scope_cancelled() { return false }
+            let now = std.sys.Clock.now()
+            if now >= until { return true }
+            std.sys.Clock.sleep(std.time.Duration { ns: std.num.min<u64>(until - now, 50_000_000).to_i64() })
+        }
+    }
+}
+
+// ---- credentials --------------------------------------------------------------------------------
+
+pub struct Credential {
+    pub source: contracts.DeviceEasAccountCredentialSource,
+    /// `authorization` or `expo-session`.
+    pub header: str,
+    pub value: str,
+}
+
+pub struct CredentialFault { pub name: str, pub message: str }
+
+priv fn credential(source: contracts.DeviceEasAccountCredentialSource, header: str, value: str) -> Credential fails { CredentialFault } {
+    // A pasted newline or the redacted placeholder is refused here, where the value is not in the message.
+    for i in 0..value.len() {
+        if value.byte(i) >= 0x21 && value.byte(i) <= 0x7e { continue }
+        let what = match source { .Settings => "The access token saved for this host", .Env => "EXPO_TOKEN", .EasLogin => "The eas login session" }
+        fail CredentialFault { name: "ExpoInvalidCredentialError", message: "$what is not a usable Expo credential. Replace it." }
+    }
+    Credential { source, header: header.clone(), value: if header == "authorization" { "Bearer $value" } else { value.clone() } }
+}
+
+/// The host's own token, then `EXPO_TOKEN`, then the `eas login` session. A named secret that cannot
+/// be read fails: every session bills the account behind the credential, so it never falls back.
+pub fn expo_credential(saved: contracts.SettingsSecretValue) -> Credential needs { secrets.Resolver, core.Config, std.sys.Fs } fails { CredentialFault } {
+    let token = js_trimmed(saved_token(saved)?)
+    if !token.is_empty() { return credential(.Settings, "authorization", token)? }
+    let env = js_trimmed(core.Config.env("EXPO_TOKEN") ?? "")
+    if !env.is_empty() { return credential(.Env, "authorization", env)? }
+    let state: Option<str> = try std.sys.Fs.read_text(std.path.join(core.Config.env("HOME") ?? "/", ".expo/state.json"))
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(state ?? "")
+    let session = js_trimmed(settings.str_at(settings.get(parsed ?? .Null, "auth"), "sessionSecret"))
+    if session.is_empty() {
+        fail CredentialFault { name: "ExpoNotSignedInError", message: "No Expo credential on the server: save an access token for this host, set EXPO_TOKEN, or run `eas login`." }
+    }
+    credential(.EasLogin, "expo-session", session)?
+}
+
+/// `requireSettingsSecret`
+priv fn saved_token(saved: contracts.SettingsSecretValue) -> str needs { secrets.Resolver } fails { CredentialFault } {
+    match saved {
+        .Str(s) => s.clone(),
+        .SecretReference(r) => {
+            let values = secrets.Resolver.read([secrets.Ref { provider: r.provider.value.clone(), reference: r.reference.clone() }], false)
+            let value: str = (values.get_cloned(0) ?? .None) ?? ""
+            if js_trimmed(value).is_empty() {
+                let label = secrets.Resolver.label(r.provider.value)
+                fail CredentialFault { name: "SettingsSecretUnresolvedError", message: "Could not read the credential from the secret provider \"$label\". Unlock or fix it in Settings, then try again." }
+            }
+            value
+        }
+    }
+}
+
+/// `String.prototype.trim`.
+priv fn js_trimmed(s: str) -> str {
+    let from = space(s, 0)
+    let to = space_back(s, s.len())
+    if from >= to { "" } else { s[from..to].clone() }
+}
+
+// ---- GraphQL ------------------------------------------------------------------------------------
+
+/// `ExpoApiError`.
+pub struct ExpoFault {
+    pub operation: str,
+    pub detail: str,
+    /// Expo answered and refused, so a mutation did nothing. Otherwise it may have run.
+    pub rejected: bool = false,
+    pub status: Option<u64> = .None,
+}
+
+pub fn ExpoFault.message(e: ExpoFault) -> str { if e.detail.is_empty() { "Expo could not ${e.operation}." } else { "Expo could not ${e.operation}: ${e.detail}" } }
+
+priv fn unexpected(operation: str) -> ExpoFault { ExpoFault { operation: operation.clone(), detail: "unexpected response" } }
+
+priv fn is_true(v: std.json.Value) -> bool { v.as_bool() == .Some(true) }
+
+/// `GraphQLError`, as far as a decode failure is told apart from an answer.
+priv fn graphql_errors(body: std.json.Value) -> Option<Vec<std.json.Value>> {
+    let .Some(raw) = settings.find(body, "errors") else { return .Some([]) }
+    if !raw.is_array() { return .None }
+    let all = settings.items(raw)
+    for e in all {
+        if !settings.get(e, "message").is_str() { return .None }
+        if settings.find(e, "extensions") is .Some(x) && !x.is_object() { return .None }
+    }
+    .Some(all)
+}
+
+/// The answer in terms of what the caller needs to know: is it certain that nothing ran?
+priv fn refusal(operation: str, c: Credential, status: u64, body: std.json.Value, errors: Vec<std.json.Value>) -> ExpoFault {
+    // Expo's user errors have `errorType: "USER"` and null data; its `code` is unreliable. Errors at
+    // 5xx, beside data, or that Expo caused may follow a request that ran.
+    let fault = false
+    let users = true
+    let texts: Vec<str> = []
+    for e in errors {
+        texts.push(settings.str_at(e, "message"))
+        let x = settings.get(e, "extensions")
+        let kind = settings.find(x, "errorType")
+        let user = kind is .Some(k) && k.as_str() == .Some("USER")
+        if !user { users = false }
+        if is_true(settings.get(x, "isTransient")) || (kind.is_some() && !user) || settings.str_at(x, "errorCode") == "INTERNAL_SERVER_ERROR" { fault = true }
+    }
+    let uncertain = fault || (settings.find(body, "data") is .Some(d) && !(d.is_null() && users))
+    let detail = if signed_out(status) { rejected_text(c, status) } else { scrub(c, std.text.join(texts, "; ")) }
+    ExpoFault { operation: operation.clone(), detail, rejected: status < 500 && !uncertain, status: .Some(status) }
+}
+
+priv fn signed_out(status: u64) -> bool { status == 401 || status == 403 }
+
+priv fn rejected_text(c: Credential, status: u64) -> str {
+    let what = if c.source is .EasLogin { "eas login session" } else { "access token" }
+    "the $what was rejected (HTTP $status)"
+}
+
+/// Nothing promises that Expo's messages never echo a request: the credential is cut out, and they are bounded.
+priv fn scrub(c: Credential, text: str) -> str {
+    let token: str = if c.value.starts_with("Bearer ") { c.value[7..c.value.len()].clone() } else { c.value.clone() }
+    let clean = text.replace(c.value, "[redacted]").replace(token, "[redacted]")
+    let units: u64 = 0
+    let end: u64 = 0
+    for ch in clean.chars() {
+        units += if ch > 0xffff { 2 } else { 1 }
+        if units > 300 { break }
+        end += if ch < 0x80 { 1 } else if ch < 0x800 { 2 } else if ch < 0x10000 { 3 } else { 4 }
+    }
+    clean[0..end].clone()
+}
+
+priv fn http_refusal(operation: str, c: Credential, status: u64) -> ExpoFault {
+    let detail = if signed_out(status) { rejected_text(c, status) } else { "unexpected response (HTTP $status)" }
+    ExpoFault { operation: operation.clone(), detail, rejected: status >= 400 && status < 500, status: .Some(status) }
+}
+
+/// One operation's `data`.
+priv fn expo_call(c: Credential, operation: str, name: str, query: str, variables: std.json.Value) -> std.json.Value needs { forge.Net } fails { ExpoFault } {
+    let body = settings.with(settings.with(settings.with(settings.obj(), "query", settings.text(query)), "operationName", settings.text(name)), "variables", variables)
+    let sent = try forge.Net.send(forge.HttpRequest {
+        method: "POST",
+        url: EXPO_GRAPHQL_URL.clone(),
+        headers: [
+            forge.Header { name: c.header.clone(), value: c.value.clone() },
+            forge.Header { name: "accept", value: "application/graphql-response+json, application/json" },
+            forge.Header { name: "content-type", value: "application/json" },
+        ],
+        body: settings.enc(body),
+        timeout_ms: EXPO_TIMEOUT_MS,
+    })
+    let answer = match move sent {
+        .Ok(r) => r,
+        // The cause could hold the request with its credential, so none is kept.
+        .Err(e) => fail ExpoFault { operation: operation.clone(), detail: if e is .TimedOut { "Expo's API did not answer in time" } else { "Expo's API is unreachable" } },
+    }
+    let status = answer.status.to_u64()
+    let ok = status >= 200 && status < 300
+    let kind = std.text.ascii_lower_str(answer.header("content-type") ?? "")
+    let graphql = kind.contains("application/graphql-response+json")
+    if !graphql && !kind.contains("application/json") { fail http_refusal(operation, c, status) }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(answer.text())
+    let .Some(json) = parsed else { fail http_refusal(operation, c, status) }
+    if !graphql && !ok && !is_graphql(json) { fail http_refusal(operation, c, status) }
+    if !json.is_object() { fail unexpected(operation) }
+    let .Some(errors) = graphql_errors(json) else { fail unexpected(operation) }
+    if !errors.is_empty() { fail refusal(operation, c, status, json, errors) }
+    if !ok { fail http_refusal(operation, c, status) }
+    let data = settings.get(json, "data")
+    if data.is_null() { fail unexpected(operation) }
+    data
+}
+
+priv fn is_graphql(body: std.json.Value) -> bool {
+    if !body.is_object() { return false }
+    let errors = settings.find(body, "errors")
+    let data = settings.find(body, "data")
+    if errors is .Some(e) && !e.is_array() { return false }
+    if data is .Some(d) && !d.is_null() && !d.is_object() { return false }
+    errors.is_some() || data.is_some()
+}
+
+priv fn at_path(v: std.json.Value, path: Vec<str>) -> std.json.Value {
+    let out = v.clone()
+    for key in path { out = settings.get(out, key) }
+    out
+}
+
+priv fn id_variables(id: str) -> std.json.Value { settings.with(settings.obj(), "id", settings.text(id)) }
+
+pub struct Endpoint { pub url: str, pub token: str }
+
+pub struct EasSession {
+    pub id: str,
+    /// `NEW`, `QUEUED`, `STARTING`, `IN_PROGRESS`, `STOPPED`, `ERRORED`, or one Expo added later.
+    pub status: str,
+    /// Present once the simulator is ready; the tokens grant full control of the device.
+    pub agent: Option<Endpoint> = .None,
+    pub preview: Option<Endpoint> = .None,
+}
+
+pub fn EasSession.ended(s: EasSession) -> bool { s.status == "STOPPED" || s.status == "ERRORED" }
+
+pub fn expo_session(c: Credential, id: str) -> EasSession needs { forge.Net } fails { ExpoFault } {
+    let operation = "read a simulator session"
+    let data = expo_call(c, operation, "T3EasSimulatorSession", "query T3EasSimulatorSession($$id:ID!){deviceRunSessions{byId(deviceRunSessionId:$$id){id status remoteConfig{__typename...on AgentDeviceRunSessionRemoteConfig{agentDeviceRemoteSessionUrl agentDeviceRemoteSessionToken webPreviewToken previewApiUrl}}}}}", id_variables(id))?
+    let found = at_path(data, ["deviceRunSessions", "byId"])
+    if !settings.get(found, "id").is_str() || !settings.get(found, "status").is_str() { fail unexpected(operation) }
+    let session = EasSession { id: settings.str_at(found, "id"), status: settings.str_at(found, "status") }
+    let .Some(remote) = settings.find(found, "remoteConfig") else { fail unexpected(operation) }
+    if remote.is_null() { return session }
+    if !settings.get(remote, "__typename").is_str() { fail unexpected(operation) }
+    if settings.str_at(remote, "__typename") != "AgentDeviceRunSessionRemoteConfig" { return session }
+    let url = settings.get(remote, "agentDeviceRemoteSessionUrl")
+    let token = settings.get(remote, "agentDeviceRemoteSessionToken")
+    let preview = settings.find(remote, "previewApiUrl") ?? .Bool { value: false }
+    let gate = settings.find(remote, "webPreviewToken") ?? .Bool { value: false }
+    if !url.is_str() || !token.is_str() || !(preview.is_null() || preview.is_str()) || !(gate.is_null() || gate.is_str()) { fail unexpected(operation) }
+    session.agent = .Some(Endpoint { url: settings.str_of(url), token: settings.str_of(token) })
+    if !settings.str_of(preview).is_empty() && !settings.str_of(gate).is_empty() {
+        session.preview = .Some(Endpoint { url: settings.str_of(preview), token: settings.str_of(gate) })
+    }
+    session
+}
+
+pub fn platform_word(p: contracts.DevicePlatform) -> str { if p is .Ios { "ios" } else { "android" } }
+
+/// The new session's id.
+pub fn expo_create(c: Credential, app_id: str, platform: contracts.DevicePlatform, name: str, max_run_minutes: i64, max_idle_minutes: i64) -> str needs { forge.Net } fails { ExpoFault } {
+    let operation = "start a simulator session"
+    let input = settings.obj()
+    input = settings.with(input, "appId", settings.text(app_id))
+    // Expo only issues the preview host's API URL when preview access is configured.
+    input = settings.with(input, "corsOrigins", settings.list([settings.text("http://localhost")]))
+    input = settings.with(input, "maxIdleTimeMinutes", std.json.Value.from_i64(max_idle_minutes))
+    input = settings.with(input, "maxRunTimeMinutes", std.json.Value.from_i64(max_run_minutes))
+    input = settings.with(input, "name", settings.text(name))
+    input = settings.with(input, "platform", settings.text(if platform is .Ios { "IOS" } else { "ANDROID" }))
+    input = settings.with(input, "type", settings.text("AGENT_DEVICE"))
+    let data = expo_call(c, operation, "T3CreateEasSimulatorSession", "mutation T3CreateEasSimulatorSession($$input:CreateDeviceRunSessionInput!){deviceRunSession{createDeviceRunSession(deviceRunSessionInput:$$input){id}}}", settings.with(settings.obj(), "input", input))?
+    let id = at_path(data, ["deviceRunSession", "createDeviceRunSession", "id"])
+    if !id.is_str() { fail unexpected(operation) }
+    settings.str_of(id)
+}
+
+pub struct ActiveSession { pub id: str, pub name: str }
+
+pub fn expo_active(c: Credential, app_id: str) -> Vec<ActiveSession> needs { forge.Net } fails { ExpoFault } {
+    let operation = "list simulator sessions"
+    let statuses: Vec<std.json.Value> = [settings.text(s) for s in ["NEW", "QUEUED", "STARTING", "IN_PROGRESS"]]
+    let variables = settings.with(settings.with(settings.obj(), "appId", settings.text(app_id)), "filter", settings.with(settings.obj(), "statuses", settings.list(statuses)))
+    let data = expo_call(c, operation, "T3ActiveEasSimulatorSessions", "query T3ActiveEasSimulatorSessions($$appId:String!$$filter:DeviceRunSessionFilterInput){app{byId(appId:$$appId){deviceRunSessionsPaginated(first:50 filter:$$filter){edges{node{id status name}}}}}}", variables)?
+    let edges = at_path(data, ["app", "byId", "deviceRunSessionsPaginated", "edges"])
+    if !edges.is_array() { fail unexpected(operation) }
+    let out: Vec<ActiveSession> = []
+    for edge in settings.items(edges) {
+        let node = settings.get(edge, "node")
+        let name = settings.find(node, "name") ?? .Bool { value: false }
+        if !settings.get(node, "id").is_str() || !settings.get(node, "status").is_str() || !(name.is_null() || name.is_str()) { fail unexpected(operation) }
+        out.push(ActiveSession { id: settings.str_at(node, "id"), name: settings.str_of(name) })
+    }
+    out
+}
+
+pub fn expo_stop(c: Credential, id: str) needs { forge.Net } fails { ExpoFault } {
+    let operation = "stop a simulator session"
+    let data = expo_call(c, operation, "T3StopEasSimulatorSession", "mutation T3StopEasSimulatorSession($$id:ID!){deviceRunSession{ensureDeviceRunSessionStopped(deviceRunSessionId:$$id){id status}}}", id_variables(id))?
+    let stopped = at_path(data, ["deviceRunSession", "ensureDeviceRunSessionStopped"])
+    if !settings.get(stopped, "id").is_str() || !settings.get(stopped, "status").is_str() { fail unexpected(operation) }
+}
+
+/// Who the credential signs in as, and the projects it can run sessions under.
+pub fn expo_account(c: Credential) -> contracts.DeviceEasAccount needs { forge.Net } fails { ExpoFault } {
+    let operation = "read the signed-in account"
+    let data = expo_call(c, operation, "T3ExpoViewer", "query T3ExpoViewer{meActor{__typename...on UserActor{username}...on Robot{firstName}accounts{name appsPaginated(first:100){edges{node{id fullName}}}}}}", settings.obj())?
+    let .Some(actor) = settings.find(data, "meActor") else { fail unexpected(operation) }
+    if actor.is_null() { fail ExpoFault { operation, detail: "no account is signed in" } }
+    let kind = settings.str_at(actor, "__typename")
+    let accounts = settings.get(actor, "accounts")
+    if !settings.get(actor, "__typename").is_str() || !accounts.is_array() { fail unexpected(operation) }
+    let who: str = kind.clone()
+    if kind == "User" || kind == "SSOUser" {
+        if !settings.get(actor, "username").is_str() { fail unexpected(operation) }
+        who = settings.str_at(actor, "username")
+    } else if kind == "Robot" {
+        let first = settings.find(actor, "firstName") ?? .Bool { value: false }
+        if !(first.is_null() || first.is_str()) { fail unexpected(operation) }
+        who = first.as_str() ?? kind
+    }
+    let apps: Vec<contracts.DeviceEasAccountAppsItem> = []
+    for account in settings.items(accounts) {
+        let edges = at_path(account, ["appsPaginated", "edges"])
+        if !settings.get(account, "name").is_str() || !edges.is_array() { fail unexpected(operation) }
+        for edge in settings.items(edges) {
+            let node = settings.get(edge, "node")
+            if !settings.get(node, "id").is_str() || !settings.get(node, "fullName").is_str() { fail unexpected(operation) }
+            apps.push(contracts.DeviceEasAccountAppsItem { id: settings.str_at(node, "id"), full_name: settings.str_at(node, "fullName") })
+        }
+    }
+    contracts.DeviceEasAccount { signed_in_as: who, credential_source: c.source, apps }
+}
+
+// ---- the session's own hosts ----------------------------------------------------------------------
+
+/// A failed request to a session's preview host or agent daemon, as the `cause` of the error it becomes.
+pub struct PreviewFault { pub name: str, pub message: str }
+
+/// The error as `Schema.Defect` writes it.
+pub fn defect(name: str, message: str) -> contracts.Json {
+    contracts.Json { text: "{\"name\":${std.json.encode<str>(name)},\"message\":${std.json.encode<str>(message)}}" }
+}
+
+/// `also` is a status that is not a failure beside the 2xx ones; 0 for none.
+priv fn session_request(method: str, url: str, token: str, body: str, timeout_ms: u64, also: u64 = 0) -> std.bytes.Bytes needs { forge.Net } fails { PreviewFault } {
+    let headers: Vec<forge.Header> = [forge.Header { name: "authorization", value: "Bearer $token" }]
+    if !body.is_empty() { headers.push(forge.Header { name: "content-type", value: "application/json" }) }
+    let sent = try forge.Net.send(forge.HttpRequest { method: method.clone(), url: url.clone(), headers, body: body.clone(), timeout_ms, max_bytes: 67_108_864 })
+    let answer = match move sent {
+        .Ok(r) => r,
+        .Err(e) => fail if e is .TimedOut { PreviewFault { name: "TimeoutError", message: "Operation timed out" } } else { PreviewFault { name: "HttpClientError", message: "Transport error ($method $url)" } },
+    }
+    let status = answer.status.to_u64()
+    if (status < 200 || status >= 300) && status != also {
+        fail PreviewFault { name: "HttpClientError", message: "StatusCode: non 2xx status code ($status $method $url)" }
+    }
+    answer.body.clone()
+}
+
+/// `serve-sim` at the preview host's root, or `serve-emu` below its vendor prefix.
+priv fn preview_prefix(p: contracts.DevicePlatform) -> str { if p is .Ios { "" } else { "/vendor/serve-emu" } }
+
+/// The id the preview host and agent-device know the session's device by.
+priv fn preview_device(origin: str, token: str, platform: contracts.DevicePlatform) -> str needs { forge.Net } fails { PreviewFault } {
+    let body = session_request("GET", "$origin${preview_prefix(platform)}/api", token, "", PREVIEW_TIMEOUT_MS)?
+    let key = if platform is .Ios { "device" } else { "serial" }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse_bytes(body.view_of())
+    let id = settings.str_at(parsed ?? .Null, key)
+    if id.is_empty() { fail PreviewFault { name: "SchemaError", message: "Missing key\n  at [\"$key\"]" } }
+    id
+}
+
+priv fn preview_screenshot(origin: str, token: str, platform: contracts.DevicePlatform, remote_id: str) -> Vec<u8> needs { forge.Net } fails { PreviewFault } {
+    let url = "$origin${preview_prefix(platform)}/api/screenshot?device=${forge.encode_component(remote_id)}"
+    std.bytes.Bytes.into_vec(session_request("POST", url, token, "", PREVIEW_TIMEOUT_MS)?)
+}
+
+/// `releaseAgentDeviceSession`: ends an agent-device session; one that is gone already is fine.
+priv fn close_agent_session(base_url: str, token: str, session: str) needs { forge.Net } fails { PreviewFault } {
+    let name = std.json.encode<str>(session)
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":$name,\"method\":\"agent_device.command\",\"params\":{\"command\":\"close\",\"session\":$name,\"positionals\":[],\"flags\":{}}}"
+    // agent-device answers an already released session with HTTP 404.
+    let got = session_request("POST", "$base_url/rpc", token, body, 15_000, 404)?
+    let parsed: Option<std.json.Value> = try std.json.Value.parse_bytes(got.view_of())
+    let answer = parsed ?? .Null
+    if is_true(at_path(answer, ["result", "ok"])) || at_path(answer, ["error", "data", "code"]).as_str() == .Some("SESSION_NOT_FOUND") { return }
+    fail PreviewFault { name: "SchemaError", message: "Unexpected answer from the agent-device daemon." }
+}
