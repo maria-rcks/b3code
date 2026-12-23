@@ -1,6 +1,6 @@
 // Turns of an ACP driver through a running server, with the scripted agent of acp/agent.mjs: a reply,
 // an approval, Stop, a restart that resumes the native session, and an agent that dies.
-//   [DRIVER=kiro|fx] node runs/acp.ts <server>
+//   [DRIVER=kiro|fx|acpRegistry] node runs/acp.ts <server>
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -15,8 +15,9 @@ const [name = "blood"] = process.argv.slice(2);
 const driver = process.env.DRIVER ?? "kiro";
 const agent = path.join(import.meta.dirname, "../acp/agent.mjs");
 fs.chmodSync(agent, 0o755);
-const settings = { providerInstances: { [driver]: { driver, config: { enabled: true, binaryPath: agent } } } };
-const modelSelection = { instanceId: driver, model: driver === "fx" ? "default" : "auto" };
+const config = driver === "acpRegistry" ? { source: "local", commandPath: agent } : { enabled: true, binaryPath: agent };
+const settings = { providerInstances: { [driver]: { driver, config } } };
+const modelSelection = { instanceId: driver, model: driver === "kiro" ? "auto" : "default" };
 const api = await startFakeApi();
 let server = await start(target(name), api.port, { settings });
 let { rpc } = await session(server);

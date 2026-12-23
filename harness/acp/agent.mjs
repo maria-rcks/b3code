@@ -67,7 +67,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     loaded = true;
     return send({ id, result: options ? { configOptions: options } : {} });
   }
-  if (method === "session/set_config_option") return send({ id, result: { configOptions: options.map((o) => ({ ...o, currentValue: params.value })) } });
+  if (method === "session/set_config_option") return send({ id, result: { configOptions: (options ?? []).map((o) => ({ ...o, currentValue: params.value })) } });
   if (method === "session/prompt") return prompt(id, params);
   if (method === "session/cancel") {
     const waiting = hanging.get(params.sessionId);
