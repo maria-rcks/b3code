@@ -283,7 +283,8 @@ diff("binary", [edit("logo.png"), edit("nul.bin")], [
 ]);
 diff("too far apart", [edit("g.ts"), edit("after.ts")], [noBlobs, ...sides("g.ts", lines("old", 2000), lines("new", 2000)), ...sides("after.ts", "a\n", "b\n")]);
 diff("too big", [edit("big.ts"), edit("long.ts")], [noBlobs, ...sides("big.ts", "x".repeat(524_289), "y"), ...sides("long.ts", `${"p".repeat(300_000)}\n`, `${"q".repeat(300_000)}\n`)]);
-diff("refused file", [edit("a.ts"), edit("b.ts"), edit("c.ts")], [noBlobs, ...sides("a.ts", "1\n", "2\n"), item("b.ts", BASE, { content: "1\n" }), refuse(`path=%2Fb.ts versionDescriptor.versionType=commit versionDescriptor.version=${NEXT}`, "x"), ...sides("c.ts", "1\n", "2\n")]);
+// TypeScript kills the read of the other side when one is refused; the delay lets that one be sent first.
+diff("refused file", [edit("a.ts"), edit("b.ts"), edit("c.ts")], [noBlobs, ...sides("a.ts", "1\n", "2\n"), item("b.ts", BASE, { content: "1\n" }), { ...refuse(`path=%2Fb.ts versionDescriptor.versionType=commit versionDescriptor.version=${NEXT}`, "x"), delay: 1500 }, ...sides("c.ts", "1\n", "2\n")]);
 diff("truncated list", [edit("a.ts")], [noBlobs, ...sides("a.ts", "1\n", "2\n")], {}, { nextSkip: 10_000 });
 diff("odd next skip", [edit("a.ts")], [noBlobs, ...sides("a.ts", "1\n", "2\n")], {}, { nextSkip: 1.5 });
 diff("bad cursor", [edit("a.ts")], [noBlobs, ...sides("a.ts", "1\n", "2\n")], { cursor: "2:x" });
