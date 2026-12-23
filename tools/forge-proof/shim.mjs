@@ -14,7 +14,7 @@ const stdin = process.stdin.isTTY ? "" : await new Promise((resolve) => {
 });
 const env = {};
 for (const [name, value] of Object.entries(process.env))
-  if (/^(GITLAB|GLAB|AZURE_(?!CONFIG)|AZ_|FORGEJO|FJ_|TEA_|ORIGIN_|CURSOR_|GIT_TERMINAL|NO_PROMPT|NO_COLOR|PAGER)/.test(name)) env[name] = value;
+  if (/^(CAFE_|GITLAB|GLAB|AZURE_(?!CONFIG)|AZ_|FORGEJO|FJ_|TEA_|ORIGIN_|CURSOR_|GIT_TERMINAL|NO_PROMPT|NO_COLOR|PAGER)/.test(name)) env[name] = value;
 // Temporary file names differ run to run; their contents are what was sent.
 const files = [];
 for (const arg of argv) {

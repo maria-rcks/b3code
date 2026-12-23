@@ -71,7 +71,10 @@ const canon = (value) => {
   if (value === null || typeof value !== "object") return value;
   return Object.fromEntries(Object.keys(value).sort().filter((k) => value[k] !== null && value[k] !== undefined).map((k) => [k, canon(value[k])]));
 };
-const scrub = (value, from) => JSON.parse(JSON.stringify(value).replaceAll(from, "<cwd>").replace(/\/tmp\/[\w./-]+/g, "<tmp>"));
+const scrub = (value, from) => JSON.parse(JSON.stringify(value).replaceAll(from, "<cwd>").replace(/\/tmp\/[\w./-]+/g, "<tmp>").replace(UUID, "<uuid>"));
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/g;
+// "unordered": the TypeScript sends some of the case's requests at once, so only their set is compared.
+const ordered = (side, c) => (c.unordered ? { ...side, requests: side.requests.map((r) => JSON.stringify(r)).sort() } : side);
 
 const drivers = new Map();
 let failed = 0;
@@ -98,7 +101,7 @@ for (const c of cases) {
       if (!drivers.has(key)) drivers.set(key, tsDriver(extra, c.git));
       result = await drivers.get(key).run(input);
     } else result = await bloodRun(input, extra, c.git);
-    sides[side] = canon(scrub({ result, requests: fake.log() }, cwd));
+    sides[side] = ordered(canon(scrub({ result, requests: fake.log() }, cwd)), c);
   }
   if (!binary) {
     console.log(`${c.name}: ${JSON.stringify(sides.ts, null, 1)}`);

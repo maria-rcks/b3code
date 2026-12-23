@@ -60,6 +60,10 @@ Rules:
 | `forge.RateLimit` | `SourceControlRateLimit`: `check`, `record_rate_limit`, `record_success` |
 | `core.run` | CLIs (`glab`, `az`, ...), with `Cmd.cancel = repo.ctx.cancel` |
 
+Git goes through `forge.Git` (`SourceControlHost.git`), which works in `repo.cwd` and stops with
+`repo.ctx.cancel`; provide `forge.Git.Live`. Its failures are `forge.GitFailed`, whose `detail` never
+quotes git.
+
 JSON answers: `forge.parse_json` and the `jget`/`jtext`/`jint_at`/`jflag`/`jitems` readers;
 `jobj()`, `js`, `jn`, `jarr` to build bodies. URLs: `forge.parse_url`, `forge.encode_component`.
 
