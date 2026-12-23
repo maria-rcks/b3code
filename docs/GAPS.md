@@ -209,12 +209,12 @@ The adapter reproduces the TypeScript events, call answers and outbound frames o
 clock compared as they are, and ran live against Muse Code 1.5.4 (`pkg/provider_muse/live/run.sh`). The one field left out of the
 contract round trip is `providerThread.contextUsage.updatedAt`: the TypeScript adapter sets it, the schema drops it. Missing:
 
-- The current server binary with Muse in it is unproven: the compiler runs out of memory on `server.main`, with or without Muse (docs/STATUS.md). An earlier build booted and reported Muse ready.
-- **A conversation through the whole server is not proven.** `Muse.Adapters` is in the `Sessions` chain (pkg/server/runs.blood) and
-  the server builds and boots with it, and `orchestration.dispatchCommand` is in, but nobody has sent it a message that way yet. The live
-  check drives `Adapters.run` through a `SessionHost` of its own.
-- **T3's MCP tools.** The adapter passes `{ endpoint, authorizationHeader }` on to Muse, but `Host.Server.mcp_session` answers null:
-  `orch_model.OpenSession` does not carry the credentials orch_run will issue.
+- **The whole server with Muse is not proven**, because `server.main` does not build (docs/STATUS.md). A conversation through a server
+  is: the short server (`pkg/server/turns.blood`) with Muse and `mcp` in place of Claude ran three turns over the WebSocket API with
+  the real CLI and a faked model API: a streamed reply, an approved command, and a turn that remembered the first. The model was
+  offered T3's MCP tools; no turn has called one.
+- **Device tools' environment.** `mcp.SessionSetup` has no `agentDeviceEnvironment` (the `agent-device` folder for `PATH`), so
+  `with_device_tools` has nothing to add and is not called.
 - **Continuation runs.** When Muse starts a turn itself to report background work, `Host.Server.offer_continuation` only logs it. The
   request is complete; orch_run has to turn it into a `provider-runtime.continue` effect. The frames stay held for the next turn.
 - **Text extracted from documents** (`DocumentText.ts`) is not named beside an attachment's path.
