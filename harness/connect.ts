@@ -6,6 +6,7 @@
 import { spawnSync } from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as fs from "node:fs";
+import * as plain from "node:http";
 import * as https from "node:https";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -109,6 +110,30 @@ const guests = async (origin: string, rpc: any, threadId: string, seen: string[]
   seen.push(`guest create with the beta off ${JSON.stringify(await attempt({ threadId }))}`);
   await say("session with the beta off", `/api/guest/session?share=${share}`, { headers: { cookie } });
   await rpc.call("server.updateSettings", { patch: { guestSharingEnabled: true } });
+};
+
+/** An app signing in: over the tunnel's host the approval is the hosted app's page, else this server's own. */
+const signIn = async (port: number, seen: string[]) => {
+  const send = (method: string, route: string, headers: Record<string, string>, body = "") =>
+    new Promise<{ status: number; location: string; text: string }>((resolve, reject) => {
+      const request = plain.request({ host: "127.0.0.1", port, method, path: route, headers }, (response) => {
+        let text = "";
+        response.on("data", (chunk) => (text += chunk));
+        response.on("end", () => resolve({ status: response.statusCode!, location: response.headers.location ?? "", text }));
+      });
+      request.on("error", reject);
+      request.end(body);
+    });
+  const redirect = "http://127.0.0.1:4599/callback";
+  const registered = await send("POST", "/oauth/mcp/register", { "content-type": "application/json" }, JSON.stringify({ redirect_uris: [redirect], client_name: "An agent" }));
+  const query = new URLSearchParams({ response_type: "code", client_id: JSON.parse(registered.text).client_id, redirect_uri: redirect, code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", code_challenge_method: "S256", state: "s1" });
+  for (const [label, headers] of [["on the tunnel", { host: "env.t3.invalid", "x-forwarded-proto": "https" }], ["on this machine", {}], ["on another host", { host: "other.t3.invalid", "x-forwarded-proto": "https" }]] as const) {
+    const answer = await send("GET", `/oauth/mcp/authorize?${query}`, headers);
+    const to = answer.location
+      .replace(/client_id=[^&]+/, "client_id=CLIENT")
+      .replace(/environment=[0-9a-f-]{36}/, "environment=ENVIRONMENT");
+    seen.push(`sign-in ${label}: ${answer.status} ${to}`);
+  }
 };
 
 const run = async (name: string) => {
@@ -262,6 +287,7 @@ const run = async (name: string) => {
     await until("the end of the run", () => payloads("runs").some((r) => TERMINAL_RUN.has(r.status)));
     await until("the completion", () => said('"completed"'));
     await guests(server.origin, rpc, threadId, seen);
+    await signIn(server.port, seen);
     await command({ type: "thread.settle" });
     await until("the cleared card", () => seen.at(-1)!.endsWith(" null"));
     await rpc.close?.();
