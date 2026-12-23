@@ -1,0 +1,172 @@
+/// What most commands decide on: a thread with its settled history left out, as the plan's own events
+/// already leave it. Index seeks only, so it stays bounded on long threads.
+///
+/// Covers [[command_projection]], [[ran_after]], [[is_shown_user_message]].
+namespace orch_core
+
+const COMMAND_FIELDS: Vec<orch_model.Field> = [
+    .Runs, .Attempts, .Nodes, .Subagents, .ProviderSessions, .ProviderThreads, .ProviderTurns, .RuntimeRequests, .Messages, .TurnItems, .CheckpointScopes, .ContextTransfers,
+]
+
+/// `getProjectionWithPendingEvents`.
+pub fn command_projection(mut d: db.Db, p: Plan, thread_id: str, recent: Option<orch_model.RecentRuns>) -> contracts.OrchestrationV2ThreadProjection needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    let created: Option<contracts.OrchestrationV2ThreadProjection> = .None
+    for e in p.events {
+        // A thread created here has no stored row.
+        if created.is_none() && e is .ThreadCreated(x) && x.thread_id.value == thread_id { created = .Some(empty_projection(x.payload, x.occurred_at)) }
+    }
+    let out = match created { .Some(x) => x.clone(), .None => stored_command_projection(mut d, p, thread_id, recent)? }
+    for e in p.events { if orch_model.event_thread_id(e) == thread_id { apply_to_projection(mut out, e) } }
+    out
+}
+
+/// `readCommandProjection`: without the plan's events.
+pub fn stored_command_projection(mut d: db.Db, p: Plan, thread_id: str, recent: Option<orch_model.RecentRuns>) -> contracts.OrchestrationV2ThreadProjection needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    let out = records(mut d, thread_id, COMMAND_FIELDS, orch_model.Filter {
+        turn_item_types: .Some(["user_message", "error"]),
+        message_roles: .Some(["user"]),
+        omit_settled_leaf_nodes: true,
+        // Commands read only undelivered or active tasks; a dispatcher keeps thousands of others.
+        omit_settled_subagents: true,
+        omit_settled_subagent_records: true,
+        context_transfer_statuses: .Some(["pending"]),
+        recent_command_runs: recent.clone(),
+    })? ?? fail p.missing_projection(thread_id)
+    hold_run_awaiting_capture(mut d, mut out)?
+    out
+}
+
+/// Commands decide as if the latest run were still `waiting` until its turn-end capture commits: the
+/// capture keeps the thread's effect lane, and steers and queued turns must line up behind it.
+priv fn hold_run_awaiting_capture(mut d: db.Db, mut p: contracts.OrchestrationV2ThreadProjection) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let .Some(i) = latest_started_run(p.runs) else { return }
+    if !awaits_capture(mut d, p.runs[i])? { return }
+    p.runs[i].status = .Waiting
+    p.runs[i].completed_at = .None
+}
+
+/// Its index, by ordinal. A restart cancels runs that never started; they count for nothing.
+pub fn latest_started_run(runs: Vec<contracts.OrchestrationV2Run>) -> Option<u64> {
+    let latest: Option<u64> = .None
+    for i in 0..runs.len() {
+        let r = runs[i]
+        if r.status is .Queued || (r.status is .Cancelled && r.started_at.is_none() && r.restart_continuation_of_run_id.is_none()) { continue }
+        if latest is .Some(l) && runs[l].ordinal >= r.ordinal { continue }
+        latest = .Some(i)
+    }
+    latest
+}
+
+/// `awaitsCheckpointCapture`: a run completes before its turn-end capture.
+pub fn awaits_capture(mut d: db.Db, run: contracts.OrchestrationV2Run) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    if !(run.status is .Completed) || run.checkpoint_id.is_some() { return false }
+    !db.query(mut d, "SELECT 1 FROM orchestration_v2_effect_outbox WHERE effect_id = ? AND status IN ('pending', 'running')", [db.text("effect:checkpoint.capture:${run.id.value}")])?.is_empty()
+}
+
+/// `runRanAfter`: held queues can execute out of ordinal order; unfinished runs count as latest.
+pub fn ran_after(a: contracts.OrchestrationV2Run, b: contracts.OrchestrationV2Run) -> bool {
+    let x: i64 = match a.completed_at { .Some(t) => t.epoch_ms, .None => std.i64.MAX }
+    let y: i64 = match b.completed_at { .Some(t) => t.epoch_ms, .None => std.i64.MAX }
+    if x == y { a.ordinal > b.ordinal } else { x > y }
+}
+
+/// Clients hide pending queued messages, fold async answers into their question and replace `/compact`
+/// with a compaction row.
+pub fn is_shown_user_message(m: contracts.OrchestrationV2TurnItemUserMessage) -> bool {
+    !(m.input_intent is .QueuedTurn && m.status is .Pending) && !m.message_id.value.starts_with("async-answer:")
+        && !(m.attachments.is_empty() && std.text.lower(contracts.trim_js(m.text)) == "/compact")
+}
+
+/// A run that has not been undone and has started or can start.
+pub fn is_model_switch_candidate(r: contracts.OrchestrationV2Run) -> bool { !(r.status is .RolledBack | .Queued) }
+
+/// A run `modelSwitchSince` can measure from: its prompt is shown, or its handoff row shows it.
+pub fn anchors_model_switch(r: contracts.OrchestrationV2Run, shown: Set<str>) -> bool {
+    is_model_switch_candidate(r) && (shown.contains(r.user_message_id.value) || r.context_handoff_id.is_some())
+}
+
+/// The runs whose records a dispatch, a queued start or a stop reads.
+priv fn recent_command_run_ids(mut d: db.Db, thread_id: str, keep: orch_model.RecentRuns, for_stop: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let q = Sql.of("SELECT run_id FROM orchestration_v2_projection_runs INDEXED BY orchestration_v2_projection_runs_recovery_idx")
+    q.bind(" WHERE thread_id = ? AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting')", [db.text(thread_id)])
+    q.bind(" UNION SELECT run_id FROM orchestration_v2_projection_runs INDEXED BY orchestration_v2_projection_runs_last_executed_idx WHERE thread_id = ? AND (completed_at IS NULL) = 1 AND $EXECUTED", [db.text(thread_id)])
+    q.bind(" UNION SELECT run_id FROM (SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ?${if for_stop { " AND status <> 'queued'" } else { "" }} ORDER BY ordinal DESC LIMIT 1)", [db.text(thread_id)])
+    q.bind(" UNION SELECT run_id FROM (SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ? AND $EXECUTED ORDER BY completed_at IS NULL DESC, completed_at DESC, ordinal DESC, run_id DESC LIMIT 1)", [db.text(thread_id)])
+    if keep.keep_message_id is .Some(m) {
+        q.bind(" UNION SELECT message.run_id FROM orchestration_v2_projection_messages AS message WHERE message.message_id = ? AND message.thread_id = ? AND message.run_id IS NOT NULL", [db.text(m), db.text(thread_id)])
+    }
+    if for_stop {
+        q.bind(" UNION SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ? AND CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$$.delegatedCompletion.delivery') = 'object' ELSE 0 END", [db.text(thread_id)])
+        q.bind(" UNION SELECT substr(effect_id, length('effect:restart-continuation:') + 1) FROM orchestration_v2_effect_outbox WHERE thread_id = ? AND status IN ('pending', 'running') AND effect_type = 'provider-runtime.continue' AND effect_id GLOB 'effect:restart-continuation:*'", [db.text(thread_id)])
+    }
+    let rows = q.rows(mut d)?
+    let out: Vec<str> = [rows.text(i, 0) for i in 0..rows.len()]
+    for k in keep.keep_run_ids { if !out.contains(k) { out.push(k.clone()) } }
+    out
+}
+
+priv fn command_prompts(mut d: db.Db, thread_id: str, run_ids: Vec<str>) -> Vec<contracts.OrchestrationV2TurnItem> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    decode_all(db.query(mut d, "SELECT payload_json FROM orchestration_v2_projection_turn_items INDEXED BY orchestration_v2_projection_turn_items_thread_run_idx WHERE thread_id = ? AND type = 'user_message' AND run_id IN (SELECT value FROM json_each(?))", [db.text(thread_id), id_list(run_ids)])?, "turn item")?
+}
+
+/// Completed runs before this one are superseded by its visible prompt.
+priv struct RunFloor { keep_from_ordinal: i64, completed_at: str, started_at: str }
+
+const FLOOR: str = "WITH latest AS (SELECT run_id, ordinal, completed_at, provider_instance_id, json_extract(payload_json, '$$.userMessageId') AS user_message_id, json_extract(payload_json, '$$.startedAt') AS started_at FROM orchestration_v2_projection_runs INDEXED BY orchestration_v2_projection_runs_thread_ordinal_idx WHERE thread_id = ?1 AND status = 'completed' ORDER BY ordinal DESC LIMIT 1) SELECT run_id, user_message_id, completed_at, started_at, MIN(ordinal, COALESCE((SELECT MIN(ordinal) FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND status = 'queued'), ordinal)) AS keep_from_ordinal FROM latest WHERE completed_at IS NOT NULL AND started_at IS NOT NULL AND provider_instance_id = (SELECT json_extract(payload_json, '$$.modelSelection.instanceId') FROM orchestration_v2_projection_threads WHERE thread_id = ?1) AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND status IN ('preparing', 'starting', 'running', 'waiting')) AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS run WHERE run.thread_id = ?1 AND run.provider_instance_id IS NOT latest.provider_instance_id) AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_threads AS provider_thread WHERE provider_thread.thread_id = ?1 AND provider_thread.owner_node_id IS NULL AND provider_thread.provider_instance_id IS NOT latest.provider_instance_id) AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS queued LEFT JOIN orchestration_v2_projection_messages AS message ON message.message_id = json_extract(queued.payload_json, '$$.userMessageId') WHERE queued.thread_id = ?1 AND queued.status = 'queued' AND (json_extract(queued.payload_json, '$$.modelSelection.instanceId') IS NOT latest.provider_instance_id OR json_extract(message.payload_json, '$$.delegatedCompletion') IS NOT NULL OR json_extract(message.payload_json, '$$.notification') IS NOT NULL))"
+
+/// Same-provider planning may leave out completed runs before the latest shown prompt. A queued run
+/// needs every later run to detect whether it was overtaken, and a send can resolve to a steer or a
+/// restart while a run is active.
+priv fn completed_command_run_floor(mut d: db.Db, thread_id: str) -> Option<RunFloor> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, FLOOR, [db.text(thread_id)])?
+    if rows.is_empty() { return .None }
+    for x in command_prompts(mut d, thread_id, [rows.text(0, 0)])? {
+        if x is .UserMessage(m) && m.message_id.value == rows.text(0, 1) && is_shown_user_message(m) {
+            return .Some(RunFloor { completed_at: rows.text(0, 2), started_at: rows.text(0, 3), keep_from_ordinal: rows.int(0, 4) })
+        }
+    }
+    .None
+}
+
+/// The failed errors of every run, and the prompts of the recent runs, of fresh-context runs, and of the
+/// newest runs back to the one `modelSwitchSince` measures from, which can be older.
+priv fn command_turn_items(mut d: db.Db, thread_id: str, runs: Vec<contracts.OrchestrationV2Run>, recent: Vec<str>) -> Vec<contracts.OrchestrationV2TurnItem> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let out: Vec<contracts.OrchestrationV2TurnItem> = decode_all(db.query(mut d, "SELECT payload_json FROM orchestration_v2_projection_turn_items INDEXED BY orchestration_v2_projection_turn_items_failed_error_idx WHERE thread_id = ? AND type = 'error' AND status = 'failed'", [db.text(thread_id)])?, "turn item")?
+    let read: Set<str> = Set.new()
+    for r in recent { let _ = read.insert(r.clone()) }
+    for r in runs { if r.fresh_context == .Some(true) { let _ = read.insert(r.id.value.clone()) } }
+    let first: Vec<str> = read.items()
+    let shown: Set<str> = Set.new()
+    show_prompts(mut out, mut shown, command_prompts(mut d, thread_id, first)?)
+    let newest: Vec<contracts.OrchestrationV2Run> = runs.filter { r => is_model_switch_candidate(r) }
+    newest.sort_by { a, b => newest_first(a, b) }
+    // The batches double, so a thread with no such run takes few queries.
+    let start: u64 = 0
+    let size: u64 = 1
+    while start < newest.len() {
+        let end = std.num.min(start + size, newest.len())
+        let unread: Vec<str> = []
+        for i in start..end { if read.insert(newest[i].id.value.clone()) { unread.push(newest[i].id.value.clone()) } }
+        if !unread.is_empty() { show_prompts(mut out, mut shown, command_prompts(mut d, thread_id, unread)?) }
+        let anchored: bool = false
+        for i in start..end { if anchors_model_switch(newest[i], shown) { anchored = true } }
+        if anchored { break }
+        start = end
+        size *= 2
+    }
+    out.sort_by { a, b => item_order(a, b) }
+    out
+}
+
+priv fn show_prompts(mut out: Vec<contracts.OrchestrationV2TurnItem>, mut shown: Set<str>, move items: Vec<contracts.OrchestrationV2TurnItem>) {
+    for x in items { if x is .UserMessage(m) && is_shown_user_message(m) { let _ = shown.insert(m.message_id.value.clone()) } }
+    out.append_move(move items)
+}
+
+priv fn newest_first(a: contracts.OrchestrationV2Run, b: contracts.OrchestrationV2Run) -> Ordering { if ran_after(a, b) { .Less } else if ran_after(b, a) { .Greater } else { .Equal } }
+
+/// By ordinal, then id.
+pub fn item_order(a: contracts.OrchestrationV2TurnItem, b: contracts.OrchestrationV2TurnItem) -> Ordering {
+    let at = orch_model.item_ordinal(a).cmp(orch_model.item_ordinal(b))
+    if at is .Equal { orch_model.item_id(a).cmp(orch_model.item_id(b)) } else { at }
+}
