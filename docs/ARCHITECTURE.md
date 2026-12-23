@@ -161,6 +161,16 @@ request owns a feed, a bounded queue the socket reactor drains as the client ack
 - `Bus.listeners(topic)` is `0` when nobody watches: skip the work.
 - A feed over 64 MB closes its connection. The client reconnects and gets a new snapshot.
 
+**Nothing polls at rest.** The server wakes about once a second with a client and quiet threads; a loop that
+sleeps and looks undoes that. `harness/bench/idle.ts` measures it and `harness/bench/wakeups.sh` names the culprit.
+- A repeating loop names what makes it due: `on: ["settings"]`, `core.ACTIVITY`, or a signal of your own sent with
+  `core.Spawner.signal(name)`. `every_ms` is then only for what has a clock, an hour if nothing does.
+- A deadline is `core.Spawner.within(loop, ms)`: call it at the end of a run for the next one.
+- A file is `core.Spawner.watch(path, signal)`.
+- A long-lived loop waits with `core.Spawner.pause(key, signals, ms)`, `false` at shutdown.
+- A thread with its own `Poller` waits with `core.wait_woken` and must be rung to stop (`core.ring_at_end`).
+- Threads that wait for each other's state use `core.Bell`: count, look, wait.
+
 **Loops.** `Loop { name, every_ms }` repeats and never overlaps itself; `every_ms: 0` runs once and
 may live as long as the server. Start one at run time with `core.Spawner.start("thing.session", id)`
 (list it with `on_demand: true`). A long-lived loop holds a thread: one per provider session is

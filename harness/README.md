@@ -74,6 +74,13 @@ and `ts-bundle`. `ts-bundle#b` is the same server run again, and `noiseFloorPct`
 medians were apart: a difference inside it is not a result. A `#suffix` on any server name makes
 such a second copy. `baseline/parity-*.json` are the recorder run against itself (0 differ).
 
+### At rest
+
+`node bench/idle.ts --servers ts-bundle,blood` counts wakeups, CPU and memory without a client, with one, with 20 quiet
+threads and after; `--detail` lists the busiest threads. `bench/wakeups.sh <binary>` says what each thread does, with
+strace. `bench/react.ts` times how soon a client hears of a changed file or checkout, how late a scheduled task runs, and
+a stop. `blood@/path/to/binary` names a build, so two compare in one run. A run of minutes needs `nohup` on the VM.
+
 ### How it measures
 
 - Everything about the server comes from `/proc`: its own process and its descendants separately.
