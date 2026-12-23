@@ -411,3 +411,17 @@ Everything `packages/source-control-bitbucket` does is ported. What differs:
 - **Milestones:** the hub and workflow milestones exist; the orchestration feeder (run settled, needs input, guest,
   pull request watch) is not ported, and `mcp` does not read the hub yet.
 
+
+## tracker_linear, tracker_jira
+
+Every operation of the two TypeScript trackers is ported. What differs:
+
+- **Not wired yet.** `pkg/server/registry.blood` must list `tracker_linear.Live` and `tracker_jira.Live`. They read the
+  credentials `pkg/issues` saves (`forge.stored_issue_credential`, the same names and format as `issues.secret_name`).
+- **Jira markdown** is parsed by `pkg/md`, not micromark. Of 4000 generated documents with ordinary formatting 3980 convert
+  to the same Atlassian document. Known differences: runs of four or more `*`, `~` crossing `*`, a table whose
+  delimiter row starts with `- |`, a one-column table with no outer pipes, indentation inside a code span that spans lines,
+  an escaped `\[^1]` whose footnote exists, and files mixing CRLF and LF. Exact parity needs a micromark port.
+- **Jira dates** in a form other than ISO 8601 are shown as sent; JavaScript's `Date.parse` reads more forms.
+- **Header values** outside ASCII are sent as UTF-8; `fetch` sends Latin-1. No API key has such characters.
+- **Answers over 64 MB** are refused; the TypeScript clients have no limit.
