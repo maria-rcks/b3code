@@ -156,7 +156,7 @@ const forge = Layer.mergeAll(
   Layer.succeed(ThreadManagement.ThreadManagementService, {
     ...unported("ThreadManagement"),
     getThreadShell: (id: string) =>
-      Effect.succeed(id === "thread-missing" ? null : liveThreadShell(id as any)),
+      Effect.succeed(id === "thread-missing" ? null : liveThreadShell(id as any, id === "thread-supervised" ? { runtimeMode: "approval-required" } : {})),
   } as any),
 );
 
@@ -172,12 +172,16 @@ const quiet = Layer.mergeAll(
 );
 
 const port = Number(process.env.RIG_PORT ?? 4999);
+const extra: Layer.Layer<any, any, any> = process.env.RIG_AUTOMATION
+  ? (await import("./automation.ts")).automation
+  : (Layer.empty as any);
 
 const server = HttpRouter.serve(McpHttpServer.layer, { disableLogger: true }).pipe(
   Layer.provide(registry),
   Layer.provide(quiet),
   Layer.provide(settings),
   Layer.provide(forge),
+  Layer.provide(extra),
   Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-rig-" })),
   Layer.provide(NodeHttpServer.layer(NodeHttp.createServer, { port, host: "127.0.0.1" })),
   Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
