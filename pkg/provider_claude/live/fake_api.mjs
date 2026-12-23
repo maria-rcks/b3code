@@ -96,6 +96,7 @@ http
         if (file) call("toolu_planfile_" + n, "Write", { file_path: file, content: "# Plan\n\n1. Do the thing." });
         else call("toolu_plan_" + n, "ExitPlanMode", { plan: "# Plan\n\n1. Do the thing." });
       }
+      else if (words.includes("SPAWN_SLOW")) call("toolu_slow_" + n, "Agent", { description: "Slow part", prompt: "PART_SLOW alone", subagent_type: "general-purpose", run_in_background: true });
       else if (words.includes("SPAWN_AGENT")) call("toolu_agent_" + n, "Agent", { description: "Count words", prompt: "SUBTASK_COUNT the words", subagent_type: "general-purpose", run_in_background: false });
       else if (words.includes("SUBTASK_COUNT")) {
         // Claude writes an agent's first lines after 100 ms; one that is resumed outlives the root turn.

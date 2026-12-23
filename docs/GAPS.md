@@ -41,9 +41,10 @@ The adapter reproduces the TypeScript event stream for the 37 recorded Claude tr
 - Orchestrator-facing adapter operations (`ensureThread`, `resumeThread`, `forkThread`, `rollbackThread`, model selection changes) and reading Claude's history files to find fork/rollback cursors. The launch flags for resume, resume-at and fork exist; fork and resume-at were not run live.
 - Live command output (`command_output.delta`): the host must tail Claude's task output file.
 - Continuation turns do not republish the provider thread when the turn starts (the TS adapter does, at a point unordered against the CLI's frames).
-- Workflow sub-agents, forked-skill transcripts, recovering sub-agents after a restart, sub-agent model/effort from transcripts.
+- While a transcript is waited for (at most 500 ms, only when an agent ended before its last lines were flushed) the session thread
+  takes no operations. TypeScript holds the CLI's messages for as long, but answers other calls.
 - Goals, monitor and scheduled-wakeup notices, wake report notifications, `background_work.updated`/`lost`.
-- Stopping background tasks (`stop_task`) when a turn is interrupted or fails; backgrounding foreground sub-agents on steer; holding a result until a queued steer is read.
+- Backgrounding foreground sub-agents on steer; holding a result until a queued steer is read.
 - The unanswered-request and provider-retry watchdogs, and the "conversation not found" recovery.
 - MCP: T3's own elicitations (`findApprovalRequest`, `answerApprovalRequests`) are shown as any server's, with "Always allow this session", because `pkg/mcp` asks
   none yet. An app tool that finishes between turns, before its continuation turn starts, keeps a plain row. A CLI that does not register its MCP servers in time
