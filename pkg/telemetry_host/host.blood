@@ -1,0 +1,568 @@
+/// How busy the machine is (`resourceTelemetry/HostResources.ts`): CPU, memory and disk for
+/// placement, and the graded pressure clients warn about. The smallest of the host and the
+/// server's own cgroup limits counts.
+///
+/// Covers [[read_host]], [[sample_pressure]], [[next_levels]], [[Levels]], [[PressureSample]],
+/// [[DiskSys]].
+namespace telemetry_host
+
+const GIB: i64 = 1_073_741_824
+const CGROUP_ROOT: str = "/sys/fs/cgroup"
+
+/// `statvfs(3)`. The buffer is read at the offsets of each platform's `struct statvfs`.
+pub shareable extern service DiskSys {
+    fn statvfs(@ptr path: [u8], @ptr mut buf: [u8]) -> i32 fails { std.os.Errno } = "statvfs";
+}
+
+priv fn word(buf: [u8], at: u64, bytes: u64) -> u64 {
+    let out: u64 = 0
+    let i = bytes
+    while i > 0 {
+        i -= 1
+        out = (out << 8) | buf[at + i].to_u64()
+    }
+    out
+}
+
+pub struct Disk { pub free: i64, pub total: i64 }
+
+priv fn disk_of(path: str) -> Option<Disk> needs { DiskSys } {
+    let buf = std.bytes.Bytes.new()
+    for _i in 0..256 { buf.push_byte(0) }
+    let c_path = std.bytes.of_str(path)
+    c_path.push(0)
+    let done = try DiskSys.statvfs(c_path.view_of(), mut buf.slice_mut(0, 256))
+    if done is .Err(_) { return .None }
+    let view: [u8] = buf.view_of()
+    let size = word(view, 8, 8)
+    let linux = std.os.linux()
+    let blocks = if linux { word(view, 16, 8) } else { word(view, 16, 4) }
+    let available = if linux { word(view, 32, 8) } else { word(view, 24, 4) }
+    .Some(Disk { free: (available * size).to_i64(), total: (blocks * size).to_i64() })
+}
+
+priv fn text(path: str) -> str needs { std.sys.Fs } { (try processes.read_proc(path)).ok() ?? "" }
+
+priv fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in line.trim().split(" ") { if p.len() > 0 { out.push(p.clone()) } }
+    out
+}
+
+priv fn number(s: str) -> i64 { std.num.parse_i64(s) ?? 0 }
+
+/// Linux CPU list syntax, as in `Cpus_allowed_list`: "0-3,8,10-11".
+pub fn parse_cpu_list(list: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for range in list.split(",") {
+        let ends = range.trim().split("-")
+        if ends.is_empty() || ends.len() > 2 { return [] }
+        let first: u64 = std.num.parse_u64(ends[0].clone()) catch { std.Malformed { .. } => return [], std.Overflow { .. } => return [] }
+        let last = first
+        if ends.len() == 2 { last = std.num.parse_u64(ends[1].clone()) catch { std.Malformed { .. } => return [], std.Overflow { .. } => return [] } }
+        if last > 4095 { return [] }
+        for cpu in first..last + 1 { out.push(cpu) }
+    }
+    out
+}
+
+/// CPU time so far on the CPUs the server may use, and what a cgroup used of its quota.
+pub struct Cpu {
+    pub idle: i64 = 0,
+    pub total: i64 = 0,
+    pub count: i64 = 0,
+    /// CPUs `cpu.max` allows, and the cgroup's `usage_usec`; `-1` without one.
+    pub quota: f64 = -1.0,
+    pub usage: i64 = -1,
+    pub at_ms: i64 = 0,
+    pub parents: Vec<str> = [],
+    pub parent_quota: Vec<f64> = [],
+    pub parent_usage: Vec<i64> = [],
+}
+
+priv fn read_limit(cgroup: str) -> (f64, i64) needs { std.sys.Fs } {
+    if cgroup.is_empty() { return (-1.0, -1) }
+    let max = words(text("$cgroup/cpu.max"))
+    if max.len() != 2 || max[0] == "max" { return (-1.0, -1) }
+    let period = number(max[1])
+    if period == 0 { return (-1.0, -1) }
+    let usage: i64 = -1
+    for line in text("$cgroup/cpu.stat").split("\n") {
+        let w = words(line.clone())
+        if w.len() == 2 && w[0] == "usage_usec" { usage = number(w[1]) }
+    }
+    (number(max[0]).to_f64() / period.to_f64(), usage)
+}
+
+/// The server's own cgroup (`/` inside a container), cgroup v2 only.
+pub fn server_cgroup() -> str needs { std.sys.Fs } {
+    for line in text("/proc/self/cgroup").split("\n") {
+        if line.starts_with("0::/") {
+            let path: str = line[3..line.len()].clone()
+            let trimmed: str = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path }
+            return "$CGROUP_ROOT$trimmed"
+        }
+    }
+    ""
+}
+
+priv fn allowed_cpus() -> Vec<u64> needs { std.sys.Fs } {
+    for line in text("/proc/self/status").split("\n") {
+        if line.starts_with("Cpus_allowed_list:") {
+            let list: str = line[18..line.len()].clone()
+            return parse_cpu_list(list.trim().clone())
+        }
+    }
+    []
+}
+
+priv fn read_cpu(cgroup: str, ancestors: bool) -> Cpu needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let out = Cpu { at_ms: core.now_ms() }
+    let allowed = allowed_cpus()
+    for line in text("/proc/stat").split("\n") {
+        if !line.starts_with("cpu") || line.len() < 5 { continue }
+        let w = words(line.clone())
+        if w.len() < 9 || w[0].len() < 4 { continue }
+        let name: str = w[0].clone()
+        let id: u64 = std.num.parse_u64(name[3..name.len()].clone()) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+        if !allowed.is_empty() && !allowed.contains(id) { continue }
+        // user nice system idle iowait irq softirq steal
+        let idle = number(w[4]) + number(w[5])
+        out.idle += idle
+        out.total += idle + number(w[1]) + number(w[2]) + number(w[3]) + number(w[6]) + number(w[7]) + number(w[8])
+        out.count += 1
+    }
+    let (quota, usage) = read_limit(cgroup)
+    out.quota = quota
+    out.usage = usage
+    if !cgroup.is_empty() && ancestors {
+        let parent: str = cgroup.clone()
+        loop {
+            let cut: u64 = 0
+            for i in 0..parent.len() { if parent.byte(i) == '/' { cut = i } }
+            if cut < CGROUP_ROOT.len() { break }
+            parent = parent[0..cut].clone()
+            let (q, u) = read_limit(parent)
+            if q >= 0.0 {
+                out.parents.push(parent.clone())
+                out.parent_quota.push(q)
+                out.parent_usage.push(u)
+            }
+        }
+    }
+    out
+}
+
+/// Total and available memory, in bytes. `MemAvailable` counts reclaimable cache.
+priv fn memory_info() -> (i64, i64) needs { std.sys.Fs, std.sys.Process } {
+    if !std.os.linux() { return darwin_memory() }
+    let total: i64 = 0
+    let available: i64 = 0
+    for line in text("/proc/meminfo").split("\n") {
+        let w = words(line.clone())
+        if w.len() < 2 { continue }
+        if w[0] == "MemTotal:" { total = number(w[1]) * 1024 }
+        if w[0] == "MemAvailable:" { available = number(w[1]) * 1024 }
+    }
+    (total, available)
+}
+
+priv fn output_of(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    c.timeout_ns = 1_000_000_000
+    match (try std.sys.Process.run_status(c)) { .Ok(out) => out.stdout.clone(), .Err(_) => "" }
+}
+
+/// `vm_stat` excludes speculative pages from free ones; they are added once.
+pub fn darwin_available(output: str) -> Option<i64> {
+    let page: i64 = 0
+    let pages: i64 = 0
+    let found: i64 = 0
+    for line in output.split("\n") {
+        let w = words(line.clone())
+        if line.contains("page size of ") {
+            for i in 0..w.len() { if w[i] == "of" && i + 1 < w.len() { page = number(w[i + 1]) } }
+        }
+        if (line.starts_with("Pages free:") || line.starts_with("Pages inactive:") || line.starts_with("Pages speculative:")) && !w.is_empty() {
+            let last: str = w[w.len() - 1].clone()
+            if last.ends_with(".") {
+                pages += number(last[0..last.len() - 1].clone())
+                found += 1
+            }
+        }
+    }
+    if page <= 0 || found != 3 { .None } else { .Some(pages * page) }
+}
+
+priv fn darwin_memory() -> (i64, i64) needs { std.sys.Process } {
+    let total = number(output_of("/usr/sbin/sysctl", ["-n", "hw.memsize"]).trim().clone())
+    (total, darwin_available(output_of("/usr/bin/vm_stat", [])) ?? 0)
+}
+
+/// The volume under the most pressure decides.
+priv fn disk_space(base_dir: str, worktrees_dir: str, previous: u64) -> Option<Disk> needs { DiskSys } {
+    let chosen = disk_of(base_dir)
+    if disk_of(worktrees_dir) is .Some(other) {
+        match chosen {
+            .None => chosen = .Some(Disk { free: other.free, total: other.total })
+            .Some(c) => {
+                let a = disk_level(previous, other.free, other.total)
+                let b = disk_level(previous, c.free, c.total)
+                if a > b || (a == b && other.free < c.free) { chosen = .Some(Disk { free: other.free, total: other.total }) }
+            }
+        }
+    }
+    chosen
+}
+
+priv fn cgroup_number(path: str) -> Option<i64> needs { std.sys.Fs } { (try std.num.parse_i64(text(path).trim().clone())).ok() }
+
+/// `server.getHostResources`: two CPU readings 200 ms apart, plus memory and disk.
+pub fn read_host(base_dir: str, worktrees_dir: str) -> contracts.HostResourcesSnapshot needs { std.sys.Fs, std.sys.Clock, std.sys.Process, DiskSys } {
+    let cgroup = server_cgroup()
+    let before = read_cpu(cgroup, false)
+    std.time.sleep(std.time.millis(200))
+    let after = read_cpu(cgroup, false)
+    let elapsed_us = (after.at_ms - before.at_ms) * 1000
+    let total = after.total - before.total
+    let idle = after.idle - before.idle
+    let count = after.count
+    let host: Option<f64> = if before.count == after.count && total > 0 && idle >= 0 { .Some(std.num.min(1.0, std.num.max(0.0, 1.0 - idle.to_f64() / total.to_f64()))) } else { .None }
+    let utilization = host
+    if after.quota >= 0.0 {
+        let capacity = std.num.min(after.quota, after.count.to_f64())
+        count = std.num.max(1, capacity.to_i64())
+        let cgroup_idle: Option<f64> = if before.usage >= 0 && after.usage >= 0 && elapsed_us > 0 { .Some(capacity - (after.usage - before.usage).to_f64() / elapsed_us.to_f64()) } else { .None }
+        // Agents can run in sibling cgroups, so a busy host still counts.
+        let host_idle: Option<f64> = match host { .Some(u) => .Some(after.count.to_f64() * (1.0 - u)), .None => .None }
+        let free: Option<f64> = match cgroup_idle {
+            .Some(c) => match host_idle { .Some(h) => .Some(std.num.min(c, h)), .None => .Some(c) }
+            .None => host_idle
+        }
+        utilization = match free { .Some(f) => .Some(std.num.min(1.0, std.num.max(0.0, 1.0 - f / capacity))), .None => .None }
+    }
+    let (total_memory, available_memory) = memory_info()
+    if !cgroup.is_empty() && cgroup_number("$cgroup/memory.max") is .Some(max) && cgroup_number("$cgroup/memory.current") is .Some(current) {
+        total_memory = std.num.min(total_memory, max)
+        let reclaimable: i64 = 0
+        for line in text("$cgroup/memory.stat").split("\n") {
+            let w = words(line.clone())
+            if w.len() == 2 && w[0] == "inactive_file" { reclaimable = number(w[1]) }
+        }
+        available_memory = std.num.min(available_memory, max - (current - reclaimable))
+    }
+    let disk = disk_space(base_dir, worktrees_dir, 0)
+    let free_bytes: Option<i64> = match disk { .Some(d) => .Some(d.free), .None => .None }
+    let total_bytes: Option<i64> = match disk { .Some(d) => .Some(d.total), .None => .None }
+    contracts.HostResourcesSnapshot {
+        sampled_at: core.now_ms(),
+        cpu_utilization: utilization,
+        cpu_count: count,
+        available_memory_bytes: std.num.min(total_memory, std.num.max(0, available_memory)),
+        total_memory_bytes: total_memory,
+        disk_free_bytes: .Some(free_bytes),
+        disk_total_bytes: .Some(total_bytes),
+    }
+}
+
+// Pressure levels are 0 none, 1 elevated, 2 severe.
+
+/// A level is left only well below where it was entered, so it does not flicker.
+const EXIT_RATIO: f64 = 0.4
+const SATURATED_IDLE: f64 = 0.1
+const SHORT_MEMORY_SHARE: f64 = 0.1
+const NO_SEVERE: f64 = 1.0e30
+
+pub struct PressureSample {
+    pub memory_some: Option<f64> = .None,
+    pub memory_full: Option<f64> = .None,
+    pub agents_memory_full: Option<f64> = .None,
+    pub memory_available_share: Option<f64> = .None,
+    /// macOS `kern.memorystatus_vm_pressure_level`: 1 normal, 2 warning, 4 critical.
+    pub darwin_memory_level: Option<i64> = .None,
+    pub cpu_some: Option<f64> = .None,
+    pub io_full: Option<f64> = .None,
+    pub load_per_cpu: Option<f64> = .None,
+    pub cpu_idle: Option<f64> = .None,
+    pub disk_free: Option<i64> = .None,
+    pub disk_total: Option<i64> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Levels {
+    pub memory: u64 = 0,
+    pub cpu: u64 = 0,
+    pub io: u64 = 0,
+    pub disk: u64 = 0,
+}
+
+priv fn grade(previous: u64, value: Option<f64>, elevated: f64, severe: f64) -> u64 {
+    let .Some(v) = value else { return 0 }
+    if v >= (if previous >= 2 { severe * EXIT_RATIO } else { severe }) { return 2 }
+    if v >= (if previous >= 1 { elevated * EXIT_RATIO } else { elevated }) { 1 } else { 0 }
+}
+
+/// Waiting work counts as CPU overload only while the CPUs are nearly all busy.
+priv fn while_busy(previous: u64, level: u64, idle: f64) -> u64 {
+    let busy_severe = idle < (if previous >= 2 { SATURATED_IDLE / EXIT_RATIO } else { SATURATED_IDLE })
+    let busy_elevated = idle < (if previous >= 1 { SATURATED_IDLE / EXIT_RATIO } else { SATURATED_IDLE })
+    if level == 2 && busy_severe { return 2 }
+    if level != 0 && busy_elevated { 1 } else { 0 }
+}
+
+pub fn disk_level(previous: u64, free: i64, total: i64) -> u64 {
+    let severe = std.num.min(5 * GIB, total / 20)
+    let elevated = std.num.min(20 * GIB, total * 15 / 100)
+    if free < (if previous >= 2 { severe + severe / 4 } else { severe }) { return 2 }
+    if free < (if previous >= 1 { elevated + elevated / 4 } else { elevated }) { 1 } else { 0 }
+}
+
+/// `full` means every task waited. The agents slice is throttled first, so it gets looser
+/// thresholds, and beside it host PSI counts only while memory is short. An unreadable kind keeps
+/// its level.
+pub fn next_levels(previous: Levels, s: PressureSample) -> Levels {
+    let read = s.memory_some is .Some(_) || s.memory_full is .Some(_) || s.agents_memory_full is .Some(_) || s.darwin_memory_level is .Some(_)
+    let host_counts = match s.agents_memory_full {
+        .None => true
+        .Some(_) => match s.memory_available_share {
+            .None => true
+            .Some(share) => share < SHORT_MEMORY_SHARE
+        }
+    }
+    let memory = previous.memory
+    if read {
+        memory = grade(previous.memory, s.agents_memory_full, 5.0, 20.0)
+        if host_counts {
+            memory = std.num.max(memory, grade(previous.memory, s.memory_some, 10.0, NO_SEVERE))
+            memory = std.num.max(memory, grade(previous.memory, s.memory_full, 2.0, 10.0))
+        }
+        if s.darwin_memory_level is .Some(level) { memory = std.num.max(memory, if level >= 4 { 2 } else if level >= 2 { 1 } else { 0 }) }
+    }
+    let cpu = previous.cpu
+    if s.cpu_some is .Some(some) {
+        let psi = grade(previous.cpu, .Some(some), 25.0, 60.0)
+        cpu = match s.cpu_idle { .Some(idle) => while_busy(previous.cpu, psi, idle), .None => psi }
+    } else if s.load_per_cpu is .Some(load) && s.cpu_idle is .Some(idle) {
+        cpu = while_busy(previous.cpu, grade(previous.cpu, .Some(load), 1.5, 3.0), idle)
+    }
+    let io = match s.io_full { .None => previous.io, .Some(_) => grade(previous.io, s.io_full, 10.0, 30.0) }
+    let disk = previous.disk
+    if s.disk_free is .Some(free) && s.disk_total is .Some(total) { disk = disk_level(previous.disk, free, total) }
+    Levels { memory, cpu, io, disk }
+}
+
+/// A PSI file's `some` or `full` average over 10 or 60 s, in percent.
+pub fn psi_average(content: str, kind: str, window: str) -> Option<f64> {
+    for line in content.split("\n") {
+        if !line.starts_with(kind) { continue }
+        for field in words(line.clone()) {
+            if field.starts_with(window) && field.len() > window.len() + 1 {
+                return (try std.num.parse_f64(field[window.len() + 1..field.len()].clone())).ok()
+            }
+        }
+    }
+    .None
+}
+
+/// Share of CPU time idle between two readings. A cgroup at its quota has none left however idle
+/// the host is.
+pub fn idle_between(before: Cpu, after: Cpu) -> Option<f64> {
+    if before.total == 0 || after.at_ms - before.at_ms > 30_000 || before.count != after.count || after.total <= before.total || after.idle < before.idle { return .None }
+    let elapsed_us = (after.at_ms - before.at_ms) * 1000
+    let share = (after.idle - before.idle).to_f64() / (after.total - before.total).to_f64()
+    if elapsed_us > 0 && after.quota >= 0.0 && after.usage >= 0 && before.usage >= 0 {
+        share = std.num.min(share, 1.0 - (after.usage - before.usage).to_f64() / elapsed_us.to_f64() / std.num.min(after.quota, after.count.to_f64()))
+    }
+    for i in 0..after.parents.len() {
+        for k in 0..before.parents.len() {
+            if before.parents[k] != after.parents[i] || elapsed_us <= 0 || after.parent_usage[i] < 0 || before.parent_usage[k] < 0 { continue }
+            share = std.num.min(share, 1.0 - (after.parent_usage[i] - before.parent_usage[k]).to_f64() / elapsed_us.to_f64() / std.num.min(after.parent_quota[i], after.count.to_f64()))
+        }
+    }
+    .Some(std.num.max(0.0, share))
+}
+
+/// Up to about an eighth coarser, so ordinary growth does not push an update every sample.
+pub fn round_coarsely(bytes: i64) -> i64 {
+    if bytes <= 0 { return 0 }
+    let power: i64 = 1
+    while power <= bytes / 2 { power *= 2 }
+    let step = std.num.max(1_048_576, power / 8)
+    (bytes + step - 1) / step * step
+}
+
+/// Half a core below two cores, whole cores above; a busy agent never reads as 0.
+pub fn round_cores(cores: f64) -> f64 {
+    if cores <= 0.0 { return 0.0 }
+    if cores < 2.0 { return std.num.max(0.5, (cores * 2.0 + 0.5).to_i64().to_f64() / 2.0) }
+    (cores + 0.5).to_i64().to_f64()
+}
+
+/// What survives between pressure samples.
+pub struct Pressure {
+    pub levels: Levels = Levels {},
+    pub since: [i64; 4] = [0, 0, 0, 0],
+    pub sampled_at: i64 = 0,
+    pub unread: [u64; 4] = [0, 0, 0, 0],
+    pub host: Cpu = Cpu {},
+    pub agents_at: i64 = 0,
+    pub agent_paths: Vec<str> = [],
+    pub agent_usage: Vec<i64> = [],
+}
+
+/// Sampling stops while nobody listens; after a longer gap a problem may have cleared and returned.
+const EPISODE_GAP_MS: i64 = 30_000
+const MAX_UNREAD: u64 = 6
+
+priv fn level_of(n: u64) -> contracts.HostPressureLevel {
+    if n >= 2 { .Severe } else if n == 1 { .Elevated } else { .None }
+}
+
+priv fn usage_of(cgroup: str) -> Option<i64> needs { std.sys.Fs } {
+    for line in text("$CGROUP_ROOT$cgroup/cpu.stat").split("\n") {
+        let w = words(line.clone())
+        if w.len() == 2 && w[0] == "usage_usec" { return .Some(number(w[1])) }
+    }
+    .None
+}
+
+priv struct Ranked { agent: contracts.HostPressureAgent, size: f64 }
+
+pub fn sample_pressure(mut p: Pressure, base_dir: str, worktrees_dir: str) -> contracts.HostPressure needs { processes.AgentScope, std.sys.Fs, std.sys.Clock, std.sys.Process, DiskSys } {
+    let linux = std.os.linux()
+    let agents: Option<processes.ControlGroups> = if linux { processes.AgentScope.control_groups() } else { .None }
+    let memory_psi: str = if linux { text("/proc/pressure/memory") } else { "" }
+    let cpu_psi: str = if linux { text("/proc/pressure/cpu") } else { "" }
+    let io_psi: str = if linux { text("/proc/pressure/io") } else { "" }
+    let agents_psi: str = match agents { .Some(a) => text("$CGROUP_ROOT${a.slice}/memory.pressure"), .None => "" }
+    let (total_memory, available_memory) = if agents is .Some(_) { memory_info() } else { (0i64, 0i64) }
+    let darwin_level: Option<i64> = if linux { .None } else { (try std.num.parse_i64(output_of("/usr/sbin/sysctl", ["-n", "kern.memorystatus_vm_pressure_level"]).trim().clone())).ok() }
+    let cpu_some = psi_average(cpu_psi, "some", "avg60")
+    let load: Option<f64> = if cpu_some is .None && linux {
+        let w = words(text("/proc/loadavg"))
+        let cpus = read_cpu("", false).count
+        if w.is_empty() || cpus == 0 { .None } else { (try std.num.parse_f64(w[0].clone())).ok() }
+    } else { .None }
+    let load_per_cpu: Option<f64> = match load { .Some(l) => .Some(l / std.num.max(read_cpu("", false).count, 1).to_f64()), .None => .None }
+    let previous = p.levels
+    // Host PSI also counts tasks a cgroup outside T3 holds back, so a level it would raise is
+    // checked against the CPUs and quotas the server itself has.
+    let cgroup: str = ""
+    let watch_cpu = load_per_cpu is .Some(_)
+    if cpu_some is .Some(some) && grade(previous.cpu, .Some(some), 25.0, 60.0) != 0 {
+        cgroup = server_cgroup()
+        watch_cpu = true
+    }
+    let idle: Option<f64> = .None
+    if watch_cpu {
+        let reading = read_cpu(cgroup, !cgroup.is_empty())
+        idle = idle_between(p.host, reading)
+        if idle is .None && !cgroup.is_empty() {
+            std.time.sleep(std.time.millis(200))
+            let second = read_cpu(cgroup, true)
+            idle = idle_between(reading, second)
+            p.host = second
+        } else {
+            p.host = reading
+        }
+    } else {
+        p.host = Cpu {}
+    }
+    let disk = disk_space(base_dir, worktrees_dir, previous.disk)
+    let sample = PressureSample {
+        memory_some: psi_average(memory_psi, "some", "avg10"),
+        memory_full: psi_average(memory_psi, "full", "avg10"),
+        agents_memory_full: psi_average(agents_psi, "full", "avg10"),
+        memory_available_share: if total_memory == 0 { .None } else { .Some(available_memory.to_f64() / total_memory.to_f64()) },
+        darwin_memory_level: darwin_level,
+        cpu_some,
+        io_full: psi_average(io_psi, "full", "avg60"),
+        load_per_cpu,
+        cpu_idle: idle,
+        disk_free: match disk { .Some(d) => .Some(d.free), .None => .None },
+        disk_total: match disk { .Some(d) => .Some(d.total), .None => .None },
+    }
+    let readable: [bool; 4] = [
+        sample.memory_some is .Some(_) || sample.memory_full is .Some(_) || sample.agents_memory_full is .Some(_) || darwin_level is .Some(_),
+        cpu_some is .Some(_) || (load_per_cpu is .Some(_) && idle is .Some(_)),
+        sample.io_full is .Some(_),
+        disk is .Some(_),
+    ]
+    for i in 0..4 { p.unread[i] = if readable[i] { 0 } else { p.unread[i] + 1 } }
+    let graded = next_levels(previous, sample)
+    // A vanished mount must not leave a warning up long after it ended.
+    let next = Levels {
+        memory: if p.unread[0] >= MAX_UNREAD { 0 } else { graded.memory },
+        cpu: if p.unread[1] >= MAX_UNREAD { 0 } else { graded.cpu },
+        io: if p.unread[2] >= MAX_UNREAD { 0 } else { graded.io },
+        disk: if p.unread[3] >= MAX_UNREAD { 0 } else { graded.disk },
+    }
+    p.levels = next
+    let now = core.now_ms()
+    let unwatched = p.sampled_at == 0 || now - p.sampled_at > EPISODE_GAP_MS
+    p.sampled_at = now
+    // memory, disk, cpu, io: `HOST_PRESSURE_KINDS`.
+    let severe: [u64; 4] = [next.memory, next.disk, next.cpu, next.io]
+    for i in 0..4 {
+        p.since[i] = if severe[i] == 2 { if unwatched || p.since[i] == 0 { now } else { p.since[i] } } else { 0 }
+    }
+
+    // CPU use is a difference of two readings, so it is read every sample while the scopes exist.
+    let paths: Vec<str> = []
+    let usage: Vec<i64> = []
+    if agents is .Some(a) {
+        for scope in a.scopes {
+            if usage_of(scope.path) is .Some(u) {
+                paths.push(scope.path.clone())
+                usage.push(u)
+            }
+        }
+    }
+    let elapsed_us: i64 = if p.agents_at == 0 || now - p.agents_at > EPISODE_GAP_MS { 0 } else { (now - p.agents_at) * 1000 }
+    let rank_cpu = next.cpu > next.memory
+    let ranked: Vec<Ranked> = []
+    if (next.memory != 0 || next.cpu != 0) && agents is .Some(a) {
+        for scope in a.scopes {
+            let memory = number(text("$CGROUP_ROOT${scope.path}/memory.current").trim().clone())
+            let now_usage: i64 = -1
+            let before: i64 = -1
+            for i in 0..paths.len() { if paths[i] == scope.path { now_usage = usage[i] } }
+            for i in 0..p.agent_paths.len() { if p.agent_paths[i] == scope.path { before = p.agent_usage[i] } }
+            let cores: Option<f64> = if elapsed_us <= 0 || now_usage < 0 || before < 0 { .None } else { .Some(std.num.max(0i64, now_usage - before).to_f64() / elapsed_us.to_f64()) }
+            let size: f64 = if rank_cpu { cores ?? 0.0 } else { memory.to_f64() }
+            if size <= 0.0 { continue }
+            let thread: Option<contracts.ThreadId> = if scope.thread_id.is_empty() { .None } else { .Some(contracts.ThreadId { value: scope.thread_id.clone() }) }
+            ranked.push(Ranked {
+                agent: contracts.HostPressureAgent {
+                    thread_id: thread,
+                    agent: scope.agent.clone(),
+                    memory_bytes: round_coarsely(memory),
+                    cpu_cores: match cores { .Some(c) => .Some(round_cores(c)), .None => .None },
+                },
+                size,
+            })
+        }
+    }
+    p.agents_at = now
+    p.agent_paths = paths
+    p.agent_usage = usage
+    // Ranked by exact size: rounding first would tie close agents.
+    ranked.sort_by { x, y => if x.size > y.size { std.Ordering.Less } else if x.size < y.size { std.Ordering.Greater } else { std.Ordering.Equal } }
+    ranked.truncate(3)
+    let since = contracts.HostPressureSevereSince {
+        memory: if p.since[0] == 0 { .None } else { .Some(p.since[0]) },
+        disk: if p.since[1] == 0 { .None } else { .Some(p.since[1]) },
+        cpu: if p.since[2] == 0 { .None } else { .Some(p.since[2]) },
+        io: if p.since[3] == 0 { .None } else { .Some(p.since[3]) },
+    }
+    contracts.HostPressure {
+        memory: level_of(next.memory),
+        cpu: level_of(next.cpu),
+        io: level_of(next.io),
+        disk: level_of(next.disk),
+        disk_free_bytes: match disk { .Some(d) => if next.disk == 0 { .None } else { .Some(round_coarsely(d.free)) }, .None => .None },
+        heaviest_agents: [r.agent.clone() for r in ranked],
+        severe_since: .Some(since),
+    }
+}

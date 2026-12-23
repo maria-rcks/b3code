@@ -1,0 +1,168 @@
+/// The diagnostics and telemetry methods, the host pressure events of the server config stream and
+/// the loops that sample only while somebody listens.
+///
+/// Covers [[Telemetry.Rpc]], [[Telemetry.Loops]], [[Telemetry.Contrib]], [[Live]], [[HostSys]].
+namespace telemetry_host
+
+const PRESSURE_TOPIC: str = "server.config.hostPressure"
+const PRESSURE_INTERVAL_MS: u64 = 5000
+const HOST_CACHE_MS: i64 = 5000
+
+priv fn built(window_ms: i64, bucket_ms: i64) -> Built needs { Telemetry, std.sys.Clock, std.sys.Process } {
+    let (window, _) = normalize_window(window_ms, bucket_ms)
+    let samples = Telemetry.history(window)
+    build_history(samples, std.sys.Process.pid().to_u64(), core.now_ms(), window_ms, bucket_ms)
+}
+
+pub layer Telemetry.Rpc: rpc.Methods needs { rpc.Methods, Telemetry, core.Config, core.Bus, std.sys.Fs, std.sys.Clock, std.sys.Process, DiskSys, std.Log } {
+    let cached: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+    let cached_at: std.sync.Shared<std.sync.Mutex<i64>> = std.sync.Shared.new_mutex<i64>(0)
+
+    fn list(mut out: rpc.Table) {
+        out.add(.ServerGetProcessDiagnostics, .Slow)
+        out.add(.ServerSignalProcess, .Slow)
+        out.add(.ServerGetProcessResourceHistory, .Slow)
+        out.add(.ServerGetResourceTelemetryHistory, .Slow)
+        out.add(.ServerRetryResourceTelemetry, .Fast)
+        out.add(.ServerGetTraceDiagnostics, .Slow)
+        out.add(.ServerGetHostResources, .Slow)
+        out.add(.SubscribeResourceTelemetry, .Slow)
+        rpc.Methods.list(mut out)
+    }
+
+    fn call(c: rpc.Call) -> rpc.Exit {
+        match c.method {
+            .ServerGetProcessDiagnostics => rpc.Exit.ok(process_diagnostics(std.sys.Process.pid().to_i64(), Telemetry.refresh()))
+            .ServerSignalProcess => match (try c.input<contracts.ServerSignalProcessInput>()) {
+                .Ok(input) => rpc.Exit.ok(signal_process(input))
+                .Err(bad) => bad.exit()
+            }
+            .ServerGetProcessResourceHistory => match (try c.input<contracts.ServerProcessResourceHistoryInput>()) {
+                .Ok(input) => {
+                    let sampling: u64 = if core.Bus.listeners(TOPIC) > 0 { SAMPLE_INTERVAL_MS } else { 0 }
+                    rpc.Exit.ok(resource_history(built(input.window_ms, input.bucket_ms), sampling))
+                }
+                .Err(bad) => bad.exit()
+            }
+            .ServerGetResourceTelemetryHistory => match (try c.input<contracts.ResourceTelemetryHistoryInput>()) {
+                .Ok(input) => {
+                    let made = built(input.window_ms, input.bucket_ms)
+                    let latest = Telemetry.latest()
+                    let sampling: u64 = if core.Bus.listeners(TOPIC) > 0 { SAMPLE_INTERVAL_MS } else { 0 }
+                    rpc.Exit.ok(contracts.ResourceTelemetryHistory {
+                        read_at: made.read_at,
+                        window_ms: made.window_ms,
+                        bucket_ms: made.bucket_ms,
+                        sample_interval_ms: sampling.to_i64(),
+                        retained_sample_count: made.retained,
+                        buckets: [b.clone() for b in made.buckets],
+                        top_processes: [p.clone() for p in made.top],
+                        health: latest.health.clone(),
+                    })
+                }
+                .Err(bad) => bad.exit()
+            }
+            // Sampling is in this process: there is no monitor to restart.
+            .ServerRetryResourceTelemetry => rpc.Exit.ok(contracts.ResourceTelemetryRetryResult { accepted: false, snapshot: Telemetry.latest() })
+            .ServerGetTraceDiagnostics => rpc.Exit.ok(read_trace_diagnostics(std.path.join(core.Config.paths().logs_dir, "server.trace.ndjson")))
+            .ServerGetHostResources => {
+                let now = core.now_ms()
+                let fresh: str = if now - std.sync.Shared.with_mutex(cached_at, { mut at => at }) < HOST_CACHE_MS { std.sync.Shared.with_mutex(cached, { mut v => v.clone() }) } else { "" }
+                if !fresh.is_empty() { return .Ok { json: fresh } }
+                let paths = core.Config.paths()
+                let json = contracts.encode(read_host(paths.base_dir, paths.worktrees_dir))
+                std.sync.Shared.with_mutex(cached, { mut v => v = json.clone() })
+                std.sync.Shared.with_mutex(cached_at, { mut at => at = now })
+                .Ok { json }
+            }
+            _ => rpc.Methods.call(c)
+        }
+    }
+
+    // Watched, not followed: a slow client gets the latest snapshot, not a backlog.
+    fn open(c: rpc.Call) -> rpc.Exit {
+        match c.method {
+            .SubscribeResourceTelemetry => {
+                core.Bus.watch(c.feed, TOPIC)
+                let _ = c.push(Telemetry.refresh())
+                .Open
+            }
+            _ => rpc.Methods.open(c)
+        }
+    }
+
+    fn pull(c: rpc.Call) -> rpc.Exit {
+        match c.method {
+            .SubscribeResourceTelemetry => {
+                let _ = c.push(Telemetry.latest())
+                .Open
+            }
+            _ => rpc.Methods.pull(c)
+        }
+    }
+}
+
+priv fn sample_loop() needs { Telemetry, core.Bus } {
+    if core.Bus.listeners(TOPIC) == 0 { return }
+    let _ = Telemetry.refresh()
+    core.Bus.publish(core.Event { topic: TOPIC, json: "" })
+}
+
+priv fn pressure_loop() needs { core.Bus, core.Config, processes.AgentScope, std.sys.Fs, std.sys.Clock, std.sys.Process, DiskSys, std.tasks.Tasks } {
+    let state = Pressure {}
+    let last: str = ""
+    let watchers: u64 = 0
+    let due: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        let now_watching = core.Bus.listeners(PRESSURE_TOPIC)
+        let mono = std.sys.Clock.now() / 1_000_000
+        // A new listener hears the current pressure at once.
+        let joined = now_watching > watchers
+        watchers = now_watching
+        if now_watching > 0 && (joined || mono >= due) {
+            let paths = core.Config.paths()
+            let pressure = sample_pressure(mut state, paths.base_dir, paths.worktrees_dir)
+            let json = contracts.encode(contracts.ServerConfigStreamEvent.HostPressureUpdated(contracts.ServerConfigStreamHostPressureUpdatedEvent { payload: pressure }))
+            if joined || json != last {
+                core.Bus.publish(core.Event { topic: PRESSURE_TOPIC, json: json.clone() })
+                last = json
+            }
+            due = mono + PRESSURE_INTERVAL_MS
+        }
+        if (try std.tasks.sleep(std.time.millis(1000))) is .Err(_) { break }
+    }
+}
+
+pub layer Telemetry.Loops: core.Loops needs { core.Loops, Telemetry, core.Bus, core.Config, processes.AgentScope, std.sys.Fs, std.sys.Clock, std.sys.Process, DiskSys, std.tasks.Tasks } {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: "telemetry.sample", every_ms: 1000, first_ms: 1000 })
+        out.push(core.Loop { name: "telemetry.pressure" })
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) {
+        match name {
+            "telemetry.sample" => sample_loop()
+            "telemetry.pressure" => pressure_loop()
+            _ => core.Loops.run(name, arg)
+        }
+    }
+}
+
+pub layer Telemetry.Contrib: environment.Contrib needs { environment.Contrib } {
+    fn config(ask: environment.ConfigAsk, mut out: contracts.ServerConfig) {
+        environment.Contrib.config(ask, mut out)
+    }
+    fn topics(ask: environment.ConfigAsk, mut out: Vec<str>) {
+        if (ask.input.host_pressure ?? false) { out.push(PRESSURE_TOPIC.clone()) }
+        environment.Contrib.topics(ask, mut out)
+    }
+    fn capabilities(mut out: contracts.ExecutionEnvironmentCapabilities) {
+        environment.Contrib.capabilities(mut out)
+        out.host_pressure = .Some(true)
+    }
+}
+
+pub bundle Live = { Telemetry.Live, Telemetry.Rpc, Telemetry.Loops, Telemetry.Contrib }
+
+/// What only the program root may provide.
+pub bundle HostSys = { DiskSys }

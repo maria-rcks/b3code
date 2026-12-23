@@ -1,0 +1,359 @@
+/// The server's process tree as clients see it (`resourceTelemetry/Model.ts`), and what the native
+/// resource monitor used to collect, read from `/proc`.
+///
+/// Desktop-only inputs (Electron process metrics and roots) have no source here, so every process is
+/// the server or one of its children.
+///
+/// Covers [[Raw]], [[Sample]], [[collect]], [[merge]], [[Counters]].
+namespace telemetry_host
+
+/// A longer gap says nothing about a rate.
+const MAX_DELTA_MS: i64 = 30_000
+/// `sysinfo`'s minimum interval between two CPU readings.
+const CPU_BASELINE_MS: u64 = 200
+
+/// One process as sampled.
+pub struct Raw {
+    pub pid: u64,
+    pub ppid: u64,
+    pub start_ms: i64,
+    pub run_ms: i64,
+    pub name: str,
+    pub command: str,
+    pub status: str,
+    pub cpu_percent: f64,
+    pub cpu_time_ms: i64,
+    pub resident: i64,
+    pub virtual_bytes: i64,
+    pub io_read: i64,
+    pub io_write: i64,
+}
+
+pub struct Sample {
+    pub at_ms: i64,
+    pub duration_micros: i64,
+    pub scanned: i64,
+    pub inaccessible: i64,
+    pub processes: Vec<Raw> = [],
+}
+
+pub fn copy_raw(r: Raw) -> Raw {
+    Raw {
+        pid: r.pid,
+        ppid: r.ppid,
+        start_ms: r.start_ms,
+        run_ms: r.run_ms,
+        name: r.name.clone(),
+        command: r.command.clone(),
+        status: r.status.clone(),
+        cpu_percent: r.cpu_percent,
+        cpu_time_ms: r.cpu_time_ms,
+        resident: r.resident,
+        virtual_bytes: r.virtual_bytes,
+        io_read: r.io_read,
+        io_write: r.io_write,
+    }
+}
+
+/// `sysinfo`'s names for the kernel's state letters.
+priv fn status_name(state: u8) -> str {
+    match state {
+        'R' => "Run"
+        'S' => "Sleep"
+        'I' => "Idle"
+        'D' => "UninterruptibleDiskSleep"
+        'Z' => "Zombie"
+        'T' => "Stop"
+        't' => "Tracing"
+        'X' | 'x' => "Dead"
+        'K' => "Wakekill"
+        'W' => "Waking"
+        'P' => "Parked"
+        _ => "Unknown"
+    }
+}
+
+priv fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A script provider has its runtime's name; only its arguments say which provider it is.
+pub fn script_provider(name: str, arguments: [str]) -> str {
+    let runtime = lower(name)
+    if runtime != "node" && runtime != "bun" && runtime != "deno" { return "" }
+    let args: Vec<str> = [lower(a) for a in arguments]
+    let providers: Vec<str> = ["codex", "claude", "cursor", "opencode", "grok", "antigravity"]
+    for k in 0..providers.len() {
+        for a in args {
+            if a.contains(providers[k]) || (k == 5 && a.contains("gemini")) { return providers[k].clone() }
+        }
+    }
+    ""
+}
+
+priv fn cap(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let at = max
+    while at > 0 && (text.byte(at) & 0xc0) == 0x80 { at -= 1 }
+    text[0..at].clone()
+}
+
+/// CPU readings kept between samples, by pid.
+pub struct Baseline {
+    pub at_ms: u64 = 0,
+    pub pids: Vec<u64> = [],
+    pub ticks: Vec<u64> = [],
+}
+
+priv fn ticks_of(b: Baseline, pid: u64) -> Option<u64> {
+    for i in 0..b.pids.len() { if b.pids[i] == pid { return .Some(b.ticks[i]) } }
+    .None
+}
+
+/// The root and everything under it, never following a child older than its parent: that is a
+/// reused pid.
+priv fn tracked(table: Vec<processes.Entry>, root: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for i in 0..table.len() { if table[i].pid == root { found.push(i) } }
+    let next: u64 = 0
+    while next < found.len() {
+        let parent = found[next]
+        next += 1
+        for i in 0..table.len() {
+            if table[i].ppid == table[parent].pid && table[i].start_ticks >= table[parent].start_ticks && !found.contains(i) { found.push(i) }
+        }
+    }
+    found
+}
+
+/// Reads the server's process tree. A first reading, or a stale one, waits for a second so CPU use
+/// means something.
+pub fn collect(root: u64, mut baseline: Baseline) -> Sample needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let mono = std.sys.Clock.now() / 1_000_000
+    if baseline.at_ms == 0 || mono - baseline.at_ms > 30_000 {
+        let table = processes.table()
+        baseline.at_ms = std.sys.Clock.now() / 1_000_000
+        baseline.pids = []
+        baseline.ticks = []
+        for i in tracked(table, root) {
+            baseline.pids.push(table[i].pid)
+            baseline.ticks.push(table[i].cpu_ticks)
+        }
+    }
+    let age = std.sys.Clock.now() / 1_000_000 - baseline.at_ms
+    if age < CPU_BASELINE_MS { std.time.sleep(std.time.millis((CPU_BASELINE_MS - age).to_i64())) }
+    let started = std.sys.Clock.now()
+    let boot = processes.boot_seconds()
+    let table = processes.table()
+    let now = std.sys.Clock.now() / 1_000_000
+    let elapsed_ms = now - baseline.at_ms
+    let at_ms = core.now_ms()
+    let selected = tracked(table, root)
+    let sample = Sample { at_ms, duration_micros: 0, scanned: table.len().to_i64(), inaccessible: 0 }
+    let pids: Vec<u64> = []
+    let ticks: Vec<u64> = []
+    for i in selected {
+        let pid = table[i].pid
+        pids.push(pid)
+        ticks.push(table[i].cpu_ticks)
+        let detail = processes.detail(pid)
+        let name = cap(table[i].name, 1024)
+        let lowered = lower(name)
+        let provider: str = if lowered == "node" || lowered == "bun" || lowered == "deno" { script_provider(name, processes.cmdline(pid).view_of()) } else { "" }
+        let start_ms: i64 = (boot + table[i].start_ticks / processes.TICKS_PER_SECOND).to_i64() * 1000
+        let percent: f64 = match ticks_of(baseline, pid) {
+            .Some(before) => if elapsed_ms == 0 || table[i].cpu_ticks < before { 0.0 } else { (table[i].cpu_ticks - before).to_f64() * 1000.0 * 100.0 / processes.TICKS_PER_SECOND.to_f64() / elapsed_ms.to_f64() }
+            .None => 0.0
+        }
+        sample.processes.push(Raw {
+            pid,
+            ppid: table[i].ppid,
+            start_ms,
+            run_ms: std.num.max(at_ms / 1000 * 1000 - start_ms, 0),
+            name: name.clone(),
+            command: if provider.is_empty() { name.clone() } else { provider },
+            status: status_name(table[i].state),
+            cpu_percent: percent,
+            cpu_time_ms: (table[i].cpu_ticks * (1000 / processes.TICKS_PER_SECOND)).to_i64(),
+            resident: detail.resident_bytes.to_i64(),
+            virtual_bytes: detail.virtual_bytes.to_i64(),
+            io_read: detail.read_bytes.to_i64(),
+            io_write: detail.write_bytes.to_i64(),
+        })
+    }
+    baseline.at_ms = now
+    baseline.pids = pids
+    baseline.ticks = ticks
+    sample.duration_micros = ((std.sys.Clock.now() - started) / 1000).to_i64()
+    sample
+}
+
+/// Totals that only grow while the server lives.
+@derive(Copy)
+pub struct Counters {
+    pub cpu_time_ms: i64 = 0,
+    pub io_read: i64 = 0,
+    pub io_write: i64 = 0,
+    pub starts: i64 = 0,
+    pub exits: i64 = 0,
+}
+
+/// What a process looked like last time.
+pub struct Previous {
+    pub process: contracts.ResourceTelemetryProcess,
+    pub at_ms: i64,
+    pub key: str,
+}
+
+pub struct Delta {
+    pub key: str,
+    pub cpu_time_ms: i64,
+    pub io_read: i64,
+    pub io_write: i64,
+}
+
+pub struct Merged {
+    pub processes: Vec<contracts.ResourceTelemetryProcess> = [],
+    pub deltas: Vec<Delta> = [],
+    pub previous: Vec<Previous> = [],
+}
+
+pub fn identity_key(pid: i64, start_ms: i64) -> str { "$pid:$start_ms" }
+
+priv fn growth(current: i64, previous: i64, elapsed_ms: i64) -> i64 {
+    if elapsed_ms <= 0 || elapsed_ms > MAX_DELTA_MS || current < previous { 0 } else { current - previous }
+}
+
+priv fn find_previous(previous: Vec<Previous>, key: str) -> Option<u64> {
+    for i in 0..previous.len() { if previous[i].key == key { return .Some(i) } }
+    .None
+}
+
+priv fn depth_of(sample: Sample, pid: u64, root: u64) -> i64 {
+    let at = pid
+    let depth: i64 = 0
+    for _step in 0..sample.processes.len() {
+        if at == root { return depth }
+        let parent: u64 = 0
+        for p in sample.processes { if p.pid == at { parent = p.ppid } }
+        if parent == 0 { break }
+        at = parent
+        depth += 1
+    }
+    0
+}
+
+priv fn visit(sample: Sample, pid: u64, mut order: Vec<u64>) {
+    for i in 0..sample.processes.len() {
+        if sample.processes[i].pid != pid { continue }
+        if order.contains(i) { return }
+        order.push(i)
+    }
+    // Samples are sorted by pid, so children come out in pid order.
+    for p in sample.processes { if p.ppid == pid && p.pid != pid { visit(sample, p.pid, mut order) } }
+}
+
+/// One sample against the last one.
+pub fn merge(root: u64, sample: Sample, previous: Vec<Previous>) -> Merged {
+    let out = Merged {}
+    let order: Vec<u64> = []
+    visit(sample, root, mut order)
+    for i in 0..sample.processes.len() { if !order.contains(i) { order.push(i) } }
+    for i in order {
+        let pid = sample.processes[i].pid
+        let pid_wire = pid.to_i64()
+        let start_ms = sample.processes[i].start_ms
+        let key = identity_key(pid_wire, start_ms)
+        let before = find_previous(previous, key)
+        let elapsed: i64 = match before { .Some(b) => sample.at_ms - previous[b].at_ms, .None => 0 }
+        let cpu_delta: i64 = 0
+        let read_delta: i64 = 0
+        let write_delta: i64 = 0
+        let percent = sample.processes[i].cpu_percent
+        let peak = sample.processes[i].resident
+        let first_seen = contracts.DateTime { epoch_ms: sample.at_ms }
+        if before is .Some(b) {
+            cpu_delta = growth(sample.processes[i].cpu_time_ms, previous[b].process.cpu_time_ms, elapsed)
+            read_delta = growth(sample.processes[i].io_read, previous[b].process.io_read_bytes, elapsed)
+            write_delta = growth(sample.processes[i].io_write, previous[b].process.io_write_bytes, elapsed)
+            if elapsed > 0 && elapsed <= MAX_DELTA_MS { percent = cpu_delta.to_f64() / elapsed.to_f64() * 100.0 }
+            peak = std.num.max(peak, previous[b].process.peak_resident_bytes)
+            first_seen = previous[b].process.first_seen_at
+        }
+        let children: Vec<i64> = []
+        for p in sample.processes { if p.ppid == pid { children.push(p.pid.to_i64()) } }
+        let read_rate: f64 = if elapsed > 0 { read_delta.to_f64() * 1000.0 / elapsed.to_f64() } else { 0.0 }
+        let write_rate: f64 = if elapsed > 0 { write_delta.to_f64() * 1000.0 / elapsed.to_f64() } else { 0.0 }
+        let process = contracts.ResourceTelemetryProcess {
+            identity: contracts.ResourceTelemetryProcessIdentity { pid: pid_wire, start_time_ms: start_ms },
+            ppid: sample.processes[i].ppid.to_i64(),
+            child_pids: children,
+            depth: depth_of(sample, pid, root),
+            name: sample.processes[i].name.clone(),
+            command: sample.processes[i].command.clone(),
+            status: sample.processes[i].status.clone(),
+            category: if pid == root { .Server } else { .ServerChild },
+            cpu_percent: std.num.max(percent, 0.0),
+            cpu_time_ms: sample.processes[i].cpu_time_ms,
+            resident_bytes: sample.processes[i].resident,
+            peak_resident_bytes: peak,
+            virtual_bytes: sample.processes[i].virtual_bytes,
+            io_read_bytes: sample.processes[i].io_read,
+            io_write_bytes: sample.processes[i].io_write,
+            io_read_bytes_per_second: read_rate,
+            io_write_bytes_per_second: write_rate,
+            io_semantics: .Storage,
+            run_time_ms: sample.processes[i].run_ms,
+            first_seen_at: first_seen,
+            last_seen_at: contracts.DateTime { epoch_ms: sample.at_ms },
+        }
+        out.deltas.push(Delta { key: key.clone(), cpu_time_ms: cpu_delta, io_read: read_delta, io_write: write_delta })
+        out.previous.push(Previous { process: process.clone(), at_ms: sample.at_ms, key: key.clone() })
+        out.processes.push(move process)
+    }
+    out
+}
+
+/// Adds this sample's growth, and the processes that appeared or went.
+pub fn count(mut counters: Counters, merged: Merged, previous: Vec<Previous>) {
+    for d in merged.deltas {
+        counters.cpu_time_ms += d.cpu_time_ms
+        counters.io_read += d.io_read
+        counters.io_write += d.io_write
+    }
+    for d in merged.deltas { if find_previous(previous, d.key).is_none() { counters.starts += 1 } }
+    for p in previous { if find_previous(merged.previous, p.key).is_none() { counters.exits += 1 } }
+}
+
+pub fn aggregate(all: Vec<contracts.ResourceTelemetryProcess>, counters: Counters) -> contracts.ResourceTelemetryAggregate {
+    let cpu: f64 = 0.0
+    let rss: i64 = 0
+    let peak: i64 = 0
+    let read_rate: f64 = 0.0
+    let write_rate: f64 = 0.0
+    for p in all {
+        cpu += p.cpu_percent
+        rss += p.resident_bytes
+        peak += p.peak_resident_bytes
+        read_rate += p.io_read_bytes_per_second
+        write_rate += p.io_write_bytes_per_second
+    }
+    contracts.ResourceTelemetryAggregate {
+        process_count: all.len().to_i64(),
+        current_cpu_percent: cpu,
+        cpu_time_ms: counters.cpu_time_ms,
+        current_rss_bytes: rss,
+        peak_rss_bytes: peak,
+        io_read_bytes: counters.io_read,
+        io_write_bytes: counters.io_write,
+        io_read_bytes_per_second: read_rate,
+        io_write_bytes_per_second: write_rate,
+        process_starts: counters.starts,
+        process_exits: counters.exits,
+    }
+}
