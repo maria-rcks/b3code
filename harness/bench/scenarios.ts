@@ -1,3 +1,4 @@
+import { explain, RunFailed } from "../lib/explain.ts";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { monitorEventLoopDelay } from "node:perf_hooks";
@@ -94,7 +95,7 @@ const withServer = async (ctx: Context, body: (server: Server) => Promise<void>)
   try {
     await body(server);
   } catch (error) {
-    console.error(server.output().slice(-3000));
+    console.error(error instanceof RunFailed ? `${error.message}\n${explain(server, error.threadId)}` : server.output().slice(-3000));
     throw error;
   } finally {
     await server.stop();

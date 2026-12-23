@@ -94,6 +94,8 @@ export interface Server {
   readyMs: number;
   credential: string;
   output: () => string;
+  /** Everything it printed. */
+  logFile: string;
   stop: () => Promise<void>;
 }
 
@@ -162,7 +164,9 @@ export const start = async (t: Target, apiPort: number, options: StartOptions = 
   let out = "";
   let readyMs = -1;
   let credential = "";
+  const logFile = path.join(root, "server.log");
   const collect = (chunk: Buffer) => {
+    fs.appendFileSync(logFile, chunk);
     out = (out + chunk.toString()).slice(-20_000);
     const match = /^Token: (\S+)$/m.exec(out);
     if (match && !credential) {
@@ -231,6 +235,7 @@ export const start = async (t: Target, apiPort: number, options: StartOptions = 
     readyMs,
     credential,
     output: () => out,
+    logFile,
     stop,
   };
 };
