@@ -7,12 +7,12 @@ servers with its OAuth sign-in, the stdio bridge (`t3-blood acp-mcp-bridge`, `ac
 
 ## For the other packages
 
-- **A provider session** calls `mcp.Credentials.issue(mcp.Issue { thread_id, provider_instance_id })`
-  and puts the answer's `endpoint` and `authorization_header` into its CLI's MCP config as
-  `t3-code`. `touch(thread_id)` on a trusted turn keeps it alive; `revoke_thread` and
-  `revoke_provider_session` end it. Nothing calls these yet.
-- **The user's servers** for that session are `mcp.agent_servers(settings, project_id, overrides)`,
-  passed through `mcp.Gateway.route`.
+- **A provider session** calls `mcp.SessionDesk.prepare(request, held)` before each turn and `end(setup)`
+  when it closes. The answer holds the credential to register as `t3-code` (`issued.endpoint`,
+  `issued.authorization_header`), the user's servers with references filled in and gateway routes
+  applied, and the skills turned off. The credential stays while it still fits, so compare setups to
+  decide whether a running process is stale. `sign_in_required`, `keep_app` (an MCP App's page) and
+  `pending_wake` are there too. Only a loop needs what these read, so an adapter needs one service.
 - **Orchestration** replaces `mcp.ThreadFacts.None` (project, tool overrides, full access, forge) in
   `pkg/mcp/mcp.blood`. Until then no thread may change the environment and no route survives the
   gateway's recheck in the server.

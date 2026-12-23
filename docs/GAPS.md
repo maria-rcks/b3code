@@ -45,7 +45,10 @@ The adapter reproduces the TypeScript event stream for the 37 recorded Claude tr
 - Goals, monitor and scheduled-wakeup notices, wake report notifications, `background_work.updated`/`lost`.
 - Stopping background tasks (`stop_task`) when a turn is interrupted or fails; backgrounding foreground sub-agents on steer; holding a result until a queued steer is read.
 - The unanswered-request and provider-retry watchdogs, and the "conversation not found" recovery.
-- MCP Apps, MCP sign-in notices; elicitations and user dialogs are declined.
+- MCP: T3's own elicitations (`findApprovalRequest`, `answerApprovalRequests`) are shown as any server's, with "Always allow this session", because `pkg/mcp` asks
+  none yet. An app tool that finishes between turns, before its continuation turn starts, keeps a plain row. A CLI that does not register its MCP servers in time
+  fails the turn at once, where TypeScript opens it a second time. Sub-agents are not told about device tools (`SubagentStart` hook). `${NAME}` references read the
+  server's environment, not the login shell's.
 - Attachments other than images (PDF budget, file paths), skills, app context, session titles, prompt suggestions, usage-limit publishing.
 - Task-list tools (`TaskCreate`/`TaskUpdate`) do not feed the todo list; `TodoWrite` does.
 - Most of `ClaudeAdapterV2.test.ts` (116 cases): ported are the runtime query policy, approval presentation and permission-decision cases; behavior is otherwise pinned by the replay fixtures.
