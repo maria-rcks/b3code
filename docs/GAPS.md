@@ -289,7 +289,7 @@ method is registered for any of it, so clients get the "not available" defect:
 ## providers (settings, secrets, providers, provider_replay)
 
 - **Provider drivers.** The registry only lists what a `providers.Drivers` layer answers; any other instance shows as
-  unavailable ("Driver 'x' is not registered in this build."). Claude, Cursor, OpenCode, Pi, Muse, Antigravity, Kiro,
+  unavailable ("Driver 'x' is not registered in this build."). Cursor, OpenCode, Pi, Muse, Antigravity, Kiro,
   fx and ACP status probes are those packages' to add (docs/PROVIDERS.md).
 - **Maintenance.** `server.updateProvider` refuses: the install-ownership proof and update runners
   (`providerMaintenanceRunner`, `maintenanceResolver`) are not ported, so snapshots carry no `versionAdvisory`,
