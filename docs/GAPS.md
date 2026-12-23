@@ -372,21 +372,14 @@ Gaps in what is ported:
 
 - **Text generation.** `git_actions.TextGen` fails until `text_generation` provides it, so commits and pull requests made
   without a typed message answer a `TextGenerationError`.
-- **Setup scripts** are not run after a worktree is created. `vcs.Setups` tracks and publishes a setup's progress
-  (`subscribeWorktreeSetup`, `worktreeSetup.cancel`); the thread launch and the terminal have to drive it.
-- **After a stacked action** the pull request is not linked to the thread and pushed pull requests are not refreshed
-  (`linkCreatedPullRequest`, `refreshPushedPullRequests`): both dispatch orchestrator commands.
-- **`GitManager.createPullRequest`** (the agents' tool: draft, private, labels, push-hook approval) is not ported.
-- **Pull requests from forks** are fetched into `t3code/pr-N/<branch>`, but no fork remote or upstream is configured
-  (`ensurePullRequestHeadRemote`), and the Azure and Bitbucket head refs are not known.
+- **GitHub pull requests.** `forge_github` has no `forge.Sources` or `forge.Drivers` layer yet, so for a GitHub remote
+  `git.resolvePullRequest`, `git.preparePullRequestThread`, the pull request step of a stacked action and the status
+  badge answer as an unsupported host, and a self-hosted server is not recognised. The `git_actions` side is tested
+  against a scripted host.
+- **`create_pull_request`** is `git_actions.create_pull_request`; the MCP tool does not call it yet. Private pull
+  requests, labels, push-hook approval and drafting an already open one are not ported.
 - **Status pull request** is cached per branch (1 minute, 5 with none). The TypeScript server's longer rules about
   merged and closed pull requests, `shippedByMergedPr` and `refsRevision` are not ported.
-- **Checkpoint diffs** show every changed file; files a pull or merge only carried in are not left out
-  (`listAuthoredPaths`).
-- **Background policy.** Remote refreshes run for every subscriber that wants them; the TypeScript server also waits
-  for a client to report activity (`BackgroundPolicy.shouldRunScopeWork`).
-- **Watching** polls each watched checkout's `HEAD` and index every 250 ms instead of using inotify.
-- **Ref lists** are read on every call; the TypeScript server caches them for up to two minutes.
 - **Worktree removal** is `git worktree remove` and its own refusals. Annexed worktrees and links git leaves behind are
   not handled.
 - **Copy-on-write worktree seeding** (`fastWorktreeCheckout`) is macOS only in the TypeScript server (`clonefile`
@@ -395,6 +388,8 @@ Gaps in what is ported:
   was not used. Only the checked-out branch is read from `.git` directly.
 - **Commit conflict check** looks for both marker lines anywhere in an unmerged file, not only the lines
   `git diff --check` reports.
+- **Ref lists** are kept until a ref or worktree file changes, so a branch made outside the server shows at once;
+  the TypeScript server can serve its old list for up to two minutes.
 
 ## provider_acp_registry
 
