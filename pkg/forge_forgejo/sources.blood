@@ -1,0 +1,390 @@
+/// `ForgejoSourceControlProvider`: what the git actions, checkout and publish flows ask of Forgejo.
+namespace forge_forgejo
+
+/// Renaming a fork or deleting a pull request moves nothing in the list, so it is read again in full.
+const UNFILTERED_MAX_AGE_MS: i64 = 3_600_000
+
+pub fn source_host() -> forge.SourceHost {
+    forge.SourceHost { kind: KIND, optional: ["readChangeRequestTemplate", "repositoryNameFromRemoteUrl", "refineRepositoryIdentity", "resolveRemoteWebHost"] }
+}
+
+/// The lists remembered per repository. A caller takes one, reads with it and gives it back, so a repository is
+/// scanned by one caller at a time while others go on.
+pub shareable service Lists {
+    /// `.None` while another caller holds the list.
+    fn take(key: str) -> Option<Unfiltered>
+    fn give(key: str, move list: Unfiltered)
+    /// The server of this repository ignores `head=`.
+    fn is_unfiltered(key: str) -> bool
+}
+
+priv struct ListState { priv idle: Map<str, Unfiltered>, priv known: Set<str> }
+
+priv fn take_list(mut s: ListState, key: str) -> Option<Unfiltered> {
+    if s.idle.remove(key) is .Some(list) { return .Some(list) }
+    if s.known.insert(key.clone()) { .Some(Unfiltered { pulls: Map.new() }) } else { .None }
+}
+
+priv fn give_list(mut s: ListState, key: str, list: Unfiltered) { s.idle.insert(key.clone(), list.clone()) }
+
+pub layer Lists.Live: Lists {
+    let state: std.sync.Shared<std.sync.Mutex<ListState>> = std.sync.Shared.new_mutex<ListState>(ListState { idle: Map.new(), known: Set.new() })
+
+    fn take(key: str) -> Option<Unfiltered> { std.sync.Shared.with_mutex(state) { mut s => take_list(mut s, key) } }
+    fn give(key: str, move list: Unfiltered) { std.sync.Shared.with_mutex(state) { mut s => give_list(mut s, key, list) } }
+    fn is_unfiltered(key: str) -> bool { std.sync.Shared.with_mutex(state) { mut s => s.known.contains(key) } }
+}
+
+priv fn invalid_answer() -> CliError { refused("gt", "Forgejo API returned an invalid response.", .InvalidResponse) }
+
+priv fn target_of(repo: forge.Repo, context: Option<forge.SourceContext>, reference: str = "") -> Target {
+    let t = Target { cwd: repo.cwd.clone(), reference: reference.clone(), cancel: repo.ctx.cancel }
+    if context is .Some(c) {
+        t.remote_url = c.remote_url.clone()
+        t.base_url = c.provider.base_url.clone()
+        t.requested_host = text_or(c.requested_host, "")
+    }
+    t
+}
+
+priv fn get_json(at: Target, path: str) -> std.json.Value needs { Cli } fails { CliError } {
+    forge.parse_json(Cli.api(at, Call { path: path.clone() })?.text) ?? fail invalid_answer()
+}
+
+priv fn source_pull(at: Target, path: str) -> SourcePull needs { Cli } fails { CliError } {
+    let v = get_json(at, path)?
+    let p: SourcePull = try { read_source_pull(v)? } catch { forge.Unreadable { .. } => fail invalid_answer() }
+    p
+}
+
+priv fn source_pulls(at: Target, path: str) -> Vec<SourcePull> needs { Cli } fails { CliError } {
+    let v = get_json(at, path)?
+    if !v.is_array() { fail invalid_answer() }
+    let out: Vec<SourcePull> = []
+    for row in forge.jitems(v) { out.push(try { read_source_pull(row)? } catch { forge.Unreadable { .. } => fail invalid_answer() }) }
+    out
+}
+
+priv fn source_repository(v: std.json.Value) -> SourceRepository fails { CliError } {
+    let r: SourceRepository = try { read_source_repository(v)? } catch { forge.Unreadable { .. } => fail invalid_answer() }
+    r
+}
+
+/// `mapError`: the provider error a CLI failure becomes.
+pub fn source_failure(e: CliError, operation: str, cwd: str) -> contracts.SourceControlProviderError {
+    let out = forge.source_error(KIND, operation, cwd, e.detail)
+    if !e.command.is_empty() { out.command = .Some(e.command.clone()) }
+    out
+}
+
+/// A failure of git or the file system, which names no CLI.
+priv fn plain_failure() -> CliError { CliError { command: "", detail: "Forgejo operation failed." } }
+
+priv fn find_pull(at: Target, reference: str) -> SourcePull needs { Cli } fails { CliError } {
+    let repository = Cli.resolve(at)?.repository
+    let number = pull_number(reference)
+    if number.is_empty() { fail refused("gt", "Specify a pull request number or Forgejo pull request URL.") }
+    source_pull(at, "${repo_path(repository)}/pulls/$number")?
+}
+
+pub fn get_change(repo: forge.Repo, context: Option<forge.SourceContext>, reference: str) -> contracts.ChangeRequest needs { Cli } fails { CliError } {
+    find_pull(target_of(repo, context, reference), reference)?.change
+}
+
+/// What a listing keeps: this branch, from this repository or owner, in this state.
+priv struct Wanted { priv branch: str, priv source: Option<forge.RefSelector>, priv state: str }
+
+priv fn state_name(s: contracts.ChangeRequestState) -> str { match s { .Open => "open", .Closed => "closed", .Merged => "merged" } }
+
+priv fn is_wanted(p: SourcePull, w: Wanted) -> bool {
+    if p.change.head_ref_name != w.branch { return false }
+    if w.source is .Some(s) {
+        if non_empty(s.repository) is .Some(r) && p.head_repository != r { return false }
+        if non_empty(s.owner) is .Some(o) && p.head_owner != o { return false }
+    }
+    w.state == "all" || state_name(p.change.state) == w.state
+}
+
+pub fn list_changes(repo: forge.Repo, input: forge.ListChanges) -> Vec<contracts.ChangeRequest> needs { Cli, Lists, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
+    let at = target_of(repo, input.context)
+    at.repository = text_or(input.repository, "")
+    let resolved = Cli.resolve(at)?
+    let wanted = Wanted { branch: forge.source_branch(input.head_selector, input.source), source: forge.source_ref(input.head_selector, input.source), state: input.state.clone() }
+    let limit: u64 = std.num.max<i64>(input.limit ?? 20, 0).to_u64()
+    let key = "${resolved.base_url}\n${resolved.repository}"
+    let root = repo_path(resolved.repository)
+    let first_page: Option<Vec<SourcePull>> = .None
+    if !Lists.is_unfiltered(key) {
+        let out: Vec<contracts.ChangeRequest> = []
+        let ignores_head = false
+        let state: str = if input.state == "merged" { "closed" } else { input.state.clone() }
+        let page: i64 = 1
+        while out.len() < limit {
+            let items = source_pulls(at, "$root/pulls?state=$state&head=${forge.encode_component(wanted.branch)}&sort=recentupdate&limit=50&page=$page")?
+            // A deleted head branch keeps its name only in `label`.
+            for p in items { if p.head_ref != wanted.branch && p.head_label != wanted.branch { ignores_head = true } }
+            if ignores_head {
+                if page == 1 && input.state == "all" { first_page = .Some(items) }
+                break
+            }
+            for p in items { if is_wanted(p, wanted) { out.push(p.change.clone()) } }
+            if items.is_empty() { break }
+            page += 1
+        }
+        if !ignores_head {
+            out.truncate(limit)
+            return out
+        }
+    }
+    let list = hold(key, at.cancel)?
+    let read: Result<(), CliError> = try { refresh(at, root, mut list, first_page)? }
+    let candidates = [p.clone() for p in list.pulls.values() if is_wanted(p, wanted)]
+    Lists.give(key, move list)
+    if read is .Err(e) { fail e.clone() }
+    candidates.sort_by { a, b => newest_first(a, b) }
+    // A deleted pull request leaves the list without moving anything in it, so a remembered match is read again
+    // before it is returned. The copy is not kept: a refresh may have stored a newer one meanwhile.
+    let out: Vec<contracts.ChangeRequest> = []
+    let gone: Vec<i64> = []
+    for c in candidates {
+        if out.len() >= limit { break }
+        match (try source_pull(at, "$root/pulls/${c.change.number}")) {
+            .Ok(now) => if now.change.number != c.change.number { gone.push(c.change.number) } else if is_wanted(now, wanted) { out.push(now.change.clone()) },
+            .Err(e) => if e.status == 404 { gone.push(c.change.number) } else { fail e.clone() },
+        }
+    }
+    if !gone.is_empty() {
+        let kept = hold(key, at.cancel)?
+        for n in gone { let _ = kept.pulls.remove(n) }
+        Lists.give(key, move kept)
+    }
+    out
+}
+
+priv fn newest_first(a: SourcePull, b: SourcePull) -> Ordering {
+    let left: i64 = a.updated_ms ?? 0
+    let right: i64 = b.updated_ms ?? 0
+    if left != right { return if left > right { .Less } else { .Greater } }
+    if a.change.number > b.change.number { .Less } else if a.change.number < b.change.number { .Greater } else { .Equal }
+}
+
+/// Waits for the list of one repository.
+priv fn hold(key: str, cancel: Option<core.Feed>) -> Unfiltered needs { Lists, std.tasks.Tasks } fails { CliError } {
+    loop {
+        if Lists.take(key) is .Some(list) { return list }
+        if (try std.tasks.sleep(std.time.millis(20))) is .Err(_) { fail refused("gt", "Forgejo CLI command failed.") }
+    }
+}
+
+/// `readUnfilteredPulls`. The list is sorted newest update first, so after one full read everything that changed since
+/// sits ahead of the first pull request older than `newest`.
+priv fn refresh(at: Target, root: str, mut list: Unfiltered, first_page: Option<Vec<SourcePull>>) needs { Cli, std.sys.Clock } fails { CliError } {
+    let now = core.now_ms()
+    let since: Option<i64> = if list.complete && now - list.scanned_at < UNFILTERED_MAX_AGE_MS { list.newest } else { .None }
+    let pulls: Map<i64, SourcePull> = if since.is_some() { list.pulls.clone() } else { Map.new() }
+    let newest = since
+    let given: Option<Vec<SourcePull>> = if list.complete { .None } else { first_page.clone() }
+    let page: i64 = 1
+    loop {
+        let items = std.mem.take(mut given) ?? source_pulls(at, "$root/pulls?state=all&sort=recentupdate&limit=50&page=$page")?
+        let latest: Option<i64> = .None
+        let reached = false
+        for p in items {
+            if p.updated_ms is .Some(ms) {
+                latest = .Some(std.num.max<i64>(latest ?? ms, ms))
+                if since is .Some(mark) && ms < mark { reached = true }
+            }
+            pulls.insert(p.change.number, p.clone())
+        }
+        // Later pages can hold newer updates than a first page read before them, and a mark past the first page's would
+        // skip the updates that pushed them down.
+        if page == 1 && latest.is_some() { newest = latest }
+        if items.is_empty() || reached { break }
+        page += 1
+    }
+    if since.is_none() { list.scanned_at = now }
+    list.pulls = pulls
+    list.complete = true
+    list.newest = newest
+}
+
+pub fn create_change(repo: forge.Repo, input: forge.CreateChange) needs { Cli, std.sys.Fs } fails { CliError } {
+    let at = target_of(repo, input.context)
+    let resolved = Cli.resolve(at)?
+    let source = forge.source_ref(input.head_selector, input.source)
+    let owner: str = ""
+    if source is .Some(s) { owner = if s.owner.is_some() { text_or(s.owner, "") } else { text_or(s.repository, "").split("/")[0].clone() } }
+    let head = forge.source_branch(input.head_selector, input.source)
+    let into: str = resolved.repository.clone()
+    let base: str = input.base_ref_name.clone()
+    if input.target is .Some(t) {
+        if t.repository.is_some() { into = text_or(t.repository, "") }
+        base = t.ref_name.clone()
+    }
+    let text: str = match (try std.sys.Fs.read(input.body_file)) { .Ok(bytes) => std.text.from_utf8_lossy(bytes), .Err(_) => fail plain_failure() }
+    let o = forge.jobj()
+    o.s("base", base)
+    o.s("head", if owner.is_empty() { head } else { "$owner:$head" })
+    o.s("title", input.title)
+    o.s("body", text)
+    let _ = Cli.api(at, Call { path: "${repo_path(into)}/pulls", method: "POST", body: o.done().encode() })?
+}
+
+/// `userFacingDetail` of a repository that is not there: the text the clone dialog shows instead of the CLI's.
+pub fn not_found_cause(repository: str) -> contracts.Json {
+    let o = forge.jobj()
+    o.s("userFacingDetail", forge.repository_not_found_detail(repository))
+    contracts.Json { text: o.done().encode() }
+}
+
+pub fn clone_urls(repo: forge.Repo, context: Option<forge.SourceContext>) -> contracts.SourceControlRepositoryCloneUrls needs { Cli } fails { contracts.SourceControlProviderError } {
+    let at = target_of(repo, context)
+    at.repository = repo.repository.clone()
+    at.host = repo.host.clone()
+    let operation = "getRepositoryCloneUrls"
+    let resolved: Resolved = try { Cli.resolve(at)? } catch { e => fail source_failure(e, operation, repo.cwd) }
+    match (try read_repository_at(at, resolved.repository)) {
+        .Ok(r) => r.urls.clone(),
+        .Err(e) => {
+            let out = source_failure(e, operation, repo.cwd)
+            if e.why == .NotFound { out.cause = .Some(not_found_cause(resolved.repository)) }
+            fail out
+        }
+    }
+}
+
+priv fn read_repository_at(at: Target, repository: str) -> SourceRepository needs { Cli } fails { CliError } { source_repository(get_json(at, repo_path(repository))?)? }
+
+pub fn create_repository(repo: forge.Repo, visibility: contracts.SourceControlRepositoryVisibility) -> contracts.SourceControlRepositoryCloneUrls needs { Cli } fails { CliError } {
+    let at = target_of(repo, .None)
+    at.repository = repo.repository.clone()
+    let resolved = Cli.resolve(at)?
+    let login = forge.jstr_at(get_json(at, "user")?, "login") ?? fail invalid_answer()
+    let parts = resolved.repository.split("/")
+    let o = forge.jobj()
+    o.s("name", parts[1])
+    o.b("private", visibility is .Private)
+    o.b("auto_init", false)
+    let path: str = if std.text.lower(parts[0]) == std.text.lower(login) { "user/repos" } else { "orgs/${forge.encode_component(parts[0])}/repos" }
+    let reply = Cli.api(at, Call { path, method: "POST", body: o.done().encode() })?
+    source_repository(forge.parse_json(reply.text) ?? fail invalid_answer())?.urls
+}
+
+pub fn default_branch(repo: forge.Repo, context: Option<forge.SourceContext>) -> Option<str> needs { Cli } fails { CliError } {
+    let at = target_of(repo, context)
+    read_repository_at(at, Cli.resolve(at)?.repository)?.default_branch
+}
+
+priv fn git(repo: forge.Repo, args: Vec<str>, allow_nonzero: bool = false) -> forge.CliRan needs { core.Config, core.Bus, std.sys.Process, std.sys.Clock } fails { CliError } {
+    match (try forge.run_cli(forge.Cli { program: "git", args: args.clone(), cwd: repo.cwd.clone(), allow_nonzero, cancel: repo.ctx.cancel })) {
+        .Ok(r) => r.clone(),
+        .Err(_) => fail plain_failure(),
+    }
+}
+
+pub fn checkout(repo: forge.Repo, context: Option<forge.SourceContext>, reference: str, force: bool) needs { Cli, core.Config, core.Bus, std.sys.Process, std.sys.Clock } fails { CliError } {
+    let at = target_of(repo, context, reference)
+    let resolved = Cli.resolve(at)?
+    let pull = find_pull(at, reference)?
+    let number = pull.change.number
+    if resolved.command == "fj" {
+        // fj checkout cannot target a repository outside the local remotes.
+        let urls = read_repository_at(at, resolved.repository)?.urls
+        let over_ssh = parse_remote(at.remote_url) is .Some(r) && r.ssh
+        let _ = git(repo, ["fetch", "--", if over_ssh { urls.ssh_url.clone() } else { urls.url.clone() }, "refs/pull/$number/head"])?
+        let branch = "pulls/$number"
+        let known = git(repo, ["show-ref", "--verify", "--quiet", "refs/heads/$branch"], true)?.code == 0
+        let _ = git(repo, if known { ["checkout", branch] } else { ["checkout", "-b", branch, "FETCH_HEAD"] })?
+    } else {
+        let args: Vec<str> = ["pr", "checkout", "$number"]
+        for a in gt_account_args(resolved) { args.push(a.clone()) }
+        args.push("--repo")
+        args.push(resolved.repository.clone())
+        let _ = Cli.execute(Exec { command: "gt", args, cwd: repo.cwd.clone(), cancel: repo.ctx.cancel })?
+    }
+    if !force { return }
+    // A server's answer that is no commit could become a git option.
+    if !forge.is_commit_sha(pull.head_sha) { fail refused(resolved.command, "Forgejo reported a pull request head that is not a commit.", .InvalidResponse) }
+    // gt leaves pull request branches stale; `--keep` updates them without discarding dirty files.
+    let _ = git(repo, ["reset", "--keep", pull.head_sha.clone()])?
+}
+
+const TEMPLATE_MAX_BYTES: u64 = 8_000
+const TREE_MAX_BYTES: u64 = 100_000
+
+/// Forgejo's Markdown lookup order, which keeps Gitea's root, .gitea, .github order.
+priv fn template_paths() -> Vec<str> {
+    let out: Vec<str> = []
+    for dir in ["", ".forgejo/", ".gitea/", ".github/", "docs/"] {
+        out.push("${dir}PULL_REQUEST_TEMPLATE.md")
+        out.push("${dir}pull_request_template.md")
+    }
+    out
+}
+
+/// The blob of a `100644 blob <id>\t<path>` record: regular files only, so a symlink in the tree is not followed.
+priv fn tree_blob(record: str) -> Option<(str, str)> {
+    let tab = (try record.find("\t")).ok()?
+    let head: str = record[0..tab].clone()
+    let words = head.split(" ")
+    if words.len() != 3 || !(words[0] == "100644" || words[0] == "100755") || words[1] != "blob" { return .None }
+    let path: str = record[tab + 1..record.len()].clone()
+    if words[2].len() < 40 || !forge.is_commit_sha(words[2]) || path.is_empty() { return .None }
+    .Some((path, words[2].clone()))
+}
+
+/// `forgejoChangeRequestTemplate.detect`: the template committed to the target tree.
+pub fn change_template(repo: forge.Repo, treeish: str) -> Option<str> needs { core.Config, core.Bus, std.sys.Process, std.sys.Clock } {
+    let args: Vec<str> = ["ls-tree", "-z", "--full-tree", treeish.clone(), "--"]
+    for p in template_paths() { args.push(p.clone()) }
+    let listing = read_git(repo, args, TREE_MAX_BYTES)?
+    if listing.truncated { return .None }
+    let blobs: Map<str, str> = Map.new()
+    for record in listing.stdout.split("\0") { if tree_blob(record) is .Some(b) { blobs.insert(b.0.clone(), b.1.clone()) } }
+    for path in template_paths() {
+        let id = blobs.lookup(path) ?? continue
+        let text: str = read_git(repo, ["cat-file", "blob", id], TEMPLATE_MAX_BYTES)?.stdout.trim()
+        if !text.is_empty() { return .Some(text) }
+    }
+    .None
+}
+
+priv fn read_git(repo: forge.Repo, args: Vec<str>, max_bytes: u64) -> Option<forge.CliRan> needs { core.Config, core.Bus, std.sys.Process, std.sys.Clock } {
+    (try forge.run_cli(forge.Cli { program: "git", args: args.clone(), cwd: repo.cwd.clone(), max_bytes, mark_truncated: true, cancel: repo.ctx.cancel })).ok()
+}
+
+/// `repositoryNameFromRemoteUrl`: an HTTP remote's owner and name, without the server's mount path.
+pub fn repository_name(url: str) -> Option<str> {
+    let path = forge.repository_path_from_remote_url(url)?
+    let low = forge.ascii_lower(url.trim())
+    if !low.starts_with("http://") && !low.starts_with("https://") { return .Some(path) }
+    let parts = path.split("/")
+    let from: u64 = if parts.len() > 2 { parts.len() - 2 } else { 0 }
+    .Some(std.text.join(parts.slice(from, parts.len()), "/"))
+}
+
+/// The base URL of the signed-in server behind a remote, "" when none is Forgejo's.
+priv fn serving_url(cwd: str, remote_url: str, requested_host: Option<str>, cancel: Option<core.Feed>) -> str needs { Cli } {
+    match (try find_server(cwd, remote_url, requested_host, cancel)) { .Ok(.Some(l)) => l.url.clone(), _ => "" }
+}
+
+/// `refineRepositoryIdentity`: browser URLs come from the serving login, which knows SSH aliases and mounts.
+pub fn refine_identity(repo: forge.Repo, identity: contracts.RepositoryIdentity) -> contracts.RepositoryIdentity needs { Cli } {
+    let remote = parse_remote(identity.locator.remote_url) ?? return identity.clone()
+    let root = non_empty(identity.root_path) ?? return identity.clone()
+    let kind: str = match identity.provider { .Some(p) => p.value.clone(), .None => "unknown" }
+    if (kind != "unknown" && kind != KIND) || forge.parse_git_remote_host(identity.locator.remote_url).is_none() { return identity.clone() }
+    let base_url = trimmed_base(serving_url(root, identity.locator.remote_url, .None, repo.ctx.cancel))
+    if base_url.is_empty() { return identity.clone() }
+    let mount: str = match parse_remote(base_url) { .Some(r) => r.path.clone(), .None => "" }
+    let path: str = if !remote.ssh && !mount.is_empty() && remote.path.starts_with("$mount/") { remote.path[mount.len() + 1..remote.path.len()].clone() } else { remote.path.clone() }
+    contracts.RepositoryIdentity { provider: .Some(contracts.SourceControlProviderKind { value: KIND }), web_url: .Some("$base_url/$path"), ..identity.clone() }
+}
+
+/// `resolveRemoteWebHost`: an SSH remote names an alias rather than the web server, so the login that serves it says which.
+pub fn web_host(repo: forge.Repo, context: forge.SourceContext) -> Option<str> needs { Cli } {
+    let remote = parse_remote(context.remote_url)?
+    if !remote.ssh || forge.parse_git_remote_host(context.remote_url).is_none() { return .None }
+    let url = serving_url(repo.cwd, context.remote_url, context.requested_host, repo.ctx.cancel)
+    match parse_remote(url) { .Some(r) => .Some(r.host.clone()), .None => .None }
+}
