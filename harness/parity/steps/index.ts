@@ -7,6 +7,7 @@ import { projectGroups } from "./projects.ts";
 import { scheduledGroups } from "./scheduled.ts";
 import { serverGroups } from "./server.ts";
 import { threadGroups } from "./threads.ts";
+import { usageGroups } from "./usage.ts";
 import { workspaceGroups } from "./workspace.ts";
 
 export interface Group {
@@ -16,6 +17,8 @@ export interface Group {
 
 // `auth` ends other sessions and so runs last.
 export const groups: Group[] = [
+  // First: it saves a price list before anything asks for one.
+  ...usageGroups,
   ...serverGroups,
   ...assetGroups,
   ...previewGroups,

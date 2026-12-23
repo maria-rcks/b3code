@@ -43,7 +43,6 @@ export const serverGroups: Group[] = [
       await t.call("tools.agentMcpServers", {});
       await t.call("server.updateProvider", { provider: "claudeAgent", instanceId: "nope" });
       // These change the install or reach the network, so only their permission check is compared.
-      await t.denied("server.refreshUsageRates", {});
       await t.denied("server.searchAcpRegistry", { query: "x" });
       await t.denied("server.prepareAcpRegistryAgent", { agentId: "nope" });
     },
