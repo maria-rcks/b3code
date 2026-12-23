@@ -518,7 +518,8 @@ Gaps in what is ported:
   replaces `feedback.Uploads.NoSessions` with one that sends `UploadFeedback` to a live session.
 - **`t3_feedback`** is not a tool here yet: `mcp` calls `feedback.decode_input` and `feedback.Feedback.submit`, answers
   `Submitted.json()` or `Fault.code()` and `Fault.message()`, and notes failed calls with `feedback.Failures.note`.
-- **`t3 feedback` and `t3 feedback list`** need `cli`; `feedback.read_reports` reads the table from any connection.
+- **`t3 feedback`** is wired (pkg/server/feedback_cli.blood); sending a report from it goes through `t3_feedback`, so it waits
+  for that tool.
 - **Switching to Off while a report is stored** is caught by reading the mode again and taking the report back, where
   TypeScript holds the settings lock. The outcome is the same.
 - **Input no client can build** (a missing or misspelt field) is refused with the generated decoder's text (`Expected
