@@ -3,6 +3,7 @@ import { assetGroups } from "./assets.ts";
 import { previewGroups } from "./preview.ts";
 import { forgeGroups } from "./forge.ts";
 import { httpGroups } from "./http.ts";
+import { projectGroups } from "./projects.ts";
 import { scheduledGroups } from "./scheduled.ts";
 import { serverGroups } from "./server.ts";
 import { threadGroups } from "./threads.ts";
@@ -19,6 +20,7 @@ export const groups: Group[] = [
   ...assetGroups,
   ...previewGroups,
   ...workspaceGroups,
+  ...projectGroups,
   ...forgeGroups,
   ...threadGroups,
   ...scheduledGroups,
