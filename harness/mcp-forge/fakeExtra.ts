@@ -91,7 +91,7 @@ export const extraAnswer = (operation: string, variable: (name: string) => unkno
 const checkRun = { id: 11, name: "broken", status: "completed", conclusion: "failure", html_url: `${URL_OF}/actions/runs/77/job/11`, details_url: `${URL_OF}/actions/runs/77/job/11` };
 
 /** REST: a body, a text, or nothing for a 404. */
-export const extraRest = (method: string, at: string, search: URLSearchParams, pulls: ReadonlyArray<{ number: number; head: string; oid: string }>): unknown => {
+export const extraRest = (method: string, at: string, search: URLSearchParams, pulls: Array<{ number: number; head: string; oid: string }>, sent?: any): unknown => {
   const root = "repos/bench/project";
   const host = process.env.FAKE_HOST ?? "github.com";
   if (method === "POST" && at === "user/repos") return { id: 2, full_name: "bench/new", html_url: `https://${host}/bench/new`, ssh_url: `git@${host}:bench/new.git`, clone_url: `https://${host}/bench/new.git`, default_branch: "main" };
@@ -108,6 +108,11 @@ export const extraRest = (method: string, at: string, search: URLSearchParams, p
   if (rest === "stacks/4") return stack();
   if (/^pulls\/\d+\/merge-async/.test(rest)) return { status: "merged", details: { uuid: "u1" } };
   if (method === "GET") return undefined;
+  if (rest === "pulls" && method === "POST") {
+    const number = Math.max(...pulls.map((p) => p.number)) + 1;
+    pulls.push({ number, head: String(sent?.head ?? "").replace(/^[^:]*:/, ""), oid: pulls[0]!.oid });
+    return { id: number, number, html_url: `${URL_OF}/pull/${number}`, state: "open" };
+  }
   if (rest === "issues") return { number: 8, node_id: "I_8", html_url: `${URL_OF}/issues/8`, url: `${URL_OF}/issues/8`, title: "Filed", state: "open" };
   if (/^issues\/404/.test(rest)) return undefined;
   if (/labels/.test(rest)) return [{ id: 1, name: "bug", color: "ff0000" }];
