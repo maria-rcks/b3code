@@ -456,6 +456,21 @@ Gaps in what is ported:
   its call, that limit is not enforced: runtime mode ceiling on threads and MCP callers, preview tunnel, T3 Connect,
   updates, telemetry, text generators under an allow-list, `t3 pair` and `t3 up`.
 
+## feedback
+
+- **Nothing is sent yet.** The TypeScript server sends a report as the analytics event `agent.feedback` and nowhere else.
+  `feedback.Delivery.Off` refuses every one, so reports are stored as not sent and cards close as cancelled, as with
+  telemetry off. Telemetry replaces it with a layer that records the event anonymously and adds `dimensions` of the
+  selection it is given.
+- **`provider.uploadFeedback`** answers "The provider session is no longer running" for every session until `orch_run`
+  replaces `feedback.Uploads.NoSessions` with one that sends `UploadFeedback` to a live session.
+- **`t3_feedback`** is not a tool here yet: `mcp` calls `feedback.decode_input` and `feedback.Feedback.submit`, answers
+  `Submitted.json()` or `Fault.code()` and `Fault.message()`, and notes failed calls with `feedback.Failures.note`.
+- **`t3 feedback` and `t3 feedback list`** need `cli`; `feedback.read_reports` reads the table from any connection.
+- **Switching to Off while a report is stored** is caught by reading the mode again and taking the report back, where
+  TypeScript holds the settings lock. The outcome is the same.
+- **Defect details** of a failed write carry the database's text as `cause`; TypeScript nests Effect's `SqlError`.
+
 ## forge_bitbucket
 
 Everything `packages/source-control-bitbucket` does is ported. What differs:

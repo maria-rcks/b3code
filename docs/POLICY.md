@@ -29,6 +29,7 @@ In tests: `policy.Policy.Of(policy.unmanaged())`, or `policy.Policy.Of(policy.of
 | `provider_acp_registry` | refuses to prepare an agent when the ACP registry is not allowed |
 | `scheduled`, `workflows` | webhook tasks and hook URLs off, runtime mode ceiling on saved and enabled tasks |
 | `folders` | worktree layout commands off, or no thread in Full access |
+| `server` (managed.blood) | `Decisions` gives `orch_core` the ceiling for every command that sets a mode or starts a run |
 | `server` (policy_cli.blood) | `t3-blood policy show, check, settings, templates` |
 
 ## What each owner must ask
@@ -39,7 +40,6 @@ TypeScript file on the left, the call that replaces its check on the right. `doc
 |---|---|---|
 | auth/http.ts `pairing-token`, auth/EnvironmentAuth.ts `createPairingLink` | cli (auth routes) | `auth.refuse_pairing_link()`; answer 403 `EnvironmentHttpForbiddenError { message }` |
 | auth/McpOAuth.ts, mcp/McpHttpServer.ts, mcp/WorktreeMcpService.ts, mcp/toolkits/pullRequests | mcp | `policy.ceiling(doc)` for the listed modes, `policy.mode_denial(doc, mode)` before a write |
-| o2/Orchestrator.ts (create, set mode, start a run) | orch-core | give `orch_model.DecisionSettings.ceiling()` the organization and `policy.ceiling(doc)` |
 | o2/RuntimePolicy.ts (before every turn) | orch-run | `policy.mode_denial(doc, mode)` then " Switch this thread's mode to continue." |
 | o2/ThreadLaunchService.ts, project/AgentSessionImporter.ts, peer/PeerClientPairing.ts | orch-threads, remote | `policy.clamp_mode(doc, mode, modes)`; `.None` means refuse |
 | textGeneration/TextGenerators.ts | misc | `policy.restricts_drivers(doc)`: no text generator runs under an allow-list |
@@ -54,6 +54,7 @@ TypeScript file on the left, the call that replaces its check on the right. `doc
 
 ## Proof
 
+- `tools/policy/diff-scrub.sh ~/t3code 100000`: the feedback scrubber, traces and subjects on generated texts.
 - `tools/policy/diff.sh ~/t3code 600`: the TypeScript rules and these on generated policies, files and writes.
 - `harness/run.sh <vm> 'T3_BLOOD=... node policy.ts'`: both servers under the same policies.
 - `tools/policy/cli.sh ~/t3code <t3-blood>`: the `policy` commands of both programs, byte for byte.
