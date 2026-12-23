@@ -1,0 +1,204 @@
+/// Acting on a running turn: interrupt, steer, restart, answers, selection and title
+/// (`ProviderTurnControlService`, `RuntimeRequestService`).
+///
+/// Covers [[Control]], [[interrupt_turn]], [[steer_turn]], [[restart_turn]], [[respond]].
+namespace orch_run
+
+pub bundle Controlling = { Engine, orch_model.Records, orch_model.EventSink, std.sys.Clock, std.sys.Random, std.Log }
+
+pub enum Control {
+    Done,
+    /// The provider did not confirm: the user decides with a forced stop.
+    Unresponsive,
+    /// The turn completed before the message arrived.
+    TurnCompleted,
+    /// The provider wants this message as its own turn.
+    Declined,
+    Failed { message: str },
+}
+
+pub struct Target { pub thread_id: str, pub session_id: str, pub provider_thread_id: str, pub provider_turn_id: str }
+
+priv struct Aim {
+    thread: contracts.OrchestrationV2ProviderThread,
+    turn: contracts.OrchestrationV2ProviderTurn,
+    attempt: Option<contracts.OrchestrationV2RunAttempt>,
+    run: Option<contracts.OrchestrationV2Run>,
+}
+
+/// The stored rows of the turn. `.None` when they are missing or belong to another session.
+priv fn aim(t: Target, replacement: Option<str>) -> Option<Aim> needs { orch_model.Records } fails { Broken } {
+    let .Some(p) = rows(t.thread_id, [.ProviderThreads, .ProviderTurns, .Attempts, .Runs], orch_model.Filter { provider_thread_ids: .Some([t.provider_thread_id.clone()]), provider_turn_ids: .Some([t.provider_turn_id.clone()]) })? else { return .None }
+    for th in p.provider_threads {
+        if th.id.value != t.provider_thread_id { continue }
+        let at: str = match th.provider_session_id { .Some(s) => s.value.clone(), .None => "" }
+        if at != t.session_id && replacement != .Some(at) { return .None }
+        for turn in p.provider_turns {
+            if turn.id.value != t.provider_turn_id || turn.provider_thread_id.value != th.id.value { continue }
+            let attempt: Option<contracts.OrchestrationV2RunAttempt> = .None
+            for a in p.attempts { if (match turn.run_attempt_id { .Some(x) => x.value == a.id.value, .None => false }) { attempt = .Some(a.clone()) } }
+            let run: Option<contracts.OrchestrationV2Run> = .None
+            if attempt is .Some(a) { for r in p.runs { if r.id.value == a.run_id.value { run = .Some(r.clone()) } } }
+            // A restart commits the new session first; the old runtime still gets the interrupt.
+            let old = contracts.OrchestrationV2ProviderThread { provider_session_id: .Some(contracts.ProviderSessionId { value: t.session_id.clone() }), ..th.clone() }
+            return .Some(Aim { thread: old, turn: turn.clone(), attempt, run })
+        }
+    }
+    .None
+}
+
+priv fn invalid() -> Control { .Failed { message: "The recorded provider execution target is no longer valid." } }
+
+/// Whether the turn and its attempt have ended in the database.
+priv fn settled_turn(t: Target, attempt_id: Option<str>) -> bool needs { orch_model.Records } fails { Broken } {
+    let .Some(a) = aim(t, .None)? else { return true }
+    if a.turn.status is .Running { return false }
+    if attempt_id.is_none() { return true }
+    match a.attempt { .Some(x) => !(x.status is .Running), .None => true }
+}
+
+/// The end is stored by the session's thread, usually within milliseconds.
+priv fn await_settled(t: Target, attempt_id: Option<str>, timeout_ms: i64) -> bool needs { orch_model.Records, std.sys.Clock } fails { Broken } {
+    let until = core.now_ms() + timeout_ms
+    loop {
+        if settled_turn(t, attempt_id)? { return true }
+        if core.now_ms() >= until { return false }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+pub fn interrupt_turn(t: Target) -> Control needs { Controlling } fails { Broken } {
+    let .Some(a) = aim(t, .None)? else { return invalid() }
+    // Nothing is live, so there is nothing to stop; recovery or the caller settles the rows.
+    if Engine.info(t.session_id).is_none() { return .Done }
+    // A settled turn still reaches the adapter, which alone knows whether background work remains.
+    match Engine.ask(t.session_id, .InterruptTurn { provider_thread: a.thread.clone(), provider_turn_id: a.turn.id.value.clone(), request_runtime_restart: true }, INTERRUPT_MS) {
+        .Failed(e) => {
+            if e.tag is .InterruptTimeout { return .Unresponsive }
+            if e.tag is .SessionStopped { return .Done }
+            return .Failed { message: adapter_message(e) }
+        }
+        _ => {}
+    }
+    if a.turn.status is .Running {
+        // Let the provider's own end settle the run before the Stop does.
+        let _ = await_settled(t, match a.attempt { .Some(x) => .Some(x.id.value.clone()), .None => .None }, 2000)?
+    }
+    .Done
+}
+
+/// Stops one native subagent. `.Some` is the outcome the provider reported.
+pub fn stop_subagent(t: Target, native_task_id: str, requested_at: contracts.DateTime) -> Result<Option<orch_model.SubagentOutcome>, str> needs { Controlling } fails { Broken } {
+    let .Some(a) = aim(t, .None)? else { return .Err("The recorded provider execution target is no longer valid.") }
+    let .Some(i) = Engine.info(t.session_id) else { return .Err("No live provider session can confirm this subagent's outcome.") }
+    if !i.traits.stop_subagent { return .Err("The provider does not support stopping a native subagent.") }
+    match Engine.ask(t.session_id, .StopSubagent { provider_thread: a.thread.clone(), native_task_id: native_task_id.clone(), requested_at: .Some(requested_at) }, INTERRUPT_MS) {
+        .Subagent(o) => .Ok(.Some(o.clone()))
+        .Failed(e) => .Err(adapter_message(e))
+        _ => .Ok(.None)
+    }
+}
+
+/// How long a provider may take to accept a steering message.
+const STEER_MS: u64 = 60_000
+
+pub fn steer_turn(t: Target, message_id: str, selection: Option<contracts.ModelSelection>) -> Control needs { Controlling } fails { Broken } {
+    let .Some(a) = aim(t, .None)? else { return invalid() }
+    let .Some(p) = rows(t.thread_id, [.Messages], orch_model.Filter { message_ids: .Some([message_id.clone()]) })? else { return invalid() }
+    if p.messages.is_empty() { return .Failed { message: "The persisted steering message or target run is missing." } }
+    let m = p.messages[0].clone()
+    if m.delegated_completion is .Some(d) && !delivery_open(t.thread_id, message_id, d)? { return .Done }
+    let .Some(run) = a.run else { return .Failed { message: "The persisted steering message or target run is missing." } }
+    // A goal can run several native turns in one attempt: the run still takes the message between them.
+    let continuing = run.status is .Running && run.active_attempt_id.is_some() && (match run.active_attempt_id { .Some(x) => (match a.turn.run_attempt_id { .Some(y) => x.value == y.value, .None => false }), .None => false })
+    if !(a.turn.status is .Running) && !continuing { return if a.turn.status is .Completed { .TurnCompleted } else { .Failed { message: "The provider turn ended before the steering message was delivered." } } }
+    if Engine.info(t.session_id).is_none() { return .Failed { message: "Provider session ${t.session_id} is not active." } }
+    Engine.touch(t.session_id, core.now_ms())
+    let input = orch_model.SteerInput {
+        thread_id: t.thread_id.clone(), run_id: run.id.value.clone(), provider_thread: a.thread.clone(), provider_turn_id: a.turn.id.value.clone(), model_selection: selection.clone(),
+        message: contracts.ProviderAdapterV2TurnMessage {
+            message_id: m.id.clone(), text: prompt_text(m, .None), attachments: m.attachments.clone(), created_by: m.created_by, creation_source: m.creation_source,
+            scheduled_task_id: m.scheduled_task_id.clone(), sender_thread_id: m.sender_thread_id.clone(),
+        },
+    }
+    match Engine.ask(t.session_id, .SteerTurn(input), STEER_MS) {
+        .Failed(e) => {
+            if e.tag is .SteerDeclined { return .Declined }
+            let now = aim(t, .None)?
+            let completed = match now { .Some(x) => x.turn.status is .Completed, .None => false }
+            if completed { .TurnCompleted } else { .Failed { message: adapter_message(e) } }
+        }
+        _ => .Done
+    }
+}
+
+/// Whether the delegated results this message announces are still waiting for it.
+priv fn delivery_open(thread_id: str, message_id: str, d: contracts.OrchestrationV2ConversationMessageDelegatedCompletion) -> bool needs { orch_model.Records } fails { Broken } {
+    let .Some(p) = rows(thread_id, [.Runs], orch_model.Filter { run_ids: .Some([d.parent_run_id.value.clone()]) })? else { return false }
+    for r in p.runs {
+        if r.id.value != d.parent_run_id.value { continue }
+        let .Some(c) = r.delegated_completion else { return false }
+        let .Some(x) = c.delivery else { return false }
+        return c.disposition is .Open && x.message_id.value == message_id && x.generation == d.generation && !x.task_ids.is_empty()
+    }
+    false
+}
+
+/// Stops the turn an edited or urgent message replaces, and waits for its end.
+pub fn restart_turn(t: Target, attempt_id: str, replacement: Option<str>) -> Control needs { Controlling } fails { Broken } {
+    let .Some(a) = aim(t, replacement)? else { return invalid() }
+    if !(a.turn.status is .Running) || Engine.info(t.session_id).is_none() { return .Done }
+    match Engine.ask(t.session_id, .InterruptTurn { provider_thread: a.thread.clone(), provider_turn_id: a.turn.id.value.clone(), request_runtime_restart: false }, INTERRUPT_MS) {
+        .Failed(e) => { if !(e.tag is .SessionStopped) { return .Failed { message: adapter_message(e) } } }
+        _ => {}
+    }
+    let until = core.now_ms() + 10_000
+    loop {
+        let .Some(now) = aim(t, replacement)? else { return .Done }
+        let ended = match now.attempt { .Some(x) => x.id.value != attempt_id || !(x.status is .Running), .None => true }
+        if !(now.turn.status is .Running) && ended { return .Done }
+        if core.now_ms() > until { return .Failed { message: "Provider turn ${t.provider_turn_id} did not terminalize before restart." } }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Delivers a stored answer to the provider that waits for it.
+pub fn respond(thread_id: str, r: contracts.OrchestrationEffectRequestV2RuntimeRequestRespond) -> Control needs { Controlling } fails { Broken } {
+    let id = r.request_id.value.clone()
+    let .Some(p) = rows(thread_id, [.RuntimeRequests], orch_model.Filter {})? else { return .Failed { message: "Runtime request $id no longer exists on thread $thread_id." } }
+    let at = p.runtime_requests.find_index { x => x.id.value == id }
+    let .Some(n) = at else { return .Failed { message: "Runtime request $id no longer exists on thread $thread_id." } }
+    let q = p.runtime_requests[n].clone()
+    if !(q.status is .Resolved) { return .Failed { message: "Runtime request $id on thread $thread_id is not ready for response execution." } }
+    let live = match q.response_capability { .Live(l) => l.provider_session_id.value == r.provider_session_id.value, _ => false }
+    if !live { return .Failed { message: "Runtime request $id on thread $thread_id is not resumable on provider session ${r.provider_session_id.value}." } }
+    if Engine.info(r.provider_session_id.value).is_none() { return .Failed { message: "Provider session ${r.provider_session_id.value} is not active for runtime request $id on thread $thread_id." } }
+    Engine.touch(r.provider_session_id.value, core.now_ms())
+    let answers: Option<str> = match r.answers { .Some(a) => .Some(contracts.encode(a)), .None => .None }
+    match Engine.ask(r.provider_session_id.value, .RespondToRuntimeRequest { request_id: id, decision: r.decision, feedback: r.feedback.clone(), answers_json: answers }, STEER_MS) {
+        .Failed(e) => .Failed { message: adapter_message(e) }
+        _ => .Done
+    }
+}
+
+/// Best effort: a turn that is over picks the selection up when the next one starts.
+pub fn apply_selection(thread_id: str, r: contracts.OrchestrationEffectRequestV2ProviderSessionApplyModelSelection) needs { Controlling } fails { Broken } {
+    let sid = r.provider_session_id.value.clone()
+    let .Some(i) = Engine.info(sid) else { return }
+    if !i.traits.apply_model_selection { return }
+    let .Some(p) = rows(thread_id, [.ProviderThreads, .ProviderTurns], orch_model.Filter { provider_thread_ids: .Some([r.provider_thread_id.value.clone()]) })? else { return }
+    let running = p.provider_turns.any { t => t.status is .Running && t.provider_thread_id.value == r.provider_thread_id.value }
+    for t in p.provider_threads {
+        if running && t.id.value == r.provider_thread_id.value { let _ = Engine.ask(sid, .ApplyModelSelection { provider_thread: t.clone(), model_selection: r.model_selection.clone() }, STEER_MS) }
+    }
+}
+
+pub fn apply_title(thread_id: str, title: str) needs { Controlling } fails { Broken } {
+    let .Some(p) = rows(thread_id, [.ProviderThreads], orch_model.Filter {})? else { return }
+    for t in p.provider_threads {
+        let active = match p.thread.active_provider_thread_id { .Some(a) => a.value == t.id.value, .None => false }
+        let .Some(s) = t.provider_session_id else { continue }
+        let .Some(i) = Engine.info(s.value) else { continue }
+        if active && i.traits.apply_thread_title { let _ = Engine.ask(s.value, .ApplyThreadTitle { provider_thread: t.clone(), title: title.clone() }, STEER_MS) }
+    }
+}

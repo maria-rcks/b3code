@@ -1,0 +1,137 @@
+/// What adapters call from inside a session: `ProviderSessionManager`'s event pump. Events are stored
+/// on the session's own thread, so a provider can never outrun the database.
+///
+/// Covers [[SessionHost.Live]], [[LiveSessions.Live]].
+namespace orch_run
+
+const STORE_FAILED: str = "The T3 Code server could not complete this database request. Retry once; if it still fails, check the server logs for the database error."
+
+pub layer SessionHost.Live: orch_model.SessionHost needs { Engine, orch_model.Records, orch_model.EventSink, Positions, core.Bus, std.sys.Clock, std.sys.Random, std.Log } {
+    fn opened(provider_session_id: str, opened: orch_model.OpenedSession) {
+        Engine.opened(provider_session_id, opened)
+        Engine.touch(provider_session_id, core.now_ms())
+    }
+    fn next(provider_session_id: str) -> Option<orch_model.Ticket> { Engine.next(provider_session_id) }
+    fn wake_fd(provider_session_id: str) -> i32 { Engine.wake_fd(provider_session_id) }
+    fn reply(ticket: u64, reply: orch_model.SessionReply) { Engine.answer(ticket, reply) }
+    fn emit(provider_session_id: str, events: Vec<contracts.ProviderAdapterV2Event>) -> bool { store_events(provider_session_id, events) }
+}
+
+pub layer LiveSessions.Live: orch_model.LiveSessions needs { Engine } {
+    fn has_background_work(provider_session_id: str, provider_thread_ids: Vec<str>) -> Option<bool> {
+        if Engine.info(provider_session_id).is_none() { return .None }
+        for id in provider_thread_ids { if background_work(provider_session_id, .Some(id.clone()), true) { return .Some(true) } }
+        .Some(false)
+    }
+}
+
+/// Asks the adapter. A probe that fails answers `true`: closing would then risk killing work.
+pub fn background_work(session_id: str, provider_thread_id: Option<str>, subagents: bool) -> bool needs { Engine } {
+    match Engine.ask(session_id, .HasBackgroundWork { provider_thread_id: provider_thread_id.clone(), include_subagents: subagents }, 5000) {
+        .Flag(b) => b
+        .Failed(e) => !(e.tag is .SessionStopped | .Unsupported)
+        _ => false
+    }
+}
+
+/// The thread of an event that is stored without a run: requests and background state can arrive
+/// before one listens.
+priv fn session_scoped(e: contracts.ProviderAdapterV2Event) -> Option<str> {
+    match e {
+        .ProviderThreadUpdated(x) => if x.session_scoped ?? false { match x.provider_thread.app_thread_id { .Some(t) => .Some(t.value.clone()), .None => .None } } else { .None }
+        .RuntimeRequestUpdated(x) => if x.runtime_request.provider_turn_id.is_none() { match x.thread_id { .Some(t) => .Some(t.value.clone()), .None => .None } } else { .None }
+        .NodeUpdated(x) => if x.node.run_id.is_none() && x.node.runtime_request_id.is_some() { .Some(x.node.thread_id.value.clone()) } else { .None }
+        .TurnItemUpdated(x) => {
+            let h = head(x.turn_item)
+            if h.kind == "command_execution" { return if x.session_scoped ?? false { .Some(h.thread_id) } else { .None } }
+            if h.run_id.is_none() && (h.kind == "approval_request" || h.kind == "user_input_request") { .Some(h.thread_id) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+fn store_events(session_id: str, events: Vec<contracts.ProviderAdapterV2Event>) -> bool needs { Engine, orch_model.Records, orch_model.EventSink, Positions, core.Bus, std.sys.Clock, std.sys.Random, std.Log } {
+    if Engine.closing(session_id).is_some() { return false }
+    let .Some(runs) = Engine.take_runs(session_id) else { return false }
+    let now = contracts.DateTime { epoch_ms: core.now_ms() }
+    let batch = Batch {}
+    for e in events {
+        let stored = try store_event(session_id, e, mut runs, now, mut batch)
+        if stored is .Err(b) { runs = store_failed(session_id, runs, b, now) }
+    }
+    let flushed = try batch.flush()
+    if flushed is .Err(b) { runs = store_failed(session_id, runs, b, now) }
+    Engine.put_runs(session_id, runs)
+    if !events.is_empty() { Engine.touch(session_id, now.epoch_ms) }
+    Engine.closing(session_id).is_none()
+}
+
+/// A failed write leaves runs whose events are lost: they fail, and their turns are stopped.
+priv fn store_failed(session_id: str, runs: Vec<Run>, b: Broken, now: contracts.DateTime) -> Vec<Run> needs { Engine, orch_model.Records, orch_model.EventSink, std.sys.Random, std.Log } {
+    std.Log.warn("storing provider events failed", [std.log.Field.Str("session", session_id), std.log.Field.Str("cause", b.message)])
+    for r in runs {
+        let run = r.clone()
+        if run.root_turn is .Some(turn) && !turn_ended(turn.status) {
+            Engine.tell(session_id, .InterruptTurn { provider_thread: run.thread.clone(), provider_turn_id: turn.id.value.clone(), request_runtime_restart: true })
+        }
+        let ended = try run.lost(STORE_FAILED, false, false, now)
+        if ended is .Err(again) { std.Log.error("a run could not be settled", [std.log.Field.Str("run", run.run_id()), std.log.Field.Str("cause", again.message)]) }
+    }
+    []
+}
+
+priv fn store_event(session_id: str, e: contracts.ProviderAdapterV2Event, mut runs: Vec<Run>, now: contracts.DateTime, mut batch: Batch) needs { Engine, orch_model.Records, orch_model.EventSink, Positions, core.Bus, std.sys.Random, std.Log } fails { Broken } {
+    match e {
+        // Live output is never stored, so a flood of it cannot delay events.
+        .CommandOutputDelta(x) => {
+            let topic = orch_model.command_output_topic(x.thread_id.value, x.item_id.value)
+            if core.Bus.listeners(topic) > 0 { core.Bus.publish(core.Event { topic, json: contracts.encode(x) }) }
+            return
+        }
+        .PromptSuggestionUpdated(x) => {
+            core.Bus.publish(core.Event { topic: orch_model.suggestion_topic(x.thread_id.value), json: contracts.encode(contracts.OrchestrationV2PromptSuggestion { value: .Some(contracts.OrchestrationV2PromptSuggestion2 { run_id: x.run_id.clone(), text: x.text.clone() }) }) })
+            return
+        }
+        .BackgroundWorkLost(x) => {
+            batch.flush()?
+            note_lost_tasks(session_id, x.thread_id.value, x.provider_thread_id.value, x.tasks, now)?
+            return
+        }
+        .ProviderSessionUpdated(x) => {
+            batch.flush()?
+            Engine.set_session(session_id, x.provider_session)
+            if Engine.info(session_id) is .Some(i) { write_session(i, i.threads, false, x.provider_session, now)? }
+        }
+        .TurnTerminal(x) => Engine.mark_idle(session_id, x.provider_thread_id.value, x.run_ordinal, now.epoch_ms)
+        .TurnTerminal2(x) => Engine.mark_idle(session_id, x.provider_thread_id.value, x.run_ordinal, now.epoch_ms)
+        // A broken native thread must be resumed again before its next turn.
+        .ProviderThreadUpdated(x) => if x.provider_thread.status is .Error && x.provider_thread.app_thread_id is .Some(t) { Engine.set_loaded(session_id, t.value, .None) }
+        _ => {}
+    }
+    if session_scoped(e) is .Some(thread) {
+        let .Some(i) = Engine.info(session_id) else { return }
+        let needs_thread = match e { .ProviderThreadUpdated(_) => true, .TurnItemUpdated(x) => head(x.turn_item).kind == "command_execution", _ => false }
+        if needs_thread && !i.threads.contains(thread) { return }
+        batch.flush()?
+        let made = match (try normalize(Origin { session_id: session_id.clone(), instance_id: i.instance_id.clone(), thread_id: thread.clone() }, e, now)) { .Ok(v) => v.clone(), .Err(x) => fail read_broken(x) }
+        if !made.is_empty() { let _ = write(orch_model.Write { events: made, keep_answered_questions: true })? }
+        return
+    }
+    let ended: Vec<str> = []
+    for r in mut runs {
+        let .Some(out) = r.on_event(e, now, mut batch)? else { continue }
+        if out.interrupt is .Some(turn) { Engine.tell(session_id, .InterruptTurn { provider_thread: r.thread.clone(), provider_turn_id: turn.clone(), request_runtime_restart: false }) }
+        if out.done { ended.push(r.attempt_id()) }
+    }
+    if !ended.is_empty() { runs.retain { r => !ended.contains(r.attempt_id()) } }
+}
+
+/// The session's state on every thread it serves.
+fn write_session(i: Info, threads: Vec<str>, attached: bool, s: contracts.OrchestrationV2ProviderSession, now: contracts.DateTime) needs { orch_model.EventSink, std.sys.Random } fails { Broken } {
+    let events: Vec<contracts.OrchestrationV2DomainEvent> = []
+    for t in threads {
+        let env = Envelope { thread_id: t.clone(), driver: .Some(i.driver.clone()), instance_id: .Some(i.instance_id.clone()), session_id: .Some(i.session_id.clone()), at: now }
+        events.push(env.session(attached, s))
+    }
+    if !events.is_empty() { let _ = write(orch_model.Write { events })? }
+}

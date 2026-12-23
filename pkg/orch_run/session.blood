@@ -1,0 +1,223 @@
+/// Opening and ending sessions (`ProviderSessionManager.open`, `release`, `detach`).
+///
+/// Covers [[OpenRequest]], [[open_session]], [[run_session]], [[release]], [[detach]], [[release_idle]].
+namespace orch_run
+
+/// A failed open or operation, with what the user may read.
+pub struct SessionError {
+    pub message: str,
+    pub adapter: Option<orch_model.AdapterError> = .None,
+    pub workspace_missing: bool = false,
+}
+
+pub fn SessionError.requires_sign_in(e: SessionError) -> bool { match e.adapter { .Some(a) => a.requires_sign_in, .None => false } }
+
+pub fn adapter_error(a: orch_model.AdapterError) -> SessionError { SessionError { message: adapter_message(a), adapter: .Some(a.clone()) } }
+
+/// Closing a session waits this long for its process before its records are written anyway.
+const CLOSE_WAIT_MS: i64 = 30_000
+
+pub struct OpenRequest {
+    pub thread_id: str,
+    pub session_id: str,
+    pub selection: contracts.ModelSelection,
+    pub policy: contracts.ProviderAdapterV2RuntimePolicy,
+    pub expected_driver: Option<str> = .None,
+    pub resume_from: Option<contracts.OrchestrationV2ProviderSession> = .None,
+    pub native_thread_id: Option<str> = .None,
+    pub item_identity_v2: bool = false,
+}
+
+/// The session `r` asks for, started when it is not live.
+pub fn open_session(r: OpenRequest) -> Info needs { Engine, orch_model.Instances, orch_model.Records, orch_model.EventSink, core.Spawner, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { SessionError } {
+    if r.policy.cwd is .Some(cwd) && missing_folder(cwd) { fail SessionError { message: missing_workspace(cwd), workspace_missing: true } }
+    let deadline = core.now_ms() + CLOSE_WAIT_MS + 5000
+    loop {
+        if Engine.info(r.session_id) is .Some(i) { return join_session(i, r)? }
+        let instance = instance_for(r)?
+        let input = orch_model.OpenSession {
+            thread_id: r.thread_id.clone(), instance, provider_session_id: r.session_id.clone(), model_selection: r.selection.clone(), runtime_policy: r.policy.clone(),
+            resume_from: r.resume_from.clone(), initial_native_thread_id: r.native_thread_id.clone(), item_identity_v2: r.item_identity_v2,
+        }
+        if Engine.begin(input).is_some() { return start_session(r)? }
+        // Someone else is opening it, or it is still closing.
+        if Engine.closing(r.session_id).is_none() {
+            if Engine.await_open(r.session_id) is .Failed(e) { fail adapter_error(e) }
+        } else {
+            if core.now_ms() > deadline { fail SessionError { message: "The previous provider session is still stopping. Wait a moment and try again." } }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+    }
+}
+
+priv fn instance_for(r: OpenRequest) -> orch_model.Instance needs { orch_model.Instances } fails { SessionError } {
+    let id = r.selection.instance_id.value
+    let .Some(i) = orch_model.Instances.get(id) else {
+        fail SessionError { message: if id == "grok" { "The legacy Grok Build ACP integration was retired. Choose another provider to continue." } else { "No orchestration provider adapter is registered for $id." } }
+    }
+    expect_driver(r, i.driver)?
+    i.clone()
+}
+
+priv fn expect_driver(r: OpenRequest, driver: str) fails { SessionError } {
+    if r.expected_driver is .Some(want) && want != driver { fail SessionError { message: "This thread belongs to a different provider integration. Choose another provider to continue." } }
+}
+
+priv fn missing_folder(cwd: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(cwd)) { .Ok(s) => !(s.kind is .Dir), .Err(e) => e.kind is .NotFound }
+}
+pub fn missing_workspace(cwd: str) -> str { "The workspace folder no longer exists: $cwd" }
+
+priv fn join_session(i: Info, r: OpenRequest) -> Info needs { Engine, orch_model.EventSink, std.sys.Clock, std.sys.Random } fails { SessionError } {
+    expect_driver(r, i.driver)?
+    if !i.threads.contains(r.thread_id) {
+        if !i.shared() { fail SessionError { message: "Provider ${i.driver} does not support attaching multiple app threads to one session." } }
+        attach_thread(i, r.thread_id)?
+    }
+    Engine.touch(r.session_id, core.now_ms())
+    i.clone()
+}
+
+priv fn attach_thread(i: Info, thread_id: str) needs { Engine, orch_model.EventSink, std.sys.Clock, std.sys.Random } fails { SessionError } {
+    if !Engine.attach(i.session_id, thread_id) { return }
+    let stored = try write_session(i, [thread_id.clone()], true, i.session, contracts.DateTime { epoch_ms: core.now_ms() })
+    if stored is .Err(b) {
+        let _ = Engine.detach(i.session_id, thread_id)
+        fail SessionError { message: STORE_FAILED, adapter: .Some(orch_model.AdapterError.of(.OpenSession, i.driver, i.session_id, b.message)) }
+    }
+}
+
+priv fn start_session(r: OpenRequest) -> Info needs { Engine, orch_model.Records, orch_model.EventSink, core.Spawner, std.sys.Clock, std.sys.Random, std.Log } fails { SessionError } {
+    core.Spawner.start("orch_run.session", r.session_id)
+    if Engine.await_open(r.session_id) is .Failed(e) { fail adapter_error(e) }
+    let .Some(i) = Engine.info(r.session_id) else { fail SessionError { message: "The provider session ended while it started. Retry the turn." } }
+    let deleted = match (try orch_model.Records.find_thread(r.thread_id)) { .Ok(t) => match t { .Some(x) => x.deleted_at.is_some(), .None => false }, .Err(_) => false }
+    if deleted {
+        release(r.session_id, Closing { why: .ManualShutdown, detail: "The thread was deleted while its session opened." })
+        fail SessionError { message: "Thread ${r.thread_id} was deleted while its session opened." }
+    }
+    let stored = try write_session(i, [r.thread_id.clone()], true, i.session, contracts.DateTime { epoch_ms: core.now_ms() })
+    if stored is .Err(b) {
+        release(r.session_id, Closing { why: .RuntimeError, detail: "Failed to persist the provider-session attachment." })
+        fail SessionError { message: STORE_FAILED, adapter: .Some(orch_model.AdapterError.of(.OpenSession, i.driver, i.session_id, b.message)) }
+    }
+    i
+}
+
+/// One session from start to end, on its own thread.
+pub fn run_session(session_id: str) needs { Engine, orch_model.Adapters, orch_model.Records, orch_model.EventSink, std.sys.Clock, std.sys.Random, std.Log } {
+    let .Some(input) = Engine.take_open(session_id) else { return }
+    let ran = try orch_model.Adapters.run(input)
+    let error: Option<orch_model.AdapterError> = match ran { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
+    let driver: str = input.instance.driver.clone()
+    if Engine.last_info(session_id).is_none() {
+        Engine.remove(session_id, error ?? orch_model.AdapterError.of(.OpenSession, driver, session_id, "the adapter returned before the session opened"))
+        return
+    }
+    end_session(session_id, driver, error)
+}
+
+/// Settles what the ended session leaves: runs, requests and background work, then its own row.
+priv fn end_session(session_id: str, driver: str, error: Option<orch_model.AdapterError>) needs { Engine, orch_model.Records, orch_model.EventSink, std.sys.Clock, std.sys.Random, std.Log } {
+    let asked = Engine.closing(session_id)
+    let info = Engine.last_info(session_id)
+    let how: Closing = match asked {
+        .Some(c) => c.clone()
+        .None => {
+            let stopped = match info { .Some(i) => i.session.status is .Stopped, .None => false }
+            if error.is_none() && stopped { Closing { why: .ManualShutdown } } else {
+                let e = error ?? orch_model.AdapterError { raised_by_t3: true, ..orch_model.AdapterError.of(.EventStream, driver, session_id, "the provider event stream ended unexpectedly") }
+                std.Log.warn("a provider session failed", [std.log.Field.Str("session", session_id), std.log.Field.Str("message", e.message), std.log.Field.Str("cause", e.cause)])
+                Closing { why: .RuntimeError, detail: adapter_message(e) }
+            }
+        }
+    }
+    // From here nothing new is accepted.
+    let _ = Engine.close(session_id, how)
+    let now = contracts.DateTime { epoch_ms: core.now_ms() }
+    // At shutdown the runs stay as they are, for the next start to recover.
+    if how.why != .ServerShutdown {
+        let process_gone = asked.is_none() && error.is_some()
+        let message: str = if how.detail.is_empty() { "The provider event stream closed unexpectedly. Retry the turn; if it keeps failing, check the provider and server logs." } else { how.detail.clone() }
+        for r in Engine.take_runs(session_id) ?? [] {
+            let run = r.clone()
+            let detached = how.detached_thread == .Some(run.thread_id())
+            settle_lost(move run, message, process_gone, detached, now)
+        }
+        Engine.put_runs(session_id, [])
+        if info is .Some(i) { record_release(i, how, now) }
+    }
+    Engine.remove(session_id, orch_model.AdapterError { raised_by_t3: asked.is_some(), ..orch_model.AdapterError.of(.EventStream, driver, session_id, how.detail) })
+}
+
+/// Storage failures must not leave a run forever running: each write is tried for about two minutes.
+priv fn settle_lost(move run: Run, message: str, process_gone: bool, detached: bool, now: contracts.DateTime) needs { orch_model.Records, orch_model.EventSink, std.sys.Clock, std.sys.Random, std.Log } {
+    for attempt in 0..RETRIES {
+        let done = try run.lost(message, process_gone, detached, now)
+        let .Err(b) = done else { return }
+        wait_retry("a run could not be settled", run.run_id(), attempt, b)
+    }
+}
+
+priv fn record_release(i: Info, how: Closing, now: contracts.DateTime) needs { orch_model.Records, orch_model.EventSink, std.sys.Clock, std.sys.Random, std.Log } {
+    for attempt in 0..RETRIES {
+        let done = try write_release(i, how, now)
+        let .Err(b) = done else { return }
+        wait_retry("a session's end could not be stored", i.session_id, attempt, b)
+    }
+}
+
+const RETRIES: u64 = 7
+
+priv fn wait_retry(what: str, id: str, attempt: u64, b: Broken) needs { std.sys.Clock, std.Log } {
+    std.Log.warn(what, [std.log.Field.Str("id", id), std.log.Field.Uint("attempt", attempt), std.log.Field.Str("cause", b.message)])
+    let wait: u64 = std.num.min(1000 << attempt, 30_000)
+    std.sys.Clock.sleep(std.time.millis(wait.to_i64()))
+}
+
+/// Ends a session and waits until its records are stored.
+pub fn release(session_id: str, how: Closing) needs { Engine, std.sys.Clock, std.Log } {
+    if !Engine.close(session_id, how) && Engine.closing(session_id).is_none() { return }
+    let until = core.now_ms() + CLOSE_WAIT_MS
+    while Engine.closing(session_id).is_some() {
+        if core.now_ms() > until {
+            std.Log.warn("a provider session does not stop", [std.log.Field.Str("session", session_id)])
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Releases a session nobody used for its idle time, unless work still runs in it.
+pub fn release_idle(session_id: str, generation: u64) needs { Engine, std.sys.Clock, std.Log } {
+    if Engine.gone(session_id, generation) || Engine.is_busy(session_id) { return }
+    if background_work(session_id, .None, false) && Engine.pin(session_id, core.now_ms()) { return }
+    if Engine.is_busy(session_id) { return }
+    release(session_id, Closing { why: .IdleTimeout })
+}
+
+/// The thread leaves the session. An exclusive session ends with its thread.
+pub fn detach(session_id: str, thread_id: str, detail: str) needs { Engine, orch_model.Records, std.sys.Clock, std.Log } {
+    let .Some(i) = Engine.info(session_id) else { return }
+    if i.shared() {
+        let rows = try orch_model.Records.thread(thread_id, [.ProviderThreads, .ProviderTurns], orch_model.Filter {})
+        if rows is .Ok(p) {
+            for t in p.provider_threads {
+                let here = match t.provider_session_id { .Some(s) => s.value == session_id, .None => false }
+                if !here { continue }
+                for turn in p.provider_turns {
+                    if turn.status is .Running && turn.provider_thread_id.value == t.id.value {
+                        let _ = Engine.ask(session_id, .InterruptTurn { provider_thread: t.clone(), provider_turn_id: turn.id.value.clone(), request_runtime_restart: false }, INTERRUPT_MS)
+                    }
+                }
+                if i.traits.unload_thread { let _ = Engine.ask(session_id, .UnloadThread { provider_thread: t.clone(), await_closed: false, archive: false }, UNLOAD_MS) }
+            }
+        }
+    }
+    if !Engine.detach(session_id, thread_id) { return }
+    if i.shared() { Engine.touch(session_id, core.now_ms()) } else { release(session_id, Closing { why: .ManualShutdown, detail: detail.clone(), detached_thread: .Some(thread_id.clone()) }) }
+}
+
+/// A provider starved of memory can stop answering, so nobody waits on it without a bound.
+pub const INTERRUPT_MS: u64 = 15_000
+pub const UNLOAD_MS: u64 = 10_000

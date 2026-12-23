@@ -1,0 +1,106 @@
+/// The rows a dead process leaves open: its session, the requests only it could take an answer for,
+/// and work that ended with it.
+///
+/// Covers [[write_release]], [[note_lost_tasks]].
+namespace orch_run
+
+priv fn session_envelope(i: Info, thread_id: str, now: contracts.DateTime) -> Envelope {
+    Envelope { thread_id: thread_id.clone(), driver: .Some(i.driver.clone()), session_id: .Some(i.session_id.clone()), at: now }
+}
+
+fn write_release(i: Info, how: Closing, now: contracts.DateTime) needs { orch_model.Records, orch_model.EventSink, std.sys.Random } fails { Broken } {
+    let failed = how.why == .RuntimeError
+    let last = contracts.OrchestrationV2ProviderSession {
+        status: if failed { .Error } else { .Stopped }, extension_statuses: [], startup_phase: .None, startup_phase_thread_id: .None, updated_at: now,
+        last_error: if failed { .Some(if how.detail.is_empty() { "Provider runtime failed." } else { how.detail.clone() }) } else { .None }, ..i.session.clone()
+    }
+    write_session(i, i.threads, false, last, now)?
+    let threads: Vec<str> = i.threads.clone()
+    if how.detached_thread is .Some(t) && !threads.contains(t) { threads.push(t.clone()) }
+    for t in threads {
+        expire_requests(i, t, how, now)?
+        if i.traits.background_tasks_end_with_process { end_thread_work(i, t, now)? }
+    }
+}
+
+priv fn rows(thread_id: str, fields: Vec<orch_model.Field>, filter: orch_model.Filter) -> Option<contracts.OrchestrationV2ThreadProjection> needs { orch_model.Records } fails { Broken } {
+    match (try orch_model.Records.thread(thread_id, fields, filter)) {
+        .Ok(p) => .Some(p.clone())
+        .Err(.ThreadNotFound { .. }) => .None
+        .Err(e) => fail read_broken(e)
+    }
+}
+
+priv fn expire_requests(i: Info, thread_id: str, how: Closing, now: contracts.DateTime) needs { orch_model.Records, orch_model.EventSink, std.sys.Random } fails { Broken } {
+    let .Some(open) = rows(thread_id, [.RuntimeRequests], orch_model.Filter { runtime_request_statuses: .Some(["pending"]) })? else { return }
+    let mine: Vec<contracts.OrchestrationV2RuntimeRequest> = []
+    for r in open.runtime_requests { if r.response_capability is .Live(l) { if l.provider_session_id.value == i.session_id { mine.push(r.clone()) } } }
+    if mine.is_empty() { return }
+    let shown = rows(thread_id, [.Nodes, .TurnItems], orch_model.Filter {
+        node_ids: .Some([r.node_id.value.clone() for r in mine]), turn_item_request_ids: .Some([r.id.value.clone() for r in mine]), turn_item_types: .Some(["approval_request", "user_input_request"]),
+    })?
+    let failed = how.why == .RuntimeError
+    let reason: str = if failed { "Provider session failed before this runtime request was resolved." } else { "Provider session was closed before this runtime request was resolved." }
+    let env = session_envelope(i, thread_id, now)
+    let events: Vec<contracts.OrchestrationV2DomainEvent> = []
+    for r in mine {
+        events.push(env.of(.None, .Some(r.node_id.value.clone())).request(contracts.OrchestrationV2RuntimeRequest {
+            status: if how.why == .ManualShutdown || how.why == .ServerShutdown { .Cancelled } else { .Expired },
+            response_capability: .NotResumable(contracts.OrchestrationV2RuntimeRequestResponseCapabilityNotResumable { reason: reason.clone() }), resolved_at: .Some(now), ..r.clone()
+        }))
+    }
+    if shown is .Some(p) {
+        for n in p.nodes { events.push(env.of(run_or(n.run_id, .None), .Some(n.id.value.clone())).node(contracts.OrchestrationV2ExecutionNode { status: if failed { .Failed } else { .Cancelled }, completed_at: .Some(now), ..n.clone() })) }
+        for x in p.turn_items {
+            let h = head(x)
+            events.push(env.of(h.run_id, h.node_id).item(settled(x, if failed { .Failed } else { .Cancelled }, now)))
+        }
+    }
+    let _ = write(orch_model.Write { events })?
+}
+
+/// Dead processes report no endings: clear the roster, and interrupt open tool calls and subagents.
+priv fn end_thread_work(i: Info, thread_id: str, now: contracts.DateTime) needs { orch_model.Records, orch_model.EventSink, std.sys.Random } fails { Broken } {
+    let .Some(p) = rows(thread_id, [.ProviderThreads, .TurnItems, .Subagents], orch_model.Filter {
+        turn_item_types: .Some(["command_execution", "dynamic_tool", "subagent"]), turn_item_statuses: .Some(["pending", "running", "waiting"]), omit_settled_subagents: true,
+    })? else { return }
+    let env = session_envelope(i, thread_id, now)
+    let mine: Vec<str> = []
+    for t in p.provider_threads {
+        let here = match t.provider_session_id { .Some(s) => s.value == i.session_id, .None => false }
+        if !here { continue }
+        mine.push(t.id.value.clone())
+        if t.pending_background_tasks.is_empty() { continue }
+        let next = contracts.OrchestrationV2ProviderThread { pending_background_tasks: [], updated_at: now, ..t.clone() }
+        let _ = write(orch_model.Write { events: [Envelope { instance_id: .Some(t.provider_instance_id.value.clone()), ..env.clone() }.provider_thread(next)], guard: .ProviderThreadUnchanged(t.clone()) })?
+    }
+    for x in p.turn_items {
+        let h = head(x)
+        let here = match h.provider_thread_id { .Some(t) => mine.contains(t), .None => false }
+        // Started after the end: it belongs to a session that replaced this one.
+        if !here || (h.started_at ?? h.updated_at).epoch_ms > now.epoch_ms { continue }
+        let guard: orch_model.Guard = .TurnItemUnchanged(x.clone())
+        if x is .Subagent(s) {
+            if s.origin is .AppOwned { continue }
+            for a in p.subagents {
+                if a.id.value == s.subagent_id.value && work_active(a.status) {
+                    let on = env.of(run_or(a.run_id, .None), .Some(a.id.value.clone()))
+                    let _ = write(orch_model.Write { events: [on.subagent(contracts.OrchestrationV2Subagent { status: .Interrupted, completed_at: .Some(now), updated_at: now, ..a.clone() })], guard: .SubagentUnchanged(a.clone()) })?
+                }
+            }
+        }
+        let events: Vec<contracts.OrchestrationV2DomainEvent> = []
+        if h.node_id is .Some(n) {
+            if rows(thread_id, [.Nodes], orch_model.Filter { node_ids: .Some([n.clone()]) })? is .Some(q) {
+                for node in q.nodes { if node_active(node.status) { events.push(env.of(h.run_id, h.node_id).node(contracts.OrchestrationV2ExecutionNode { status: .Interrupted, completed_at: .Some(now), ..node.clone() })) } }
+            }
+        }
+        events.push(env.of(h.run_id, h.node_id).item(settled(x, .Interrupted, now)))
+        let _ = write(orch_model.Write { events, guard })?
+    }
+}
+
+/// A process exited under a live session with tasks the agent was waiting for.
+fn note_lost_tasks(session_id: str, thread_id: str, provider_thread_id: str, tasks: Vec<contracts.OrchestrationV2PendingBackgroundTask>, now: contracts.DateTime) needs { orch_model.Records, orch_model.EventSink, std.sys.Random, std.Log } fails { Broken } {
+    std.Log.warn("background work was lost with its process", [std.log.Field.Str("session", session_id), std.log.Field.Str("thread", thread_id), std.log.Field.Str("provider_thread", provider_thread_id), std.log.Field.Uint("tasks", tasks.len())])
+}
