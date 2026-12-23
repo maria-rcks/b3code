@@ -526,8 +526,9 @@ Expo account or Simlock gateway.
 - **Sign-in.** `providers.AuthFlows` is the state machine drivers build on; only Cursor signs in today (its own).
   ChatGPT (`CodexChatGptAuth`, codex), Antigravity and ACP registry sign-in belong to their packages. Stopping
   live sessions when credentials change and signing out from a chat prompt need orch-run.
-- **Managed installs.** `provider.install.*` is refused: `provider_antigravity.Runtime` exists but has no
-  `providers.Drivers` layer to answer it, and T3's managed Codex install is not ported.
+- **Managed installs** of Codex and Antigravity are answered by `codex_account` and `provider_antigravity`, each tested
+  against a local release server (`install_tests.blood`). Neither server takes a release host from the environment, so no
+  install was driven through the built binary or compared with TypeScript.
 - **Usage limits.** Reset-time fallbacks from hubs and live updates from running turns are not ported.
 - **Model manifest.** Claude's adapter block is checked by its driver only, which falls back to the bundled copy.
 - **Known wire differences.** Codex status has no `auth.canLogout` (Codex sign-out is not ported), an invalid
