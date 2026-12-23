@@ -1,0 +1,464 @@
+/// Rolling a thread back to a checkpoint and forking it. Both cut Pi's session tree at a user prompt;
+/// most of this proves that the cut keeps exactly the turns the checkpoint had, including for old
+/// threads whose turns were recorded without a session file.
+namespace provider_pi;
+
+const UNVERIFIED: str = "Pi rollback could not verify the retained session head"
+
+struct Recovered {
+    file: str
+    listing: Listing
+    retained: Retained
+}
+
+fn unverified() -> Failure { refused(UNVERIFIED) }
+
+fn completed_ms(turn: std.json.Value) -> Option<i64> { millis(text(turn, "completedAt")) }
+
+// ---- a short-lived Pi for forks ------------------------------------------------------------------
+
+/// A request on a second process. The session's own Pi keeps being served meanwhile.
+fn Adapter.side_request(mut a: Adapter, mut c: Conn, record: std.json.Value) -> std.json.Value needs { World } fails { Failure } {
+    let operation = text(record, "type")
+    let id = c.ask(record)?
+    let deadline = Link.now() + 30_000
+    loop {
+        if c.answers.shift_remove(id) is .Some(answer) {
+            return match answer {
+                .Ok(data) => data
+                .Err(f) => fail f
+            }
+        }
+        if c.failed is .Some(f) { fail f.clone() }
+        if Link.now() >= deadline { fail Failure { kind: .Timeout, operation, detail: "30000" } }
+        let lines: Vec<str> = []
+        let stream = Link.poll(c.process, 20, mut lines)
+        for line in lines { let _ = c.route(line) }
+        if stream is .Closed(why) { c.fail_with(rpc_failure("read", why)) }
+        if !a.conn.failed.is_some() { a.round(0) }
+    }
+}
+
+/// Copies a session into this directory with Pi's own `--fork`, cut before `boundary`. Pi's RPC alone
+/// would keep the source's directory.
+fn Adapter.fork_into_cwd(mut a: Adapter, source: str, boundary: Boundary, thread_created: str) -> str needs { World } fails { Failure } {
+    let launch = rpc_launch(LaunchInput {
+        binary: a.config.binary.clone()
+        cwd: a.cwd.clone()
+        args: a.launch_args.clone()
+        env: a.config.env.clone()
+        short_lived: true
+        no_extensions: true
+        no_tools: true
+    })
+    launch.args.push("--fork")
+    launch.args.push(source.clone())
+    let c = Conn { process: Link.spawn(launch)? }
+    let outcome = try a.fork_with(mut c, source, boundary, thread_created)
+    Link.stop(c.process)
+    match outcome {
+        .Ok(file) => file
+        .Err(f) => fail f
+    }
+}
+
+fn Adapter.fork_with(mut a: Adapter, mut c: Conn, source: str, boundary: Boundary, thread_created: str) -> str needs { World } fails { Failure } {
+    let entries: std.json.Value = if boundary is .Uncaptured { .. } { a.side_request(mut c, typed("get_entries").done())? } else { .Null }
+    if boundary.entry(thread_created, entries)? is .Some(id) {
+        let o = typed("fork")
+        o.s("entryId", id)
+        let result = a.side_request(mut c, o.done())?
+        if flag(result, "cancelled") { fail refused("A Pi extension cancelled the session fork") }
+    }
+    let state = a.side_request(mut c, typed("get_state").done())?
+    let .Some(file) = string_at(state, "sessionFile") else { fail refused("Pi fork did not create a distinct session file") }
+    if file == source { fail refused("Pi fork did not create a distinct session file") }
+    file
+}
+
+// ---- older session files -----------------------------------------------------------------------
+
+/// The session files beside `file`, newest first by name.
+fn sibling_files(file: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir = try { std.path.parent(file)? } catch { NotFound { .. } => return [] }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return [] }
+    let out: Vec<str> = []
+    for e in entries { if e.name.ends_with(".jsonl") { out.push(std.path.join(dir, e.name)) } }
+    out.sort()
+    out.reverse()
+    out
+}
+
+fn read_listing(file: str) -> Option<Listing> needs { std.sys.Fs } {
+    if read_file(file) is .Some(body) { .Some(listing_of_file(body)) } else { .None }
+}
+
+/// Old records hold entry ids without a file. Accepts a sibling only when both timestamped prompts
+/// are on its active branch.
+fn find_fork_session(current: str, id: str, turn: std.json.Value, target: std.json.Value) -> Option<str> needs { std.sys.Fs } {
+    let .Some(target_id) = turn_entry_id(target) else { return .None }
+    let .Some(from) = millis(text(target, "startedAt")) else { return .None }
+    let .Some(between) = completed_ms(target) else { return .None }
+    let .Some(to) = completed_ms(turn) else { return .None }
+    for file in sibling_files(current) {
+        if file == current { continue }
+        let .Some(l) = read_listing(file) else { continue }
+        if l.user_between(target_id, from, between) && l.user_between(id, between, to)
+            && l.reaches(l.leaf, .Some(id.clone())) && l.reaches(.Some(id.clone()), .Some(target_id.clone())) { return .Some(file.clone()) }
+    }
+    .None
+}
+
+fn find_checkpoint_session(boundary_file: str, target_id: str, from: i64, to: i64) -> Option<Recovered> needs { std.sys.Fs } fails { Failure } {
+    let best: Option<Recovered> = .None
+    for file in sibling_files(boundary_file) {
+        if file == boundary_file { continue }
+        let .Some(l) = read_listing(file) else { continue }
+        if !l.user_between(target_id, from, to) { continue }
+        let .Some(kept) = l.retained(target_id, .Some(to)) else { continue }
+        let better = best.is_none()
+        if best is .Some(b) {
+            if !same_history(l, .Some(kept.head.clone()), b.listing, .Some(b.retained.head.clone())) {
+                fail refused("Pi rollback found conflicting histories for the checkpoint")
+            }
+            better = b.retained.fork.is_some() && kept.fork.is_none()
+        }
+        if better { best = .Some(Recovered { file: file.clone(), listing: l, retained: kept }) }
+    }
+    best
+}
+
+// ---- rollback ----------------------------------------------------------------------------------
+
+fn Adapter.roll_back(mut a: Adapter, input: std.json.Value) -> std.json.Value needs { World } fails { Failure } {
+    if a.registering { fail refused("Cannot roll back a Pi thread during registration") }
+    let thread = get(input, "providerThread")
+    // A fresh runtime must load the saved session first. Not published: the caller stores the result.
+    if !a.has_thread && string_at(get(thread, "nativeThreadRef"), "nativeId").is_some() {
+        let app = if present(thread, "appThreadId") { get(thread, "appThreadId") } else { get(a.input, "threadId") }
+        let _ = a.register(app, thread, false)?
+    }
+    if !a.has_thread { fail refused("Pi session has no registered thread") }
+    if get(a.thread, "id") != get(thread, "id") { fail refused("Pi rollback requested for a thread this session does not host") }
+    if a.active.is_some() { fail refused("Cannot roll back while a Pi turn is active") }
+    if a.wake.is_some() { fail refused("Cannot roll back while native Pi work awaits a turn") }
+    if a.rolling_back || a.registering || a.closed || a.stop_requested { fail refused("Pi rollback ownership changed before its fork could start") }
+    a.rolling_back = true
+    let switched = false
+    let outcome = try a.roll_back_now(input, mut switched)
+    a.rolling_back = false
+    match outcome {
+        .Ok(snapshot) => snapshot
+        .Err(f) => {
+            if switched { a.terminate() }
+            fail f
+        }
+    }
+}
+
+struct Cut {
+    boundary: Boundary
+    source: Option<str>
+    recovered: Option<Recovered> = .None
+}
+
+fn Adapter.current_listing(mut a: Adapter) -> Option<Listing> needs { World } fails { Failure } {
+    listing_of(a.request(typed("get_entries").done(), REQUEST_TIMEOUT_MS)?)
+}
+
+fn Adapter.is_current(a: Adapter, file: str) -> bool {
+    if a.native_file() is .Some(current) { absolute(a.cwd, file) == absolute(a.cwd, current) } else { false }
+}
+
+fn Adapter.listing_in(mut a: Adapter, file: str) -> Option<Listing> needs { World } fails { Failure } {
+    if a.is_current(file) { a.current_listing()? } else { read_listing(absolute(a.cwd, file)) }
+}
+
+/// A previous fork can carry the checkpoint into the session with the discard boundary.
+fn carries(listing: Option<Listing>, target_id: str, boundary: Boundary) -> bool {
+    let .Some(l) = listing else { return false }
+    if !l.has(target_id) { return false }
+    let from = l.leaf.clone()
+    if boundary is .Entry { id, .. } {
+        if !l.has(id) || !l.reaches(l.leaf, .Some(id.clone())) { return false }
+        from = .Some(id.clone())
+    }
+    l.reaches(from, .Some(target_id.clone()))
+}
+
+fn boundary_turn(b: Boundary) -> std.json.Value {
+    match b {
+        .Nothing => .Null
+        .Entry { turn, .. } => turn.clone()
+        .Uncaptured { turn, .. } => turn.clone()
+    }
+}
+
+/// Decides which file to cut and where.
+fn Adapter.plan_cut(mut a: Adapter, input: std.json.Value, target: std.json.Value) -> Cut needs { World } fails { Failure } {
+    let turns = items_at(input, "providerThreadTurns")
+    let first = boundary_of(target, turns, .None)
+    let target_file = turn_file(target)
+    let target_id = turn_entry_id(target)
+    let boundary_file = turn_file(boundary_turn(first))
+    let cut = Cut { boundary: first.clone(), source: if target_file.is_some() { target_file.clone() } else { boundary_file.clone() } }
+    if target_file is .Some(file) {
+        if boundary_file is .Some(other) {
+            if absolute(a.cwd, other) != absolute(a.cwd, file) {
+                let carried = false
+                if target_id is .Some(id) { carried = carries(a.listing_in(other)?, id, first) }
+                if carried { cut.source = .Some(other) } else { cut.boundary = boundary_of(target, turns, target_file) }
+            }
+        }
+        return cut
+    }
+    let current = a.native_file()
+    if cut.source.is_none() && cut.boundary is .Entry { id, turn, target: kept } {
+        if current is .Some(file) {
+            if turn_entry_id(kept).is_some() && present(kept, "startedAt") && present(kept, "completedAt") && present(turn, "completedAt") {
+                // The saved file avoids sending the whole tree over RPC before forking.
+                if read_listing(absolute(a.cwd, file)) is .Some(live) {
+                    if !live.has(id) { cut.source = find_fork_session(file, id, turn, kept) }
+                }
+            }
+        }
+    }
+    let candidate = if cut.source.is_some() { cut.source.clone() } else { current }
+    let .Some(file) = candidate else { return cut }
+    let .Some(id) = target_id else { return cut }
+    let .Some(started) = millis(text(target, "startedAt")) else { return cut }
+    let .Some(completed) = completed_ms(target) else { return cut }
+    let .Some(l) = a.listing_in(file)? else { fail unverified() }
+    let cut_at: Option<str> = if cut.boundary is .Entry { id: entry, .. } { .Some(entry.clone()) } else { .None }
+    let missing = !l.has(id)
+    if cut_at is .Some(entry) { if !l.has(entry) { missing = true } } else if !l.reaches(l.leaf, .Some(id.clone())) { missing = true }
+    if missing {
+        let previous: std.json.Value = .Null
+        for turn in turns {
+            if ordinal_of(turn) < ordinal_of(target) && (previous.is_null() || ordinal_of(turn) > ordinal_of(previous)) { previous = turn.clone() }
+        }
+        let earliest = completed_ms(previous) ?? millis(text(get(input, "providerThread"), "createdAt")) ?? started
+        let found = find_checkpoint_session(absolute(a.cwd, file), id, std.num.min<i64>(earliest, started), completed)?
+        let .Some(r) = found else { fail refused("Pi rollback entry was not found in a session") }
+        cut.source = .Some(r.file.clone())
+        cut.recovered = .Some(r)
+        cut.boundary = .Nothing
+        return cut
+    }
+    if cut_at is .Some(entry) { if entry == id || !l.reaches(.Some(entry.clone()), .Some(id.clone())) { fail unverified() } }
+    cut
+}
+
+/// The prompt to fork at when the source file must be proven to end at the checkpoint.
+fn verified_fork(data: std.json.Value, boundary: Boundary, target: std.json.Value, anchor: Option<str>) -> Option<str> fails { Failure } {
+    let .Some(l) = listing_of(data) else { fail unverified() }
+    if anchor is .Some(id) { if !l.has(id) { fail unverified() } }
+    let .Some(walk) = l.walk(l.leaf, anchor) else { fail unverified() }
+    if !walk.reached { fail unverified() }
+    // A handoff can leave a prompt before the next recorded turn in this file.
+    let i = walk.users.len()
+    while i > 0 {
+        i -= 1
+        let id = walk.users[i].clone()
+        if boundary is .Entry { id: entry, .. } { if entry == id { return .Some(id) } }
+        let .Some(at) = l.at(id) else { fail unverified() }
+        let .Some(end) = completed_ms(target) else { fail unverified() }
+        if at >= end { return .Some(id) }
+    }
+    .None
+}
+
+fn Adapter.attach(mut a: Adapter, file: str) needs { World } fails { Failure } {
+    let state = a.request(typed("get_state").done(), REQUEST_TIMEOUT_MS)?
+    let attached = string_at(state, "sessionFile")
+    if attached is .Some(live) { if absolute(a.cwd, live) == absolute(a.cwd, file) { return } }
+    fail refused("Pi rollback did not attach the source session file")
+}
+
+fn Adapter.roll_back_now(mut a: Adapter, input: std.json.Value, mut switched: bool) -> std.json.Value needs { World } fails { Failure } {
+    let bound = a.thread_serial
+    let created = text(get(input, "providerThread"), "createdAt")
+    let turns = items_at(input, "providerThreadTurns")
+    let goal = get(input, "target")
+    let target: std.json.Value = if text(goal, "type") == "provider_turn" { get(goal, "providerTurn") } else { .Null }
+    let target_id = turn_entry_id(target)
+    let target_file = turn_file(target)
+    let cut = a.plan_cut(input, target)?
+    let moved = false
+    if cut.source is .Some(source) {
+        if !a.is_current(source) {
+            let file = a.file_in_cwd(source, created)?
+            // Pi can change files before its answer arrives.
+            switched = true
+            moved = true
+            let o = typed("switch_session")
+            o.s("sessionPath", file)
+            if flag(a.lifecycle(o.done())?, "cancelled") {
+                switched = false
+                fail refused("A Pi extension cancelled the session switch")
+            }
+            a.attach(file)?
+        }
+    }
+    let left_file = false
+    if target_file is .Some(file) {
+        let wanted = absolute(a.cwd, file)
+        if cut.source is .Some(source) {
+            if absolute(a.cwd, source) == wanted {
+                for turn in turns {
+                    if ordinal_of(turn) <= ordinal_of(target) { continue }
+                    if turn_file(turn) is .Some(other) { if absolute(a.cwd, other) != wanted { left_file = true } }
+                }
+            }
+        }
+    }
+    let nothing = cut.boundary is .Nothing
+    let verify = left_file || (nothing && moved)
+    if nothing && !verify && cut.recovered.is_none() { return snapshot_of(a.thread, []) }
+
+    let fork_at: Option<str> = .None
+    if cut.recovered is .Some(r) {
+        let source = a.current_listing()?
+        let .Some(l) = source else { fail unverified() }
+        let .Some(kept) = l.retained(target_id ?? "", completed_ms(target)) else { fail unverified() }
+        if !same_history(l, .Some(kept.head.clone()), r.listing, .Some(r.retained.head.clone())) { fail unverified() }
+        fork_at = kept.fork
+    } else {
+        let data: std.json.Value = .Null
+        if verify {
+            data = a.request(typed("get_entries").done(), REQUEST_TIMEOUT_MS)?
+            fork_at = verified_fork(data, cut.boundary, target, a.anchor(turns, target))?
+        }
+        if fork_at.is_none() && !nothing {
+            if data.is_null() && cut.boundary is .Uncaptured { .. } { data = a.request(typed("get_entries").done(), REQUEST_TIMEOUT_MS)? }
+            fork_at = cut.boundary.entry(created, data)?
+        }
+    }
+    if fork_at is .Some(id) {
+        let o = typed("fork")
+        o.s("entryId", id)
+        if flag(a.lifecycle(o.done())?, "cancelled") { fail refused("A Pi extension cancelled the session fork") }
+    }
+    a.adopt_fork(bound, cut.recovered)?
+}
+
+/// Without a captured checkpoint prompt, verify back to an earlier one in the same file, or to the
+/// root when none was captured.
+fn Adapter.anchor(a: Adapter, turns: Vec<std.json.Value>, target: std.json.Value) -> Option<str> {
+    if turn_entry_id(target) is .Some(id) { return .Some(id) }
+    let .Some(file) = turn_file(target) else { return .None }
+    let best: std.json.Value = .Null
+    for turn in turns {
+        if ordinal_of(turn) >= ordinal_of(target) || turn_entry_id(turn).is_none() { continue }
+        let .Some(other) = turn_file(turn) else { continue }
+        if absolute(a.cwd, other) != absolute(a.cwd, file) { continue }
+        if best.is_null() || ordinal_of(turn) > ordinal_of(best) { best = turn.clone() }
+    }
+    turn_entry_id(best)
+}
+
+/// Binds the thread to the session Pi is on after the cut.
+fn Adapter.adopt_fork(mut a: Adapter, bound: u64, recovered: Option<Recovered>) -> std.json.Value needs { World } fails { Failure } {
+    let state = match (try a.request(typed("get_state").done(), REQUEST_TIMEOUT_MS)) {
+        .Ok(data) => data
+        .Err(f) => {
+            a.has_thread = false
+            fail f
+        }
+    }
+    let .Some(file) = string_at(state, "sessionFile") else {
+        a.has_thread = false
+        fail refused("Pi fork did not return a persisted session file")
+    }
+    let read = try a.request(typed("get_entries").done(), REQUEST_TIMEOUT_MS)
+    let known = read.is_ok()
+    let entries: std.json.Value = match read {
+        .Ok(data) => data
+        .Err(_) => .Null
+    }
+    let leaf = string_at(entries, "leafId")
+    if recovered is .Some(r) {
+        let proven = if listing_of(entries) is .Some(l) { same_history(l, leaf, r.listing, .Some(r.retained.head.clone())) } else { false }
+        if !proven {
+            a.has_thread = false
+            fail unverified()
+        }
+    }
+    // Answers skip the queue: handle what Pi wrote before them while the old binding still holds.
+    if a.conn.failed.is_some() { fail refused("Pi transport closed during rollback") }
+    a.drain("")
+    if a.wake is .Some(w) {
+        a.stop_wake(w.serial)
+        fail refused("Native Pi work started while rollback was changing the session")
+    }
+    if a.thread_serial != bound || !a.has_thread || a.active.is_some() || a.closed || a.stop_requested {
+        fail refused("Pi rollback ownership changed during its fork")
+    }
+    a.last_native = .Some(file.clone())
+    a.applied_model = ""
+    a.applied_thinking = ""
+    a.applied_name = .None
+    a.last_leaf = leaf.clone()
+    a.leaf_stale = !known
+    let patch = obj()
+    patch.v("nativeThreadRef", strong(file))
+    patch.v("nativeConversationHeadRef", if leaf is .Some(id) { strong(id) } else { .Null })
+    a.update_thread(patch.done(), .None)
+    snapshot_of(a.thread, [])
+}
+
+// ---- fork --------------------------------------------------------------------------------------
+
+fn Adapter.fork_thread(mut a: Adapter, input: std.json.Value) -> std.json.Value needs { World } fails { Failure } {
+    if a.active.is_some() { fail refused("Cannot fork while a Pi turn is active") }
+    let source = get(input, "sourceProviderThread")
+    let .Some(current) = string_at(get(source, "nativeThreadRef"), "nativeId") else { fail refused("Pi fork source has no session file") }
+    let turns: Vec<std.json.Value> = []
+    let target: std.json.Value = .Null
+    for turn in items_at(input, "sourceProviderTurns") {
+        if get(turn, "providerThreadId") != get(source, "id") { continue }
+        if has(input, "providerTurnId") && get(turn, "id") == get(input, "providerTurnId") && target.is_null() { target = turn.clone() }
+        turns.push(turn.clone())
+    }
+    if has(input, "providerTurnId") && target.is_null() { fail refused("Pi fork target turn is missing") }
+    let target_file = turn_file(target)
+    let boundary: Boundary = if target.is_null() { .Nothing } else { boundary_of(target, turns, target_file) }
+    let boundary_file = turn_file(boundary_turn(boundary))
+    let created = text(source, "createdAt")
+    let origin = current.clone()
+    if boundary_file is .Some(file) { origin = file.clone() }
+    if target_file is .Some(file) { origin = file.clone() }
+    let forked = try a.fork_into_cwd(origin, boundary, created)
+    let file: str = match forked {
+        .Ok(made) => made
+        .Err(f) => a.fork_older(f, current, boundary, boundary_file.is_some(), created)?
+    }
+    let now = now_iso()
+    let from = obj()
+    from.v("providerThreadId", get(source, "id"))
+    if has(input, "providerTurnId") { from.v("providerTurnId", get(input, "providerTurnId")) }
+    let patch = obj()
+    patch.s("id", provider_thread_id(file))
+    patch.v("appThreadId", get(input, "targetThreadId"))
+    patch.v("providerSessionId", get(a.input, "providerSessionId"))
+    patch.s("providerInstanceId", a.config.instance_id)
+    patch.v("ownerNodeId", get(input, "ownerNodeId"))
+    patch.v("nativeThreadRef", strong(file))
+    patch.null("nativeConversationHeadRef")
+    patch.null("firstRunOrdinal")
+    patch.null("lastRunOrdinal")
+    patch.v("handoffIds", list([]))
+    patch.v("pendingBackgroundTasks", list([]))
+    patch.v("forkedFrom", from.done())
+    patch.s("createdAt", now)
+    patch.s("updatedAt", now)
+    a.register(get(input, "targetThreadId"), merged(source, patch.done()), false)?
+}
+
+/// An entry recorded without its file may live in an older session beside the current one.
+fn Adapter.fork_older(mut a: Adapter, first: Failure, current: str, boundary: Boundary, has_file: bool, created: str) -> str needs { World } fails { Failure } {
+    let .Entry { id, turn, target } = boundary else { fail first.clone() }
+    if has_file || first.kind != .Rpc || first.operation != "fork" || first.detail != "Invalid entry ID for forking" { fail first.clone() }
+    let .Some(file) = find_fork_session(current, id, turn, target) else { fail first.clone() }
+    a.fork_into_cwd(file, boundary, created)?
+}

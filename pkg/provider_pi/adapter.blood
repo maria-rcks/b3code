@@ -1,0 +1,546 @@
+/// One Pi session behind the provider adapter: `PiAdapterV2` as a state machine. Calls from the
+/// orchestrator and Pi's records go in; `ProviderAdapterV2Event`s (as wire JSON) go to [[Link.emit]].
+///
+/// One loop owns an `Adapter`. A call that waits for Pi keeps running rounds, so events, dialogs and
+/// other calls go on meanwhile, except while an event is being handled (`locked`): those stay queued,
+/// as the TypeScript adapter's permit does it.
+namespace provider_pi;
+
+const REQUEST_TIMEOUT_MS: u64 = 15_000
+const SESSION_TIMEOUT_MS: u64 = 60_000
+const SHORT_TIMEOUT_MS: u64 = 2_000
+const STREAM_FLUSH_MS: i64 = 50
+const PROBE_ATTEMPTS: u64 = 3
+const PROBE_RETRY_MS: i64 = 100
+const IDLE_POLL_MS: u64 = 60_000
+
+/// Follows Pi's own default model instead of choosing one.
+const INHERIT_MODEL: str = "default"
+
+const UNOWNED_WORK: str = "Pi started agent work outside an active T3 turn. The session was stopped to prevent invisible tool execution."
+
+pub struct Config {
+    instance_id: str = "pi"
+    binary: str = "pi"
+    /// The user's launch arguments as typed.
+    launch_args: str = ""
+    /// The server's environment with the instance's variables applied.
+    env: agentproc.Env
+    /// Where a session without a working directory runs.
+    server_cwd: str = "."
+    /// Holds the extension file Pi loads.
+    cache_dir: str
+    /// T3's MCP endpoint and `Authorization` header for this thread, or "".
+    mcp_endpoint: str = ""
+    mcp_authorization: str = ""
+    /// Whether the host starts turns for work Pi begins by itself.
+    adopts_wakes: bool = true
+}
+
+@derive(Copy, Eq)
+enum StreamKind {
+    Message
+    Reasoning
+}
+
+/// One streamed text or thinking block.
+struct Block {
+    id: str
+    kind: StreamKind
+    text: str = ""
+    done: bool = false
+    /// When the next partial text is due, or 0.
+    flush_at: i64 = 0
+    published: bool = false
+    started: str
+}
+
+struct Compaction {
+    item: str
+    started: str
+}
+
+struct Retry {
+    attempt: u64
+    max_attempts: u64
+    delay_ms: Option<u64>
+    failure: std.json.Value
+    started: str
+    ordinal: u64
+}
+
+/// What the session tree says about a finished turn.
+struct TreeRefs {
+    /// `.None` keeps the synthetic ref; `null` means the turn left nothing on the active branch.
+    turn_ref: Option<std.json.Value>
+    leaf: Option<str>
+    retained: Option<Vec<str>>
+}
+
+struct Turn {
+    input: std.json.Value
+    id: str
+    record: std.json.Value
+    ordinals: Map<str, u64> = Map.new()
+    next_ordinal: u64
+    message_ordinal: u64 = 0
+    blocks: Vec<Block> = []
+    args: Map<str, std.json.Value> = Map.new()
+    tool_started: Map<str, str> = Map.new()
+    output_bytes: Map<str, u64> = Map.new()
+    interrupted: bool = false
+    aborted: bool = false
+    /// Pi has started agent work for this turn.
+    active: bool = false
+    adopted_wake: bool = false
+    maybe_command_only: bool = false
+    after_tokens: Option<u64> = .None
+    live_tokens: Option<u64> = .None
+    usage: std.json.Value = .Null
+    probe_generation: u64 = 0
+    /// Settled once; an extension may still start compaction right after `agent_settled`.
+    settle_when_idle: bool = false
+    /// Pi fails a cancelled compact's response too; that is a stop, not a turn failure.
+    compaction_cancelled: bool = false
+    compact_in_flight: bool = false
+    compaction: Option<Compaction> = .None
+    retry: Option<Retry> = .None
+    failure: std.json.Value = .Null
+    rejected: std.json.Value = .Null
+    /// Steers Pi queued in send order; it reads them at a step boundary.
+    unread: Vec<str> = []
+    stop_captured: bool = false
+    stop_refs: Option<TreeRefs> = .None
+    /// The provider/model Pi reported on its latest assistant message.
+    model: str = ""
+}
+
+/// An extension dialog waiting for the user.
+struct Dialog {
+    native_id: str
+    method: str
+    approval_key: str
+    expires_at: Option<i64>
+    request: std.json.Value
+    node: std.json.Value
+    item: std.json.Value
+    route: Option<Route>
+}
+
+/// A prompt to send or already sent. `turn_start` prompts begin a turn, others steer it.
+struct Prompt {
+    turn: str
+    starts: bool
+    record: std.json.Value
+    message_id: str = ""
+    id: str = ""
+}
+
+struct SentCompact {
+    turn: str
+    starts: bool
+}
+
+/// Work Pi began without a turn, held until the host starts one.
+struct Wake {
+    serial: u64
+    thread_serial: u64
+    events: Vec<std.json.Value>
+}
+
+/// An async pi-subagents run launched in this session.
+struct AsyncRun {
+    turn: u64
+    tool: str
+    emitted: Map<str, str> = Map.new()
+}
+
+struct StatusReset {
+    previous: Vec<std.json.Value>
+    touched: Map<str, bool> = Map.new()
+}
+
+@derive(Copy)
+struct ProbeRetry {
+    turn: u64
+    attempt: u64
+    at: i64
+}
+
+enum Queued {
+    Record(std.json.Value)
+    Probed(Probe, Option<std.json.Value>)
+    Expired(str)
+    FlushErrors
+}
+
+pub struct Adapter {
+    priv config: Config
+    /// `openSession`'s input.
+    priv input: std.json.Value
+    priv cwd: str
+    priv launch_args: Vec<str>
+    priv extension_path: str
+    priv session: std.json.Value
+    priv conn: Conn
+    priv queue: Vec<Queued> = []
+    priv queue_at: u64 = 0
+    /// An event is being handled, or a call holds events back.
+    priv locked: bool = false
+
+    priv turns: Vec<Turn> = []
+    priv active: Option<u64> = .None
+    priv has_thread: bool = false
+    priv thread: std.json.Value = .Null
+    /// Moves whenever another thread is bound.
+    priv thread_serial: u64 = 0
+    /// Files an extension moved this thread off; queued turns may still name them.
+    priv superseded: Vec<str> = []
+
+    priv dialogs: Map<str, Dialog> = Map.new()
+    /// Custom answers waiting for their follow-up input, by title prefix, first in first out.
+    priv follow_ups: Map<str, Vec<str>> = Map.new()
+    priv approvals: Map<str, bool> = Map.new()
+    priv runs: Map<str, AsyncRun> = Map.new()
+    /// The launch snapshot arrives before the tool result that names its run.
+    priv run_snapshot: Vec<std.json.Value> = []
+    priv probe_retries: Vec<ProbeRetry> = []
+
+    priv registration_attempted: bool = false
+    priv registering: bool = false
+    priv last_native: Option<str> = .None
+    /// The first request of a session spawned with `--session` may find Pi gone and start again.
+    priv initial_pending: bool = false
+    priv initial_started: bool = false
+    priv stop_requested: bool = false
+    priv unowned_work: bool = false
+    /// Pi's end has been reported.
+    priv retired: bool = false
+    priv closed: bool = false
+    priv wake: Option<Wake> = .None
+    priv wake_serial: u64 = 0
+    priv status_reset: Option<StatusReset> = .None
+    priv rolling_back: bool = false
+
+    priv applied_model: str = ""
+    priv applied_thinking: str = ""
+    priv tier_may_be_set: bool = false
+    priv applied_name: Option<str> = .None
+    priv base_model: Option<(str, str)> = .None
+    priv base_thinking: Option<str> = .None
+    priv window: Option<u64> = .None
+    priv windows: Map<str, u64> = Map.new()
+    priv models: Option<Vec<std.json.Value>> = .None
+
+    priv early_errors: Vec<std.json.Value> = []
+    priv last_leaf: Option<str> = .None
+    /// A failed read left the turn boundary unknown; the next capture lists everything.
+    priv leaf_stale: bool = false
+
+    priv next_prompt: u64 = 0
+    priv sent_prompts: Vec<Prompt> = []
+    priv sent_compacts: Vec<SentCompact> = []
+    /// Pi rejects every prompt while it compacts, so they are held until it ends.
+    priv compacting: bool = false
+    priv held: Vec<Prompt> = []
+    priv rejected_held: u64 = 0
+    /// A prompt just released has not started its run, so a settle probe would see Pi idle.
+    priv released_turn: str = ""
+}
+
+// ---- events out --------------------------------------------------------------------------------
+
+fn event(kind: str) -> Obj {
+    let o = typed(kind)
+    o.s("driver", "pi")
+    o
+}
+
+fn emit(kind: str, field: str, value: std.json.Value) needs { Link } {
+    let o = event(kind)
+    o.v(field, value)
+    Link.emit(o.done())
+}
+
+fn emit_in(thread: std.json.Value, kind: str, field: str, value: std.json.Value) needs { Link } {
+    let o = event(kind)
+    o.v("threadId", thread)
+    o.v(field, value)
+    Link.emit(o.done())
+}
+
+fn Adapter.publish_session(a: Adapter) needs { Link } { emit("provider_session.updated", "providerSession", a.session) }
+
+/// Moves the session to `status`. `error` replaces `lastError`.
+fn Adapter.set_session(mut a: Adapter, status: str, error: std.json.Value) needs { Link } {
+    a.session = with(with(with(a.session, "status", jstr(status)), "lastError", error), "updatedAt", jstr(now_iso()))
+    if status == "stopped" || a.retired || a.unowned_work { a.session = with(a.session, "extensionStatuses", list([])) }
+    a.publish_session()
+}
+
+fn Adapter.last_error(a: Adapter) -> std.json.Value { get(a.session, "lastError") }
+
+fn Adapter.set_phase(mut a: Adapter, phase: str) needs { Link } {
+    if text(a.session, "startupPhase") == phase { return }
+    a.session = without(a.session, "startupPhase")
+    if !phase.is_empty() { a.session = with(a.session, "startupPhase", jstr(phase)) }
+    a.session = with(a.session, "updatedAt", jstr(now_iso()))
+    a.publish_session()
+}
+
+fn Adapter.update_thread(mut a: Adapter, patch: std.json.Value, retained: Option<Vec<str>>) needs { Link } {
+    a.thread = with(merged(a.thread, patch), "updatedAt", jstr(now_iso()))
+    let o = event("provider_thread.updated")
+    o.v("providerThread", a.thread)
+    if retained is .Some(ids) { o.v("retainedNativeTurnIds", strings(ids)) }
+    Link.emit(o.done())
+}
+
+fn Adapter.native_file(a: Adapter) -> Option<str> { string_at(get(a.thread, "nativeThreadRef"), "nativeId") }
+
+// ---- the loop ----------------------------------------------------------------------------------
+
+fn Adapter.push(mut a: Adapter, move item: Queued) { a.queue.push(item) }
+
+fn Adapter.has_queued(a: Adapter) -> bool { a.queue_at < a.queue.len() }
+
+/// Reads what Pi wrote, waiting up to `wait_ms` when there is nothing.
+fn Adapter.receive(mut a: Adapter, wait_ms: u64) needs { Link } {
+    if a.conn.failed.is_some() { return }
+    let lines: Vec<str> = []
+    let stream = Link.poll(a.conn.process, wait_ms, mut lines)
+    for line in lines {
+        match a.conn.route(line) {
+            .Nothing => {}
+            .Event(record) => a.push(.Record(record))
+            .Probed(probe, data) => a.push(.Probed(probe, data))
+        }
+    }
+    if stream is .Closed(why) { a.conn.fail_with(rpc_failure("read", why)) }
+}
+
+/// Milliseconds until something is due, at most `most`.
+fn Adapter.until_due(a: Adapter, most: u64) -> u64 needs { Link } {
+    let now = Link.now()
+    let due = now + most.to_i64()
+    if a.active is .Some(t) {
+        for b in a.turns[t].blocks { if b.flush_at > 0 && b.flush_at < due { due = b.flush_at } }
+    }
+    for d in a.dialogs.values_view() { if d.expires_at is .Some(at) { if at < due { due = at } } }
+    for p in a.conn.probes.values_view() { if p.deadline < due { due = p.deadline } }
+    for r in a.probe_retries { if r.at < due { due = r.at } }
+    if due <= now { 0 } else { (due - now).to_u64() }
+}
+
+fn Adapter.run_timers(mut a: Adapter) needs { World } {
+    let now = Link.now()
+    if a.active is .Some(t) {
+        for i in 0..a.turns[t].blocks.len() {
+            let due = a.turns[t].blocks[i].flush_at
+            if due == 0 || due > now { continue }
+            a.turns[t].blocks[i].flush_at = 0
+            // Gemini sends an empty text part on tool-use steps; do not show an empty message.
+            if !a.turns[t].blocks[i].text.is_empty() { a.emit_block(t, i, true) }
+        }
+    }
+    let expired: Vec<str> = []
+    a.dialogs.for_each { id, d => if d.expires_at is .Some(at) { if at <= now { expired.push(id.clone()) } } }
+    for id in expired {
+        if a.dialogs.lookup(id) is .Some(d) {
+            d.expires_at = .Some(std.i64.MAX)
+            a.dialogs.insert(id.clone(), d)
+            a.push(.Expired(id.clone()))
+        }
+    }
+    let late: Vec<str> = []
+    a.conn.probes.for_each { id, p => if p.deadline <= now { late.push(id.clone()) } }
+    for id in late { if a.conn.probes.shift_remove(id) is .Some(p) { a.push(.Probed(p, .None)) } }
+    let i: u64 = 0
+    while i < a.probe_retries.len() {
+        if a.probe_retries[i].at > now {
+            i += 1
+            continue
+        }
+        let .Ok(r) = try a.probe_retries.remove(i) else { return }
+        if a.active == .Some(r.turn) { a.probe_idle(r.turn, true, r.attempt) }
+    }
+}
+
+/// Handles queued records one at a time until none is left or `answered` arrives.
+fn Adapter.drain(mut a: Adapter, answered: str) needs { World } {
+    while a.has_queued() {
+        if !answered.is_empty() && a.conn.answers.contains(answered) { return }
+        let item = std.mem.replace(mut a.queue[a.queue_at], .FlushErrors)
+        a.queue_at += 1
+        if a.queue_at == a.queue.len() {
+            a.queue.clear()
+            a.queue_at = 0
+        }
+        a.locked = true
+        a.before(item)
+        a.handle(item)
+        a.released_turn = ""
+        a.locked = false
+    }
+}
+
+/// Runs calls that arrived, unless an event is being handled.
+fn Adapter.serve(mut a: Adapter) needs { World } {
+    while Link.next_call() is .Some(c) {
+        let outcome: Outcome = try { Outcome.Done(a.call(c.op, c.input)?) } catch { f => .Failed(f) }
+        Link.answer(c.ticket, outcome)
+    }
+}
+
+/// One round: read, run timers, handle events and calls. The session loop repeats this; a waiting
+/// call does too.
+pub fn Adapter.round(mut a: Adapter, wait_ms: u64) needs { World } { a.round_for("", wait_ms) }
+
+fn Adapter.round_for(mut a: Adapter, answered: str, wait_ms: u64) needs { World } {
+    let wait: u64 = if !a.locked && a.has_queued() { 0 } else { a.until_due(wait_ms) }
+    a.receive(wait)
+    if !answered.is_empty() && a.conn.answers.contains(answered) { return }
+    a.run_timers()
+    if a.locked { return }
+    a.drain(answered)
+    if a.conn.failed.is_some() && !a.has_queued() && !a.retired && !a.initial_pending { a.retire() }
+    a.serve()
+}
+
+/// Rounds until everything Pi has written is handled.
+pub fn Adapter.is_over(a: Adapter) -> bool { a.retired }
+
+// ---- requests ----------------------------------------------------------------------------------
+
+fn Adapter.await_answer(mut a: Adapter, operation: str, id: str, timeout_ms: u64) -> std.json.Value needs { World } fails { Failure } {
+    let deadline = Link.now() + timeout_ms.to_i64()
+    loop {
+        if a.conn.answers.shift_remove(id) is .Some(answer) {
+            return match answer {
+                .Ok(data) => data
+                .Err(f) => fail f
+            }
+        }
+        if a.conn.failed is .Some(f) { fail f.clone() }
+        let left = deadline - Link.now()
+        if left <= 0 {
+            let _ = a.conn.waiting.remove(id)
+            fail Failure { kind: .Timeout, operation: operation.clone(), detail: "$timeout_ms" }
+        }
+        a.round_for(id, left.to_u64())
+    }
+}
+
+fn Adapter.request_plain(mut a: Adapter, record: std.json.Value, timeout_ms: u64) -> std.json.Value needs { World } fails { Failure } {
+    let id = a.conn.ask(record)?
+    a.await_answer(text(record, "type"), id, timeout_ms)?
+}
+
+/// Sends a request and waits for its `data`. The first request of a session spawned on a saved file
+/// starts Pi again without it when the file made Pi exit.
+fn Adapter.request(mut a: Adapter, record: std.json.Value, timeout_ms: u64) -> std.json.Value needs { World } fails { Failure } {
+    if !a.initial_pending || a.initial_started { return a.request_plain(record, timeout_ms)? }
+    a.initial_started = true
+    let first = try a.request_plain(record, timeout_ms)
+    let outcome = match first {
+        .Ok(data) => Result<std.json.Value, Failure>.Ok(data)
+        .Err(f) => {
+            let gone = f.kind == .Rpc && (f.operation == "read" || f.operation == "write")
+            if !gone || a.closed || a.stop_requested || a.unowned_work {
+                Result<std.json.Value, Failure>.Err(f)
+            } else {
+                try a.restart_without_session(record, timeout_ms)
+            }
+        }
+    }
+    a.initial_pending = false
+    match outcome {
+        .Ok(data) => data
+        .Err(f) => fail f
+    }
+}
+
+fn Adapter.restart_without_session(mut a: Adapter, record: std.json.Value, timeout_ms: u64) -> std.json.Value needs { World } fails { Failure } {
+    Link.stop(a.conn.process)
+    a.queue.clear()
+    a.queue_at = 0
+    a.cancel_dialogs(now_iso())
+    a.conn = a.connect(.None)?
+    a.request_plain(record, timeout_ms)?
+}
+
+/// `request`, with `null` for any failure.
+fn Adapter.try_request(mut a: Adapter, record: std.json.Value, timeout_ms: u64) -> std.json.Value needs { World } {
+    match (try a.request(record, timeout_ms)) {
+        .Ok(data) => data
+        .Err(_) => .Null
+    }
+}
+
+fn Adapter.connect(a: Adapter, session_file: Option<str>) -> Conn needs { Link } fails { Failure } {
+    let env = a.config.env.clone()
+    env.set("T3CODE_THREAD_ID", text(a.input, "threadId"))
+    let launch = rpc_launch(LaunchInput {
+        binary: a.config.binary.clone()
+        cwd: a.cwd.clone()
+        args: a.launch_args.clone()
+        env
+        mcp_endpoint: a.config.mcp_endpoint.clone()
+        mcp_authorization: a.config.mcp_authorization.clone()
+        extension_path: a.extension_path.clone()
+        session_file: session_file.clone()
+        runtime_mode: text(get(a.input, "runtimePolicy"), "runtimeMode")
+    })
+    Conn { process: Link.spawn(launch)? }
+}
+
+/// Stops Pi: requests fail now, and the end is reported once what it already wrote is handled.
+fn Adapter.terminate(mut a: Adapter) needs { Link } {
+    a.conn.fail_with(rpc_failure("terminate", "pi process was stopped"))
+    Link.stop(a.conn.process)
+}
+
+/// Pi is gone: end the open turn, then the session.
+fn Adapter.retire(mut a: Adapter) needs { World } {
+    a.retired = true
+    // Pi ending while nothing is in flight is an idle exit, not a failure.
+    let idle = a.has_thread && a.active.is_none() && a.wake.is_none() && a.runs.len() == 0 && a.dialogs.len() == 0
+        && !a.compacting && !a.registering && !a.rolling_back && a.status_reset.is_none() && a.sent_prompts.is_empty()
+    a.closed = true
+    a.wake = .None
+    let interrupted = false
+    a.locked = true
+    if a.active is .Some(t) {
+        interrupted = a.turns[t].interrupted
+        a.turns[t].failure = if interrupted { .Null } else { provider_failure("Pi process exited unexpectedly.", "transport_error", .None) }
+        a.finalize(false)
+    } else {
+        a.cancel_dialogs(now_iso())
+    }
+    a.locked = false
+    if a.unowned_work {
+        a.set_session("error", jstr(UNOWNED_WORK))
+        Link.ended(.None)
+    } else if a.stop_requested || idle {
+        a.set_session("stopped", .Null)
+        Link.ended(.None)
+    } else {
+        let why: str = if interrupted { "Pi process was stopped." } else { "Pi process exited unexpectedly." }
+        a.set_session("error", jstr(why))
+        let cause: str = if a.conn.failed is .Some(f) { f.message() } else { why.clone() }
+        Link.ended(.Some(cause))
+    }
+}
+
+/// Ends the session for good: the process, its dialogs and whatever waits.
+pub fn Adapter.close(mut a: Adapter) needs { World } {
+    if a.closed { return }
+    a.closed = true
+    a.retired = true
+    a.session = with(a.session, "extensionStatuses", list([]))
+    a.wake = .None
+    a.terminate()
+}
+
+/// Whether everything Pi wrote so far is handled.
+pub fn Adapter.is_quiet(a: Adapter) -> bool { !a.has_queued() && (a.conn.failed.is_none() || a.retired) }

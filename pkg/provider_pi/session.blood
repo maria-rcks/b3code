@@ -1,0 +1,664 @@
+/// The orchestrator's calls on a session: threads, turns, steering, stopping, answers, snapshots.
+namespace provider_pi;
+
+const STANDARD_TIER: str = "default"
+
+/// Opens a session: starts Pi and returns once it runs. `input` is `openSession`'s input.
+pub fn Adapter.open(input: std.json.Value, move config: Config) -> Adapter needs { World } fails { Failure } {
+    let policy = get(input, "runtimePolicy")
+    if text(policy, "interactionMode") == "plan" { fail refused("Pi does not support dedicated Plan mode") }
+    let cwd = string_at(policy, "cwd") ?? config.server_cwd
+    let extension_path = write_extension(config.cache_dir, Link.unique())?
+    let launch_args = launch_arguments(config.launch_args)?
+    let initial = string_at(input, "initialNativeThreadId")
+    // Spawning on a session from another cwd would skip the fork that moves it here.
+    if initial is .Some(file) { if !header_names_cwd(file, cwd) { initial = .None } }
+    let now = now_iso()
+    let s = obj()
+    s.v("id", get(input, "providerSessionId"))
+    s.s("driver", "pi")
+    s.s("providerInstanceId", config.instance_id)
+    s.s("status", "ready")
+    s.s("cwd", cwd)
+    s.v("model", get(get(input, "modelSelection"), "model"))
+    s.v("capabilities", capabilities())
+    s.v("extensionStatuses", list([]))
+    s.s("createdAt", now)
+    s.s("updatedAt", now)
+    s.null("lastError")
+    let a = Adapter {
+        config: move config
+        input: input.clone()
+        cwd
+        launch_args
+        extension_path
+        session: s.done()
+        conn: Conn { process: 0 }
+        registration_attempted: initial.is_some()
+        last_native: initial.clone()
+        initial_pending: initial.is_some()
+    }
+    a.conn = a.connect(initial)?
+    a
+}
+
+pub fn Adapter.provider_session(a: Adapter) -> std.json.Value { a.session.clone() }
+
+/// Work that outlives the turn: on one provider thread, or on any for "". Async subagent runs count
+/// for a thread only with `subagents`.
+pub fn Adapter.has_background_work(a: Adapter, provider_thread: str, subagents: bool) -> bool {
+    if provider_thread.is_empty() { return a.wake.is_some() || a.runs.len() > 0 }
+    if a.wake.is_some() && text(a.thread, "id") == provider_thread { return true }
+    if !subagents { return false }
+    for run in a.runs.values_view() { if a.turn_provider_thread(run.turn).as_str() == .Some(provider_thread.clone()) { return true } }
+    false
+}
+
+/// The context window of a selection's model, once Pi has reported it.
+pub fn Adapter.context_window(a: Adapter, selection: std.json.Value) -> Option<u64> {
+    if text(selection, "instanceId") != a.config.instance_id { return .None }
+    let model = text(selection, "model")
+    if model == INHERIT_MODEL {
+        let .Some((provider, id)) = a.base_model else { return .None }
+        model = "$provider/$id"
+    }
+    a.windows.lookup(model)
+}
+
+/// Runs one call by its TypeScript name.
+pub fn Adapter.call(mut a: Adapter, op: str, input: std.json.Value) -> std.json.Value needs { World } fails { Failure } {
+    match op {
+        "ensureThread" => a.register(get(input, "threadId"), get(input, "existingProviderThread"), true)?
+        "resumeThread" => {
+            let thread = get(input, "providerThread")
+            let app = get(input, "threadId")
+            if app.is_null() { app = get(thread, "appThreadId") }
+            if app.is_null() { app = get(a.input, "threadId") }
+            a.register(app, thread, true)?
+        }
+        "startTurn" => {
+            a.start_turn(input)?
+            .Null
+        }
+        "compactThread" => {
+            a.start_turn(with(input, "message", with(get(input, "message"), "text", jstr("/compact"))))?
+            .Null
+        }
+        "steerTurn" => {
+            a.steer(input)?
+            .Null
+        }
+        "interruptTurn" => {
+            a.interrupt(input)?
+            .Null
+        }
+        "respondToRuntimeRequest" => {
+            a.respond(input)?
+            .Null
+        }
+        "readThreadSnapshot" => a.read_snapshot(input)?
+        "rollbackThread" => a.roll_back(input)?
+        "forkThread" => a.fork_thread(input)?
+        "hasPendingBackgroundWorkForThread" => jbool(a.has_background_work(text(input, "id"), false))
+        _ => fail refused("Pi does not support $op")
+    }
+}
+
+// ---- files -------------------------------------------------------------------------------------
+
+fn absolute(cwd: str, path: str) -> str {
+    if path.starts_with("/") { std.path.normalize(path) } else { std.path.normalize(std.path.join(cwd, path)) }
+}
+
+fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+/// Whether the session file belongs to `cwd`. A workspace handoff restarts Pi in a new directory
+/// while the file's header still names the old one. An unreadable header counts as belonging.
+fn header_names_cwd(file: str, cwd: str) -> bool needs { std.sys.Fs } {
+    let .Some(body) = read_file(file) else { return true }
+    let line = body.clone()
+    if split_at(body, "\n") is .Some((first, _)) { line = first }
+    let .Some(header) = parsed(line) else { return true }
+    let .Some(recorded) = string_at(header, "cwd") else { return true }
+    if recorded == cwd { return true }
+    let real = try { std.sys.Fs.resolve(cwd)? } catch { std.sys.IoError { .. } => cwd.clone() }
+    recorded == real
+}
+
+// ---- threads -----------------------------------------------------------------------------------
+
+fn Adapter.remember_window(mut a: Adapter, model: std.json.Value) -> Option<u64> {
+    let .Some(provider) = string_at(model, "provider") else { return .None }
+    let .Some(id) = string_at(model, "id") else { return .None }
+    let .Some(size) = count_at(model, "contextWindow") else { return .None }
+    if size == 0 { return .None }
+    a.windows.insert("$provider/$id", size)
+    .Some(size)
+}
+
+fn Adapter.discover_models(mut a: Adapter) needs { World } {
+    let data = a.try_request(typed("get_available_models").done(), REQUEST_TIMEOUT_MS)
+    if !is_array_at(data, "models") { return }
+    let models = items_at(data, "models")
+    for m in models { let _ = a.remember_window(m) }
+    a.models = .Some(models)
+}
+
+/// The session file to switch to: `file` itself, or a copy forked into this directory.
+fn Adapter.file_in_cwd(mut a: Adapter, file: str, thread_created: str) -> str needs { World } fails { Failure } {
+    if header_names_cwd(file, a.cwd) { return file.clone() }
+    a.fork_into_cwd(file, .Nothing, thread_created)?
+}
+
+const BUSY_SWITCH: str = "Cannot switch Pi threads while native work is awaiting a turn"
+
+/// Binds Pi to a thread: `existing`'s session file, or a new session. `publish` announces it.
+fn Adapter.register(mut a: Adapter, app_thread: std.json.Value, existing: std.json.Value, publish: bool) -> std.json.Value needs { World } fails { Failure } {
+    if a.registering { fail refused("Cannot register a Pi thread during registration") }
+    a.registering = true
+    let outcome = try a.register_now(app_thread, existing, publish)
+    a.registering = false
+    match outcome {
+        .Ok(thread) => thread
+        .Err(f) => fail f
+    }
+}
+
+fn Adapter.register_now(mut a: Adapter, app_thread: std.json.Value, existing: std.json.Value, publish: bool) -> std.json.Value needs { World } fails { Failure } {
+    if a.rolling_back { fail refused("Cannot register a Pi thread during rollback") }
+    if a.has_thread && a.active.is_some() { fail refused("Cannot register a Pi thread while a turn is active") }
+    let resume = string_at(get(existing, "nativeThreadRef"), "nativeId")
+    if a.wake is .Some(w) {
+        let same = a.has_thread && w.thread_serial == a.thread_serial && get(a.thread, "appThreadId") == app_thread
+        if same && (existing.is_null() || resume == a.native_file()) { return a.thread.clone() }
+        fail refused(BUSY_SWITCH)
+    }
+    let fresh = resume.is_none() && a.registration_attempted
+    a.registration_attempted = true
+    // This probe is a resume's first request, so it keeps the long deadline.
+    let state: std.json.Value = .Null
+    if resume.is_some() || a.initial_pending { state = a.request(typed("get_state").done(), SESSION_TIMEOUT_MS)? }
+    let already = false
+    if resume is .Some(file) { if string_at(state, "sessionFile") is .Some(live) { already = absolute(a.cwd, live) == absolute(a.cwd, file) } }
+    if !already && (resume.is_some() || fresh) {
+        if a.wake.is_some() { fail refused(BUSY_SWITCH) }
+        if resume.is_some() { a.last_native = resume.clone() }
+        // A failed switch can still change the session; forget what was bound and applied.
+        a.has_thread = false
+        a.thread_serial += 1
+        a.applied_model = ""
+        a.applied_thinking = ""
+        a.applied_name = .None
+        a.base_model = .None
+        a.base_thinking = .None
+        a.window = .None
+        let result = if resume is .Some(file) { a.switch_to(file, text(existing, "createdAt"))? } else { a.lifecycle(typed("new_session").done())? }
+        if flag(result, "cancelled") { fail refused("A Pi extension cancelled the session switch") }
+        state = .Null
+    }
+    if state.is_null() { state = a.request(typed("get_state").done(), REQUEST_TIMEOUT_MS)? }
+    if a.models.is_none() { a.discover_models() }
+    let model = get(state, "model")
+    a.window = a.remember_window(model)
+    // Pi has no way to unset a choice; keep its defaults to be able to go back to them.
+    if a.base_model.is_none() && a.applied_model.is_empty() {
+        if string_at(model, "provider") is .Some(provider) { if string_at(model, "id") is .Some(id) { a.base_model = .Some((provider, id)) } }
+    }
+    if a.base_thinking.is_none() && a.applied_thinking.is_empty() {
+        a.base_thinking = string_at(state, "thinkingLevel")
+        a.applied_thinking = text(state, "thinkingLevel")
+    }
+    // switch_session takes a file path, not Pi's session UUID.
+    let .Some(file) = string_at(state, "sessionFile") else { fail refused("get_state returned no persisted sessionFile") }
+    if fresh && a.last_native == .Some(file.clone()) { fail refused("Pi did not create a distinct session file") }
+    a.last_native = .Some(file.clone())
+    let now = now_iso()
+    let thread: std.json.Value = .Null
+    if existing.is_null() {
+        let o = obj()
+        o.s("id", provider_thread_id(file))
+        o.s("driver", "pi")
+        o.s("providerInstanceId", a.config.instance_id)
+        o.v("providerSessionId", get(a.input, "providerSessionId"))
+        o.v("appThreadId", app_thread)
+        o.null("ownerNodeId")
+        o.v("nativeThreadRef", strong(file))
+        o.null("nativeConversationHeadRef")
+        o.s("status", "idle")
+        o.null("firstRunOrdinal")
+        o.null("lastRunOrdinal")
+        o.v("handoffIds", list([]))
+        o.null("forkedFrom")
+        o.v("pendingBackgroundTasks", list([]))
+        o.s("createdAt", now)
+        o.s("updatedAt", now)
+        thread = o.done()
+    } else {
+        thread = with(with(existing, "providerSessionId", get(a.input, "providerSessionId")), "nativeThreadRef", strong(file))
+        if fresh { thread = with(with(thread, "nativeConversationHeadRef", .Null), "contextUsage", .Null) }
+        thread = with(with(thread, "status", jstr("idle")), "updatedAt", jstr(now))
+    }
+    let same = a.has_thread && get(a.thread, "id") == get(thread, "id") && get(a.thread, "appThreadId") == app_thread && a.native_file() == resume
+    if !same {
+        if a.wake.is_some() { fail refused(BUSY_SWITCH) }
+        a.has_thread = true
+        a.thread_serial += 1
+        a.superseded = []
+    }
+    // A wake that arrived during the reads still owns this same binding.
+    a.thread = thread.clone()
+    let entries = try a.request(typed("get_entries").done(), REQUEST_TIMEOUT_MS)
+    a.leaf_stale = entries.is_err()
+    a.last_leaf = match entries {
+        .Ok(data) => string_at(data, "leafId")
+        .Err(_) => .None
+    }
+    if publish { emit("provider_thread.updated", "providerThread", thread) }
+    thread
+}
+
+fn Adapter.switch_to(mut a: Adapter, file: str, thread_created: str) -> std.json.Value needs { World } fails { Failure } {
+    a.set_phase("resume")
+    let outcome = try a.switch_now(file, thread_created)
+    a.set_phase("")
+    match outcome {
+        .Ok(result) => result
+        .Err(f) => fail f
+    }
+}
+
+fn Adapter.switch_now(mut a: Adapter, file: str, thread_created: str) -> std.json.Value needs { World } fails { Failure } {
+    let o = typed("switch_session")
+    o.s("sessionPath", a.file_in_cwd(file, thread_created)?)
+    a.lifecycle(o.done())?
+}
+
+// ---- model, thinking, service tier -------------------------------------------------------------
+
+/// A string option of a model selection.
+pub fn option_value(selection: std.json.Value, id: str) -> Option<str> {
+    for o in items_at(selection, "options") { if text(o, "id") == id { return string_at(o, "value") } }
+    .None
+}
+
+pub fn is_thinking_level(level: str) -> bool { listed(THINKING_LEVELS, level) }
+
+fn Adapter.set_model(mut a: Adapter, provider: str, id: str, name: str) needs { World } fails { Failure } {
+    let o = typed("set_model")
+    o.s("provider", provider)
+    o.s("modelId", id)
+    let selected = a.request(o.done(), REQUEST_TIMEOUT_MS)?
+    // Pi resets thinking to the model's own default.
+    a.applied_thinking = ""
+    a.window = a.remember_window(selected)
+    a.applied_model = if name == INHERIT_MODEL { "" } else { name.clone() }
+    a.session = with(with(a.session, "model", jstr(name)), "updatedAt", jstr(now_iso()))
+    a.publish_session()
+}
+
+fn Adapter.set_thinking(mut a: Adapter, level: str) needs { World } fails { Failure } {
+    let o = typed("set_thinking_level")
+    o.s("level", level)
+    let _ = a.request(o.done(), REQUEST_TIMEOUT_MS)?
+    a.applied_thinking = level.clone()
+}
+
+/// Brings Pi to the turn's model, thinking level and service tier.
+fn Adapter.apply_selection(mut a: Adapter, selection: std.json.Value) needs { World } fails { Failure } {
+    let model = text(selection, "model")
+    let thinking = option_value(selection, "thinking")
+    // `pi.setModel` and `/preset` change these without telling, so check before relying on them.
+    let cached = model != INHERIT_MODEL && model == a.applied_model
+    let drifted = false
+    let thinking_cached = if thinking is .Some(level) { level == a.applied_thinking } else { false }
+    if cached || thinking_cached {
+        let state = a.request(typed("get_state").done(), REQUEST_TIMEOUT_MS)?
+        let live = get(state, "model")
+        drifted = cached && "${text(live, "provider")}/${text(live, "id")}" != a.applied_model
+        a.applied_thinking = text(state, "thinkingLevel")
+    }
+    if model == INHERIT_MODEL {
+        if !a.applied_model.is_empty() { if a.base_model.clone() is .Some((provider, id)) { a.set_model(provider, id, INHERIT_MODEL)? } }
+        if thinking.is_none() { if a.base_thinking.clone() is .Some(level) { if a.applied_thinking != level { a.set_thinking(level)? } } }
+    } else if drifted || model != a.applied_model {
+        // Extensions and models.json edits can add providers after the first discovery.
+        if reported_model(model, a.models ?? []).is_none() { a.discover_models() }
+        let .Some((provider, id)) = resolve_model(model, a.models ?? []) else {
+            fail refused("Pi model '$model' must use provider/model format")
+        }
+        a.set_model(provider, id, model)?
+    }
+    if thinking is .Some(level) { if level != a.applied_thinking && is_thinking_level(level) { a.set_thinking(level)? } }
+    // Pi reloads extensions, which resets the tier, in ways this side cannot see: send a chosen tier
+    // every turn, and a clear only while an earlier one may be set.
+    let tier = option_value(selection, "serviceTier") ?? STANDARD_TIER
+    let standard = tier == STANDARD_TIER
+    if standard && !a.tier_may_be_set { return }
+    a.tier_may_be_set = true
+    let o = typed("prompt")
+    o.s("message", if standard { "/$SERVICE_TIER_COMMAND" } else { std.text.trim_end("/$SERVICE_TIER_COMMAND $tier") })
+    let result = a.request(o.done(), REQUEST_TIMEOUT_MS)?
+    // Pi before 0.99 acknowledges a handled command without a disposition.
+    if string_at(result, "disposition") is .Some(d) { if d != "handled" { fail refused("T3 Code's Pi extension did not apply the service tier") } }
+    a.tier_may_be_set = !standard
+}
+
+// ---- turns -------------------------------------------------------------------------------------
+
+/// The `prompt` record for a message: its text, saved attachment paths and images.
+fn prompt_record(message: std.json.Value) -> std.json.Value needs { World } fails { Failure } {
+    let attachments = items_at(message, "attachments")
+    let images: Vec<std.json.Value> = []
+    let words = message_with_attachments(text(message, "text"), attachments)
+    for attachment in attachments {
+        let declared = text(attachment, "mimeType")
+        if !declared.starts_with("image/") { continue }
+        let .Some(path) = Link.attachment_path(attachment) else { continue }
+        let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail refused("could not read attachment ${text(attachment, "id")}") }
+        let image = typed("image")
+        image.s("data", std.enc.base64_str(bytes.view_of(), .Standard))
+        image.s("mimeType", image_mime(bytes.view_of()) ?? declared)
+        images.push(image.done())
+    }
+    let o = typed("prompt")
+    o.s("message", words)
+    o.s("streamingBehavior", "steer")
+    if !images.is_empty() { o.v("images", list(images)) }
+    o.done()
+}
+
+fn compact_record(instructions: str) -> std.json.Value {
+    let o = typed("compact")
+    if !instructions.is_empty() { o.s("customInstructions", instructions) }
+    o.done()
+}
+
+/// Waits until Pi has acknowledged every prompt sent before.
+fn Adapter.await_acknowledged(mut a: Adapter) needs { World } fails { Failure } {
+    while !a.sent_prompts.is_empty() {
+        if a.closed || a.stop_requested { fail refused("Pi session closed while awaiting prompt acknowledgment") }
+        a.round(IDLE_POLL_MS)
+    }
+}
+
+fn Adapter.is_live_file(a: Adapter, file: Option<str>) -> bool {
+    if file == a.native_file() { return true }
+    if file is .Some(f) { a.superseded.contains(f) } else { false }
+}
+
+fn Adapter.start_turn(mut a: Adapter, input: std.json.Value) needs { World } fails { Failure } {
+    let policy = get(input, "runtimePolicy")
+    if text(policy, "interactionMode") == "plan" { fail refused("Pi does not support dedicated Plan mode") }
+    if a.registering { fail refused("Cannot start a Pi turn during registration") }
+    if a.rolling_back { fail refused("Cannot start a Pi turn during rollback") }
+    if !a.has_thread { fail refused("Pi session has no registered thread") }
+    let provider_thread = get(input, "providerThread")
+    let bound = a.thread_serial
+    loop {
+        if a.active.is_some() {
+            fail Failure { kind: .Protocol, detail: "Pi provider thread ${text(provider_thread, "id")} already has an active turn", reason: "previous_turn_active" }
+        }
+        if a.closed || a.stop_requested { fail refused("Cannot start a Pi turn after session closure") }
+        if a.sent_prompts.is_empty() { break }
+        a.await_acknowledged()?
+    }
+    let file = string_at(get(provider_thread, "nativeThreadRef"), "nativeId")
+    if !a.is_live_file(file) { fail refused("Pi turn requested for a different native session") }
+    let message = get(input, "message")
+    let continuation = text(message, "createdBy") == "agent" && text(message, "creationSource") == "provider"
+    if !continuation { a.apply_selection(get(input, "modelSelection"))? }
+    let title = string_at(get(input, "appThread"), "title")
+    if title != a.applied_name {
+        let o = typed("set_session_name")
+        o.maybe("name", title)
+        if (try a.request(o.done(), REQUEST_TIMEOUT_MS)).is_ok() { a.applied_name = title.clone() }
+    }
+    // Attachments are read before the turn exists, so a failure cannot strand it. Instructions go in
+    // through the extension; wrapping the user's text would break slash commands.
+    let compact: Option<str> = if continuation { .None } else { compact_command(text(message, "text")) }
+    let prompt: std.json.Value = if continuation || compact.is_some() { .Null } else { prompt_record(message)? }
+
+    let native_turn = "${text(a.thread, "id")}:attempt:${text(input, "attemptId")}"
+    let ordinal = count_at(input, "providerTurnOrdinal") ?? 1
+    let id = provider_turn_id(native_turn)
+    let r = obj()
+    r.s("id", id)
+    r.v("providerThreadId", get(provider_thread, "id"))
+    r.v("nodeId", get(input, "rootNodeId"))
+    r.v("runAttemptId", get(input, "attemptId"))
+    r.v("nativeTurnRef", native_ref(native_turn, "weak"))
+    if present(a.thread, "nativeThreadRef") { r.v("nativeThreadRef", get(a.thread, "nativeThreadRef")) }
+    r.n("ordinal", ordinal)
+    r.s("status", "running")
+    r.s("startedAt", now_iso())
+    r.null("completedAt")
+    let turn = Turn {
+        input: input.clone()
+        id
+        record: r.done()
+        next_ordinal: ordinal * 100 + 1
+        maybe_command_only: compact.is_some() || trim_start(text(prompt, "message")).starts_with("/")
+        compact_in_flight: compact.is_some()
+    }
+    loop {
+        if a.thread_serial != bound || !a.has_thread || a.registering || a.active.is_some() || a.closed || a.stop_requested || a.rolling_back || !a.is_live_file(file) {
+            fail refused("Pi turn ownership changed before it could start")
+        }
+        if a.sent_prompts.is_empty() { break }
+        a.await_acknowledged()?
+    }
+    a.install_turn(turn, continuation, compact, prompt)?
+}
+
+/// Makes `turn` the running one and sends its prompt.
+fn Adapter.install_turn(mut a: Adapter, turn: Turn, continuation: bool, compact: Option<str>, prompt: std.json.Value) needs { World } fails { Failure } {
+    let input = turn.input.clone()
+    let wake = std.mem.take(mut a.wake)
+    if wake.is_some() && get(a.thread, "appThreadId") != get(input, "threadId") {
+        a.wake = wake
+        fail refused("Pi native wake belongs to a different app thread")
+    }
+    // The orchestrator's row, which a fork may have allocated itself, keeps its identity.
+    a.thread = with(get(input, "providerThread"), "nativeThreadRef", get(a.thread, "nativeThreadRef"))
+    if a.runs.len() == 0 {
+        a.turns.clear()
+        a.probe_retries.clear()
+    }
+    let t = a.turns.len()
+    a.turns.push(turn.clone())
+    a.turns[t].adopted_wake = wake.is_some() && !continuation
+    a.active = .Some(t)
+    let sent: Result<(), Failure> = if compact is .Some(instructions) {
+        let wrote = try a.conn.write(compact_record(instructions))
+        if wrote.is_ok() { a.sent_compacts.push(SentCompact { turn: turn.id.clone(), starts: true }) }
+        wrote
+    } else if !prompt.is_null() {
+        try a.send_prompt(Prompt { turn: turn.id.clone(), starts: true, record: prompt.clone() })
+    } else {
+        .Ok(())
+    }
+    if sent is .Err(f) {
+        a.active = .None
+        fail f.clone()
+    }
+    a.emit_turn(t, a.turns[t].record)
+    let patch = obj()
+    patch.s("status", "active")
+    if !present(a.thread, "firstRunOrdinal") { patch.v("firstRunOrdinal", get(input, "runOrdinal")) }
+    patch.v("lastRunOrdinal", get(input, "runOrdinal"))
+    a.update_thread(patch.done(), .None)
+    a.set_session("running", .Null)
+    let was_locked = a.locked
+    a.locked = true
+    if wake is .Some(w) {
+        for record in w.events {
+            if !continuation && text(record, "type") == "agent_settled" && a.active == .Some(t) {
+                a.turns[t].aborted = flag(record, "aborted")
+                a.turns[t].settle_when_idle = true
+                continue
+            }
+            a.handle_record(record)
+        }
+    } else if continuation {
+        a.finalize(true)
+    }
+    a.locked = was_locked
+    if !a.early_errors.is_empty() { a.push(.FlushErrors) }
+}
+
+fn Adapter.running(a: Adapter, id: str) -> Option<u64> {
+    if a.active is .Some(t) { if a.turns[t].id == id { return .Some(t) } }
+    .None
+}
+
+fn Adapter.steer(mut a: Adapter, input: std.json.Value) needs { World } fails { Failure } {
+    let id = text(input, "providerTurnId")
+    if a.running(id).is_none() { fail refused("Pi turn $id is not active") }
+    let message = get(input, "message")
+    let compact = compact_command(text(message, "text"))
+    if compact is .Some(instructions) {
+        // /compact is Pi's own request, which stops the agent first.
+        if a.running(id) is .Some(t) { a.turns[t].compact_in_flight = true }
+        a.conn.write(compact_record(instructions))?
+        a.sent_compacts.push(SentCompact { turn: id.clone(), starts: false })
+    } else {
+        // A prompt with steer behavior queues or starts in one step.
+        a.send_prompt(Prompt { turn: id.clone(), starts: false, record: prompt_record(message)?, message_id: text(message, "messageId") })?
+    }
+    if a.running(id) is .Some(t) { a.turns[t].probe_generation += 1 }
+}
+
+// ---- stop --------------------------------------------------------------------------------------
+
+/// Abort leaves queued messages for Pi's next prompt, so Stop clears them first. Pi before 0.84.4
+/// refuses `clear_queue`.
+fn Adapter.clear_queue(mut a: Adapter, id: str) needs { World } {
+    let data = a.try_request(typed("clear_queue").done(), SHORT_TIMEOUT_MS)
+    let cleared: Vec<str> = []
+    for key in ["steering", "followUp"] { for m in items_at(data, key) { if m.as_str() is .Some(words) { cleared.push(words) } } }
+    if cleared.is_empty() { return }
+    let .Some(t) = a.running(id) else { return }
+    let noun: str = if cleared.len() == 1 { "message" } else { "messages" }
+    let notice = "Stop cleared ${cleared.len()} queued $noun Pi had not read:"
+    // Image-only messages come back as empty text.
+    for words in cleared { if !words.is_empty() { notice.push("\n\n$words") } }
+    a.emit_notice(t, "queue-cleared:$id", first_units(notice, 2_000), "")
+}
+
+fn Adapter.interrupt(mut a: Adapter, input: std.json.Value) needs { World } fails { Failure } {
+    let id = text(input, "providerTurnId")
+    let restart = flag(input, "requestRuntimeRestart")
+    if a.active.is_none() && restart {
+        if a.wake is .Some(w) { a.stop_wake(w.serial) }
+        return
+    }
+    let .Some(t) = a.running(id) else { fail refused("Pi turn $id is not active") }
+    a.turns[t].interrupted = true
+    if !restart && !a.turns[t].settle_when_idle && a.turns[t].compaction.is_none() && !a.turns[t].compact_in_flight && !a.compacting {
+        a.clear_queue(id)
+        if (try a.request(typed("abort").done(), REQUEST_TIMEOUT_MS)) is .Err(f) {
+            if a.running(id) is .Some(still) { a.turns[still].interrupted = false }
+            fail f.clone()
+        }
+        return
+    }
+    // Abort does not reach a manual compaction; ending Pi makes Stop cover it and its recovery.
+    a.stop_requested = true
+    if restart && !a.turns[t].settle_when_idle {
+        a.clear_queue(id)
+        let _ = a.try_request(typed("abort").done(), SHORT_TIMEOUT_MS)
+    }
+    // Take the session's identity and tree while Pi can still answer, with events held back.
+    let was_locked = a.locked
+    a.locked = true
+    if a.running(id) is .Some(open) {
+        // Answers from before Stop may name a session file the extension already left.
+        a.turns[open].probe_generation += 1
+        let state = a.try_request(typed("get_state").done(), SHORT_TIMEOUT_MS)
+        a.adopt_live_file(state)
+        if !a.turns[open].stop_captured {
+            let refs = a.capture_tree(SHORT_TIMEOUT_MS)
+            a.turns[open].stop_refs = refs
+            a.turns[open].stop_captured = true
+        }
+    }
+    a.terminate()
+    a.locked = was_locked
+}
+
+// ---- answers -----------------------------------------------------------------------------------
+
+fn Adapter.respond(mut a: Adapter, input: std.json.Value) needs { World } fails { Failure } {
+    let id = text(input, "requestId")
+    let .Some(d) = a.dialogs.lookup(id) else { fail refused("No pending Pi extension request $id") }
+    if d.expires_at is .Some(at) {
+        if Link.now() >= at {
+            let _ = a.dialogs.shift_remove(id)
+            a.cancel_dialog(d, now_iso())
+            fail refused("Pi extension request $id has expired")
+        }
+    }
+    let decision = text(input, "decision")
+    let body = dialog_response(d.method, d.native_id, decision, get(input, "answers"))
+    if d.route is .Some(route) {
+        if string_at(body, "value") is .Some(value) {
+            if !blank(value) && !route.lines.contains(value) {
+                let waiting = a.follow_ups.lookup(route.title_prefix) ?? []
+                waiting.push(value)
+                a.follow_ups.insert(route.title_prefix.clone(), waiting)
+                body = with(body, "value", jstr(route.sentinel))
+            }
+        }
+    }
+    a.reply_dialog(d.native_id, body)?
+    let _ = a.dialogs.shift_remove(id)
+    if d.method == "confirm" && decision == "acceptForSession" { a.approvals.insert(d.approval_key.clone(), true) }
+    emit_dialog(d, "completed", "resolved", now_iso())
+}
+
+// ---- snapshots ---------------------------------------------------------------------------------
+
+fn snapshot_of(thread: std.json.Value, messages: Vec<std.json.Value>) -> std.json.Value {
+    let o = obj()
+    o.v("providerThread", thread)
+    o.v("messages", list(messages))
+    o.v("runtimeRequests", list([]))
+    o.done()
+}
+
+fn Adapter.read_snapshot(mut a: Adapter, input: std.json.Value) -> std.json.Value needs { World } fails { Failure } {
+    let wanted = string_at(get(get(input, "providerThread"), "nativeThreadRef"), "nativeId")
+    let hosted = a.has_thread && a.native_file() == wanted
+    let .Some(file) = wanted else { fail refused("Pi snapshot requested for a thread this session does not host") }
+    if !hosted { fail refused("Pi snapshot requested for a thread this session does not host") }
+    // get_messages has only the active branch; get_entries would leak abandoned ones into handoffs.
+    let data = a.request(typed("get_messages").done(), REQUEST_TIMEOUT_MS)?
+    let app_thread = if present(a.thread, "appThreadId") { get(a.thread, "appThreadId") } else { get(a.input, "threadId") }
+    let messages: Vec<std.json.Value> = []
+    let recorded = items_at(data, "messages")
+    for i in 0..recorded.len() {
+        let role = text(recorded[i], "role")
+        if role != "user" && role != "assistant" { continue }
+        let words = content_text(get(recorded[i], "content"))
+        if words.is_empty() { continue }
+        let at = if number_at(recorded[i], "timestamp") is .Some(ms) { core.iso(ms.to_i64()) } else { text(a.thread, "createdAt") }
+        let m = obj()
+        m.s("id", message_id("$file:snapshot-message:$i"))
+        m.v("threadId", app_thread)
+        m.null("runId")
+        m.null("nodeId")
+        m.s("role", role)
+        m.s("text", words)
+        m.v("attachments", list([]))
+        m.b("streaming", false)
+        m.s("createdBy", if role == "user" { "user" } else { "agent" })
+        m.s("creationSource", "provider")
+        m.s("createdAt", at)
+        m.s("updatedAt", at)
+        messages.push(m.done())
+    }
+    snapshot_of(a.thread, messages)
+}

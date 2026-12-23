@@ -1,0 +1,528 @@
+/// Pi's records, one at a time: `handleSessionEvent` of the TypeScript adapter.
+namespace provider_pi;
+
+const MAX_STATUSES: u64 = 32
+const MAX_STATUS_KEY: u64 = 256
+const MAX_STATUS_TEXT: u64 = 4096
+
+/// Pi 1.4.0 rejects prompts with this when they race a compaction it already started.
+const COMPACTING_REJECTION: str = "Cannot submit a prompt while compaction is in progress"
+
+/// Tracked for every record as it is first seen; buffered wake records are replayed later.
+fn Adapter.before(mut a: Adapter, item: Queued) needs { Link } {
+    let .Record(record) = item else { return }
+    let kind = text(record, "type")
+    if kind == "compaction_start" { a.compacting = true }
+    if kind != "compaction_end" { return }
+    a.compacting = false
+    a.rejected_held = 0
+    // Sent before the handler can probe settlement, so Pi sees the prompt first.
+    for held in std.mem.take(mut a.held) {
+        let .Some(t) = a.active else { continue }
+        if a.turns[t].id != held.turn || a.turns[t].interrupted || a.stop_requested { continue }
+        let turn = held.turn.clone()
+        let _ = try a.send_prompt(held)
+        a.released_turn = turn
+    }
+}
+
+fn Adapter.send_prompt(mut a: Adapter, prompt: Prompt) needs { Link } fails { Failure } {
+    if a.compacting {
+        a.held.push(prompt.clone())
+        return
+    }
+    let id = "t3-prompt-${a.next_prompt}"
+    a.next_prompt += 1
+    a.conn.write(with(prompt.record, "id", jstr(id)))?
+    a.sent_prompts.push(Prompt { id, ..prompt.clone() })
+}
+
+/// Asks Pi whether it is idle; the answer comes back through the queue.
+fn Adapter.probe_idle(mut a: Adapter, t: u64, after_activity: bool, attempt: u64) needs { Link } {
+    let probe = Probe {
+        turn: a.turns[t].id.clone()
+        after_activity
+        generation: a.turns[t].probe_generation
+        attempt
+        deadline: Link.now() + SHORT_TIMEOUT_MS.to_i64()
+    }
+    let id = "t3-${a.conn.next}"
+    a.conn.next += 1
+    match (try a.conn.write(with(typed("get_state").done(), "id", jstr(id)))) {
+        .Ok(_) => a.conn.probes.insert(id, probe)
+        .Err(_) => if a.conn.failed.is_none() { a.push(.Probed(probe, .None)) }
+    }
+}
+
+fn Adapter.handle(mut a: Adapter, item: Queued) needs { World } {
+    match item {
+        .Record(record) => a.handle_record(record)
+        .Probed(probe, data) => a.handle_probe(probe, data)
+        .Expired(id) => if a.dialogs.shift_remove(id) is .Some(d) { a.cancel_dialog(d, now_iso()) }
+        .FlushErrors => for record in std.mem.take(mut a.early_errors) { a.emit_extension_error(record) }
+    }
+}
+
+fn Adapter.handle_record(mut a: Adapter, record: std.json.Value) needs { World } {
+    let kind = text(record, "type")
+    let method: str = if kind == "extension_ui_request" { text(record, "method") } else { "" }
+    // A native wake may wait for a turn owner; status belongs to the live session at once.
+    if method == "setStatus" {
+        a.set_extension_status(record)
+        return
+    }
+    if a.has_thread && a.active.is_none() && a.wake.is_some() && !is_dialog(method) && kind != "response" {
+        if std.mem.take(mut a.wake) is .Some(w) {
+            let wake = w
+            wake.events.push(record.clone())
+            a.wake = .Some(wake)
+        }
+        if kind == "agent_start" { a.set_session("running", .Null) }
+        if kind == "agent_settled" { a.set_session("ready", .Null) }
+        return
+    }
+    match kind {
+        "agent_start" => a.on_agent_start(record)
+        "agent_settled" => a.on_settled(record)
+        "extension_ui_request" => a.handle_ui(record)
+        "extension_error" => a.emit_extension_error(record)
+        "response" => a.on_response(record)
+        _ => if a.active is .Some(t) { a.on_turn_record(t, kind, record) }
+    }
+}
+
+fn Adapter.on_agent_start(mut a: Adapter, record: std.json.Value) needs { World } {
+    if a.active is .Some(t) {
+        a.turns[t].active = true
+        a.turns[t].aborted = false
+        a.turns[t].probe_generation += 1
+        return
+    }
+    if a.has_thread && present(a.thread, "appThreadId") && a.config.adopts_wakes && !a.closed && !a.stop_requested {
+        a.wake_serial += 1
+        let serial = a.wake_serial
+        a.wake = .Some(Wake { serial, thread_serial: a.thread_serial, events: [record.clone()] })
+        if a.rolling_back {
+            a.stop_wake(serial)
+            return
+        }
+        a.set_session("running", .Null)
+        Link.wake(text(a.thread, "appThreadId"), text(a.thread, "id"), serial)
+        return
+    }
+    a.unowned_work = true
+    a.set_session("error", jstr(UNOWNED_WORK))
+    a.terminate()
+}
+
+/// Whether the wake `serial` still waits for its turn.
+pub fn Adapter.wake_is_current(a: Adapter, serial: u64) -> bool {
+    if a.closed { return false }
+    if a.wake is .Some(w) { w.serial == serial && w.thread_serial == a.thread_serial } else { false }
+}
+
+/// Stops Pi when nobody will own the wake `serial`.
+pub fn Adapter.clear_wake(mut a: Adapter, serial: u64) needs { Link } { a.stop_wake(serial) }
+
+fn Adapter.stop_wake(mut a: Adapter, serial: u64) needs { Link } {
+    if !a.wake_is_current(serial) { return }
+    a.wake = .None
+    a.stop_requested = true
+    a.cancel_dialogs(now_iso())
+    a.terminate()
+}
+
+fn Adapter.on_turn_record(mut a: Adapter, t: u64, kind: str, record: std.json.Value) needs { World } {
+    match kind {
+        "message_start" => a.on_message_start(t, record)
+        "message_update" => a.on_message_update(t, record)
+        "message_end" => a.on_message_end(t, record)
+        "tool_execution_start" => {
+            a.turns[t].active = true
+            a.emit_tool(t, record, .Start)
+        }
+        "tool_execution_update" => a.emit_tool(t, record, .Update)
+        "tool_execution_end" => a.emit_tool(t, record, .End)
+        "compaction_start" => {
+            a.turns[t].probe_generation += 1
+            if a.turns[t].compaction is .Some(open) {
+                let c = open.clone()
+                a.emit_compaction(t, c, "cancelled", .Null)
+            }
+            let c = Compaction { item: a.compaction_item(t), started: now_iso() }
+            a.turns[t].compaction = .Some(c.clone())
+            a.emit_compaction(t, c, "running", .Null)
+        }
+        "compaction_end" => a.on_compaction_end(t, record)
+        "auto_retry_start" => a.on_retry_start(t, record)
+        "auto_retry_end" => a.on_retry_end(t, record)
+        _ => {}
+    }
+}
+
+fn Adapter.on_message_start(mut a: Adapter, t: u64, record: std.json.Value) needs { Link } {
+    let role = text(get(record, "message"), "role")
+    if role == "assistant" {
+        a.turns[t].active = true
+        a.turns[t].message_ordinal += 1
+    }
+    if role == "user" {
+        let .Ok(read) = try a.turns[t].unread.remove(0) else { return }
+        a.emit_steer(t, read, "completed")
+    }
+}
+
+fn Adapter.on_message_update(mut a: Adapter, t: u64, record: std.json.Value) needs { Link } {
+    a.turns[t].active = true
+    // Pi sends auto_retry_end only after the message ends; streamed output is recovery.
+    if std.mem.take(mut a.turns[t].retry) is .Some(r) { a.emit_retry(t, r, "completed", now_iso()) }
+    a.report_usage(t, get(record, "usage"))
+    let delta = get(record, "assistantMessageEvent")
+    let index = count_at(delta, "contentIndex") ?? 0
+    match text(delta, "type") {
+        "text_start" => a.restart_block(t, index)
+        "thinking_start" => a.restart_block(t, index)
+        "text_delta" => a.append_block(t, a.open_block(t, .Message, index), text(delta, "delta"))
+        "thinking_delta" => a.append_block(t, a.open_block(t, .Reasoning, index), text(delta, "delta"))
+        "text_end" => a.finish_block(t, a.open_block(t, .Message, index), block_text(delta))
+        "thinking_end" => a.finish_block(t, a.open_block(t, .Reasoning, index), block_text(delta))
+        _ => {}
+    }
+}
+
+fn block_text(delta: std.json.Value) -> str {
+    if string_at(delta, "content") is .Some(words) { words } else { text(delta, "thinking") }
+}
+
+fn Adapter.on_message_end(mut a: Adapter, t: u64, record: std.json.Value) needs { Link } {
+    let message = get(record, "message")
+    if text(message, "role") != "assistant" { return }
+    a.finish_open_blocks(t)
+    let provider = text(message, "provider")
+    let model = text(message, "model")
+    if !provider.is_empty() && !model.is_empty() { a.turns[t].model = "$provider/$model" }
+    if text(message, "stopReason") == "error" && a.turns[t].failure.is_null() {
+        a.turns[t].failure = provider_failure(string_at(message, "errorMessage") ?? "Pi reported a model error.", "provider_error", .None)
+    }
+}
+
+fn Adapter.on_compaction_end(mut a: Adapter, t: u64, record: std.json.Value) needs { Link } {
+    let aborted = flag(record, "aborted")
+    let c = std.mem.take(mut a.turns[t].compaction) ?? Compaction { item: a.compaction_item(t), started: now_iso() }
+    a.turns[t].compaction_cancelled = aborted
+    let result = get(record, "result")
+    if result.is_null() {
+        if aborted {
+            a.emit_compaction(t, c, "cancelled", .Null)
+        } else {
+            let o = obj()
+            o.s("summary", first_units(string_at(record, "errorMessage") ?? "Pi context compaction failed.", 1_000))
+            a.emit_compaction(t, c, "failed", o.done())
+        }
+    } else {
+        // Only a compaction that will retry clears an overflow failure.
+        if flag(record, "willRetry") { a.turns[t].failure = .Null }
+        let left = count_at(result, "estimatedTokensAfter")
+        a.turns[t].after_tokens = left
+        let o = obj()
+        o.maybe("summary", string_at(result, "summary"))
+        o.maybe_n("beforeTokenCount", count_at(result, "tokensBefore"))
+        o.maybe_n("afterTokenCount", left)
+        a.emit_compaction(t, c, "completed", o.done())
+    }
+    if (a.turns[t].settle_when_idle || !a.turns[t].active) && a.released_turn != a.turns[t].id {
+        a.probe_idle(t, a.turns[t].settle_when_idle, 1)
+    }
+}
+
+fn whole_at(v: std.json.Value, key: str, fallback: u64) -> u64 { count_at(v, key) ?? fallback }
+
+fn Adapter.on_retry_start(mut a: Adapter, t: u64, record: std.json.Value) needs { Link } {
+    let now = now_iso()
+    let attempt = std.num.max<u64>(1, whole_at(record, "attempt", 1))
+    let started = now.clone()
+    let ordinal: Option<u64> = .None
+    if a.turns[t].retry is .Some(current) {
+        started = current.started.clone()
+        ordinal = .Some(current.ordinal)
+    }
+    let r = Retry {
+        attempt
+        max_attempts: std.num.max<u64>(attempt, whole_at(record, "maxAttempts", attempt))
+        delay_ms: .Some(whole_at(record, "delayMs", 0))
+        failure: provider_failure(string_at(record, "errorMessage") ?? "Pi provider request failed.", "provider_error", .Some(true))
+        started
+        ordinal: ordinal ?? a.ordinal(t, a.failure_item(t))
+    }
+    a.turns[t].retry = .Some(r.clone())
+    a.emit_retry(t, r, "running", now)
+}
+
+fn Adapter.on_retry_end(mut a: Adapter, t: u64, record: std.json.Value) needs { Link } {
+    let now = now_iso()
+    let current = std.mem.take(mut a.turns[t].retry)
+    if flag(record, "success") {
+        // A successful retry supersedes the failure `agent_settled` would reuse.
+        if current is .Some(open) {
+            let r = open.clone()
+            r.attempt = std.num.max<u64>(1, whole_at(record, "attempt", open.attempt))
+            a.emit_retry(t, r, "completed", now)
+        }
+        a.turns[t].failure = .Null
+        return
+    }
+    let attempt = std.num.max<u64>(1, whole_at(record, "attempt", 1))
+    let failure = provider_failure(string_at(record, "finalError") ?? "Pi auto-retry failed.", "provider_error", .Some(false))
+    let r = if current is .Some(open) {
+        Retry { attempt, failure: failure.clone(), ..open.clone() }
+    } else {
+        Retry { attempt, max_attempts: attempt, delay_ms: .None, failure: failure.clone(), started: now.clone(), ordinal: a.ordinal(t, a.failure_item(t)) }
+    }
+    a.turns[t].retry = .Some(r.clone())
+    a.turns[t].failure = failure
+    a.emit_retry(t, r, "failed", now)
+}
+
+fn Adapter.on_settled(mut a: Adapter, record: std.json.Value) needs { World } {
+    let .Some(t) = a.active else { return }
+    if a.turns[t].interrupted {
+        let state = a.try_request(typed("get_state").done(), SHORT_TIMEOUT_MS)
+        a.adopt_live_file(state)
+        a.finalize(true)
+        return
+    }
+    a.turns[t].aborted = flag(record, "aborted")
+    a.turns[t].settle_when_idle = true
+    a.turns[t].probe_generation += 1
+    if a.turns[t].adopted_wake {
+        for p in a.sent_prompts { if p.starts && p.turn == a.turns[t].id { return } }
+    }
+    a.probe_idle(t, true, 1)
+}
+
+/// Extensions can move Pi to another session file (`ctx.newSession`); resume that one.
+fn Adapter.adopt_live_file(mut a: Adapter, state: std.json.Value) {
+    let .Some(file) = string_at(state, "sessionFile") else { return }
+    let previous = a.native_file()
+    if previous == .Some(file.clone()) { return }
+    if previous is .Some(old) { if !a.superseded.contains(old) { a.superseded.push(old.clone()) } }
+    a.superseded.retain { f => f != file }
+    a.thread = with(a.thread, "nativeThreadRef", strong(file))
+    a.last_native = .Some(file)
+}
+
+fn Adapter.waits_for_prompt(a: Adapter, turn: str) -> bool {
+    for p in a.sent_prompts { if p.turn == turn { return true } }
+    false
+}
+
+fn Adapter.waits_for_compact(a: Adapter, turn: str) -> bool {
+    for c in a.sent_compacts { if c.turn == turn { return true } }
+    false
+}
+
+/// Whether a turn whose input was consumed may already be over.
+fn Adapter.may_be_idle(a: Adapter, t: u64) -> bool {
+    a.turns[t].settle_when_idle || (a.turns[t].maybe_command_only && !a.turns[t].active)
+}
+
+fn Adapter.on_response(mut a: Adapter, record: std.json.Value) needs { World } {
+    let command = text(record, "command")
+    let settled = has(record, "success") && get(record, "success").as_bool().is_some()
+    let ok = flag(record, "success")
+    let why = string_at(record, "error")
+    if command == "compact" {
+        let .Ok(sent) = try a.sent_compacts.remove(0) else { return }
+        let .Some(t) = a.active else { return }
+        if a.turns[t].id != sent.turn { return }
+        a.turns[t].compact_in_flight = false
+        a.on_compact_answer(t, sent.starts, ok, settled, why)
+        return
+    }
+    let sent: Option<Prompt> = .None
+    if command == "prompt" && !a.sent_prompts.is_empty() {
+        let at: Option<u64> = if string_at(record, "id") is .Some(id) { a.sent_prompts.find_index { p => p.id == id } } else { .Some(0) }
+        if at is .Some(i) { sent = (try a.sent_prompts.remove(i)).ok() }
+    }
+    let owner: Option<u64> = .None
+    if a.active is .Some(t) { if sent is .Some(p) { if p.turn == a.turns[t].id { owner = .Some(t) } } }
+    if settled && !ok && a.compacting && owner.is_some() && (why ?? "").starts_with(COMPACTING_REJECTION) {
+        if sent is .Some(p) {
+            let _ = try a.held.insert(a.rejected_held, p.clone())
+            a.rejected_held += 1
+        }
+        return
+    }
+    let starts = if sent is .Some(p) { p.starts } else { false }
+    let steers = if sent is .Some(p) { !p.starts } else { false }
+    let disposition = text(get(record, "data"), "disposition")
+    if ok && starts && disposition == "handled" { if owner is .Some(t) { a.turns[t].maybe_command_only = true } }
+    let idle = if owner is .Some(t) { a.may_be_idle(t) && !a.waits_for_prompt(a.turns[t].id) } else { false }
+    if ok {
+        let .Some(t) = owner else { return }
+        if sent is .Some(p) {
+            if !p.message_id.is_empty() && disposition == "queued" {
+                a.turns[t].unread.push(p.message_id.clone())
+                a.emit_steer(t, p.message_id, "pending")
+            }
+        }
+        // Consumed input may emit no `agent_settled`; probe idle behind the records before it.
+        let adopted = a.turns[t].adopted_wake
+        if idle || (starts && adopted && (a.turns[t].settle_when_idle || a.turns[t].maybe_command_only)) {
+            a.probe_idle(t, adopted || a.turns[t].settle_when_idle, 1)
+        }
+        return
+    }
+    if !settled { return }
+    if command == "steer" || steers {
+        // A rejected steer refuses only that message; its turn keeps running.
+        if idle { if owner is .Some(t) { a.probe_idle(t, a.turns[t].settle_when_idle, 1) } }
+        return
+    }
+    let failed: Option<u64> = if command == "prompt" && starts { owner } else if command == "parse" { a.active } else { .None }
+    let .Some(t) = failed else { return }
+    let failure = provider_failure(why ?? "Pi rejected the prompt.", "provider_error", .None)
+    if a.turns[t].adopted_wake && command == "prompt" {
+        a.turns[t].rejected = failure
+        a.turns[t].settle_when_idle = true
+        a.probe_idle(t, true, 1)
+    } else {
+        a.turns[t].failure = failure
+        a.finalize(true)
+    }
+}
+
+fn Adapter.on_compact_answer(mut a: Adapter, t: u64, starts: bool, ok: bool, settled: bool, why: Option<str>) needs { World } {
+    if ok {
+        if a.may_be_idle(t) { a.probe_idle(t, a.turns[t].settle_when_idle, 1) }
+        return
+    }
+    if !settled || a.turns[t].compaction.is_some() { return }
+    if !starts {
+        if a.may_be_idle(t) { a.probe_idle(t, a.turns[t].settle_when_idle, 1) }
+        return
+    }
+    if !a.turns[t].compaction_cancelled {
+        a.turns[t].failure = provider_failure(why ?? "Pi compact failed.", "provider_error", .None)
+        a.finalize(true)
+        return
+    }
+    if !a.turns[t].active { a.probe_idle(t, false, 1) }
+}
+
+fn Adapter.handle_probe(mut a: Adapter, probe: Probe, data: Option<std.json.Value>) needs { World } {
+    let .Some(t) = a.active else { return }
+    let turn = a.turns[t].id.clone()
+    if turn != probe.turn || a.turns[t].probe_generation != probe.generation { return }
+    if (!probe.after_activity && a.turns[t].active) || a.turns[t].compaction.is_some() { return }
+    if a.turns[t].compact_in_flight || a.waits_for_compact(turn) || a.waits_for_prompt(turn) {
+        a.turns[t].settle_when_idle = true
+        return
+    }
+    let .Some(state) = data else {
+        if !probe.after_activity {
+            a.finalize(true)
+        } else if probe.attempt < PROBE_ATTEMPTS {
+            a.probe_retries.push(ProbeRetry { turn: t, attempt: probe.attempt + 1, at: Link.now() + PROBE_RETRY_MS })
+        } else {
+            a.stop_requested = true
+            a.terminate()
+        }
+        return
+    }
+    if flag(state, "isStreaming") || flag(state, "isCompacting") || (number_at(state, "pendingMessageCount") ?? 0.0) != 0.0 { return }
+    a.turns[t].settle_when_idle = false
+    a.adopt_live_file(state)
+    a.finalize(true)
+}
+
+// ---- extension statuses ------------------------------------------------------------------------
+
+fn Adapter.set_extension_status(mut a: Adapter, record: std.json.Value) needs { Link } {
+    if a.closed || a.stop_requested || a.retired || a.unowned_work || text(a.session, "status") == "stopped" { return }
+    let .Some(key) = string_at(record, "statusKey") else { return }
+    if blank(key) || units(key) > MAX_STATUS_KEY { return }
+    let raw = string_at(record, "statusText")
+    if raw.is_none() && has(record, "statusText") { return }
+    let words = first_units(trim(spaces_for_controls(strip_terminal_codes(first_units(raw ?? "", MAX_STATUS_TEXT * 4)))), MAX_STATUS_TEXT)
+    if std.mem.take(mut a.status_reset) is .Some(r) {
+        let reset = r
+        for s in reset.previous { if text(s, "key") == key { reset.touched.insert(key.clone(), true) } }
+        a.status_reset = .Some(reset)
+    }
+    let statuses = items_at(a.session, "extensionStatuses")
+    let next: Vec<std.json.Value> = []
+    let found = false
+    for s in statuses {
+        if text(s, "key") != key {
+            next.push(s.clone())
+            continue
+        }
+        found = true
+        if text(s, "text") == words { return }
+        if !words.is_empty() { next.push(status_entry(key, words)) }
+    }
+    if !found {
+        if words.is_empty() || statuses.len() >= MAX_STATUSES { return }
+        next.push(status_entry(key, words))
+    }
+    a.publish_statuses(next)
+}
+
+fn status_entry(key: str, words: str) -> std.json.Value {
+    let o = obj()
+    o.s("key", key)
+    o.s("text", words)
+    o.done()
+}
+
+fn Adapter.publish_statuses(mut a: Adapter, statuses: Vec<std.json.Value>) needs { Link } {
+    a.session = with(a.session, "extensionStatuses", list(statuses))
+    a.set_session(text(a.session, "status"), a.last_error())
+}
+
+/// Switches, starts or forks Pi's session. Its extensions start over, so their statuses are cleared
+/// first and put back when an extension vetoes the change.
+fn Adapter.lifecycle(mut a: Adapter, record: std.json.Value) -> std.json.Value needs { World } fails { Failure } {
+    if a.status_reset.is_some() { fail refused("A Pi session lifecycle request is already pending") }
+    if a.conn.failed.is_some() { fail refused("Pi transport closed during status reset") }
+    // Answers skip the queue: let the records before this request pass first.
+    a.drain("")
+    let previous = items_at(a.session, "extensionStatuses")
+    a.status_reset = .Some(StatusReset { previous: previous.clone() })
+    if !previous.is_empty() { a.publish_statuses([]) }
+    let outcome = try a.request(record, SESSION_TIMEOUT_MS)
+    let reset = std.mem.take(mut a.status_reset) ?? StatusReset { previous: [] }
+    match outcome {
+        .Ok(result) => {
+            if flag(result, "cancelled") && !a.closed && !a.stop_requested { a.restore_statuses(reset) }
+            result
+        }
+        .Err(f) => {
+            // A failed switch can leave Pi's previous session disposed.
+            if f.kind != .Protocol { a.terminate() }
+            fail f
+        }
+    }
+}
+
+/// A veto keeps the old session. Updates and clears from its own hooks are kept.
+fn Adapter.restore_statuses(mut a: Adapter, reset: StatusReset) needs { Link } {
+    let current = items_at(a.session, "extensionStatuses")
+    let next: Vec<std.json.Value> = []
+    for s in reset.previous {
+        let key = text(s, "key")
+        if !reset.touched.contains(key) {
+            next.push(s.clone())
+            continue
+        }
+        for c in current { if text(c, "key") == key { next.push(c.clone()) } }
+    }
+    for c in current {
+        let known = false
+        for s in reset.previous { if text(s, "key") == text(c, "key") { known = true } }
+        if !known { next.push(c.clone()) }
+    }
+    next.truncate(MAX_STATUSES)
+    if next != current { a.publish_statuses(next) }
+}
