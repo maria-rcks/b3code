@@ -432,6 +432,9 @@ repo's recorded fixtures through both servers. Left:
 - **Linked environments and a loaded thread**: TypeScript unloads an idle thread of a shared session when linked environments appear or go
   (`unloadForLinkedEnvironments`), so its tools match; here they change with the thread's next load.
 - **A thread moved to another session** (`awaitClosed`) is unloaded without waiting for the provider to close it.
+- **After a restart** that ended Claude's background command, TypeScript shows one more, empty turn ("Background task completed."): the CLI's own notice
+  arrives before the turn counts as begun there. Here the turn that tells of the restart takes it, so there is none. Left as it is.
+- **A session's `stopped` row** at shutdown is written with the reconcile command here; TypeScript's session manager writes it without one.
 - **Kiro's title** of a turn stopped at once: Kiro sends another one after the stop, which TypeScript drops and this server keeps.
 - **Replay fixtures below the process** (Cursor's SDK, OpenCode's HTTP) and those that move the test clock do not run in `harness/replays`.
 - After a crash of OpenCode's server the next message fails once, in TypeScript too; after a Codex crash both leave the cut reply `running`.

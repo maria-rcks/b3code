@@ -178,7 +178,9 @@ const restore = () => {
 
 const normal = (text: string) =>
   text
-    .replaceAll(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, "<time>")
+    .replaceAll(/\d{4}-\d\d-\d\dT\d\d(:|%3A|%253A)\d\d(:|%3A|%253A)\d\d(\.\d+)?Z/g, "<time>")
+    // Claude Code's own ids for background commands.
+    .replaceAll(/\bb[0-9a-z]{8}\b(?=<\/task-id>|\)|\.output|\\*")/g, "<task>")
     .replaceAll(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<uuid>")
     // How long a plan's step took.
     .replaceAll(/(\\?"durationMs\\?":)\d+/g, (_, key) => `${key}0`)
@@ -545,6 +547,16 @@ const scenarios: Scenario[] = [
       await fresh(c, "quiet-thread");
       await say(c, "quiet-thread", "/compact");
       return "refused";
+    },
+  },
+  {
+    name: "an image a tool answers with",
+    run: async (c) => {
+      const file = path.join(c.state.project, "dot.png");
+      fs.writeFileSync(file, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64"));
+      const input = Buffer.from(JSON.stringify({ file_path: file })).toString("base64url");
+      await say(c, c.state.threads.shared!, `[[tool:Read:${input}]] bench-run-7`);
+      return "seen";
     },
   },
   {
