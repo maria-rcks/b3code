@@ -473,10 +473,11 @@ Gaps in what is ported:
   Notes for the model (`updateModelContext`) and signing a gateway server in through T3 work without a live session,
   but no run sends the notes yet. `McpSignIn.saveServer` (signing out a changed address, asking the thread to sign in)
   is not ported, nor is ending open relays on sign-out.
-- **Preview tools** answer `PreviewAutomationNoAvailableHostError`: the only host in TypeScript is the server's own
-  browser (`preview/ServerBrowser*.ts`), which is not ported. `mcp.Broker` and the tools are, checked against
-  TypeScript over a scripted browser (`tools/mcp-gen/automation.sh`). `t3_preview_close` closes a server-rendered tab
-  through the browser when one is attached, else the session alone.
+- **Preview tools** work over `mcp.Broker` and the server's own browser (`mcp.BrowserHost.Loops`), proved with
+  `tools/mcp-gen/browser.sh` (a real page in Chrome) and `automation.sh` (byte for byte against TypeScript over a
+  scripted browser). `server.main` registers neither `server_browser` nor the bridge yet, so there they answer
+  `PreviewAutomationNoAvailableHostError`. The bridge does not report live tabs (`focusHost`): with one host they decide
+  nothing. `t3_preview_close` closes a server-rendered tab's session itself when no browser is attached.
 - **Device tools** are ported over `device.Devices` and checked against TypeScript with a scripted device service. A
   thread counts as idle, and gives up its device, by its runs and pending background work; TypeScript reads the shell,
   which leaves out silent runs such as idle compaction.
