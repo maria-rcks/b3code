@@ -45,6 +45,8 @@ export const launchGroups: Group[] = [
       await launch("reuse of a used thread", input("reuse-again", { threadId: "launch-step-empty", reuseExistingThread: true, ...message("again") }));
       await launch("reuse without an id", { ...input("no-id"), threadId: undefined, reuseExistingThread: true });
       await launch("with a message", input("message", message("message")), true);
+      // A replay answers with the thread as it stands, which the run of the first launch is still changing.
+      await t.checkpointed("launch-step-message");
       await launch("message replayed", input("message", message("message")), true);
       await launch("thread id taken", input("taken", { threadId: "launch-step-message" }));
       await launch("existing folder", input("existing", { workspaceStrategy: { type: "existing_worktree", worktreePath: repo, branch: "main" }, projectId: "launch-repo" }), true);

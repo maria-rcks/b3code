@@ -254,8 +254,8 @@ export const threadGroups: Group[] = [
         await watch.runDone("replay-message", 45_000);
         watch.interrupt();
         done = true;
-        await sleep(500);
-        const projection: any = await rpc.call("orchestration.getThreadProjection", { threadId });
+        // The checkpoint is taken after the run ends, so wait for its row rather than for a time.
+        const projection: any = await t.checkpointed(threadId);
         kinds = (projection.turnItems ?? projection.projection?.turnItems ?? []).map((i: any) => i.type);
       } catch (error) {
         console.error(`replay: ${(error as Error).message.slice(0, 300)}`);

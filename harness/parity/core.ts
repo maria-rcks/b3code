@@ -168,6 +168,19 @@ export class Side {
     }
   }
 
+  /** The thread once its runs have ended and their checkpoint is stored, or as it is after ten seconds. */
+  async checkpointed(threadId: string): Promise<any> {
+    let projection: any;
+    for (let i = 0; i < 100; i++) {
+      projection = await (await this.rpc()).call("orchestration.getThreadProjection", { threadId });
+      const at = projection.projection ?? projection;
+      const ended = (at.runs ?? []).every((r: any) => ["completed", "failed", "interrupted", "cancelled"].includes(r.status));
+      if (ended && (at.turnItems ?? []).some((item: any) => item.type === "checkpoint")) break;
+      await sleep(100);
+    }
+    return projection;
+  }
+
   private record(method: string, label: string, outcome: Step["outcome"], value: unknown, options: Options) {
     // Errors are the contract's own words even where a success value only compares by shape.
     const http = typeof (value as any)?.status === "number";
