@@ -1,0 +1,203 @@
+/// One OpenCode session on the thread that calls it: the adapter, the connections to its server, and
+/// the server when T3 started it. The owner polls `watches()`, calls `step`, and takes what came out.
+namespace provider_opencode;
+
+/// Stop reading the event stream while this many events wait for a native call.
+const MAX_BACKLOG: u64 = 1_000
+const SSE_RETRY_MS: u64 = 3_000
+const SSE_RETRY_MAX_MS: u64 = 30_000
+
+pub struct Session {
+    pub adapter: Adapter
+    priv link: Link
+    priv server: Server
+    /// Set for a server T3 started; the user's own is left alone.
+    priv owned: bool
+    /// The adapter's `event.subscribe` request, 0 before it.
+    priv stream: u64 = 0
+    priv stream_up: bool = false
+    priv stream_answered: bool = false
+    priv stream_attempts: u64 = 0
+    /// When to connect the event stream again, or 0.
+    priv retry_at: u64 = 0
+    pub events: Vec<std.json.Value> = []
+    pub results: Vec<CallResult> = []
+    pub wakes: Vec<WakeOffer> = []
+    pub warnings: Vec<str> = []
+    priv calls: u64 = 0
+}
+
+/// Starts or reaches the server and opens the adapter's session. Blocks until the session is open.
+/// `input` is the orchestrator's `openSession` input.
+pub fn Session.open(launch: Launch, input: std.json.Value, move config: Config) -> Session needs { agentproc.Os, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random } fails { Failure } {
+    let external = !launch.server_url.trim_view().is_empty()
+    let server = if external {
+        let url = launch.server_url.trim()
+        let version = server_version(url, launch.directory, launch.server_password, HEALTH_MS)?
+        Server { url, password: launch.server_password.clone(), version }
+    } else {
+        try { Server.start(launch)? } catch { StartError { detail, .. } => fail runtime_error("startOpenCodeServerProcess", detail) }
+    }
+    config.external = external
+    config.cwd = launch.directory.clone()
+    if config.seed == 0 { config.seed = random_seed() }
+    let link = try { Link.to(server.url, launch.directory, server.password)? } catch {
+        e => {
+            server.stop()
+            fail runtime_error("connectToOpenCodeServer", e.text())
+        }
+    }
+    let s = Session { adapter: Adapter.new(input, move config, now_ms()), link, server, owned: !external }
+    let opened = s.call("openSession", .Null, [])
+    let failed: Option<str> = .None
+    while failed.is_none() {
+        if s.take_result(opened) is .Some(r) {
+            if r.ok { return s }
+            failed = .Some(text(get(r.value, "cause"), "detail"))
+        } else { s.step([], 1_000) }
+    }
+    s.stop()
+    fail runtime_error("openSession", failed ?? "")
+}
+
+fn random_seed() -> u64 needs { std.sys.Random, std.sys.Clock } {
+    let bytes: Vec<u8> = std.sys.Random.bytes(8) ?? []
+    let seed = std.sys.Clock.wall().ns.to_u64()
+    for b in bytes { seed = seed.rotate_left(8) ^ b.to_u64() }
+    std.num.max<u64>(seed, 1)
+}
+
+pub fn Session.version(s: Session) -> str { s.server.version.clone() }
+pub fn Session.server_url(s: Session) -> str { s.server.url.clone() }
+
+/// Starts one of the orchestrator's calls and returns its id; the result arrives in `results`.
+pub fn Session.call(mut s: Session, method: str, input: std.json.Value, move attachments: Vec<ResolvedAttachment>) -> u64 needs { agentproc.Os, std.sys.Clock, std.sys.Net } {
+    s.calls += 1
+    s.adapter.call(s.calls, method, input, move attachments, now_ms())
+    s.dispatch()
+    s.calls
+}
+
+pub fn Session.take_result(mut s: Session, call: u64) -> Option<CallResult> {
+    let .Some(at) = s.results.find_index({ r => r.call == call }) else { return .None }
+    s.results.try_remove(at)
+}
+
+/// Gives up a wake no run will take.
+pub fn Session.stop_wake(mut s: Session, wake: u64) needs { agentproc.Os, std.sys.Clock, std.sys.Net } {
+    s.adapter.stop_wake(wake, now_ms())
+    s.dispatch()
+}
+
+pub fn Session.watches(s: Session) -> Vec<agentproc.Watch> {
+    let out = s.link.watches()
+    for w in s.server.watches() { out.push(w) }
+    out
+}
+
+/// Waits at most `max_ms` for something to happen, on the session or on `extra`, and handles it.
+pub fn Session.step(mut s: Session, extra: Vec<agentproc.Watch>, max_ms: u64) needs { agentproc.Os, std.sys.Clock, std.sys.Net } {
+    let watches = extra.clone()
+    for w in s.watches() { watches.push(w) }
+    wait_for(watches, s.wait_ms(max_ms))
+    s.pump()
+}
+
+fn Session.wait_ms(s: Session, max_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = now_ms()
+    let until = now + max_ms
+    if s.adapter.next_deadline() is .Some(at) { until = std.num.min<u64>(until, at) }
+    if s.retry_at != 0 { until = std.num.min<u64>(until, s.retry_at) }
+    if until > now { until - now } else { 0 }
+}
+
+/// Handles everything that is ready, without waiting.
+pub fn Session.pump(mut s: Session) needs { agentproc.Os, std.sys.Clock, std.sys.Net } {
+    s.link.paused = s.adapter.backlog() >= MAX_BACKLOG
+    let arrived: Vec<LinkEvent> = []
+    s.link.pump(now_ms(), mut arrived)
+    s.handle(arrived)
+    if s.retry_at != 0 && now_ms() >= s.retry_at {
+        s.retry_at = 0
+        s.connect_stream()
+    }
+    if s.server.pump() is .Some(code) { s.adapter.server_exited(code, now_ms()) }
+    let _ = s.adapter.tick(now_ms())
+    s.dispatch()
+}
+
+fn Session.handle(mut s: Session, arrived: Vec<LinkEvent>) needs { std.sys.Clock } {
+    for e in arrived {
+        match e {
+            .Answer { id, reply } => s.adapter.reply(id, reply.clone(), now_ms()),
+            .Event { json, .. } => {
+                let event = parse(json)
+                if event.is_object() { s.adapter.event(event, now_ms()) }
+            }
+            .StreamOpen { .. } => {
+                s.stream_up = true
+                s.answer_stream()
+            }
+            .StreamEnd { clean, detail, .. } => {
+                s.stream_up = false
+                s.answer_stream()
+                if clean { s.adapter.stream_ended("", now_ms()) } else if s.adapter.is_ended() || s.adapter.is_broken() {
+                    s.retry_at = 0
+                } else {
+                    // The SDK's client connects again by itself, waiting twice as long each time.
+                    s.stream_attempts += 1
+                    let first = if s.link.retry_ms() > 0 { s.link.retry_ms() } else { SSE_RETRY_MS }
+                    s.retry_at = now_ms() + std.num.min<u64>(first << std.num.min<u64>(s.stream_attempts - 1, 10), SSE_RETRY_MAX_MS)
+                    s.warnings.push("OpenCode's event stream was interrupted, connecting again: ${redact(detail)}")
+                }
+            }
+        }
+    }
+}
+
+/// Subscribing succeeds once the first attempt is over; later attempts go on in the background.
+fn Session.answer_stream(mut s: Session) needs { std.sys.Clock } {
+    if s.stream_answered { return }
+    s.stream_answered = true
+    s.adapter.reply(s.stream, .Ok(jbool(true)), now_ms())
+}
+
+fn Session.connect_stream(mut s: Session) needs { std.os.Libc, std.sys.Clock, std.sys.Net } {
+    let failed: Vec<LinkEvent> = []
+    s.link.send(s.stream, "event.subscribe", .Null, now_ms(), mut failed)
+    s.handle(failed)
+}
+
+/// Sends what the adapter wants sent and keeps what it produced.
+fn Session.dispatch(mut s: Session) needs { agentproc.Os, std.sys.Clock, std.sys.Net } {
+    loop {
+        let out = s.adapter.take()
+        for id in out.cancelled { s.link.cancel(id) }
+        for e in out.events { s.events.push(e.clone()) }
+        for r in out.results { s.results.push(CallResult { call: r.call, ok: r.ok, value: r.value.clone() }) }
+        for w in out.wakes { s.wakes.push(WakeOffer { wake: w.wake, thread_id: w.thread_id.clone(), provider_thread_id: w.provider_thread_id.clone() }) }
+        for w in out.warnings { s.warnings.push(w.clone()) }
+        if out.requests.is_empty() { return }
+        let failed: Vec<LinkEvent> = []
+        for r in out.requests {
+            if r.op == "event.subscribe" {
+                s.stream = r.id
+                s.connect_stream()
+            } else { s.link.send(r.id, r.op, r.input, now_ms(), mut failed) }
+        }
+        s.handle(failed)
+    }
+}
+
+/// Ends the session: stops running work on the user's own server, or the whole server T3 started.
+pub fn Session.close(mut s: Session) needs { agentproc.Os, std.sys.Clock, std.sys.Net } {
+    let closing = s.call("closeSession", .Null, [])
+    let deadline = now_ms() + 5_000
+    while s.take_result(closing).is_none() && now_ms() < deadline { s.step([], 100) }
+    s.stop()
+}
+
+fn Session.stop(mut s: Session) needs { agentproc.Os, std.sys.Clock } {
+    s.link.close()
+    if s.owned { s.server.stop() }
+}

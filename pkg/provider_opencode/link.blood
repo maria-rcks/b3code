@@ -1,0 +1,370 @@
+/// Requests to one OpenCode server and its event stream, on nonblocking sockets. Nothing here waits:
+/// the owner polls `watches()` and calls `pump`. Each request has its own connection, which OpenCode
+/// needs anyway while a prompt's answer is outstanding.
+namespace provider_opencode;
+
+const MAX_BODY: u64 = 64 * 1024 * 1024
+const MAX_HEAD: u64 = 64 * 1024
+const CONNECT_MS: u64 = 10_000
+/// Most bytes one connection may deliver per `pump`, so a large answer cannot hold up the others.
+const READ_BUDGET: u64 = 1024 * 1024
+
+@derive(Copy, Eq)
+enum Phase { Connecting, Sending, Head, Body }
+
+struct Exchange {
+    id: u64
+    op: str
+    stream: bool
+    fd: i32
+    phase: Phase = .Connecting
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    status: u64 = 0
+    content_type: str = ""
+    framing: http.BodyFraming = .UntilClose
+    chunks: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    connect_by: u64
+}
+
+pub enum LinkEvent {
+    Answer { id: u64, reply: Reply }
+    /// The event stream answered 200.
+    StreamOpen { id: u64 }
+    Event { id: u64, json: str }
+    /// The event stream closed: `clean` when the server ended it.
+    StreamEnd { id: u64, clean: bool, detail: str }
+}
+
+pub struct Link {
+    pub at: Endpoint
+    priv address: std.sys.SocketAddr
+    priv open: Vec<Exchange> = []
+    priv reader: EventReader = EventReader {}
+    /// Set while the adapter is behind: the event stream then waits in the socket.
+    pub paused: bool = false
+}
+
+pub enum BadAddress {
+    NotHttp
+    /// `https://` needs TLS on this link's nonblocking sockets, which is not written yet (docs/GAPS.md).
+    Https
+    Unresolved { host: str }
+}
+
+pub fn BadAddress.text(e: BadAddress) -> str {
+    match e {
+        .NotHttp => "The OpenCode server URL is not a valid http:// or https:// URL.",
+        .Https => "This server cannot reach an OpenCode server over https:// yet. Use its http:// address.",
+        .Unresolved { host } => "Couldn't find the OpenCode server's host $host.",
+    }
+}
+
+/// A link to `url` (`http://host:port[/path]`). Resolving a name may block, so make it before the
+/// session's loop starts.
+pub fn Link.to(url: str, directory: str, password: str) -> Link needs { std.sys.Dns } fails { BadAddress } {
+    let trimmed = url.trim()
+    let parsed = try { http.parse_url(trimmed)? } catch { http.BadUrl { .. } => fail BadAddress.NotHttp }
+    if trimmed.ascii_lower_str().starts_with("https:") { fail BadAddress.Https }
+    let address = address_of(parsed.host, parsed.port) ?? fail BadAddress.Unresolved { host: parsed.host.clone() }
+    let path: str = parsed.target.clone()
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    Link { at: Endpoint { authority: "${parsed.host}:${parsed.port}", prefix: path, directory: directory.clone(), password: password.clone() }, address }
+}
+
+fn address_of(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if host == "localhost" { return .Some(std.sys.SocketAddr.localhost(port)) }
+    if parse_ip(host) is .Some(ip) { return .Some(std.sys.SocketAddr.from_ip(ip, port)) }
+    let found: Vec<str> = std.sys.Dns.resolve(host) ?? []
+    for text in found { if parse_ip(text) is .Some(ip) { return .Some(std.sys.SocketAddr.from_ip(ip, port)) } }
+    .None
+}
+
+fn parse_ip(host: str) -> Option<std.sys.IpAddr> { try { .Some(std.sys.IpAddr.parse(host)?) } catch { std.Malformed { .. } => .None } }
+
+/// Starts a request. Its `Answer` (or, for `event.subscribe`, its stream events) carries `id`.
+pub fn Link.send(mut l: Link, id: u64, op: str, input: std.json.Value, now_ms: u64, mut out: Vec<LinkEvent>) needs { std.os.Libc, std.sys.Net } {
+    let .Some(route) = route_of(op, input) else {
+        out.push(.Answer { id, reply: .Failed(runtime_error(op, "OpenCode has no operation $op")) })
+        return
+    }
+    let stream = op == "event.subscribe"
+    let tx = request_bytes(l.at, route, if stream { l.reader.last_id } else { "" })
+    if stream {
+        let last = l.reader.last_id.clone()
+        let retry = l.reader.retry_ms
+        l.reader = EventReader { last_id: last, retry_ms: retry }
+    }
+    let started = try { dial(l.address)? } catch {
+        std.sys.IoError { kind, .. } => {
+            l.lost(id, op, stream, "Unable to connect to the OpenCode server: ${kind}", true, mut out)
+            return
+        }
+    }
+    l.open.push(Exchange { id, op: op.clone(), stream, fd: started.0, phase: if started.1 { .Sending } else { .Connecting }, tx: move tx, connect_by: now_ms + CONNECT_MS })
+}
+
+/// A connecting socket, and whether it is connected already.
+fn dial(address: std.sys.SocketAddr) -> (i32, bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    match move std.sys.Net.connect_start(address)? {
+        .Connected { fd } => (std.os.into_raw(move fd), true),
+        .InProgress { fd } => (std.os.into_raw(move fd), false),
+    }
+}
+
+fn Link.lost(mut l: Link, id: u64, op: str, stream: bool, detail: str, unsent: bool, mut out: Vec<LinkEvent>) {
+    if stream {
+        out.push(.StreamEnd { id, clean: false, detail: detail.clone() })
+    } else {
+        out.push(.Answer { id, reply: .Failed(Failure { operation: op.clone(), detail: detail.clone(), unsent }) })
+    }
+}
+
+/// Closes a request nobody waits for.
+pub fn Link.cancel(mut l: Link, id: u64) needs { std.os.Libc } {
+    if l.open.find_index({ x => x.id == id }) is .Some(at) { l.drop_at(at) }
+}
+
+fn Link.drop_at(mut l: Link, at: u64) needs { std.os.Libc } {
+    std.sys.close_raw(l.open[at].fd)
+    let _ = l.open.try_remove(at)
+}
+
+pub fn Link.close(mut l: Link) needs { std.os.Libc } {
+    while !l.open.is_empty() { l.drop_at(l.open.len() - 1) }
+}
+
+/// Requests still waiting, the event stream included.
+pub fn Link.busy(l: Link) -> u64 { l.open.len() }
+
+pub fn Link.retry_ms(l: Link) -> u64 { l.reader.retry_ms }
+
+pub fn Link.watches(l: Link) -> Vec<agentproc.Watch> {
+    let out: Vec<agentproc.Watch> = []
+    for x in l.open {
+        if x.stream && l.paused && x.phase == .Body { continue }
+        out.push(agentproc.Watch { fd: x.fd, write: x.phase == .Connecting || x.phase == .Sending })
+    }
+    out
+}
+
+/// Moves bytes on every connection without blocking.
+pub fn Link.pump(mut l: Link, now_ms: u64, mut out: Vec<LinkEvent>) needs { std.os.Libc, std.sys.Net } {
+    let i: u64 = 0
+    while i < l.open.len() {
+        if l.open[i].stream && l.paused && l.open[i].phase == .Body {
+            i += 1
+            continue
+        }
+        let more = l.advance(i, now_ms, mut out)
+        if more { i += 1 } else { l.drop_at(i) }
+    }
+}
+
+/// False once the exchange is over and reported.
+fn Link.advance(mut l: Link, i: u64, now_ms: u64, mut out: Vec<LinkEvent>) -> bool needs { std.os.Libc, std.sys.Net } {
+    let id = l.open[i].id
+    let op = l.open[i].op.clone()
+    let stream = l.open[i].stream
+    if l.open[i].phase == .Connecting {
+        match connected(l.open[i].fd) {
+            .Yes => { l.open[i].phase = .Sending }
+            .NotYet => {
+                if now_ms < l.open[i].connect_by { return true }
+                l.lost(id, op, stream, "Timed out connecting to the OpenCode server", true, mut out)
+                return false
+            }
+            .Failed(why) => {
+                l.lost(id, op, stream, "Unable to connect to the OpenCode server: $why", true, mut out)
+                return false
+            }
+        }
+    }
+    if l.open[i].phase == .Sending {
+        while l.open[i].sent < l.open[i].tx.len() {
+            match send_some(l.open[i].fd, l.open[i].tx, l.open[i].sent) {
+                .Moved(n) => { l.open[i].sent += n }
+                .Blocked => return true,
+                .Closed => {
+                    l.lost(id, op, stream, "The OpenCode server closed the connection", l.open[i].sent == 0, mut out)
+                    return false
+                }
+            }
+        }
+        l.open[i].tx = std.bytes.Bytes.new()
+        l.open[i].phase = .Head
+    }
+    let taken: u64 = 0
+    let ended = false
+    while taken < READ_BUDGET && !ended {
+        let chunk: [u8; 16384] = [0; 16384]
+        match receive_some(l.open[i].fd, mut chunk) {
+            .Moved(n) => {
+                l.open[i].rx.push_bytes(chunk[0..n])
+                taken += n
+            }
+            .Blocked => break,
+            .Closed => { ended = true }
+        }
+    }
+    if taken == 0 && !ended { return true }
+    if l.open[i].phase == .Head {
+        let end = head_end(l.open[i].rx.view_of())
+        if end == 0 {
+            if ended || l.open[i].rx.len() > MAX_HEAD {
+                l.lost(id, op, stream, "The OpenCode server closed the connection before it answered", false, mut out)
+                return false
+            }
+            return true
+        }
+        let head = try { http.parse_reply_head(l.open[i].rx.view_of()[0..end], false)? } catch {
+            http.BadReply { .. } => {
+                l.lost(id, op, stream, "The OpenCode server sent an answer that is not HTTP", false, mut out)
+                return false
+            }
+        }
+        l.open[i].rx.consume(end)
+        if head.status < 200 { return true }
+        l.open[i].status = head.status.to_u64()
+        l.open[i].content_type = header_of(head.headers, "content-type")
+        l.open[i].framing = head.framing
+        l.open[i].phase = .Body
+        if stream && head.status == 200 { out.push(.StreamOpen { id }) }
+    }
+    l.read_body(i, ended, mut out)
+}
+
+fn Link.read_body(mut l: Link, i: u64, ended: bool, mut out: Vec<LinkEvent>) -> bool {
+    let id = l.open[i].id
+    let op = l.open[i].op.clone()
+    let stream = l.open[i].stream
+    let complete = false
+    let fresh = std.bytes.Bytes.new()
+    match l.open[i].framing {
+        .Chunked => {
+            let used = try { l.open[i].chunks.feed(l.open[i].rx.view_of(), mut fresh)? } catch {
+                http.BadReply { .. } => {
+                    l.lost(id, op, stream, "The OpenCode server sent a broken chunked answer", false, mut out)
+                    return false
+                }
+            }
+            l.open[i].rx.consume(used)
+            complete = l.open[i].chunks.is_done()
+        }
+        .Sized { len } => {
+            let need = len - l.open[i].body.len()
+            let take = std.num.min<u64>(need, l.open[i].rx.len())
+            fresh.push_bytes(l.open[i].rx.view_of()[0..take])
+            l.open[i].rx.consume(take)
+            complete = take == need
+        }
+        .UntilClose => {
+            fresh.push_bytes(l.open[i].rx.view_of())
+            l.open[i].rx.clear()
+            complete = ended
+        }
+        .Empty => { complete = true }
+    }
+    if stream && l.open[i].status == 200 {
+        let events: Vec<str> = []
+        let too_large = false
+        try { l.reader.feed(fresh.view_of(), mut events)? } catch { EventTooLarge { .. } => { too_large = true } }
+        for json in events { out.push(.Event { id, json: json.clone() }) }
+        if !complete && !ended && !too_large { return true }
+        let detail: str = if too_large { "OpenCode sent an event larger than 64 MB" } else if complete { "" } else { "terminated" }
+        out.push(.StreamEnd { id, clean: complete && !too_large, detail })
+        return false
+    }
+    l.open[i].body.push_bytes(fresh.view_of())
+    if l.open[i].body.len() > MAX_BODY {
+        l.lost(id, op, stream, "OpenCode's answer to $op is larger than 64 MB", false, mut out)
+        return false
+    }
+    if complete {
+        if stream {
+            out.push(.StreamEnd { id, clean: false, detail: "SSE failed: ${l.open[i].status}" })
+        } else {
+            out.push(.Answer { id, reply: reply_of(op, l.open[i].status, l.open[i].content_type, std.text.from_utf8_lossy(l.open[i].body.view_of())) })
+        }
+        return false
+    }
+    if ended {
+        l.lost(id, op, stream, "The OpenCode server closed the connection in the middle of an answer", false, mut out)
+        return false
+    }
+    true
+}
+
+/// The value of one header, lowercased name, trimmed; "" when absent.
+fn header_of(headers: str, name: str) -> str {
+    for line in headers.split("\r\n") {
+        let colon = line.find(":") ?? 0
+        if colon == name.len() && line[0..colon].eq_ignore_ascii_case(name) { return line[colon + 1..line.len()].trim().clone() }
+    }
+    ""
+}
+
+/// Just past the blank line that ends the head, or 0 while it is incomplete.
+fn head_end(rx: [u8]) -> u64 {
+    let i: u64 = 0
+    while i + 3 < rx.len {
+        if rx[i] == '\r' && rx[i + 1] == '\n' && rx[i + 2] == '\r' && rx[i + 3] == '\n' { return i + 4 }
+        i += 1
+    }
+    0
+}
+
+enum Dialed { Yes, NotYet, Failed(str) }
+
+@derive(Copy)
+enum Moved { Moved(u64), Blocked, Closed }
+
+fn connected(fd: i32) -> Dialed needs { std.os.Libc, std.sys.Net } {
+    let ready = std.os.poll_batch(fd, std.os.POLLOUT)
+    let n = try { std.os.Libc.poll(mut ready, std.ffi.CNfds.from_u64(1), 0)? } catch { std.os.Errno { .. } => 0 }
+    if n <= 0 { return .NotYet }
+    // `connect_finish` only borrows the descriptor, which stays this link's.
+    let owned = std.os.from_raw(fd)
+    let result: Dialed = try {
+        std.sys.Net.connect_finish(owned)?
+        Dialed.Yes
+    } catch { std.sys.IoError { kind, .. } => Dialed.Failed("$kind") }
+    let _ = std.os.into_raw(move owned)
+    result
+}
+
+fn send_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Moved needs { std.sys.Net } {
+    let owned = std.os.from_raw(fd)
+    let result: Moved = try { Moved.Moved(std.sys.Net.send_from(owned, tx, from)?) } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.WouldBlock { Moved.Blocked } else { Moved.Closed },
+    }
+    let _ = std.os.into_raw(move owned)
+    result
+}
+
+fn receive_some(fd: i32, mut into: [u8]) -> Moved needs { std.os.Libc } {
+    loop {
+        let n: i64 = try { std.os.Libc.read(fd, mut into)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                return if code == std.os.EAGAIN { .Blocked } else { .Closed }
+            }
+        }
+        return if n <= 0 { .Closed } else { .Moved(n.to_u64()) }
+    }
+}
+
+/// Waits until one of `watches` is ready, at most `timeout_ms`. Descriptors past the sixteen one
+/// `poll` takes are looked at anyway on the next `pump`, so the wait is then short.
+pub fn wait_for(watches: Vec<agentproc.Watch>, timeout_ms: u64) needs { std.os.Libc } {
+    let fds = std.os.poll_batch(-1, std.os.POLLIN)
+    let count = std.num.min<u64>(watches.len(), 16)
+    for i in 0..count {
+        fds.items[i] = std.os.PollFd { fd: watches[i].fd, events: if watches[i].write { std.os.POLLOUT } else { std.os.POLLIN }, revents: 0 }
+    }
+    let limit = if watches.len() > 16 { std.num.min<u64>(timeout_ms, 20) } else { timeout_ms }
+    // An interrupted or failed poll only means looking early.
+    let _ = try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(std.num.max<u64>(count, 1)), std.num.min<u64>(limit, 60_000).to_i32())
+}
