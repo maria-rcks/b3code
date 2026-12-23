@@ -331,10 +331,16 @@ Gaps in what is ported:
 
 ## html_render
 
-- `html_render` and `html_preview` are not ported; the MCP server answers that it does not run them. `publish` needs the
-  bootstrap injection (`shared/htmlRender`), local image inlining and `recordHtmlRender`; `preview` and page height
-  measurement need headless Chrome.
-- The preview theme is kept (`html_render.Themes.current`) for that port; nothing reads it yet.
+`html_render` and `html_preview` work (pkg/html_render, pkg/mcp/html_tools.blood). Differences:
+
+- **A previewed page loads nothing from the network.** TypeScript sends the browser through a SOCKS proxy that
+  refuses private addresses (`htmlRender/publicProxy.ts`); without it, the only safe choice is no network. Porting
+  it is a loop like `preview/tunnel.blood` plus DNS resolution and the address rules.
+- The viewport-height and local-image scans walk the tags instead of running TypeScript's regular expressions:
+  a length spelled with CSS escapes is missed, and image paths in HTML character references are not decoded.
+- Published renders are not recorded for recovery (`McpProviderSessions.recordHtmlRender`).
+- The browser is an installed Chrome or Chromium, or `T3CODE_PREVIEW_BROWSER`; none is downloaded.
+- One browser per call, not limited to two at once.
 
 ## mcp
 

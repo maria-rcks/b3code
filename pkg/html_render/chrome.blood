@@ -1,0 +1,257 @@
+/// Headless Chrome over the DevTools protocol on a pipe (`headlessChrome.ts`), one browser per
+/// request.
+///
+/// Chrome reads commands on descriptor 3 and writes on 4, NUL between messages, so `tr` turns them
+/// into the lines [[agentproc]] frames. No port is opened.
+///
+/// The page is served from a name that resolves nowhere and every other request fails: the
+/// TypeScript server lets public URLs through a filtering proxy, which is not ported, so here a
+/// page can load nothing from anywhere.
+///
+/// Covers [[Browser]], [[BrowserError]], [[launch]], [[find_browser]], [[ConsoleLine]], [[Shot]],
+/// [[capture]], [[measure]], [[PAGE_URL]].
+namespace html_render
+
+pub const PAGE_URL: str = "http://t3-page.localhost/page.html"
+const SCRIPT: str = "stdbuf -o0 tr '\\n' '\\0' | \"$$0\" \"$$@\" 3<&0 4>&1 1>/dev/null | stdbuf -o0 tr '\\0' '\\n'"
+const VIEWPORT_HEIGHT: u64 = 800
+const MAX_CAPTURE_HEIGHT: u64 = 4000
+const MAX_CONSOLE: u64 = 20
+const MAX_CONSOLE_CHARS: u64 = 500
+const SETTLE: str = "document.fonts.ready.then(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))))"
+const MEASURE: str = "(() => { const root = document.documentElement; return root.scrollHeight > root.clientHeight ? root.scrollHeight : root.getBoundingClientRect().height; })()"
+const NETWORK_NOTE: str = "This server's preview loads nothing from the network; inline the resource."
+
+@derive(Eq, Show)
+pub struct BrowserError { pub reason: str }
+
+@derive(Eq, Show)
+pub struct ConsoleLine { pub level: str, pub text: str }
+
+pub struct Browser {
+    proc: agentproc.Proc,
+    next: u64 = 1,
+    deadline_ms: i64,
+    profile: str,
+    queued: Vec<str> = [],
+    console: Vec<ConsoleLine> = [],
+    omitted: u64 = 0,
+    blocked: bool = false,
+    loaded: bool = false,
+    /// The page's HTML in base64.
+    body: str = "",
+    context: str = "",
+}
+
+/// `T3CODE_PREVIEW_BROWSER`, else an installed Chrome or Chromium.
+pub fn find_browser(configured: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let candidates: Vec<str> = []
+    if configured is .Some(path) { candidates.push(path.clone()) }
+    for p in ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"] { candidates.push(p.clone()) }
+    for p in candidates {
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))) is .Ok(s) && s.kind is .File { return .Some(p.clone()) }
+    }
+    .None
+}
+
+pub fn launch(executable: str, sandbox: bool, timeout_ms: i64) -> Browser needs { agentproc.Os, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    let profile = "/tmp/t3-html-preview-${core.uuid()}"
+    if (try std.sys.Fs.create_dir_mode(profile, 0o700)) is .Err(_) { fail BrowserError { reason: "a temporary directory could not be created" } }
+    let spec = agentproc.Spec.new("/bin/sh")
+    spec.args = ["-c", SCRIPT.clone(), executable.clone(), "--headless=new", "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--hide-scrollbars", "--mute-audio", "--block-new-web-contents", "--proxy-server=socks5://127.0.0.1:1", "--proxy-bypass-list=<-loopback>", "--host-resolver-rules=MAP * ~NOTFOUND", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--user-data-dir=$profile/profile"]
+    if !sandbox { spec.args.push("--no-sandbox") }
+    spec.env = agentproc.Env.into_entries(agentproc.Env.inherited())
+    let spawned = try agentproc.spawn(spec)
+    let .Ok(proc) = move spawned else {
+        let _ = try std.sys.Fs.remove_tree(profile)
+        fail BrowserError { reason: "the browser could not start" }
+    }
+    Browser { proc, deadline_ms: core.now_ms() + timeout_ms, profile }
+}
+
+pub fn Browser.close(move b: Browser) needs { agentproc.Os, std.sys.Fs } {
+    let it = b
+    it.proc.kill()
+    let _ = try std.sys.Fs.remove_tree(it.profile)
+}
+
+priv fn quoted(s: str) -> str { std.json.encode<str>(s) }
+
+priv fn at_key(v: std.json.Value, key: str) -> std.json.Value {
+    match (v.get_view(key)) { .Some(x) => x.to_owned(), .None => .Null }
+}
+
+priv fn text_at(v: std.json.Value, key: str) -> str {
+    match (v.get_view(key)) { .Some(x) => x.as_str() ?? "", .None => "" }
+}
+
+priv fn post(mut b: Browser, method: str, params: str, session: str) -> u64 needs { agentproc.Os } fails { BrowserError } {
+    let id = b.next
+    b.next += 1
+    let where: str = if session.is_empty() { "" } else { ",\"sessionId\":${quoted(session)}" }
+    let sent = try b.proc.send("{\"id\":$id,\"method\":\"$method\",\"params\":$params$where}")
+    if sent is .Err(_) { fail BrowserError { reason: "the browser exited unexpectedly" } }
+    id
+}
+
+priv fn clip(text: str) -> str {
+    if text.len() <= MAX_CONSOLE_CHARS { return text.clone() }
+    let cut = text.floor_char_boundary(MAX_CONSOLE_CHARS)
+    "${text[0..cut]}…"
+}
+
+priv fn note(mut b: Browser, level: str, text: str) {
+    if b.console.len() >= MAX_CONSOLE {
+        b.omitted += 1
+        return
+    }
+    b.console.push(ConsoleLine { level: level.clone(), text: clip(text) })
+}
+
+priv fn level_of(kind: str) -> Option<str> {
+    match kind {
+        "log" | "debug" | "dir" | "dirxml" | "table" | "trace" => .Some("log")
+        "info" => .Some("info")
+        "warning" => .Some("warning")
+        "error" | "assert" => .Some("error")
+        _ => .None
+    }
+}
+
+priv fn remote_text(v: std.json.Value) -> str {
+    let value = at_key(v, "value")
+    if value.as_str() is .Some(s) { return s.clone() }
+    let description = text_at(v, "description")
+    if !description.is_empty() { return description }
+    if value.is_null() { text_at(v, "type") } else { value.encode() }
+}
+
+priv fn event(mut b: Browser, method: str, params: std.json.Value, session: str) needs { agentproc.Os } fails { BrowserError } {
+    match method {
+        "Page.loadEventFired" => b.loaded = true
+        "Fetch.requestPaused" => {
+            let id = quoted(text_at(params, "requestId"))
+            let url = text_at(at_key(params, "request"), "url")
+            let bare: str = if url.contains("#") { url.split("#")[0].clone() } else { url.clone() }
+            if bare == PAGE_URL {
+                let _ = post(mut b, "Fetch.fulfillRequest", "{\"requestId\":$id,\"responseCode\":200,\"responseHeaders\":[{\"name\":\"Content-Type\",\"value\":\"text/html; charset=utf-8\"}],\"body\":\"${b.body}\"}", session)?
+            } else {
+                b.blocked = true
+                let _ = post(mut b, "Fetch.failRequest", "{\"requestId\":$id,\"errorReason\":\"BlockedByClient\"}", session)?
+            }
+        }
+        "Runtime.consoleAPICalled" => {
+            let .Some(level) = level_of(text_at(params, "type")) else { return }
+            let args = at_key(params, "args")
+            let parts: Vec<str> = []
+            for i in 0..args.len() { if args.at_view(i) is .Some(a) { parts.push(remote_text(a.to_owned())) } }
+            note(mut b, level, std.text.join(parts, " "))
+        }
+        "Runtime.exceptionThrown" => {
+            let details = at_key(params, "exceptionDetails")
+            let thrown = at_key(details, "exception")
+            let text: str = if thrown.is_null() { text_at(details, "text") } else { "${text_at(details, "text")} ${remote_text(thrown)}" }
+            note(mut b, "error", text)
+        }
+        "Log.entryAdded" => {
+            let entry = at_key(params, "entry")
+            let level = text_at(entry, "level")
+            if level == "error" || level == "warning" { note(mut b, level, text_at(entry, "text")) }
+        }
+        _ => {}
+    }
+}
+
+/// Reads one message if there is one; `.None` when the reply to `wanted` is not it.
+priv fn step(mut b: Browser, wanted: u64) -> Option<std.json.Value> needs { agentproc.Os, std.sys.Clock } fails { BrowserError } {
+    if b.queued.is_empty() {
+        if core.now_ms() >= b.deadline_ms { fail BrowserError { reason: "the page did not finish loading in time" } }
+        if b.proc.finished() is .Some(_) { fail BrowserError { reason: "the browser exited unexpectedly: ${b.proc.stderr_tail()}" } }
+        b.proc.wait(100)
+        b.proc.pump(mut b.queued)
+        return .None
+    }
+    let taken: Option<str> = (try b.queued.remove(0)).ok()
+    let .Some(line) = taken else { return .None }
+    let .Ok(message) = try std.json.Value.parse(line) else { return .None }
+    let id = at_key(message, "id")
+    if id.as_u64() is .Some(n) {
+        if n != wanted { return .None }
+        if !at_key(message, "error").is_null() { fail BrowserError { reason: "the browser refused a command: ${text_at(at_key(message, "error"), "message")}" } }
+        return .Some(at_key(message, "result"))
+    }
+    event(mut b, text_at(message, "method"), at_key(message, "params"), text_at(message, "sessionId"))?
+    .None
+}
+
+priv fn send(mut b: Browser, method: str, params: str, session: str) -> std.json.Value needs { agentproc.Os, std.sys.Clock } fails { BrowserError } {
+    let id = post(mut b, method, params, session)?
+    loop {
+        if step(mut b, id)? is .Some(result) { return result.clone() }
+    }
+}
+
+priv struct Tab { target: str, session: str }
+
+priv fn open_tab(mut b: Browser, width: u64, appearance: str) -> Tab needs { agentproc.Os, std.sys.Clock } fails { BrowserError } {
+    if b.context.is_empty() { b.context = text_at(send(mut b, "Target.createBrowserContext", "{}", "")?, "browserContextId") }
+    let made = send(mut b, "Target.createTarget", "{\"url\":\"about:blank\",\"browserContextId\":${quoted(b.context)},\"width\":$width,\"height\":$VIEWPORT_HEIGHT,\"newWindow\":true}", "")?
+    let target = text_at(made, "targetId")
+    let session = text_at(send(mut b, "Target.attachToTarget", "{\"targetId\":${quoted(target)},\"flatten\":true}", "")?, "sessionId")
+    let _ = send(mut b, "Page.enable", "{}", session)?
+    let _ = send(mut b, "Runtime.enable", "{}", session)?
+    let _ = send(mut b, "Log.enable", "{}", session)?
+    let _ = send(mut b, "Emulation.setEmulatedMedia", "{\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":${quoted(appearance)}}]}", session)?
+    // WebRTC's ICE servers can make the browser resolve names on its own.
+    let _ = send(mut b, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":\"delete window.RTCPeerConnection; delete window.webkitRTCPeerConnection;\",\"runImmediately\":true}", session)?
+    let _ = send(mut b, "Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*\"}]}", session)?
+    let _ = send(mut b, "Emulation.setDeviceMetricsOverride", "{\"width\":$width,\"height\":$VIEWPORT_HEIGHT,\"deviceScaleFactor\":1,\"mobile\":false}", session)?
+    Tab { target, session }
+}
+
+/// Loads the page and answers its content height.
+priv fn load(mut b: Browser, tab: Tab, fragment: str) -> u64 needs { agentproc.Os, std.sys.Clock } fails { BrowserError } {
+    b.loaded = false
+    let went = send(mut b, "Page.navigate", "{\"url\":${quoted("$PAGE_URL$fragment")}}", tab.session)?
+    if !text_at(went, "errorText").is_empty() { fail BrowserError { reason: "the page could not be opened" } }
+    while !b.loaded { let _ = step(mut b, 0)? }
+    let _ = send(mut b, "Runtime.evaluate", "{\"expression\":${quoted(SETTLE)},\"awaitPromise\":true}", tab.session)?
+    let measured = send(mut b, "Runtime.evaluate", "{\"expression\":${quoted(MEASURE)},\"returnByValue\":true}", tab.session)?
+    let height = at_key(at_key(measured, "result"), "value").as_f64() ?? 0.0
+    if height <= 0.0 { return 0 }
+    let whole = height.to_u64()
+    if whole.to_f64() < height { whole + 1 } else { whole }
+}
+
+pub struct Shot {
+    /// PNG in base64.
+    pub png: str,
+    pub content_height: u64,
+    pub captured_height: u64,
+    pub console: Vec<ConsoleLine>,
+}
+
+/// A screenshot of the page at `width`.
+pub fn capture(mut b: Browser, body: str, width: u64, fragment: str, appearance: str) -> Shot needs { agentproc.Os, std.sys.Clock } fails { BrowserError } {
+    b.body = body.clone()
+    let tab = open_tab(mut b, width, appearance)?
+    let content = load(mut b, tab, fragment)?
+    let height = std.num.max(1, std.num.min(content, MAX_CAPTURE_HEIGHT))
+    let taken = send(mut b, "Page.captureScreenshot", "{\"format\":\"png\",\"captureBeyondViewport\":true,\"clip\":{\"x\":0,\"y\":0,\"width\":$width,\"height\":$height,\"scale\":1}}", tab.session)?
+    let console: Vec<ConsoleLine> = b.console.clone()
+    if b.omitted > 0 { console.push(ConsoleLine { level: "warning", text: "${b.omitted} more console messages were omitted." }) }
+    if b.blocked { console.push(ConsoleLine { level: "warning", text: NETWORK_NOTE }) }
+    Shot { png: text_at(taken, "data"), content_height: content, captured_height: height, console }
+}
+
+/// The page's height at each width, a fresh load for each, since pages may lay out only at load.
+pub fn measure(mut b: Browser, body: str, widths: [u64], fragment: str) -> Vec<(u64, u64)> needs { agentproc.Os, std.sys.Clock } fails { BrowserError } {
+    b.body = body.clone()
+    let out: Vec<(u64, u64)> = []
+    for width in widths {
+        let tab = open_tab(mut b, width, "dark")?
+        out.push((width, load(mut b, tab, fragment)?))
+        let _ = send(mut b, "Target.closeTarget", "{\"targetId\":${quoted(tab.target)}}", "")?
+    }
+    out
+}
