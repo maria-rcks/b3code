@@ -1,7 +1,7 @@
 // A Responses API on loopback for a signed-out `codex`. `startFakeResponses(codexHome)` writes the
 // config.toml that points Codex at it. The last user message says what the model does:
 //   [[slow:N:MS]]    N paragraphs `para0`, `para1` ..., one every MS
-//   [[edit-files]]   adds bench/edited.txt with a patch
+//   [[edit-files]]   adds the file `bench` with a patch
 //   RUN[command]     runs a command
 //   SLOWLY           streams the reply over a second or so
 //   LIMIT            a usage limit, as HTTP 429
@@ -19,7 +19,7 @@ const lastUser = (body) =>
     .join("") ?? "";
 
 // Codex takes this out of the shell and shows it as a file change; models it does not know get no patch tool.
-const PATCH = "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: bench/edited.txt\n+edited by the fake model\n*** End Patch\nEOF";
+const PATCH = "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: bench\n+edited by the fake model\n*** End Patch\nEOF";
 
 export const startFakeResponses = async (codexHome) => {
   const seen = [];
