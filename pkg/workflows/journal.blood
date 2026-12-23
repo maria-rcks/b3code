@@ -1,0 +1,199 @@
+/// The TypeScript server's workflow journal: `@effect/cluster`'s `cluster_messages` and
+/// `cluster_replies` rows, written and read exactly as `ClusterWorkflowEngine` does, so either
+/// server can go on with a run the other started (`tools/workflow-journal/cross.sh` checks it).
+///
+/// A run is one message; every activity and every deferred value is a message of its own, keyed
+/// `<entity type>/<run id>/<tag>/<key>`, and its reply holds the result.
+///
+/// Covers [[ensure_tables]], [[shard_of]], [[activity_exit]], [[put_activity]], [[put_failure]],
+/// [[deferred_value]], [[put_deferred]], [[put_run]], [[reply_run]], [[open_clock]], [[due_clocks]],
+/// [[fire_clock]].
+namespace workflows
+
+/// Snowflake ids count milliseconds from 2025-01-01 in their high bits.
+priv const SNOWFLAKE_EPOCH_MS: i64 = 1_735_689_600_000
+priv const SHARDS: i64 = 300
+priv const CLOCK_TYPE: str = "Workflow/-/DurableClock"
+
+/// The tables `SqlMessageStorage` would create, with its migrations recorded so it does not try again.
+pub fn ensure_tables(mut d: db.Db) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    if db.query(mut d, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cluster_messages'", [])?.len() > 0 { return }
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS cluster_migrations (migration_id integer PRIMARY KEY NOT NULL, created_at datetime NOT NULL DEFAULT current_timestamp, name VARCHAR(255) NOT NULL)",
+        "CREATE TABLE cluster_messages (id INTEGER PRIMARY KEY, message_id TEXT, shard_id TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, kind INTEGER NOT NULL, tag TEXT, payload TEXT, headers TEXT, trace_id TEXT, span_id TEXT, sampled BOOLEAN, processed BOOLEAN NOT NULL DEFAULT FALSE, request_id INTEGER NOT NULL, reply_id INTEGER, last_reply_id INTEGER, last_read TEXT, deliver_at INTEGER, UNIQUE (message_id))",
+        "CREATE INDEX cluster_messages_shard_idx ON cluster_messages (shard_id, processed, last_read, deliver_at)",
+        "CREATE INDEX cluster_messages_request_id_idx ON cluster_messages (request_id)",
+        "CREATE TABLE cluster_replies (id INTEGER PRIMARY KEY, kind INTEGER, request_id INTEGER NOT NULL, payload TEXT NOT NULL, sequence INTEGER, acked BOOLEAN NOT NULL DEFAULT FALSE, UNIQUE (request_id, kind), UNIQUE (request_id, sequence))",
+        "CREATE INDEX cluster_replies_request_lookup_idx ON cluster_replies (request_id, kind, acked)",
+        "CREATE INDEX cluster_messages_retention_idx ON cluster_messages (entity_type, processed, last_reply_id)",
+        "CREATE INDEX cluster_messages_address_idx ON cluster_messages (entity_type, entity_id, tag)",
+        "INSERT OR IGNORE INTO cluster_migrations (migration_id, name) VALUES (1, 'create_tables'), (2, 'entity_type_size'), (3, 'pg_messages_rowid_index'), (4, 'mssql_lookup_indexes'), (5, 'retention_index'), (6, 'address_index')",
+    ] { let _ = db.run(mut d, sql, [])? }
+}
+
+priv fn int32(x: i64) -> i64 {
+    let low = x & 4294967295
+    if low >= 2147483648 { low - 4294967296 } else { low }
+}
+
+/// `Sharding.getShardId` with the default 300 shards: a djb2 hash over the id, from its end.
+pub fn shard_of(entity_id: str) -> str {
+    let h: i64 = 5381
+    let i = entity_id.len()
+    while i > 0 {
+        i -= 1
+        h = int32(int32(h * 33) ^ entity_id.byte(i).to_u64().to_i64())
+    }
+    let bits = h & 4294967295
+    let optimized = int32((bits & 3221225471) | ((bits >> 1) & 1073741824))
+    let rest = optimized % SHARDS
+    "default:${(if rest < 0 { -rest } else { rest }) + 1}"
+}
+
+/// A time-ordered id no TypeScript runner gives out: machine 1023.
+priv fn snowflake() -> i64 needs { std.sys.Clock, std.sys.Random } {
+    let low = core.random_bytes(2)
+    let sequence: i64 = (low[0].to_u64().to_i64() * 256 + low[1].to_u64().to_i64()) & 4095
+    (core.now_ms() - SNOWFLAKE_EPOCH_MS) * 4194304 + 4190208 + sequence
+}
+
+priv struct Address { type_: str, entity: str, tag: str, key: str }
+
+priv fn Address.message_id(a: Address) -> str { "${a.type_}/${a.entity}/${a.tag}/${a.key}" }
+
+priv fn run_address(tag: str, run_id: str) -> Address { Address { type_: "Workflow/$tag", entity: run_id.clone(), tag: "run", key: "" } }
+priv fn step_address(tag: str, run_id: str, name: str) -> Address { Address { type_: "Workflow/$tag", entity: run_id.clone(), tag: "activity", key: "$name/1" } }
+priv fn deferred_address(tag: str, run_id: str, name: str) -> Address { Address { type_: "Workflow/$tag", entity: run_id.clone(), tag: "deferred", key: name.clone() } }
+priv fn clock_address(run_id: str, name: str) -> Address { Address { type_: CLOCK_TYPE, entity: run_id.clone(), tag: "run", key: name.clone() } }
+
+priv struct Message { request_id: i64, payload: str, processed: bool }
+
+priv fn find(mut d: db.Db, a: Address) -> Option<Message> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT request_id, payload, processed FROM cluster_messages WHERE message_id = ?", [db.text(a.message_id())])?
+    if rows.len() == 0 { return .None }
+    .Some(Message { request_id: rows.int(0, 0), payload: rows.opt_text(0, 1) ?? "", processed: rows.int(0, 2) == 1 })
+}
+
+/// The message's request id, creating it when missing.
+priv fn send(mut d: db.Db, a: Address, payload: str, deliver_at: Option<i64>) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { db.SqlError } {
+    if find(mut d, a)? is .Some(found) { return found.request_id }
+    let id = snowflake()
+    let at: db.Value = match deliver_at { .Some(t) => db.int(t), .None => db.null() }
+    let _ = db.run(mut d, "INSERT INTO cluster_messages (id, message_id, shard_id, entity_type, entity_id, kind, tag, payload, headers, trace_id, span_id, sampled, processed, request_id, deliver_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, '{}', ?8, ?9, 0, 0, ?1, ?10)",
+        [db.int(id), db.text(a.message_id()), db.text(shard_of(a.entity)), db.text(a.type_), db.text(a.entity), db.text(a.tag), db.text(payload), db.text(core.random_hex(16)), db.text(core.random_hex(8)), at])?
+    id
+}
+
+priv fn reply_text(mut d: db.Db, request_id: i64) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT payload FROM cluster_replies WHERE request_id = ? AND kind = 0", [db.int(request_id)])?
+    if rows.len() == 0 { return .None }
+    .Some(rows.text(0, 0))
+}
+
+priv fn reply(mut d: db.Db, request_id: i64, payload: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { db.SqlError } {
+    let _ = db.run(mut d, "DELETE FROM cluster_replies WHERE request_id = ?", [db.int(request_id)])?
+    let id = snowflake()
+    let _ = db.run(mut d, "INSERT INTO cluster_replies (id, kind, request_id, payload, acked) VALUES (?, 0, ?, ?, 0)", [db.int(id), db.int(request_id), db.text(payload)])?
+    let _ = db.run(mut d, "UPDATE cluster_messages SET processed = 1, last_reply_id = ?, last_read = datetime('now') WHERE request_id = ?", [db.int(id), db.int(request_id)])?
+}
+
+/// `.None` when the activity has not run, or failed and may run again.
+pub fn activity_exit(mut d: db.Db, tag: str, run_id: str, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let .Some(message) = find(mut d, step_address(tag, run_id, name))? else { return .None }
+    let .Some(text) = reply_text(mut d, message.request_id)? else { return .None }
+    let .Some(parsed) = parse(text) else { return .None }
+    let .Some(value) = field(parsed, "value") else { return .None }
+    if text_of(value, "_tag") != "Complete" { return .None }
+    .Some(json_of(value, "exit"))
+}
+
+priv fn activity_message(mut d: db.Db, tag: str, run_id: str, name: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { db.SqlError } {
+    send(mut d, step_address(tag, run_id, name), "{\"name\":${quote(name)},\"attempt\":1,\"withTransaction\":false}", .None)?
+}
+
+pub fn put_activity(mut d: db.Db, tag: str, run_id: str, name: str, value_json: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { db.SqlError } {
+    let id = activity_message(mut d, tag, run_id, name)?
+    reply(mut d, id, "{\"_tag\":\"Success\",\"value\":{\"_tag\":\"Complete\",\"exit\":{\"_tag\":\"Success\",\"value\":$value_json}}}")?
+}
+
+/// A failed step, as `SuspendOnFailure` leaves it: a resume runs it again.
+priv fn suspended(cause_json: str) -> str {
+    let failed: str = if cause_json == "null" { "" } else { ",\"failed\":true" }
+    "{\"_tag\":\"Success\",\"value\":{\"_tag\":\"Suspended\",\"cause\":$cause_json$failed}}"
+}
+
+pub fn step_cause(step: str, reason: str) -> str {
+    "[{\"_tag\":\"Die\",\"defect\":{\"_tag\":\"StepFailed\",\"step\":${quote(step)},\"reason\":${quote(reason)}}}]"
+}
+
+pub fn put_failure(mut d: db.Db, tag: str, run_id: str, name: str, step: str, reason: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { db.SqlError } {
+    let id = activity_message(mut d, tag, run_id, name)?
+    reply(mut d, id, suspended(step_cause(step, reason)))?
+}
+
+pub fn deferred_value(mut d: db.Db, tag: str, run_id: str, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let .Some(message) = find(mut d, deferred_address(tag, run_id, name))? else { return .None }
+    let .Some(payload) = parse(message.payload) else { return .None }
+    let .Some(exit) = field(payload, "exit") else { return .None }
+    .Some(std.json.encode(exit))
+}
+
+/// `DurableDeferred.succeed`: the first value stays.
+pub fn put_deferred(mut d: db.Db, tag: str, run_id: str, name: str, value_json: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { db.SqlError } {
+    let exit = "{\"_tag\":\"Success\",\"value\":$value_json}"
+    let id = send(mut d, deferred_address(tag, run_id, name), "{\"name\":${quote(name)},\"exit\":$exit}", .None)?
+    if reply_text(mut d, id)? is .None { reply(mut d, id, "{\"_tag\":\"Success\",\"value\":$exit}")? }
+}
+
+/// The run is about to execute: its message is there, unanswered.
+pub fn put_run(mut d: db.Db, tag: str, run_id: str, key: str, input_json: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { db.SqlError } {
+    let id = send(mut d, run_address(tag, run_id), "{\"idempotencyKey\":${quote(key)},\"input\":$input_json}", .None)?
+    let _ = db.run(mut d, "DELETE FROM cluster_replies WHERE request_id = ?", [db.int(id)])?
+    let _ = db.run(mut d, "UPDATE cluster_messages SET processed = 0, last_reply_id = NULL, last_read = NULL WHERE request_id = ?", [db.int(id)])?
+}
+
+/// How a pass ended: `.None` completes nothing and waits (or pauses, with a cause).
+pub fn reply_run(mut d: db.Db, tag: str, run_id: str, completed_json: Option<str>, cause_json: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { db.SqlError } {
+    let .Some(message) = find(mut d, run_address(tag, run_id))? else { return }
+    match completed_json {
+        .Some(outcome) => reply(mut d, message.request_id, "{\"_tag\":\"Success\",\"value\":{\"_tag\":\"Complete\",\"exit\":{\"_tag\":\"Success\",\"value\":$outcome}}}")?,
+        .None => reply(mut d, message.request_id, suspended(cause_json))?,
+    }
+}
+
+/// A cancelled run's journal answers nothing further: the run is interrupted and its timers go.
+pub fn interrupt_run(mut d: db.Db, tag: str, run_id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { db.SqlError } {
+    let _ = db.run(mut d, "DELETE FROM cluster_replies WHERE request_id IN (SELECT request_id FROM cluster_messages WHERE entity_type = ? AND entity_id = ?)", [db.text(CLOCK_TYPE), db.text(run_id)])?
+    let _ = db.run(mut d, "DELETE FROM cluster_messages WHERE entity_type = ? AND entity_id = ?", [db.text(CLOCK_TYPE), db.text(run_id)])?
+    let .Some(message) = find(mut d, run_address(tag, run_id))? else { return }
+    reply(mut d, message.request_id, "{\"_tag\":\"Success\",\"value\":{\"_tag\":\"Complete\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Interrupt\"}]}}}")?
+}
+
+/// `DurableClock.sleep`: a message delivered at the wake time, by whichever server runs then.
+pub fn open_clock(mut d: db.Db, tag: str, run_id: str, name: str, wake_ms: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { db.SqlError } {
+    let _ = send(mut d, clock_address(run_id, name), "{\"name\":${quote(name)},\"workflowName\":${quote(tag)},\"wakeUp\":$wake_ms}", .Some(wake_ms))?
+}
+
+pub struct Clock { pub run_id: str, pub name: str, pub tag: str }
+
+pub fn due_clocks(mut d: db.Db, now: i64) -> Vec<Clock> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT entity_id, payload FROM cluster_messages WHERE entity_type = ? AND processed = 0 AND deliver_at <= ? LIMIT 100", [db.text(CLOCK_TYPE), db.int(now)])?
+    let out: Vec<Clock> = []
+    for i in 0..rows.len() {
+        let .Some(payload) = parse(rows.opt_text(i, 1) ?? "") else { continue }
+        out.push(Clock { run_id: rows.text(i, 0), name: text_of(payload, "name"), tag: text_of(payload, "workflowName") })
+    }
+    out
+}
+
+pub fn fire_clock(mut d: db.Db, c: Clock) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { db.SqlError } {
+    put_deferred(mut d, c.tag, c.run_id, "DurableClock/${c.name}", "null")?
+    let .Some(message) = find(mut d, clock_address(c.run_id, c.name))? else { return }
+    reply(mut d, message.request_id, "{\"_tag\":\"Success\",\"value\":null}")?
+}
+
+/// Run messages nobody has answered: a pass a stopped server, of either kind, did not finish.
+pub fn unanswered_runs(mut d: db.Db) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT m.entity_id FROM cluster_messages m JOIN workflow_runs r ON r.run_id = m.entity_id WHERE m.tag = 'run' AND m.entity_type <> ? AND m.processed = 0 AND r.ended_at IS NULL AND r.status <> 'paused' LIMIT 100", [db.text(CLOCK_TYPE)])?
+    [rows.text(i, 0) for i in 0..rows.len()]
+}
