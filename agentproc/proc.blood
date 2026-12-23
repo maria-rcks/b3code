@@ -21,6 +21,9 @@ pub struct Spec {
     cwd: str
     env: Vec<str>
     limits: Limits
+    /// The server's state directory after `claim`. When set, the child is recorded there before it
+    /// may run, so a later server can stop it if this one dies. Empty records nothing.
+    state_dir: str = ""
 }
 
 pub fn Spec.new(program: str) -> Spec {
@@ -75,9 +78,17 @@ pub struct Proc {
     tail: Tail
     exit: Option<Exit>
     stop: Stop
+    tree: Tree
+    /// Whether the child's tree is reread every second; see `work`.
+    working: bool
+    /// When it is next due, on the monotonic clock.
+    next_look_ns: u64
+    /// This child's ownership record, or empty.
+    record: str
 }
 
-const SCRIPT: str = "{ trap '' TERM; read -r _ <&3; kill -TERM 0; sleep 5; kill -KILL 0; } </dev/null >/dev/null 2>&1 &\ncd -P -- \"$$1\" || exit 125\nshift\nexec \"$$@\" 3<&-"
+/// Descriptor 4 holds the launch until the child is recorded; end of file there abandons it.
+const SCRIPT: str = "read -r _ <&4 || exit 1\nexec 4<&-\n{ trap '' TERM; read -r _ <&3; kill -TERM 0; sleep 5; kill -KILL 0; } </dev/null >/dev/null 2>&1 &\ncd -P -- \"$$1\" || exit 125\nshift\nexec \"$$@\" 3<&-"
 
 const F_DUPFD_CLOEXEC: i32 = 1030
 const O_CLOEXEC: i32 = 524288
@@ -85,12 +96,30 @@ const SIGTERM: i32 = 15
 const SIGKILL: i32 = 9
 /// `SYS_pidfd_open`, the same number on x86-64 and arm64.
 const SYS_PIDFD_OPEN: i64 = 434
+const LOOK_EVERY_NS: u64 = 1_000_000_000
 
 /// What every function here that touches the child needs; wire it once at the root.
 pub bundle Os = { std.os.Libc, std.sys.ProcSys, PidfdSys, std.sys.SystemProcess }
 
 pub extern service PidfdSys {
     fn pidfd_open(nr: i64, ...pid: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall";
+    fn pidfd_send_signal(nr: i64, ...pidfd: i64, sig: i64, info: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall";
+    fn getdents64(nr: i64, ...fd: i64, mut buf: DirentBuf, count: i64) -> i64 fails { std.os.Errno } = "syscall";
+    fn clock_gettime(clock: i32, mut t: Timespec) -> i32 = "clock_gettime";
+}
+
+@derive(Copy)
+@repr(C)
+pub struct Timespec {
+    seconds: i64
+    nanos: i64
+}
+
+/// `CLOCK_MONOTONIC`. Read here so callers of `pump` need no clock service.
+fn monotonic_ns() -> u64 needs { PidfdSys } {
+    let t = Timespec { seconds: 0, nanos: 0 }
+    let _ = PidfdSys.clock_gettime(1, mut t)
+    t.seconds.to_u64() * 1_000_000_000 + t.nanos.to_u64()
 }
 
 /// A pipe whose two ends are close-on-exec and numbered 10 or higher, so `dup2` onto 0-3 in the
@@ -121,6 +150,7 @@ pub fn spawn(spec: Spec) -> Proc needs { Os } fails { SpawnError } {
     let (out_read, out_write) = pipe_high(spec.program)?
     let (err_read, err_write) = pipe_high(spec.program)?
     let (life_read, life_write) = pipe_high(spec.program)?
+    let (gate_read, gate_write) = pipe_high(spec.program)?
 
     let argv: Vec<str> = []
     // The child runs under a `/bin/sh` watcher that stops its group when this process dies.
@@ -140,6 +170,7 @@ pub fn spawn(spec: Spec) -> Proc needs { Os } fails { SpawnError } {
     if rc == 0 { rc = std.sys.ProcSys.actions_dup(mut actions, out_write, 1) }
     if rc == 0 { rc = std.sys.ProcSys.actions_dup(mut actions, err_write, 2) }
     if rc == 0 { rc = std.sys.ProcSys.actions_dup(mut actions, life_read, 3) }
+    if rc == 0 { rc = std.sys.ProcSys.actions_dup(mut actions, gate_read, 4) }
     if rc == 0 { rc = std.sys.ProcSys.attrs_init(mut attrs) }
     let flags = std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK
     if rc == 0 { rc = std.sys.ProcSys.attrs_flags(mut attrs, flags) }
@@ -162,6 +193,25 @@ pub fn spawn(spec: Spec) -> Proc needs { Os } fails { SpawnError } {
     std.sys.close_raw(out_write)
     std.sys.close_raw(err_write)
     std.sys.close_raw(life_read)
+    std.sys.close_raw(gate_read)
+    let record = ""
+    if rc == 0 {
+        rc = try {
+            if !spec.state_dir.is_empty() { record = record_child(spec.state_dir, pid.value)? }
+            let _ = std.os.Libc.write(gate_write, "ready\n")?
+            0
+        } catch {
+            std.os.Errno { code } => {
+                // Unrecorded, so it must not run. It is still waiting at the gate.
+                let _ = std.sys.ProcSys.kill(-pid.value, SIGKILL)
+                let status = std.sys.SpawnStatus { value: 0 }
+                let _ = try std.sys.ProcSys.wait(pid.value, mut status, 0)
+                forget_record(record)
+                code
+            }
+        }
+    }
+    std.sys.close_raw(gate_write)
     if rc != 0 {
         std.sys.close_raw(in_write)
         std.sys.close_raw(out_read)
@@ -188,7 +238,38 @@ pub fn spawn(spec: Spec) -> Proc needs { Os } fails { SpawnError } {
         tail: Tail.new(spec.limits.stderr_tail)
         exit: .None
         stop: .Running
+        tree: Tree.new()
+        working: true
+        next_look_ns: 0
+        record
     }
+}
+
+/// Rereads what the child started. Large trees are read less often, so this stays under 1% of a core.
+fn Proc.look(mut p: Proc) needs { Os } {
+    let from = monotonic_ns()
+    let _ = p.tree.look(.Some(p.pid))
+    let now = monotonic_ns()
+    p.next_look_ns = now + std.num.max(LOOK_EVERY_NS, (now - from) * 100)
+}
+
+fn Proc.look_if_due(mut p: Proc) needs { Os } {
+    if p.working && p.exit.is_none() && monotonic_ns() >= p.next_look_ns { p.look() }
+}
+
+/// The child has work again, which is when it starts jobs: rereads its tree every second from now
+/// until `settle`. A new child starts out working.
+pub fn Proc.work(mut p: Proc) {
+    if p.working { return }
+    p.working = true
+    p.next_look_ns = 0
+}
+
+/// The child went idle. Records what it left running and stops rereading, so idle children cost
+/// nothing. Optional: without it the tree is reread for as long as the child runs.
+pub fn Proc.settle(mut p: Proc) needs { Os } {
+    if p.working && p.exit.is_none() { p.look() }
+    p.working = false
 }
 
 /// Queues `line` plus a newline for stdin and writes what the pipe takes now.
@@ -249,6 +330,7 @@ fn drain_fd(fd: i32, budget: u64, mut into: std.bytes.Bytes) -> bool needs { std
 /// exit. Call it whenever a watched descriptor is ready and after `stop`'s deadlines.
 pub fn Proc.pump(mut p: Proc, mut out: Vec<str>) needs { Os } {
     p.flush()
+    p.look_if_due()
     if p.err_fd >= 0 {
         let bytes = std.bytes.Bytes.new()
         let open = drain_fd(p.err_fd, p.limits.read_budget, mut bytes)
@@ -273,7 +355,7 @@ pub fn Proc.pump(mut p: Proc, mut out: Vec<str>) needs { Os } {
     }
 }
 
-fn Proc.reap(mut p: Proc) needs { std.os.Libc, std.sys.ProcSys } {
+fn Proc.reap(mut p: Proc) needs { Os } {
     if p.exit.is_some() { return }
     let status = std.sys.SpawnStatus { value: 0 }
     let got: i32 = try {
@@ -291,6 +373,9 @@ fn Proc.reap(mut p: Proc) needs { std.os.Libc, std.sys.ProcSys } {
     )
     // Stops what the child left behind in its group, including the watcher.
     let _ = std.sys.ProcSys.kill(-p.pid, SIGKILL)
+    forget_record(p.record)
+    // Then what left the group, if it is still the same process.
+    if p.tree.look(.None) { p.tree.stop() }
     p.close_input_now()
     std.sys.close_raw(p.life_fd)
     p.life_fd = -1
@@ -307,28 +392,43 @@ pub fn Proc.finished(p: Proc) -> Option<Exit> {
 pub fn Proc.stderr_tail(mut p: Proc) -> str { p.tail.text() }
 
 /// Starts a graceful stop: close stdin, then SIGTERM, then SIGKILL, each after its grace.
-/// `tick` drives the escalation.
+/// `tick` drives the escalation. What the child started outside its group is stopped once it exits.
 pub fn Proc.stop(mut p: Proc, now_ms: u64) needs { Os } {
     if !(p.stop is .Running) || p.exit.is_some() { return }
+    // Once the child exits, its jobs no longer point back to it.
+    p.look()
     p.stop = .Closing { deadline_ms: now_ms + p.limits.stop_grace_ms }
     p.flush()
 }
 
-/// SIGKILLs the whole group now.
+/// SIGKILLs the whole group and everything else the child started, now.
 pub fn Proc.kill(mut p: Proc) needs { Os } {
     if p.exit.is_some() { return }
+    p.look()
     p.stop = .Killed
     let _ = std.sys.ProcSys.kill(-p.pid, SIGKILL)
+    p.tree.stop()
 }
 
-/// Escalates a `stop` whose grace ran out. Returns when to call again.
+/// Escalates a `stop` whose grace ran out and rereads a working child's tree. Returns when to
+/// call again.
 pub fn Proc.tick(mut p: Proc, now_ms: u64) -> Option<u64> needs { Os } {
     if p.exit.is_some() { return .None }
+    p.look_if_due()
+    let next = p.escalate(now_ms)
+    if !p.working { return next }
+    let left_ns = p.next_look_ns.saturating_sub(monotonic_ns())
+    let look = now_ms + left_ns / 1_000_000 + 1
+    .Some(if next is .Some(at) { std.num.min(at, look) } else { look })
+}
+
+fn Proc.escalate(mut p: Proc, now_ms: u64) -> Option<u64> needs { Os } {
     match p.stop {
         .Running => .None,
         .Killed => .None,
         .Closing { deadline_ms } => {
             if now_ms < deadline_ms { return .Some(deadline_ms) }
+            p.look()
             let next = now_ms + p.limits.kill_grace_ms
             p.stop = .Terminating { deadline_ms: next }
             let _ = std.sys.ProcSys.kill(-p.pid, SIGTERM)

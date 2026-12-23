@@ -1,0 +1,187 @@
+/// What one child started, read from `/proc` and remembered by pid and start time, so a job that
+/// left the child's process group is still stopped with it and a reused pid never is.
+namespace agentproc;
+
+@derive(Copy)
+struct Identity {
+    pid: i32
+    ppid: i32
+    pgid: i32
+    /// Clock ticks after boot; with the pid it names one process until the next boot.
+    start: u64
+    zombie: bool
+}
+
+/// Raw `getdents64` output.
+@repr(C)
+pub struct DirentBuf {
+    bytes: [u8; 4096]
+}
+
+/// `SYS_pidfd_send_signal`, the same number on x86-64 and arm64.
+const SYS_PIDFD_SEND_SIGNAL: i64 = 424
+
+/// The bytes of a `/proc` file, empty when it cannot be read.
+fn read_proc(path: str) -> std.bytes.Bytes needs { std.os.Libc } {
+    let out = std.bytes.Bytes.new()
+    let fd = try { std.os.Libc.open(path, std.os.O_RDONLY | O_CLOEXEC, 0u32)? } catch { std.os.Errno { .. } => return out }
+    let _ = drain_fd(fd, 1_048_576, mut out)
+    std.sys.close_raw(fd)
+    out
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Reads `/proc/PID/stat`. The command name is unescaped and may hold spaces and parentheses, so
+/// fields count from the last `)`.
+fn parse_stat(pid: i32, stat: [u8]) -> Option<Identity> {
+    let at = stat.len()
+    while at > 0 && stat[at - 1] != ')' { at -= 1 }
+    if at == 0 || at + 1 >= stat.len() { return .None }
+    let state = stat[at + 1]
+    let numbers: [u64; 20] = [0; 20]
+    let field: u64 = 0
+    for i in at + 1..stat.len() {
+        if stat[i] == ' ' {
+            field += 1
+            if field == 20 { break }
+        } else if is_digit(stat[i]) {
+            numbers[field] = numbers[field].wrapping_mul(10).wrapping_add((stat[i] - '0').to_u64())
+        }
+    }
+    if field < 19 { return .None }
+    .Some(Identity {
+        pid
+        ppid: numbers[1].to_i32()
+        pgid: numbers[2].to_i32()
+        start: numbers[19]
+        zombie: state == 'Z'
+    })
+}
+
+fn identity(pid: i32) -> Option<Identity> needs { std.os.Libc } {
+    parse_stat(pid, read_proc("/proc/$pid/stat").view_of())
+}
+
+fn push_numbers(text: [u8], mut into: Vec<i32>) {
+    let value: u64 = 0
+    let open = false
+    for b in text {
+        if is_digit(b) {
+            value = value * 10 + (b - '0').to_u64()
+            open = true
+        } else if open {
+            into.push(value.to_i32())
+            value = 0
+            open = false
+        }
+    }
+    if open { into.push(value.to_i32()) }
+}
+
+/// A child belongs to the thread that forked it, so every thread's list counts.
+fn threads_of(pid: i32) -> Vec<i32> needs { std.os.Libc, PidfdSys } {
+    let out: Vec<i32> = []
+    let fd = try { std.os.Libc.open("/proc/$pid/task", std.os.O_RDONLY | O_CLOEXEC, 0u32)? } catch { std.os.Errno { .. } => return out }
+    let nr: i64 = match std.os.host_cpu() { std.os.CpuArch.Aarch64 => 61, std.os.CpuArch.X86_64 => 217 }
+    let buf = DirentBuf { bytes: [0; 4096] }
+    loop {
+        let filled = try { PidfdSys.getdents64(nr, fd.to_i64(), mut buf, 4096i64)? } catch { std.os.Errno { .. } => 0i64 }
+        if filled <= 0 { break }
+        let at: u64 = 0
+        while at < filled.to_u64() {
+            // `struct linux_dirent64`: the record length at 16, the name from 19 up to a NUL.
+            let size = buf.bytes[at + 16].to_u64() + buf.bytes[at + 17].to_u64() * 256
+            let end = at + 19
+            while buf.bytes[end] != 0 { end += 1 }
+            push_numbers(buf.bytes[at + 19..end], mut out)
+            at += size
+        }
+    }
+    std.sys.close_raw(fd)
+    out
+}
+
+fn children_of(pid: i32) -> Vec<i32> needs { std.os.Libc, PidfdSys } {
+    let out: Vec<i32> = []
+    for thread in threads_of(pid) {
+        push_numbers(read_proc("/proc/$pid/task/$thread/children").view_of(), mut out)
+    }
+    out
+}
+
+/// SIGKILLs the process `row` names, unless that process is gone and its pid is someone else's.
+/// `group` also takes the group it leads: a job leading its own group takes what it started since.
+fn stop_process(row: Identity, group: bool) needs { Os } {
+    if row.pid <= 1 { return }
+    // Opened before the check, so the signal cannot reach a process that takes the pid after it.
+    let fd = try {
+        PidfdSys.pidfd_open(SYS_PIDFD_OPEN, row.pid.to_i64(), 0i64)?.to_i32()
+    } catch { std.os.Errno { code } => if code == std.os.ESRCH { return } else { -1 } }
+    if identity(row.pid) is .Some(now) {
+        if now.start == row.start {
+            if group && now.pgid == now.pid {
+                let _ = std.sys.ProcSys.kill(-now.pid, SIGKILL)
+            } else if fd >= 0 {
+                let _ = try PidfdSys.pidfd_send_signal(SYS_PIDFD_SEND_SIGNAL, fd.to_i64(), SIGKILL.to_i64(), 0i64, 0i64)
+            } else {
+                let _ = std.sys.ProcSys.kill(now.pid, SIGKILL)
+            }
+        }
+    }
+    std.sys.close_raw(fd)
+}
+
+/// Descendants seen so far. One is only ever added as the child of a process already known to be
+/// the root or a descendant, and leaves once its pid no longer has its start time.
+struct Tree {
+    rows: Map<i32, Identity>
+}
+
+fn Tree.new() -> Tree { Tree { rows: Map.new() } }
+
+/// Rereads every known process and adds what they started. `root` is the child itself while it is
+/// not reaped; afterwards only the descendants already known, and theirs, are left to find.
+/// `false` when `/proc` cannot be read, which keeps the earlier observations for a later look.
+fn Tree.look(mut t: Tree, root: Option<i32>) -> bool needs { Os } {
+    if identity(std.sys.Process.pid().to_i32()).is_none() { return false }
+    let known: Map<i32, Identity> = Map.new()
+    let pending: Vec<i32> = []
+    if root is .Some(pid) { pending.push(pid) }
+    for row in t.rows.values_view() {
+        if identity(row.pid) is .Some(now) {
+            if now.start == row.start {
+                known.insert(now.pid, now)
+                pending.push(now.pid)
+            }
+        }
+    }
+    let at: u64 = 0
+    while at < pending.len() {
+        let parent = pending[at]
+        at += 1
+        let found: Vec<Identity> = []
+        for child in children_of(parent) {
+            if known.contains(child) { continue }
+            if identity(child) is .Some(now) {
+                if now.ppid == parent { found.push(now) }
+            }
+        }
+        // Checked after its children were read: still the same process, so they are its own. The
+        // root needs no check, since a pid stays taken until its parent reaps it.
+        if known.lookup(parent) is .Some(row) {
+            let same = if identity(parent) is .Some(now) { now.start == row.start } else { false }
+            if !same { continue }
+        }
+        for now in found {
+            known.insert(now.pid, now)
+            pending.push(now.pid)
+        }
+    }
+    t.rows = known
+    true
+}
+
+fn Tree.stop(t: Tree) needs { Os } {
+    for row in t.rows.values_view() { stop_process(row, true) }
+}

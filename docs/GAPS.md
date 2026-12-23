@@ -24,7 +24,9 @@
 ## agentproc
 
 - Linux only: exit readiness uses `pidfd_open` and the fcntl constants are Linux's. macOS needs `EVFILT_PROC` and its own values.
-- Only the child's process group is stopped. Descendants that call `setsid` survive; the TS server also tracks them by process table and records the pid so a restarted server can reap it.
+- No agent scopes (`process/agentScope.ts`, a systemd scope per CLI with memory limits and OOM reports). Without them, as in the TS server on a host with no systemd user manager: after a server crash only the CLI and its group are stopped, not jobs that called `setsid`; and a job whose parent exits within a second, before the tree is read, is missed. Needs `systemd-run` around the launch and `systemctl stop` for the scope.
+- Descendants are found through `/proc/PID/task/TID/children`; a kernel built without `CONFIG_PROC_CHILDREN` has no such file, and only the process group is stopped there.
+- `provider_claude` does not yet pass `Spec.state_dir` or call `work`/`settle`, and no server calls `agentproc.claim` at startup, so records are written and reaped only once those callers are wired.
 
 ## provider_claude
 
