@@ -2,8 +2,6 @@
 
 ## foundation (core, rpc, web, auth, environment, server)
 
-- **Database.** `db_interim` stands in for `db`: it makes only `auth_sessions` and `auth_pairing_links`, records no
-  migration, and cannot open a database the TypeScript server made. Replace it in `store`, `auth` and `server`.
 - **DPoP.** No proof checks, so proof-bound tokens and tickets are refused, `dpop-access-token` is not in the auth
   descriptor and `accessTokenRenewal` is not advertised. Needs ES256 verification and replay markers.
 - **Auth routes.** Missing: `pairing-token`, pairing link and client revocation, T3 Connect devices, everything under

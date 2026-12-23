@@ -80,7 +80,7 @@ not advertised, which is the honest form of "not ported yet".
 | 8 HTTP workers | `web.Routes` handlers | yes |
 | 1 + loops | `core.Loops` | yes |
 
-Nothing is per connection. Idle threads are parked; the server holds about 21 MB at rest and
+Nothing is per connection. Idle threads are parked; the server holds about 24 MB at rest and
 32 MB with 300 subscribed sockets.
 
 **The bus** (`core.Bus`) carries everything from threads that work to clients that watch. Each RPC
@@ -206,11 +206,11 @@ On the 8-core VM, Blood 0.0.19:
 
 | | |
 |---|---|
-| `blood check`, nothing cached | 16 s |
-| `blood check` after an edit in `core` / in a leaf | 1.8 s / 0.1 s |
-| `blood build server.main`, nothing cached | 40 s |
-| `blood build server.main` after an edit in `core` / in a leaf | 4.9 s / 5.9 s |
-| the same with `--dev`, after an edit in a leaf | 3.1 s (10 s cold) |
+| `blood check`, nothing cached | 13 to 16 s |
+| `blood check` after an edit in `core` / in a leaf | 1.4 s / 0.1 s |
+| `blood build server.main`, nothing cached | 38 s |
+| `blood build server.main` after an edit in `core` / in a leaf | 3.9 s / 4.5 s |
+| the same with `--dev`, after an edit in a leaf | 3.0 s (7 s cold) |
 
 An incremental build costs about the same wherever the edit is, because linking and the root's own
 code dominate. Building with an unchanged tree takes 0.1 s.
