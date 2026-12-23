@@ -70,6 +70,26 @@ Around the adapter (catalog, homes, skills, status, limits, resets, transcripts)
 - The model manifest's fetch, disk cache and schema belong to the providers package; `resolve_catalog` takes its
   `providers.claudeAgent` value and falls back to the bundled models.
 
+## codex_host
+
+`tools/codexproof/compare.mjs` runs this driver and the TypeScript one on the same isolated homes with a real `codex` and compares every
+field, the shadow home's files and what the child receives.
+
+- **Usage windows.** The read and its failures are done, but turning Codex's rate limits into windows is `provider_codex`'s
+  `usage_limits.blood`; until it lands a signed-in ChatGPT account shows "not available on this server yet".
+- **Skills per folder and usage-only refreshes.** `Instance.skills(cwd)` and `Instance.usage()` work on a warm helper, but `providers.Drivers`
+  has no operation that asks for them, so clients get skills and usage from the full check.
+- **Model manifest and updates.** `apply_catalog` and `maintenance.blood` hold the Codex rules; nothing passes a manifest in or looks up
+  versions yet, so legacy marks, "needs a newer Codex" and update offers are missing.
+- **Managed accounts** (`setupMode: "managed"`) pass down the driver chain to `codex_account`.
+- **A signed-in ChatGPT account** was only tested with a fake `codex`: two-pass catalog, usage and reset credits have not met the real backend.
+- **Replies** are checked field by field where T3 Code reads them. A field it ignores with an unexpected type fails the TypeScript probe
+  and not this one.
+- **The child's `PWD`, `OLDPWD` and `_`** are the wrapper shell's, not the server's. Everything else it receives is the same.
+- **Login changes** are found by looking at `auth.json` and its folder once a second instead of a file watch.
+- **Linux only**: finding what a child still runs reads `/proc`, and Windows shims are not resolved.
+- Transcript usage (`codexUsage.ts`, `CodexUsageHistory.ts`) is in `usage`, not here.
+
 ## contracts
 
 Where `pkg/contracts` differs from the Effect schemas, or does not cover something:
