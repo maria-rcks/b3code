@@ -118,8 +118,6 @@ fails with the runner error `worker.launch` / `CursorSdkUnavailable` and the ins
 
 Also missing or different:
 
-- The registry does not list the package: add `provider_cursor.Live` before `providers.Live`, and
-  `provider_cursor.Cursor.Adapters` to the adapter chain once the server has one.
 - Wakes for finished background commands are produced (`Out.Wake`) but dropped by `Cursor.Adapters`: `SessionHost` has no
   way in for a continuation request.
 - User-configured MCP servers do not reach the turn: `mcp.Credentials` gives T3's own server only. The adapter passes on
@@ -456,8 +454,12 @@ both servers against a fake GitHub.
 
 `tools/acp-registry-proof/run.ts` runs the same calls through both servers and compares answers, files, stored rows and sign-in states: groups `catalog`, `status`, `sessions` and `account`.
 
-- **Turns** are `provider_acp`'s. `agents.blood`, `forms.blood` and `subagents.blood` hold the per-agent rules its flavor needs, `Coordinator` takes what running sessions report (`publish_commands`, `publish_configuration`, `open_url_auth`), and `Catalog.resolve` gives the launch. Nothing calls these yet.
+- **Turns** run on `provider_acp` with `flavor.blood`'s per-agent rules; see that section for what no agent has yet. A
+  local or registry agent was only run as the scripted `harness/acp/agent.mjs` and the 12 recorded registry scenarios.
 - **A client of its own.** `AgentLink` speaks ACP 1 and 2 for work outside turns, because `effect_acp` was not on main. Answers are read leniently where the TypeScript client checks them against the schema.
+- **The first status check is inline.** TypeScript publishes "Checking ..." and probes in the background, so for the first
+  second or two after boot it refuses `server.importAcpRegistrySession` as unsupported while this server already imports.
+  That is the one row of `server.*AcpRegistry*` parity that can differ, and it passes once TypeScript has probed.
 - **Version 1 sign-out** sends `logout`. The TypeScript server sends version 2's `auth/logout` to every agent: `AcpSessionRuntime.ts` builds the request before `initialize` has told the version.
 - **Import** reads the history with `AgentLink`, not through `orch_threads.NativeHistory`, which needs the adapter. It writes under no thread lock: a rename in the milliseconds between reading the thread and marking it imported is lost.
 - **Session closing** before a sign-in or provider change asks `orch_run.Engine` and waits at most 10 s.
@@ -537,13 +539,30 @@ Expo account or Simlock gateway.
 - **Writes** refuse anything that is not a regular file; the TypeScript server would block on a FIFO.
 - **Passive refresh** after a turn: `workspace.refresh(cwd, true)` is exported; orch-run has to call it.
 
+## provider_acp, provider_kiro, provider_fx
+
+Proved by the recorded replay scenarios (17 Kiro, 11 fx, 12 registry) giving the TypeScript adapter's events, and by
+`harness/runs/acp.ts` through `server.main` with a scripted agent (status, skills, reply, approval, stop, resume after a
+restart, crash). No real Kiro, fx or registry agent was run. Missing from the shared adapter:
+
+- **Work after the prompt ends**: background work, the deferred finalize and post-settle hold, continuation and wake
+  turns (`HasBackgroundWork` always answers no), and agents that report their own working state (claude-acp).
+- **Per-agent extensions**: Mistral Vibe's `_session/retrying` rows, Copilot's subagent finishing and foreground work,
+  Kimi's prompt outcome, subagents that outlive their parent, and `promptInactivityTimeout`.
+- **MCP over ACP** (`mcpOverAcpBridge`) and recovering MCP tool results from T3's own server.
+- **Steering a prompt** (fx) emits no `steer.updated` events.
+- **Attachments** have no extracted text path, and a session adopted late by `session/load` is not handled.
+- **Native protocol logs** and usage history are not written. Windows launchers are not ported.
+- **fx status** probes its backends one after another, and its update ownership does not know macOS older than 24,
+  where TypeScript offers no update.
+
 ## providers (settings, secrets, providers, provider_replay)
 
 - **Provider drivers.** The registry only lists what a `providers.Drivers` layer answers; any other instance shows as
   unavailable ("Driver 'x' is not registered in this build."). Cursor, OpenCode, Pi, Muse, Antigravity, Kiro,
   fx and ACP status probes are those packages' to add (docs/PROVIDERS.md).
 - **Maintenance.** `server.updateProvider` and version advisories cover codex, Claude, OpenCode and Pi. Missing: T3's
-  managed Codex and Antigravity updates, the winget and Chocolatey rules (Windows), fx/muse advisories, one shared
+  managed Codex and Antigravity updates, the winget and Chocolatey rules (Windows), muse advisories, one shared
   `npm outdated` run for several packages, live progress lines and draining running turns before an update
   (`ProviderInstallationGate`, needs orch-run).
 - **Sign-in.** `providers.AuthFlows` is the state machine drivers build on; only Cursor signs in today (its own).
@@ -558,7 +577,7 @@ Expo account or Simlock gateway.
   numbers and instance ids, not for enums or nested unions. Replay (dev) accepts an unknown model where TypeScript fails
   to open the session, and stores no `thread.metadata-updated` when a launched thread learns its branch (orchestration).
 - **Workspace snapshots.** `refreshProviders` with a `cwd` scans Claude, Codex, Cursor and Pi over real folder trees; Claude, Codex and Pi
-  give the same answers as TypeScript, Cursor the same skills (`harness/workspace-scan.ts`). Missing: OpenCode, Antigravity, fx and managed Codex scans,
+  give the same answers as TypeScript, Cursor the same skills (`harness/workspace-scan.ts`). Missing: OpenCode and managed Codex scans (fx lists its skills),
   per-folder models and options, `providerCatalogsOnDemand`, rescans a session asks for itself, the git-root scan
   directory of a deleted worktree, and dropping the entry from other on-demand clients' config stream.
 - **Document text** (`pkg/document_text`) covers docx, pptx, xlsx and ipynb, on claim only (not at upload, guest shares
@@ -967,13 +986,11 @@ and a whole setup compared with the running TypeScript server (`testdata/walk.ts
 account were never used: `testdata/bin/agy` stands in for them. There are no Antigravity replay fixtures in the
 TypeScript testkit to run. What is missing:
 
-- **Chat.** No thread can run on Antigravity: `pkg/provider_acp`, the shared ACP adapter, does not exist yet. What its
-  flavor needs is here: `traits`, `widen_capabilities`, `launch`, `SignIn.admit` and `leave`, `await_mcp_servers`,
-  `normalize_session_update`, `ReadRepair`, `StepPlans`, `SteerBoundary`, `normalize_tool_call`, `subagent_update`,
-  `ask_question_form`, `watch_prompt`, the child work readers and `plan_model_selection`. A session must report to
-  `Accounts` and stop when the feed it got from `SignIn.admit` is cancelled, or sign-out waits for it in vain.
-- **Skills** (`Drivers/AntigravitySkills.ts`) are not listed, and `workspaceSnapshots` stays empty, so the composer offers
-  no Antigravity skills and only the commands of the last session.
+- **Turns** run on `provider_acp` (`acp.blood`). `AntigravityAdapterV2.test.ts` has not been ported scenario for scenario.
+  What its turns still lack: work that goes on after the prompt ends (background commands, daemons, swarm workers, the
+  post-settle hold, `t3_background_wait`), live subagent transcripts, recovering T3 tool results agy omits (and with it
+  `html_render` pages from a summary), steering a running prompt at a safe boundary (`SteerBoundary` is ported but not
+  called), goals, embedded-resource attachments, and the instance's default model.
 - **Usage history** (`Drivers/antigravityUsageReader.ts`) is not read for the usage page.
 - **Refreshing models by hand** (`server.refreshProviders` with `refreshModels`) checks the status only. Models are read
   after sign-in and after an installation.
@@ -983,6 +1000,7 @@ TypeScript testkit to run. What is missing:
 - **Windows**: links into the profile (TypeScript uses junctions and copies), the browser helper, private folders and the
   `.exe` layout. `launch` answers a `SetupFault` there, because its helper is `/bin/sh`.
 - **After sign-out** the limits disappear at once. TypeScript shows the old account's until its next health check.
+- **Skill names** are ordered as `localeCompare` orders ASCII only.
 - **Sorting** subagents with the same start by name compares digits as numbers and letters by code point, not by locale.
 - **Times without an offset** in the agent's records count as unreadable; JavaScript reads them as local time.
 ## telemetry
