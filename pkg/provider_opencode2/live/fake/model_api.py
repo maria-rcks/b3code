@@ -43,6 +43,8 @@ class Api(http.server.BaseHTTPRequestHandler):
         tools = [t["function"]["name"] for t in request.get("tools", []) if "function" in t]
         after_tool = bool(messages) and messages[-1].get("role") == "tool"
         print("POST", self.path, "last:", said[:60].replace("\n", " "), "| tools:", ",".join(tools)[:120], flush=True)
+        if after_tool:
+            print("  tool result:", json.dumps(messages[-1].get("content"))[:200], flush=True)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Transfer-Encoding", "chunked")
@@ -58,6 +60,9 @@ class Api(http.server.BaseHTTPRequestHandler):
                 for i in range(200):
                     self.chunk({"content": f"tick{i} "})
                     time.sleep(0.1)
+                self.chunk({}, "stop", usage)
+            elif "SAY_JSON" in said:
+                self.chunk({"content": "Here it is:\n```json\n{\"title\":\"Alpha\"}\n```"})
                 self.chunk({}, "stop", usage)
             else:
                 for word in ["AL", "PHA", " after tool" if after_tool else " done"]:
