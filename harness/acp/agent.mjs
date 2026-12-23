@@ -52,7 +52,7 @@ const prompt = (id, { sessionId, prompt: blocks }) => {
     (async () => {
       const server = servers.get(sessionId)?.find((s) => s.type === "acp");
       if (server === undefined) return say(sessionId, "no MCP over ACP server");
-      const { connectionId } = await call("mcp/connect", { serverId: server.id });
+      const { connectionId } = await call("mcp/connect", { serverId: server.serverId });
       const mcp = (method, params) => call("mcp/message", { connectionId, method, params });
       const hello = await mcp("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "scripted", version: "1" } });
       if (hello.error) throw new Error(`initialize: ${JSON.stringify(hello.error)}`);
