@@ -207,11 +207,8 @@ method is registered for any of it, so clients get the "not available" defect:
 
 ## assets
 
-- **Bodies over 32 MiB are chunked.** `pkg/http` buffers a `Response` or streams it with `Transfer-Encoding: chunked` and
-  `Connection: close`; it has no streamed body with a `Content-Length`. Smaller files match TypeScript. A `HEAD` of a
-  larger file answers without its length. Fixing it needs a sized pull outcome in `pkg/http`.
-- **416 answers carry `content-length: 0`** and a `%2F` in an asset path is refused with 400 by the router (TypeScript
-  decodes it). No client builds such a URL: names are one `encodeURIComponent` segment or plain relative paths.
+- **`..%2F` and `%2e%2e%2F` in an asset path** are refused by the router with 400 (TypeScript: 404 from the handler);
+  `%zz` and `%00` likewise answer the router's way. No client builds such a URL.
 - **Document text extraction** (`DocumentText`: the `.txt` beside an uploaded PDF or office file) is not ported.
 - **Source control media** (`github-media`) answers "not a media URL", on which clients load the original URL.
   It needs `fetchMedia` from the forge packages.

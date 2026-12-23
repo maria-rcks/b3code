@@ -170,6 +170,12 @@ export const assetGroups: Group[] = [
       await probe(t, get, "video no signature", "GET", clip?.relativeUrl.replace(/\.[^/.]+\//, "/"));
       await probe(t, get, "video no name", "GET", clip?.relativeUrl.replace(/\/[^/]+$/, ""));
 
+      // Past what the server holds in memory: streamed, with the same length on the wire.
+      const huge = await media("huge", file("huge.mp4", pattern(40 * 1024 * 1024, 13)));
+      await probe(t, get, "huge", "GET", huge?.relativeUrl, exact);
+      await probe(t, get, "huge head", "HEAD", huge?.relativeUrl, exact);
+      for (const range of ["bytes=1-", "bytes=1048576-41000000", "bytes=-35000000"])
+        await probe(t, get, `huge ${range}`, "GET", huge?.relativeUrl, { ...exact, headers: { range } });
       const image = await media("image", file("dot.png", png));
       await probe(t, get, "image", "GET", image?.relativeUrl, exact);
       // A replaced file is a different file: the old URL must not serve it.
