@@ -141,40 +141,39 @@ field, the shadow home's files and what the child receives.
 
 ## provider_cursor
 
-**Running a turn needs `@cursor/sdk`, a Node package this server does not contain.** Without a worker, opening an agent
-fails with the runner error `worker.launch` / `CursorSdkUnavailable` and the instance's status is `error`, not `ready`.
+**A turn runs `@cursor/sdk` 1.5.5 in a Node child, as TypeScript does.** The child is TypeScript's own
+`t3 __cursor-sdk-worker`, bundled into `worker_js.blood` by `tools/cursor-worker/build.py`; state, events, restarts and
+scopes are here, over newline-delimited JSON. The user needs Node 22.13 or newer and, once, npm: the first start runs
+`npm ci` with a lockfile whose sha512 of every package equals the one in T3 Code's `pnpm-lock.yaml`. Without them the
+status and the turn say so.
 
-- What: TypeScript also runs the SDK in a child, `t3 __cursor-sdk-worker`, over newline-delimited JSON. `worker.blood` speaks
-  that protocol completely. Name a command in `T3CODE_CURSOR_SDK_WORKER`, a JSON array such as
-  `["t3","__cursor-sdk-worker"]` from an installed T3 Code CLI, and everything below works.
-- Why the SDK's own protocol is not spoken from Blood. The transport could be: Connect with protobuf to
-  `api2.cursor.sh`, `agent.v1.AgentService/Run` (HTTP/2, both ways) or `RunSSE` plus `aiserver.v1.BidiService/BidiAppend`
-  (HTTP/1.1). But the client of that stream *is* the local agent. Cursor's server sends the model's work back as requests
-  the client must carry out: `ExecServerMessage` has 34 kinds (shell with streaming and background, read, write, delete,
-  grep, ls, diagnostics, MCP calls and resources, hooks, sub-agents, allowlist and Auto-review checks, computer use), and
-  `KvServerMessage` stores the conversation as blobs on this side. Each run also uploads a `RequestContext` of about 45
-  fields: rules, skills, hooks, plugins, repository and permission state, all collected by the SDK. The protocol has 419
-  message types in 52 modules with no published schema, in a 6.6 MB minified bundle that changes with each release, plus the
-  `cursorsandbox` and `rg` binaries and tree-sitter grammars for the shell allowlist.
-- What it would take: extract the schemas for a pinned SDK version and generate codecs; port the executors, the
-  Auto-review and allowlist checks, hooks, rules, plugins, the MCP client and the SQLite and blob store; then test against
-  Cursor's service with a paid account. Roughly a second agent CLI. A partial client is unsafe: skipping a permission
-  check would run commands the user's policy forbids.
+Why the SDK's own protocol is not spoken from Blood: the agent loop is inside the package. The transport is Connect
+with protobuf (`agent.v1.AgentService/RunSSE` plus `aiserver.v1.BidiService/BidiAppend`), but the client of that stream
+*is* the local agent. Cursor's server sends the model's work back as requests the client carries out
+(`ExecServerMessage` has 34 kinds: shell, files, grep, MCP, hooks, sub-agents, permission checks, computer use), keeps
+the conversation as blobs on this side (`KvServerMessage`), and the SDK collects rules, skills, hooks and plugins for
+every run. The schema is unpublished (hundreds of message types in a minified bundle that changes per release), and a
+partial client would skip permission checks.
 
-Also missing or different:
+Different from TypeScript:
 
-- Wakes for finished background commands are produced (`Out.Wake`) but dropped by `Cursor.Adapters`: `SessionHost` has no
-  way in for a continuation request.
-- User-configured MCP servers do not reach the turn: `mcp.Credentials` gives T3's own server only. The adapter passes on
-  `tools.servers` when a host fills it in.
-- The worker does not run in an agent scope (no memory cap) and is not recorded for a later server to stop, though the
-  `agentproc` watcher ends it with this one. Native protocol logs are not written.
-- `localeCompare` for skill names covers ASCII order only. `CursorSdk.ts`'s guards against the SDK's unhandled rejections
-  live in the worker, so they come with it.
+- **TypeScript installs the SDK with `patches/@cursor__sdk@1.5.5.patch`; this server installs what npm publishes.** So
+  with the default install a background command does not wake the agent (the unpatched SDK reports no shell to anyone),
+  the SDK names no startup step, rules in parent and home folders are not read, and the patch's resume and Windows
+  shell fixes are absent. `T3CODE_CURSOR_SDK_DIR` names a folder whose `node_modules` holds another copy, such as an
+  installed T3 Code CLI; with TypeScript's copy all of it works. Making that the default needs a decision: ship the
+  18 MB patch (mostly Cursor's minified code) or depend on an installed T3 Code CLI.
+- Native protocol logs are not written.
+- `localeCompare` for skill names covers ASCII order only.
 - Account usage is scheduled by `usage`. Its requests do not use a proxy, and a large account's pages were only tested
   against stubs.
-- Text generation returns the raw reply; decoding the JSON and asking once more is the caller's part.
-- Never run: anything against Cursor's real service. The browser sign-in's HTTP steps are tested one by one with stubs.
+- Cursor raises no approval requests (nor in TypeScript): approval-required turns rely on the SDK's sandbox and review.
+- Never run: anything against Cursor's real service, macOS, Windows, or a first install from a private npm registry.
+  The browser sign-in's HTTP steps are tested one by one with stubs.
+
+Proof: `blood test provider_cursor -k conforms` replays 35 recorded TypeScript sessions (all the Cursor replay
+fixtures and testkit transcripts among them); `harness/cursor/run.sh <server>` runs whole turns through either server
+with the real SDK against `harness/cursor/fake.mjs`, in a network with no way out.
 
 ## forge_gitcafe
 
