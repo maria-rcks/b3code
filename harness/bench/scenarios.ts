@@ -77,6 +77,10 @@ export const QUICK: Settings = {
   paragraphs: 8,
 };
 
+// The fake API's log spans the whole run and is searched by marker, so no marker is used twice.
+let lastMarker = 1_000_000;
+const nextTag = () => `bench-run-${++lastMarker}`;
+
 export type Metrics = Record<string, number>;
 interface Context {
   target: Target;
@@ -210,12 +214,11 @@ const turns = (ctx: Context) =>
     const { rpc } = await session(server);
     await reportActivity(rpc, server.project);
     const projectId = await createProject(rpc, server.project);
-    let marker = 1000;
     const requests = async (tag: string) =>
       (await ctx.api.log()).filter((e: any) => e.agent && e.marker === tag);
     const fresh: Record<string, number[]> = { toRequestMs: [], firstWordMs: [], apiToClientMs: [] };
     for (let i = 0; i < ctx.settings.firstWords; i++) {
-      const tag = `bench-run-${marker++}`;
+      const tag = nextTag();
       const thread = await launchThread(rpc, projectId, `Say hello. ${tag} [[slow:3:300]]`);
       const watch = await watchThread(rpc, thread.threadId);
       const word = await watch.wordAt(0);
@@ -228,13 +231,13 @@ const turns = (ctx: Context) =>
     }
     for (const [key, values] of Object.entries(fresh)) ctx.put(`newThread.${key}`, median(values));
 
-    const thread = await launchThread(rpc, projectId, "Say hello. bench-run-1999");
+    const thread = await launchThread(rpc, projectId, `Say hello. ${nextTag()}`);
     const watch = await watchThread(rpc, thread.threadId);
     await watch.runDone(thread.messageId);
     const follow: Record<string, number[]> = { toRequestMs: [], turnEndMs: [], turnMs: [] };
     const run = async () => {
       for (let i = 0; i < ctx.settings.turns; i++) {
-        const tag = `bench-run-${2000 + i}`;
+        const tag = nextTag();
         const messageId = randomUUID();
         const sentAt = now();
         await dispatch(rpc, thread.threadId, messageId, `Short reply. ${tag}`);
@@ -255,7 +258,7 @@ const turns = (ctx: Context) =>
     const last = [];
     for (let i = 0; i < 3; i++) {
       const messageId = randomUUID();
-      const tag = `bench-run-${2900 + i}`;
+      const tag = nextTag();
       const sentAt = now();
       await dispatch(rpc, thread.threadId, messageId, `Say hello. ${tag} [[slow:2:100]]`);
       // Only the API side is timed: this is what a long history adds before the call.
@@ -509,16 +512,15 @@ const fanout = (ctx: Context) =>
   withServer(ctx, async (server) => {
     const { token, rpc } = await session(server);
     const projectId = await createProject(rpc, server.project);
-    let marker = 0;
     for (const n of ctx.settings.subscribers) {
-      const thread = await launchThread(rpc, projectId, `Say hello. bench-run-${marker++}`);
+      const thread = await launchThread(rpc, projectId, `Say hello. ${nextTag()}`);
       const first = await watchThread(rpc, thread.threadId);
       await first.runDone(thread.messageId);
       first.interrupt();
       const clients = await Promise.all(Array.from({ length: n }, () => Rpc.connect(server.origin, token)));
       const watches = await Promise.all(clients.map((c) => watchThread(c, thread.threadId)));
       const words = ctx.settings.paragraphs;
-      const tag = `bench-run-${marker++}`;
+      const tag = nextTag();
       const messageId = randomUUID();
       const window = await measure(ctx, server, 0, async () => {
         await dispatch(rpc, thread.threadId, messageId, `Stream. ${tag} [[slow:${words}:500]]`);

@@ -47,7 +47,10 @@ harness/run.sh <vm> 'node bench/bench.ts --servers ts-bundle,blood --rounds 3 --
 
 `--quick` shortens every window, `--only startup,quiet,turns,working,reconnect,rpc,fanout` picks
 scenarios. A full run takes about 6 minutes per server per round; keep the VM otherwise idle.
-Results in `harness/baseline/` are the TypeScript server's numbers.
+`baseline/bench.json` holds the TypeScript numbers (16 vCPU AMD EPYC, 31 GB, 3 rounds) for `ts-src`
+and `ts-bundle`. `ts-bundle#b` is the same server run again, and `noiseFloorPct` is how far the two
+medians were apart: a difference inside it is not a result. A `#suffix` on any server name makes
+such a second copy. `baseline/parity-*.json` are the recorder run against itself (0 differ).
 
 ### How it measures
 
