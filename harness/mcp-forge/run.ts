@@ -419,6 +419,16 @@ try {
   await compare("tool_call", "agent", "tools/call", { name: "tool_call", arguments: { name: "list_thread_pull_requests", arguments: {} } }, deferred);
   await call("pull_request_create", { title: "Bench change 1", body: "A body." }, "agent", "on a branch that has one");
 
+  const shot: any = [];
+  for (const side of sides) {
+    const response = await post(side, "agent", "tools/call", { name: "html_preview", arguments: { html: "<!doctype html><h1>Look</h1>" } });
+    const result = response.body?.result;
+    for (const block of result?.content ?? []) if (block.type === "image") block.data = "<image>";
+    shot.push(JSON.stringify({ ...response.body, id: 0 }));
+  }
+  counts[shot[0] === shot[1] ? "same" : "differ"]++;
+  console.log(`${shot[0] === shot[1] ? "same  " : "DIFFER"} html_preview (agent)${shot[0] === shot[1] ? " ok" : `\n   ts    ${shot[0]}\n   blood ${shot[1]}`}`);
+
   console.log(`\n${counts.same} same, ${counts.differ} different`);
   console.log(`succeeded alike: ${[...succeeded].map(([name, n]) => `${name} ×${n}`).join(", ")}`);
   if (verbose) console.log(said.replace(/Bearer \S+/g, "Bearer <...>").slice(-3000));
