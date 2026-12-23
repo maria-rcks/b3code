@@ -93,12 +93,12 @@ for (let i = 0; i < Number(threads); i++) {
     if (r % 9 === 0) item("proposed_plan", "item:plan", { planId: `${run}:plan`, markdown: `# Plan for the sidebar\n\n## Summary\n\n${text()}\n\n- [ ] $fix the crash`, streaming: false });
     if (r % 11 === 0) {
       const request = `request-${run}`;
-      item("user_input_request", "item:question", { requestId: request, questions: [], questionAnswer: { requestId: request, answers: {} } });
+      item("user_input_request", "item:question", { requestId: request, questions: [], questionAnswer: { requestId: request, answers: {}, attachmentsByQuestionId: {} } });
       const answer = message(`async-answer:${request}`, "user", "sidebar answer in a card");
       item("user_message", "item:answer", { messageId: answer, inputIntent: "steer", text: "sidebar answer in a card", attachments: [], createdBy: "user", creationSource: "web" });
     }
     const empty = r % 13 === 0;
-    if (empty && random(2)) item("dynamic_tool", "item:tool", { toolName: "mcp__t3-code__html_render", input: {}, output: { content: [{ type: "text", text: JSON.stringify({ renderId: "r1", html: "<p>x</p>" }) }] } });
+    if (empty && random(2)) item("dynamic_tool", "item:tool", { toolName: pick(["mcp__t3-code__html_render", "html_render", "other"]), input: {}, output: { content: [{ type: "text", text: JSON.stringify(random(4) ? { htmlRender: { attachmentId: "page-1", title: "Page", height: 200 } } : { nothing: true }) }] } });
     const said = empty ? " \n" : text();
     item("assistant_message", "item:assistant", { messageId: message("assistant", "assistant", said), text: said, streaming: false });
     if (r === runs) previous = { id, run };

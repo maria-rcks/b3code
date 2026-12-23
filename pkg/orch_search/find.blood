@@ -1,0 +1,408 @@
+/// Finding text inside one thread, as a client shows it: o2/ThreadFind.ts.
+///
+/// Rows are read in one snapshot, and parsed after it, so SQLite is free while text is. A stream sends the
+/// first match it meets at once and the whole answer after it.
+///
+/// Covers [[find_in_thread]], [[FindInput]], [[FindError]].
+namespace orch_search
+
+@derive(Eq, Show)
+pub enum FindError {
+    NoThread(str)
+    /// A read failed, or a row this build cannot read.
+    Read { thread_id: str, reason: str }
+    /// Nobody waits for the answer any more.
+    Stopped
+}
+
+/// Where to start: the match after `occurrence` others of a row.
+pub struct FindStart { pub entry_id: str, pub occurrence: u64 }
+
+pub struct FindInput {
+    pub thread_id: str,
+    pub query: str,
+    pub skills: Vec<Skill> = [],
+    pub dark: Option<bool> = .None,
+    /// The match to select, by its number.
+    pub index: Option<u64> = .None,
+    /// Steps from the start, forwards or back.
+    pub offset: i64 = 0,
+    pub start: Option<FindStart> = .None,
+}
+
+priv struct Payload { json: str, entry_id: str, run_id: Option<str>, kind: str, blank: bool }
+
+/// What one snapshot gives: text ready to count, or rows to parse.
+priv struct Snapshot {
+    sequence: i64,
+    sources: Vec<str>,
+    payloads: Vec<Payload>,
+    /// Tools of runs whose reply is empty: a page or app of theirs stands in for it.
+    tools: Vec<Payload>,
+}
+
+priv const CWD_SQL: str = "SELECT COALESCE(json_extract(t.payload_json, '$$.worktreePath'), p.workspace_root) FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id = t.project_id WHERE t.thread_id = ? AND t.deleted_at IS NULL AND p.deleted_at IS NULL"
+
+priv const REVISION_SQL: str = """
+    WITH RECURSIVE source_threads(thread_id) AS (
+      SELECT value FROM json_each(?)
+      UNION
+      SELECT json_extract(t.payload_json, '$.forkedFrom.threadId')
+      FROM orchestration_v2_projection_threads t
+      JOIN source_threads s ON s.thread_id = t.thread_id
+      WHERE json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
+    )
+    SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events
+    INDEXED BY idx_orch_events_stream_sequence
+    WHERE application_event_version = 2 AND aggregate_kind = 'thread'
+      AND stream_id IN (SELECT thread_id FROM source_threads)
+    """
+
+/// The newest event of the threads and what they forked from.
+priv fn revision(mut d: db.Db, sources: [str]) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    db.query(mut d, REVISION_SQL, [db.text(json_list(sources))])?.int(0, 0)
+}
+
+priv const PAYLOAD_SQL: str = """
+    SELECT item.thread_id, item.turn_item_id, item.payload_json,
+      COALESCE(json_extract(item.payload_json, '$.messageId'), item.turn_item_id),
+      json_extract(item.payload_json, '$.runId'),
+      json_extract(item.payload_json, '$.type'),
+      trim(json_extract(item.payload_json, '$.text'), ?) = ''
+    FROM orchestration_v2_projection_turn_items AS item
+    JOIN json_each(?) AS wanted
+      ON item.thread_id = json_extract(wanted.value, '$.threadId')
+        AND item.turn_item_id = json_extract(wanted.value, '$.id')
+    """
+
+priv const BATCH: u64 = 128
+
+priv fn load(mut d: db.Db, rows: [VisibleRow]) -> Vec<Payload> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let out: Vec<Payload> = Vec.with_capacity(rows.len())
+    let from: u64 = 0
+    while from < rows.len() {
+        let to = std.num.min(from + BATCH, rows.len())
+        let wanted = std.bytes.Bytes.new()
+        wanted.push_byte('[')
+        for i in from..to {
+            if i > from { wanted.push_byte(',') }
+            wanted.push_str("{\"threadId\":")
+            std.json.push_str(mut wanted, rows[i].thread_id)
+            wanted.push_str(",\"id\":")
+            std.json.push_str(mut wanted, rows[i].item_id)
+            wanted.push_byte('}')
+        }
+        wanted.push_byte(']')
+        let found = db.query(mut d, PAYLOAD_SQL, [db.text(SCRIPT_WHITESPACE), db.text(wanted.to_str() ?? "[]")])?
+        let at: Map<str, u64> = Map.new()
+        for r in 0..found.len() { at.insert("${found.text(r, 0)}\n${found.text(r, 1)}", r) }
+        for i in from..to {
+            let .Some(r) = at.get_cloned("${rows[i].thread_id}\n${rows[i].item_id}") else { fail db.SqlError { code: 0, message: "a row disappeared during the snapshot" } }
+            out.push(Payload { json: found.text(r, 2), entry_id: found.text(r, 3), run_id: found.opt_text(r, 4), kind: found.text(r, 5), blank: found.int(r, 6) == 1 })
+        }
+        from = to
+    }
+    out
+}
+
+/// What the snapshot turned out to be: an answer kept from before still holds, or its text does.
+priv enum Read {
+    Counted(Scan)
+    Texts(Rendered)
+    Rows(Snapshot)
+}
+
+priv struct Keys { scan: str, text: str }
+
+/// Everything that changes what rows show and match, each part with its length before it.
+priv fn keys_of(input: FindInput, cwd: Option<str>) -> Keys {
+    let base: str = ""
+    push_part(mut base, input.thread_id)
+    push_part(mut base, cwd.clone() ?? "")
+    if input.dark is .Some(dark) { base.push(if dark { "dark" } else { "light" }) }
+    base.push(if cwd.is_some() { "+" } else { "-" })
+    for s in input.skills {
+        push_part(mut base, s.name)
+        push_part(mut base, s.display_name ?? "")
+    }
+    Keys { scan: "$base ${input.query}", text: base }
+}
+
+priv fn push_part(mut out: str, part: str) { out.push("${part.len()}:$part") }
+
+priv fn read_snapshot(mut d: db.Db, input: FindInput, mut keys: Keys, mut cwd: Option<str>) -> Read needs { FindCache, std.sys.Fs, std.sys.Clock } fails { db.SqlError, NoThread } {
+    let active = db.query(mut d, CWD_SQL, [db.text(input.thread_id)])?
+    if active.is_empty() { fail NoThread { thread_id: input.thread_id.clone() } }
+    cwd = active.opt_text(0, 0)
+    keys = keys_of(input, cwd)
+    if FindCache.take_scan(keys.scan) is .Some(s) { if s.sequence == revision(mut d, s.sources)? { return .Counted(s) } }
+    if FindCache.take_rendered(keys.text) is .Some(r) { if r.sequence == revision(mut d, r.sources)? { return .Texts(r) } }
+    let rows = visible_rows(mut d, input.thread_id)?
+    let sources: Vec<str> = [input.thread_id.clone()]
+    let known: Set<str> = Set.new()
+    let _ = known.insert(input.thread_id.clone())
+    for r in rows { if known.insert(r.thread_id.clone()) { sources.push(r.thread_id.clone()) } }
+    let sequence = revision(mut d, sources)?
+    let candidates: Vec<VisibleRow> = [r.clone() for r in rows if is_searched(r.kind)]
+    let payloads = load(mut d, candidates)?
+    let empty: Set<str> = Set.new()
+    for p in payloads { if p.kind == "assistant_message" && p.blank && p.run_id is .Some(run) { let _ = empty.insert(run.clone()) } }
+    let tools: Vec<Payload> = []
+    if empty.len() > 0 {
+        let wanted: Vec<VisibleRow> = [r.clone() for r in rows if r.kind == "dynamic_tool" && (if r.run_id is .Some(run) { empty.contains(run) } else { false })]
+        tools = load(mut d, wanted)?
+    }
+    .Rows(Snapshot { sequence, sources, payloads, tools })
+}
+
+priv fn is_searched(kind: str) -> bool { kind == "user_message" || kind == "assistant_message" || kind == "proposed_plan" || kind == "user_input_request" }
+
+/// The selected match, or none: its row, its number in it, and its number among all.
+@derive(Copy)
+priv struct Selection { total: u64, active: u64, document: Option<u64>, occurrence: u64 }
+
+priv fn select(docs: [FindDocument], input: FindInput) -> Selection {
+    let total: u64 = 0
+    for i in 0..docs.len() { total += docs[i].count }
+    let wanted = input.index ?? 0
+    if input.index.is_none() && input.start is .Some(s) {
+        let before: u64 = 0
+        for i in 0..docs.len() {
+            if docs[i].entry_id == s.entry_id {
+                wanted = before + std.num.min(s.occurrence, docs[i].count)
+                if wanted >= total { wanted = 0 }
+                break
+            }
+            before += docs[i].count
+        }
+    }
+    let active: u64 = if input.index.is_none() && total > 0 {
+        // Steps wrap around at both ends.
+        let n = total.to_i64();
+        (((wanted.to_i64() + input.offset % n) % n + n) % n).to_u64()
+    } else {
+        std.num.min(wanted, if total > 0 { total - 1 } else { 0 })
+    }
+    let left = active
+    for i in 0..docs.len() {
+        if left < docs[i].count { return Selection { total, active, document: .Some(i), occurrence: left } }
+        left -= docs[i].count
+    }
+    Selection { total, active, document: .None, occurrence: 0 }
+}
+
+priv fn wire_run(run: Option<str>) -> Option<contracts.RunId> { if run is .Some(id) { .Some(contracts.RunId { value: id.clone() }) } else { .None } }
+
+/// Rows with matches around the selected one that a client can step to without asking.
+priv const NAVIGATION: u64 = 17
+
+priv fn answer_of(docs: [FindDocument], input: FindInput, sequence: i64) -> contracts.OrchestrationV2SearchThreadResult {
+    let s = select(docs, input)
+    let entries: Vec<contracts.OrchestrationV2SearchThreadResultNavigationItem> = []
+    let start: u64 = 0
+    // As a client finds it: the first row with the selected row's id.
+    let chosen: Option<u64> = .None
+    for i in 0..docs.len() {
+        if docs[i].count == 0 { continue }
+        if chosen.is_none() && s.document is .Some(k) && docs[k].entry_id == docs[i].entry_id { chosen = .Some(entries.len()) }
+        entries.push(contracts.OrchestrationV2SearchThreadResultNavigationItem { entry_id: docs[i].entry_id.clone(), run_id: wire_run(docs[i].run_id), start_index: start.to_i64(), count: docs[i].count.to_i64() })
+        start += docs[i].count
+    }
+    if entries.len() > NAVIGATION {
+        let from = (chosen ?? 0) + entries.len() - NAVIGATION / 2
+        entries = [entries[(from + i) % entries.len()].clone() for i in 0..NAVIGATION]
+    }
+    let found: Option<contracts.OrchestrationV2ThreadFindMatch> = if s.document is .Some(k) { .Some(contracts.OrchestrationV2ThreadFindMatch { entry_id: docs[k].entry_id.clone(), run_id: wire_run(docs[k].run_id), occurrence: s.occurrence.to_i64() }) } else { .None }
+    contracts.OrchestrationV2SearchThreadResult { snapshot_sequence: sequence, total_matches: s.total.to_i64(), active_index: s.active.to_i64(), navigation: .Some(entries), match_: found }
+}
+
+/// Text of a row as shown. `replaced`: a page or app of its run stands in for an empty reply.
+priv fn shown_of(p: Payload, c: TextContext, base: str, replaced: bool) -> (ShownText, u64) needs { FindCache } fails { contracts.DecodeError } {
+    let item: contracts.OrchestrationV2TurnItemJson = contracts.decode(p.json)?
+    let (role, text): (str, str) = match item {
+        .UserMessage(m) => (if m.context.is_some() { "user+" } else { "user" }, m.text.clone())
+        .AssistantMessage(m) => (if m.streaming { "assistant+" } else { "assistant" }, m.text.clone())
+        .ProposedPlan(m) => ("plan", m.markdown.clone())
+        _ => ("", "")
+    }
+    let length = jstext.utf16_len(text)
+    if role.is_empty() || replaced { return (ShownText { pieces: [], length: 0 }, length) }
+    let h = std.hash.Blake3.new()
+    h.update(base)
+    h.update(" $role ")
+    h.update(text)
+    let key = core.hex(h.finish())
+    if FindCache.take_text(key, length) is .Some(t) {
+        // Kept for the next search, which parses nothing then.
+        let own = ShownText { pieces: t.pieces.clone(), length: t.length }
+        FindCache.put_text(key, length, move t)
+        return (own, length)
+    }
+    let pieces: Vec<str> = match role {
+        "plan" => plan_segments(text, c)
+        "user" | "user+" => user_segments(text, role == "user+", c)
+        _ => assistant_segments(text, role == "assistant+", c)
+    }
+    let out = ShownText { pieces: [], length: 0 }
+    for s in pieces {
+        out.length += jstext.utf16_len(s)
+        out.pieces.push(fold_for_find(s))
+    }
+    FindCache.put_text(key, length, ShownText { pieces: out.pieces.clone(), length: out.length })
+    (out, length)
+}
+
+priv fn count_in(t: ShownText, folded: str) -> u64 {
+    let n: u64 = 0
+    for s in t.pieces { n += count_folded(s, folded) }
+    n
+}
+
+/// Rows that can match: questions show in cards find cannot reach, and so do their answers.
+priv fn searchable_rows(s: Snapshot) -> Vec<u64> fails { contracts.DecodeError } {
+    // The run of each answered question, by the id its answer has.
+    let answers: Map<str, Option<str>> = Map.new()
+    for p in s.payloads {
+        if p.kind != "user_input_request" { continue }
+        let item: contracts.OrchestrationV2TurnItemJson = contracts.decode(p.json)?
+        if item is .UserInputRequest(q) { if q.question_answer is .Some(a) { answers.insert("async-answer:${a.request_id}", if q.run_id is .Some(r) { .Some(r.value.clone()) } else { .None }) } }
+    }
+    let out: Vec<u64> = []
+    for i in 0..s.payloads.len() {
+        let p: view Payload = s.payloads[i]
+        if p.kind == "user_input_request" { continue }
+        if p.kind == "user_message" && answers.get_view(p.entry_id) is .Some(run) { if run == p.run_id { continue } }
+        out.push(i)
+    }
+    out
+}
+
+/// Runs that show a page or an app.
+priv fn runs_with_embeds(tools: [Payload]) -> Set<str> fails { contracts.DecodeError } {
+    let out: Set<str> = Set.new()
+    for i in 0..tools.len() {
+        let item: contracts.OrchestrationV2TurnItemJson = contracts.decode(tools[i].json)?
+        if item is .DynamicTool(t) { if orch_core.shows_embed(tools[i].json, t.status is .Completed) && t.run_id is .Some(r) { let _ = out.insert(r.value.clone()) } }
+    }
+    out
+}
+
+/// Past this much text a thread's rows are not kept together, only one by one.
+priv const RENDERED_LIMIT: u64 = 2_097_152
+
+/// The client stopped waiting.
+priv struct Gone {}
+
+/// Tells a stream its first match, once.
+priv fn send_first(c: rpc.Call, d: FindDocument, occurrence: u64, sequence: i64) needs { core.Bus } {
+    let _ = c.push(contracts.OrchestrationV2SearchThreadResult {
+        complete: .Some(false), snapshot_sequence: sequence, total_matches: 1, active_index: 0,
+        match_: .Some(contracts.OrchestrationV2ThreadFindMatch { entry_id: d.entry_id.clone(), run_id: wire_run(d.run_id), occurrence: occurrence.to_i64() }),
+    })
+}
+
+/// Where a stream looks first: the start row, or the top.
+priv fn anchor_of(ids: [str], input: FindInput) -> u64 {
+    if input.start is .Some(s) { for i in 0..ids.len() { if ids[i] == s.entry_id { return i } } }
+    0
+}
+
+/// The match of a row that a stream would send first, `step` rows after the anchor.
+priv fn first_in(d: FindDocument, input: FindInput, step: u64) -> Option<u64> {
+    let from: u64 = if step == 0 && input.start is .Some(s) && s.entry_id == d.entry_id { std.num.min(s.occurrence, d.count) } else { 0 }
+    if from < d.count { .Some(from) } else { .None }
+}
+
+/// Counts every row of `s`, those a stream's first match depends on first.
+priv fn parse_rows(s: Snapshot, input: FindInput, folded: str, x: TextContext, base: str, c: rpc.Call, early: bool) -> (Vec<FindDocument>, Vec<ShownText>, u64) needs { FindCache, core.Bus } fails { contracts.DecodeError, Gone } {
+    let rows = searchable_rows(s)?
+    let embeds = runs_with_embeds(s.tools)?
+    let docs: Vec<Option<(FindDocument, ShownText)>> = Vec.with_capacity(rows.len())
+    for _r in rows { docs.push(.None) }
+    let size: u64 = 0
+    let ids: Vec<str> = [s.payloads[r].entry_id.clone() for r in rows]
+    let anchor = anchor_of(ids, input)
+    let looking = early
+    // The anchor once more at the end: its matches before the start are the last ones to try.
+    let steps = if early { rows.len() + 1 } else { 0 }
+    for k in 0..steps + rows.len() {
+        if k < steps && !looking { continue }
+        let i = if k < steps { (anchor + k) % rows.len() } else { k - steps }
+        if docs[i].is_none() {
+            if c.cancelled() { fail Gone {} }
+            let p: view Payload = s.payloads[rows[i]]
+            let replaced = p.kind == "assistant_message" && p.blank && (if p.run_id is .Some(run) { embeds.contains(run) } else { false })
+            let (text, length) = shown_of(p, x, base, replaced)?
+            size += length + text.length
+            docs[i] = .Some((FindDocument { entry_id: p.entry_id.clone(), run_id: p.run_id.clone(), count: count_in(text, folded) }, text))
+        }
+        if k < steps && docs[i] is .Some(d) {
+            if first_in(d.0, input, k) is .Some(occurrence) {
+                send_first(c, d.0, occurrence, s.sequence)
+                looking = false
+            }
+        }
+    }
+    let out: Vec<FindDocument> = Vec.with_capacity(docs.len())
+    let texts: Vec<ShownText> = Vec.with_capacity(docs.len())
+    for d in move docs {
+        if move d is .Some(pair) {
+            let (document, text) = move pair
+            out.push(move document)
+            texts.push(move text)
+        }
+    };
+    (out, texts, size)
+}
+
+/// Searches a thread. A stream gets the first match as soon as it is met, unless the answer depends on
+/// all of them.
+pub fn find_in_thread(input: FindInput, c: rpc.Call, stream: bool) -> contracts.OrchestrationV2SearchThreadResult needs { FindCache, store.Store, core.Bus, std.sys.Fs, std.sys.Clock } fails { FindError } {
+    FindCache.enter()
+    defer FindCache.leave()
+    let keys = Keys { scan: "", text: "" }
+    let cwd: Option<str> = .None
+    let read = try { reading { mut d => read_snapshot(mut d, input, mut keys, mut cwd)? }? } catch {
+        NoThread { thread_id } => fail .NoThread(thread_id)
+        db.SqlError { code, message } => fail .Read { thread_id: input.thread_id.clone(), reason: "$message ($code)" }
+    }
+    let folded = fold_for_find(input.query)
+    let early = stream && input.index.is_none() && input.offset == 0
+    match move read {
+        .Counted(s) => {
+            let out = answer_of(s.documents, input, s.sequence)
+            FindCache.put_scan(keys.scan, move s)
+            out
+        }
+        .Texts(r) => {
+            // Counting kept text is quick, so nothing is sent before all of it is counted.
+            for i in 0..r.documents.len() { r.documents[i].count = count_in(r.texts[i], folded) }
+            if early { send_early(r.documents, input, c, r.sequence) }
+            let out = answer_of(r.documents, input, r.sequence)
+            FindCache.put_scan(keys.scan, Scan { sequence: r.sequence, documents: r.documents.clone(), sources: r.sources.clone() })
+            FindCache.put_rendered(keys.text, move r)
+            out
+        }
+        .Rows(s) => {
+            let x = TextContext { cwd, skills: input.skills.clone(), dark: input.dark }
+            let (documents, texts, size) = try { parse_rows(s, input, folded, x, keys.text, c, early)? } catch {
+                contracts.DecodeError { at, expected } => fail .Read { thread_id: input.thread_id.clone(), reason: "Expected $expected at byte $at" }
+                Gone {} => fail .Stopped
+            }
+            let out = answer_of(documents, input, s.sequence)
+            FindCache.put_scan(keys.scan, Scan { sequence: s.sequence, documents: documents.clone(), sources: s.sources.clone() })
+            if documents.len() <= TEXTS && size <= RENDERED_LIMIT { FindCache.put_rendered(keys.text, Rendered { sequence: s.sequence, documents: move documents, texts: move texts, sources: s.sources.clone() }) }
+            out
+        }
+    }
+}
+
+priv fn send_early(docs: [FindDocument], input: FindInput, c: rpc.Call, sequence: i64) needs { core.Bus } {
+    let ids: Vec<str> = [d.entry_id.clone() for d in docs]
+    let anchor = anchor_of(ids, input)
+    for step in 0..docs.len() + 1 {
+        if docs.is_empty() { return }
+        let i = (anchor + step) % docs.len()
+        if first_in(docs[i], input, step) is .Some(occurrence) { return send_first(c, docs[i], occurrence, sequence) }
+    }
+}
