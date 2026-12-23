@@ -18,6 +18,16 @@ const compare = (kind, ts, blood) => {
   }
 };
 compare("answer", answers("ts.raw"), answers("blood.raw"));
-compare("call", lines("ts.calls").map(plain), lines("blood.calls").map(plain));
+// Both hosts check up to four sessions at once, so neighbouring reads arrive in any order.
+const calls = (name) => {
+  const all = lines(name).map(plain);
+  const read = (call) => call.includes('"operation":"T3EasSimulatorSession"');
+  for (let from = 0, to; from < all.length; from = to) {
+    for (to = from + 1; to < all.length && read(all[from]) && read(all[to]); to++);
+    all.splice(from, to - from, ...all.slice(from, to).sort());
+  }
+  return all;
+};
+compare("call", calls("ts.calls"), calls("blood.calls"));
 console.log(bad === 0 ? "ok: the hosts agree" : `${bad} differences`);
 process.exit(bad === 0 ? 0 : 1);
