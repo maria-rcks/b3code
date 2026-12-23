@@ -712,3 +712,21 @@ Every operation of `packages/source-control-forgejo` is ported and compared (`to
   their end. The answer is the same.
 - **Sizes (TanStack Source).** An answer or asset past 64 MiB fails (an asset is cut, with `truncated` set), because it is
   held in memory. TypeScript has no limit and streams assets.
+
+## codex_account
+
+Tests run against a sign-in service and a release server written for them; `tools/codex-account-e2e/e2e.mjs` runs the server binary with
+made-up credentials, the TypeScript token helper and `proper-lockfile`. No real account was ever used.
+
+- **Sessions in the orchestrator.** Changing an account stops the sessions that hold a lease (`Runtime.open`, or `Accounts.enter`). Sessions
+  known only to the orchestrator (`ProviderAuthService.stopSessions`) need a layer over `Sessions.Stopper`; `Sessions.LeasesOnly` stops none.
+- **The adapter** does not use `Runtime` yet, so a managed instance shows its status and models but cannot run a turn. Text generation and
+  skills per folder of a managed instance are missing for the same reason.
+- **Product analytics** go to `Analytics.None`. The events and counts are built and wait for the package that sends them.
+- **Settings changes during a sign-in.** TypeScript ends a sign-in when its instance is rebuilt; here it runs to its end or five minutes.
+- **Windows** is not covered: named pipes for the token listener, `codex.exe`, `.cmd` shims, and `tar.exe`. macOS is written but was not run.
+- **The desktop app's own listener** (`shared/codexAuthCallback.ts`, `receiveCodexAuthCallback`) is Electron code that no server calls; the
+  links it uses are in `handoff.blood`.
+- **Redirects of form posts** to the sign-in service are refused, where `fetch` would follow them with the code or refresh token in the body.
+- **Endpoints** are cached for ten minutes, as the keys are; TypeScript keeps them as long as the instance lives.
+- **Downloads** were not tried against GitHub. Certificates need TLS 1.3 on every host, because `pkg/tls` has nothing older.
