@@ -145,7 +145,7 @@ for (const file of [...walk(path.join(root, "pkg")), ...walk(path.join(root, "ve
   while ((m = head.exec(s))) {
     const [, , mods, kind, name] = m
     const full = `${ns}.${name}`
-    if (/priv/.test(mods) && kind !== "service") continue
+    if (/priv/.test(mods) && (kind === "struct" || kind === "enum" || kind === "type")) continue
     if (kind === "struct" || kind === "enum" || kind === "type") types.add(full)
     else if (kind === "bundle") {
       const o = s.indexOf("{", head.lastIndex), e = closing(s, o)
