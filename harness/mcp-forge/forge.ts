@@ -1,6 +1,6 @@
 // The checkout's fake GitHub (scripts/metrics/core/forge.ts) with fixed times, a failing check and the
 // answers of fakeExtra.ts, in its own process. Speaks as ../parity/forge.ts does; `log` prints the
-// writes it saw since the last time.
+// writes it saw since the last time, `set {"2": {...}}` changes what pull request 2 reads as.
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
@@ -57,6 +57,23 @@ text = swap(text, `const url = new URL(request.url, "https://127.0.0.1");`, `con
 if (host === "github.com") text = swap(text, `      GH_TOKEN: "",`, `      GH_TOKEN: TOKEN,`);
 // A repository lookup needs the SSH address too.
 text = swap(text, "        private: false,\n        default_branch: \"main\",\n", "        private: false,\n        default_branch: \"main\",\n        ssh_url: `git@${host}:${OWNER}/${REPO}.git`,\n");
+text = swap(text, "  const pullRequestNode = (pr: FakePullRequest, now: number) => {", `  const pullRequestNode = (pr: FakePullRequest, now: number): any => ((globalThis as any).t3Override ?? ((_: number, node: unknown) => node))(pr.number, pullRequestBase(pr, now));
+  const pullRequestBase = (pr: FakePullRequest, now: number) => {`);
+/** What `set` changed: node members to replace, and `checks` as "success", "failure" or "pending". */
+const changed: Record<string, Record<string, any>> = {};
+(globalThis as any).t3Override = (number: number, node: any) => {
+  const { checks, ...members } = changed[number] ?? {};
+  const out = { ...node, ...members };
+  if (checks !== undefined) {
+    const rollup = out.commits.nodes[0].commit.statusCheckRollup;
+    const run = rollup.contexts.nodes[0];
+    out.commits = { nodes: [{ commit: { statusCheckRollup: {
+      state: checks.toUpperCase(),
+      contexts: { ...rollup.contexts, nodes: [{ ...run, status: checks === "pending" ? "IN_PROGRESS" : "COMPLETED", conclusion: checks === "pending" ? null : checks.toUpperCase(), completedAt: checks === "pending" ? null : run.startedAt }, ...rollup.contexts.nodes.slice(1).filter((n: any) => n.name !== "broken" && n.__typename !== "CheckRun")] },
+    } } }] };
+  }
+  return out;
+};
 const file = fileURLToPath(new URL("./patched.ts", import.meta.url));
 fs.writeFileSync(file, text);
 const { serveFakeGitHub } = (await import(file)) as typeof import("../../metrics/core/forge.ts");
@@ -74,6 +91,12 @@ Effect.gen(function* () {
       const all = (forge as any).requests as Array<{ method: string; path: string; operation?: string; status: number }>;
       process.stdout.write(`${JSON.stringify(all.slice(seen).map((r) => `${r.operation ?? `${r.method} ${r.path}`} ${r.status}`))}\n`);
       seen = all.length;
+      continue;
+    }
+    if (next.value.startsWith("set ")) {
+      for (const [number, members] of Object.entries(JSON.parse(next.value.slice(4)) as Record<string, Record<string, unknown>>))
+        changed[number] = { ...changed[number], ...members };
+      process.stdout.write("done\n");
       continue;
     }
     yield* forge.setupProject(next.value);
