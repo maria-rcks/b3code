@@ -166,6 +166,32 @@ outcome is not compared: `SessionHost` cannot cancel an operation. Not ported or
 - **Windows**: process trees, `PATH` lookup and home variables follow Linux only.
 - Text that JavaScript would cut inside a surrogate pair loses that character instead: strings here are UTF-8.
 
+## provider_muse
+
+The adapter reproduces the TypeScript events, call answers and outbound frames of all 8 recorded Muse transcripts, with ids and
+clock compared as they are, and ran live against Muse Code 1.5.4 (`pkg/provider_muse/live/run.sh`). The one field left out of the
+contract round trip is `providerThread.contextUsage.updatedAt`: the TypeScript adapter sets it, the schema drops it. Missing:
+
+- **Sessions are not in the server registry.** `provider_muse.Sessions` needs an implementation of `orch_model.SessionHost`
+  (orch_run). List it there once one exists.
+- **T3's MCP tools.** The adapter passes `{ endpoint, authorizationHeader }` on to Muse, but `Host.Server.mcp_session` answers null:
+  `orch_model.OpenSession` does not carry the credentials orch_run will issue.
+- **Continuation runs.** When Muse starts a turn itself to report background work, `Host.Server.offer_continuation` only logs it. The
+  request is complete; orch_run has to turn it into a `provider-runtime.continue` effect. The frames stay held for the next turn.
+- **Text extracted from documents** (`DocumentText.ts`) is not named beside an attachment's path.
+- **Usage limits show at the next status check**, not at once: `providers.Registry` has no way to change a snapshot without a probe.
+  Usage history (transcripts, Muse's home) is in `pkg/usage`.
+- **Updates.** `update_plan` says how the official launcher updates itself, but `server.updateProvider` has no runner. Installs
+  owned by mise are not recognized: they get Meta's release channel instead of mise's answer, and no update command.
+- **Text generation** is `generate_json(prompt, schema, selection)`. The prompts and clean-up of commit messages, titles, branches
+  and pull requests are shared by all providers and belong to `text_generation`. A request cannot be cancelled before its 3 minutes.
+- **systemd scopes** (`AgentScope`): not used. `agentproc` stops the process group and the jobs it saw leave it.
+- **AppImage variables** (`stripAppImageRuntimeEnv`) are passed on to Muse.
+- **The provider event log** is off: `Config.log_native` emits the records, nobody writes them.
+- **Windows**: launcher shims under `cmd.exe` and verbatim workspace roots. `agentproc` is Linux only.
+- Small differences: a last line without a newline is read instead of reported; the wait before an overloaded turn start is sent
+  again is half the SDK's ceiling, not random below it; URLs in failure texts are normalized by hand, not by a WHATWG parser.
+
 ## contracts
 
 Where `pkg/contracts` differs from the Effect schemas, or does not cover something:
