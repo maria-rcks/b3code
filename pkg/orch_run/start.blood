@@ -1,11 +1,11 @@
 /// Starts a queued run (`ProviderTurnStartService.start`): opens its session, loads the provider
 /// thread, marks the run running, listens, and sends the prompt.
 ///
-/// Covers [[start_run]], [[StartFailed]], [[give_up]].
+/// Covers [[start_run]], [[StartFailed]], [[give_up]], [[unsent_source]].
 namespace orch_run
 
 pub bundle Starting = {
-    processes.AgentScope, Engine, orch_model.Adapters, orch_model.Instances, orch_model.Records, orch_model.EventSink, Checkpoints, RunSettings, core.Spawner,
+    processes.AgentScope, Engine, orch_model.Adapters, orch_model.Instances, orch_model.Records, orch_model.EventSink, Checkpoints, RunSettings, Grounds, core.Spawner,
     Intaking, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log,
 }
 
@@ -14,6 +14,7 @@ pub struct StartFailed { pub message: str, pub attempt: Option<(str, str)> = .No
 
 priv struct Context {
     thread: contracts.OrchestrationV2AppThread,
+    cwd: str,
     runs: Vec<contracts.OrchestrationV2Run>,
     run: contracts.OrchestrationV2Run,
     root: contracts.OrchestrationV2ExecutionNode,
@@ -24,6 +25,10 @@ priv struct Context {
     session: Option<contracts.OrchestrationV2ProviderSession>,
     turns: Vec<contracts.OrchestrationV2ProviderTurn>,
     message: contracts.OrchestrationV2ConversationMessage,
+    /// What the provider is told: the run's message, or the one it resumes that never got there.
+    said: contracts.OrchestrationV2ConversationMessage,
+    /// The user asked to go on, and everything said so far arrived.
+    resume: bool,
     scope: contracts.OrchestrationV2CheckpointScope,
     items: Vec<contracts.OrchestrationV2TurnItem>,
     subagents: Vec<contracts.OrchestrationV2Subagent>,
@@ -31,17 +36,64 @@ priv struct Context {
     provider_threads: Vec<contracts.OrchestrationV2ProviderThread>,
 }
 
-/// How a start ended before the provider was asked: the run settles with one row that says why.
+/// The row a run gets that ends before the provider was asked.
+priv enum Shown {
+    Error,
+    /// A command T3 Code ran itself: what was typed and what came of it.
+    Command { input: str, output: str },
+    Compaction { driver: str },
+}
+
+/// How a start ended before the provider was asked.
 priv struct Refusal {
     signal: str,
     title: str,
-    message: str,
+    message: str = "",
     code: Option<str> = .None,
     class: contracts.OrchestrationV2ProviderFailureClass = .ProviderError,
+    shown: Shown = .Error,
+    /// A command counts as begun, and leaves the conversation idle.
+    ran: bool = false,
+    /// The conversation it acted on, when that is not the run's own.
+    on: Option<contracts.OrchestrationV2ProviderThread> = .None,
 }
 
 priv enum Prep { Going, Stopped, Refused(Refusal) }
 
+/// What a start under the workspace's lease came to.
+priv enum Progress {
+    Done,
+    Refused(Refusal),
+    /// Stored turns were settled first; start over from what is stored now.
+    Again,
+    SetUp(contracts.OrchestrationV2AppThread),
+    /// The run is running: its prompt goes out once the workspace is free.
+    Send(Sending),
+}
+
+/// `unsentManualContinuationSource`: the run whose message a resume still has to deliver.
+fn unsent_source(run: contracts.OrchestrationV2Run, runs: Vec<contracts.OrchestrationV2Run>, attempts: Vec<contracts.OrchestrationV2RunAttempt>, turns: Vec<contracts.OrchestrationV2ProviderTurn>) -> Option<contracts.OrchestrationV2Run> {
+    let next = run.manual_continuation_of_run_id.clone()
+    let visited: Set<str> = Set.new()
+    while next is .Some(id) {
+        if !visited.insert(id.value.clone()) { return .None }
+        let at = runs.find_index { r => r.id == id }
+        let .Some(i) = at else { return .None }
+        let accepted: i64 = 0
+        let restarted: i64 = 0
+        for a in attempts {
+            if a.run_id != id { continue }
+            if a.attempt_ordinal > accepted && turns.any({ t => !t.prompt_dropped && t.run_attempt_id == .Some(a.id.clone()) }) { accepted = a.attempt_ordinal }
+            if a.attempt_ordinal > restarted && a.reason is .SteeringRestart { restarted = a.attempt_ordinal }
+        }
+        // An accepted attempt delivered everything before it; only a later steering restart's message is unsent.
+        if restarted > accepted { return .Some(runs[i].clone()) }
+        if accepted > 0 { return .None }
+        if runs[i].manual_continuation_of_run_id.is_none() { return .Some(runs[i].clone()) }
+        next = runs[i].manual_continuation_of_run_id.clone()
+    }
+    .None
+}
 
 /// `.None` when the run is not starting any more.
 priv fn load_context(thread_id: str, run_id: str) -> Option<Context> needs { orch_model.Records } fails { StartFailed } {
@@ -54,15 +106,19 @@ priv fn load_context(thread_id: str, run_id: str) -> Option<Context> needs { orc
     let run = base.runs[ri].clone()
     if !(run.status is .Starting) { return .None }
     let root_id: str = match run.root_node_id { .Some(n) => n.value.clone(), .None => "" }
-    let rest = match (try orch_model.Records.thread(thread_id, [.Nodes, .Messages, .CheckpointScopes], orch_model.Filter { node_ids: .Some([root_id.clone()]), message_ids: .Some([run.user_message_id.value.clone()]) })) {
-        .Ok(p) => p.clone()
-        .Err(e) => fail StartFailed { message: read_broken(e).message }
-    }
     let attempt_id: str = match run.active_attempt_id { .Some(a) => a.value.clone(), .None => "" }
     let who: (str, str) = (attempt_id.clone(), root_id.clone())
     let missing = StartFailed { message: "Run $run_id is missing its execution projection state.", attempt: .Some(who) }
     let ai_at = base.attempts.find_index { a => a.id.value == attempt_id }
     let .Some(ai) = ai_at else { fail missing }
+    let manual = run.manual_continuation_of_run_id.is_some() && !(base.attempts[ai].reason is .SteeringRestart)
+    let source: Option<contracts.OrchestrationV2Run> = if manual { unsent_source(run, base.runs, base.attempts, base.provider_turns) } else { .None }
+    let messages: Vec<str> = [run.user_message_id.value.clone()]
+    if source is .Some(r) { messages.push(r.user_message_id.value.clone()) }
+    let rest = match (try orch_model.Records.thread(thread_id, [.Nodes, .Messages, .CheckpointScopes], orch_model.Filter { node_ids: .Some([root_id.clone()]), message_ids: .Some(messages) })) {
+        .Ok(p) => p.clone()
+        .Err(e) => fail StartFailed { message: read_broken(e).message }
+    }
     let ni_at = rest.nodes.find_index { n => n.id.value == root_id }
     let .Some(ni) = ni_at else { fail missing }
     let thread_ref: str = match run.provider_thread_id { .Some(t) => t.value.clone(), .None => "" }
@@ -70,6 +126,8 @@ priv fn load_context(thread_id: str, run_id: str) -> Option<Context> needs { orc
     let .Some(ti) = ti_at else { fail missing }
     let mi_at = rest.messages.find_index { m => m.id.value == run.user_message_id.value }
     let .Some(mi) = mi_at else { fail missing }
+    let unsent: Option<contracts.OrchestrationV2ConversationMessage> = .None
+    if source is .Some(r) { for m in rest.messages { if m.id == r.user_message_id { unsent = .Some(m.clone()) } } }
     let scope_id: str = match rest.nodes[ni].checkpoint_scope_id { .Some(s) => s.value.clone(), .None => "" }
     let si_at = rest.checkpoint_scopes.find_index { s => s.id.value == scope_id }
     let .Some(si) = si_at else { fail missing }
@@ -78,9 +136,9 @@ priv fn load_context(thread_id: str, run_id: str) -> Option<Context> needs { orc
     let session: Option<contracts.OrchestrationV2ProviderSession> = .None
     for s in base.provider_sessions { if s.id.value == session_id { session = .Some(s.clone()) } }
     .Some(Context {
-        thread: base.thread.clone(), runs: base.runs.clone(), run, root: rest.nodes[ni].clone(), attempt: base.attempts[ai].clone(), attempts: base.attempts.clone(),
-        provider_thread: base.provider_threads[ti].clone(), session_id, session, turns: base.provider_turns.clone(), message: rest.messages[mi].clone(),
-        scope: rest.checkpoint_scopes[si].clone(), items: base.turn_items.clone(), subagents: base.subagents.clone(), handoffs: base.context_handoffs.clone(), provider_threads: base.provider_threads.clone(),
+        thread: base.thread.clone(), cwd: "", runs: base.runs.clone(), run, root: rest.nodes[ni].clone(), attempt: base.attempts[ai].clone(), attempts: base.attempts.clone(),
+        provider_thread: base.provider_threads[ti].clone(), session_id, session, turns: base.provider_turns.clone(), message: rest.messages[mi].clone(), said: unsent.clone() ?? rest.messages[mi].clone(),
+        resume: manual && unsent.is_none(), scope: rest.checkpoint_scopes[si].clone(), items: base.turn_items.clone(), subagents: base.subagents.clone(), handoffs: base.context_handoffs.clone(), provider_threads: base.provider_threads.clone(),
     })
 }
 
@@ -108,25 +166,85 @@ priv fn Context.refuse(c: Context, r: Refusal, thread_ref: Option<contracts.Prov
     let now = contracts.DateTime { epoch_ms: core.now_ms() }
     let last: i64 = 0
     for i in c.items { let h = head(i); if h.ordinal > last { last = h.ordinal } }
-    let row: contracts.OrchestrationV2TurnItem = .Error(contracts.OrchestrationV2TurnItemError {
-        id: contracts.TurnItemId { value: orch_model.run_signal_turn_item_id(c.run.id.value, r.signal) }, thread_id: c.thread.id.clone(), run_id: .Some(c.run.id.clone()), node_id: .Some(c.root.id.clone()),
-        provider_thread_id: thread_ref.clone(), provider_turn_id: .None, native_item_ref: .None, parent_item_id: .None, ordinal: last + 1, status: .Failed, title: .Some(r.title.clone()),
-        started_at: .Some(now), completed_at: .Some(now), updated_at: now, failure: failure(Failing { message: r.message.clone(), class: r.class, code: r.code.clone() }),
-    })
+    let id = contracts.TurnItemId { value: orch_model.run_signal_turn_item_id(c.run.id.value, r.signal) }
+    let shown_on: Option<contracts.ProviderThreadId> = match r.on { .Some(t) => .Some(t.id.clone()), .None => thread_ref.clone() }
+    let row: contracts.OrchestrationV2TurnItem = match r.shown {
+        .Error => .Error(contracts.OrchestrationV2TurnItemError {
+            id, thread_id: c.thread.id.clone(), run_id: .Some(c.run.id.clone()), node_id: .Some(c.root.id.clone()), provider_thread_id: shown_on, provider_turn_id: .None, native_item_ref: .None, parent_item_id: .None,
+            ordinal: last + 1, status: .Failed, title: .Some(r.title.clone()), started_at: .Some(now), completed_at: .Some(now), updated_at: now, failure: failure(Failing { message: r.message.clone(), class: r.class, code: r.code.clone() }),
+        })
+        .Command { input, output } => .CommandExecution(contracts.OrchestrationV2TurnItemCommandExecution {
+            id, thread_id: c.thread.id.clone(), run_id: .Some(c.run.id.clone()), node_id: .Some(c.root.id.clone()), provider_thread_id: shown_on, provider_turn_id: .None, native_item_ref: .None, parent_item_id: .None,
+            ordinal: last + 1, status: .Completed, title: .Some(r.title.clone()), started_at: .Some(now), completed_at: .Some(now), updated_at: now, input: input.clone(), output: .Some(output.clone()), exit_code: .Some(0),
+        })
+        .Compaction { driver } => .Compaction(contracts.OrchestrationV2TurnItemCompaction {
+            id, thread_id: c.thread.id.clone(), run_id: .Some(c.run.id.clone()), node_id: .Some(c.root.id.clone()), provider_thread_id: shown_on, provider_turn_id: .None, native_item_ref: .None, parent_item_id: .None,
+            ordinal: last + 1, status: .Failed, title: .Some(r.title.clone()), started_at: .Some(now), completed_at: .Some(now), updated_at: now, driver: .Some(contracts.ProviderDriverKind { value: driver.clone() }), summary: .Some(r.message.clone()),
+        })
+    }
+    let done = r.shown is .Command { .. }
     let env = c.envelope(now)
-    let _ = c.write_starting([
-        env.item(row),
-        env.run(contracts.OrchestrationV2Run { status: .Failed, completed_at: .Some(now), ..c.run.clone() }),
-        env.attempt(contracts.OrchestrationV2RunAttempt { status: .Failed, completed_at: .Some(now), ..c.attempt.clone() }),
-        env.node(contracts.OrchestrationV2ExecutionNode { status: .Failed, completed_at: .Some(now), ..c.root.clone() }),
-    ])?
+    if r.on is .Some(t) { env.instance_id = .Some(t.provider_instance_id.value.clone()) }
+    let run = contracts.OrchestrationV2Run { status: if done { .Completed } else { .Failed }, completed_at: .Some(now), ..c.run.clone() }
+    let attempt = contracts.OrchestrationV2RunAttempt { status: if done { .Completed } else { .Failed }, completed_at: .Some(now), ..c.attempt.clone() }
+    let root = contracts.OrchestrationV2ExecutionNode { status: if done { .Completed } else { .Failed }, completed_at: .Some(now), ..c.root.clone() }
+    if r.ran {
+        run.started_at = .Some(now)
+        attempt.started_at = .Some(now)
+        root.started_at = .Some(now)
+    }
+    let events: Vec<contracts.OrchestrationV2DomainEvent> = [env.item(row), env.run(run), env.attempt(attempt), env.node(root)]
+    if r.ran {
+        let t = c.provider_thread.clone()
+        events.push(env.provider_thread(contracts.OrchestrationV2ProviderThread { status: if t.status is .Error { .Error } else if t.native_thread_ref.is_none() { .NotLoaded } else { .Idle }, updated_at: now, ..t }))
+    }
+    let _ = c.write_starting(events)?
+}
+
+/// Where the thread works.
+priv fn cwd_of(thread_id: str) -> (str, Option<str>) needs { orch_model.Records } fails { StartFailed } {
+    let found_ = match (try orch_model.Records.find_thread(thread_id)) { .Ok(t) => t.clone(), .Err(e) => fail StartFailed { message: read_broken(e).message } }
+    let .Some(thread) = found_ else { fail StartFailed { message: "Thread $thread_id was not found." } }
+    if thread.worktree_path is .Some(p) { return (p.clone(), .Some(p.clone())) }
+    match (try orch_model.Records.project(thread.project_id.value)) {
+        .Ok(p) => match p { .Some(x) => (x.workspace_root.clone(), .None), .None => ("", .None) }
+        .Err(e) => fail StartFailed { message: read_broken(e).message }
+    }
 }
 
 /// Starts the run. Returns when the provider accepted the prompt, or the run settled without it.
 pub fn start_run(thread_id: str, run_id: str, will_retry: bool) needs { Starting } fails { StartFailed } {
-    let .Some(c) = load_context(thread_id, run_id)? else { return }
-    let refused = prepare(c, will_retry)?
-    if refused is .Some(r) { c.refuse(r, .Some(c.provider_thread.id.clone()))? }
+    let (cwd, worktree) = cwd_of(thread_id)?
+    let settled_before = false
+    let set_up_before = false
+    loop {
+        match start_held(thread_id, run_id, cwd, worktree, will_retry)? {
+            .Send(x) => { deliver(x)?; return }
+            .Again => { if settled_before { return }; settled_before = true }
+            .SetUp(thread) => {
+                if set_up_before { fail StartFailed { message: "The restored workspace of thread $thread_id is still being set up." } }
+                set_up_before = true
+                if Grounds.set_up(thread) is .Some(why) {
+                    let .Some(c) = load_context(thread_id, run_id)? else { return }
+                    c.refuse(Refusal { signal: "worktree-setup-failure", title: "Couldn't set up restored workspace", message: why }, .Some(c.provider_thread.id.clone()))?
+                    return
+                }
+            }
+            _ => return
+        }
+    }
+}
+
+/// Storage cleanup removes worktrees and rewinds restore files under the same lease, so everything up to
+/// the running row happens inside it.
+priv fn start_held(thread_id: str, run_id: str, cwd: str, worktree: Option<str>, will_retry: bool) -> Progress needs { Starting } fails { StartFailed } {
+    let held: Option<Held> = if cwd.is_empty() { .None } else { .Some(Grounds.enter(cwd, worktree)) }
+    defer { if held is .Some(h) { Grounds.leave(h) } }
+    let .Some(c) = load_context(thread_id, run_id)? else { return .Done }
+    c.cwd = c.thread.worktree_path.clone() ?? cwd
+    let step = prepare(mut c, will_retry)?
+    if step is .Refused(r) { c.refuse(r, .Some(c.provider_thread.id.clone()))? }
+    step
 }
 
 const START_GAVE_UP: str = "T3 Code could not start this turn. Send the message again; if it keeps failing, check the server logs."
@@ -141,17 +259,73 @@ pub fn give_up(thread_id: str, run_id: str, attempt: (str, str), message: Option
 
 priv fn Context.failed(c: Context, message: str) -> StartFailed { StartFailed { message: message.clone(), attempt: .Some(c.who()) } }
 
-priv fn prepare(c: Context, will_retry: bool) -> Option<Refusal> needs { Starting } fails { StartFailed } {
-    if is_too_long(c.message) {
-        return .Some(Refusal { signal: "expanded-input-too-long", title: "Message is too long", class: .ValidationError, message: "Message exceeds 120,000 characters after expanding quotes. Shorten it and try again." })
+/// Whether the user ever sent anything but `/compact`.
+priv fn has_conversation(thread_id: str) -> bool needs { store.Store, std.sys.Fs, std.sys.Clock } fails { StartFailed } {
+    let read = try store.read { mut d =>
+        db.query(mut d, "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND role = 'user' AND (lower(trim(json_extract(payload_json, '$.text'), ?2)) <> '/compact' OR json_array_length(payload_json, '$.attachments') > 0))", [db.text(thread_id), db.text(JS_WHITESPACE)])?.opt_int(0, 0) ?? 0
     }
-    let talked = c.runs.any { r => r.ordinal < c.run.ordinal && r.started_at.is_some() }
-    if is_compact(c.message) && !talked {
-        return .Some(Refusal { signal: "empty-compaction", title: "Cannot compact an empty thread", class: .ValidationError, message: "Start a conversation before compacting this thread." })
+    match read { .Ok(n) => n != 0, .Err(e) => fail StartFailed { message: e.message.clone() } }
+}
+
+/// The conversation an account command is about: preparation may have picked a new provider already.
+priv fn Context.last_native(c: Context) -> contracts.OrchestrationV2ProviderThread {
+    let of_run: Option<contracts.OrchestrationV2ProviderThread> = .None
+    let best: i64 = -1
+    for r in c.runs {
+        if r.ordinal >= c.run.ordinal || r.ordinal <= best { continue }
+        for t in c.provider_threads {
+            if t.owner_node_id.is_some() || t.native_thread_ref.is_none() || r.provider_thread_id != .Some(t.id.clone()) { continue }
+            of_run = .Some(t.clone())
+            best = r.ordinal
+        }
     }
-    let policy = runtime_policy(c)?
-    let turns = c.recover_abandoned(will_retry)?
-    let .Going = turns.0 else { return match turns.0 { .Refused(r) => .Some(r.clone()), _ => .None } }
+    if of_run is .Some(t) { return t.clone() }
+    let wanted = c.thread.active_provider_thread_id.clone() ?? c.provider_thread.id.clone()
+    for t in c.provider_threads { if t.id == wanted && t.owner_node_id.is_none() && t.native_thread_ref.is_some() { return t.clone() } }
+    c.provider_thread.clone()
+}
+
+/// `/compact` without a conversation and `/logout`, which no provider is asked about.
+priv fn Context.own_command(c: Context) -> Option<Refusal> needs { Grounds, store.Store, std.sys.Fs, std.sys.Clock } fails { StartFailed } {
+    if !c.said.attachments.is_empty() || !contracts.trim_js(c.said.text).starts_with("/") { return .None }
+    let native = c.last_native()
+    if is_compact(c.said) && !has_conversation(c.thread.id.value)? {
+        return .Some(Refusal { signal: "empty-compaction", title: "Cannot compact an empty thread", class: .ValidationError, message: "Start a conversation before compacting this thread.", ran: true, on: .Some(native) })
+    }
+    if !is_logout(c.said) { return .None }
+    let by_person = c.said.created_by is .User && c.said.scheduled_task_id.is_none()
+    let .Some(out) = Grounds.sign_out(native.provider_instance_id.value, context_text(c.said), by_person) else { return .None }
+    let on = contracts.OrchestrationV2ProviderThread { ..native.clone() }
+    .Some(match out {
+        .Ok(_) => Refusal { signal: "provider-sign-out", title: "Provider signed out", shown: .Command { input: jstext.trim(c.said.text), output: "Provider signed out" }, ran: true, on: .Some(on) }
+        .Err(why) => Refusal { signal: "provider-sign-out", title: "Provider sign-out failed", class: .PermissionError, message: why.clone(), ran: true, on: .Some(on) }
+    })
+}
+
+/// Puts a deleted worktree back. `.Some` ends this start.
+priv fn Context.restore_worktree(c: Context, will_retry: bool) -> Option<Progress> needs { Grounds, std.sys.Fs } fails { StartFailed } {
+    match Grounds.restore(c.thread) {
+        .There => .None
+        .NeedsSetup => .Some(.SetUp(c.thread.clone()))
+        .Failed { message } => {
+            if will_retry { fail c.failed(message) }
+            let gone = match c.thread.worktree_path { .Some(p) => missing_folder(p), .None => false }
+            .Some(.Refused(Refusal {
+                signal: "worktree-recreate-failure", title: "Couldn't recreate thread workspace", message: if gone { missing_workspace(c.thread.worktree_path ?? "") } else { message.clone() },
+                code: if gone { .Some("t3_workspace_missing") } else { .None },
+            }))
+        }
+    }
+}
+
+priv fn prepare(mut c: Context, will_retry: bool) -> Progress needs { Starting } fails { StartFailed } {
+    if is_too_long(c.said) {
+        return .Refused(Refusal { signal: "expanded-input-too-long", title: "Message is too long", class: .ValidationError, message: "Message exceeds 120,000 characters after expanding quotes. Shorten it and try again." })
+    }
+    if c.own_command()? is .Some(r) { return .Refused(r) }
+    if c.restore_worktree(will_retry)? is .Some(step) { return step }
+    let policy = match runtime_policy(c)? { .Ok(p) => p.clone(), .Err(r) => return .Refused(r.clone()) }
+    match c.recover_abandoned(will_retry)? { .Going => {}, .Refused(r) => return .Refused(r.clone()), .Stopped => return .Done }
     let intake = match (try read_intake(c.starter())) { .Ok(i) => i.clone(), .Err(e) => return c.untaken(e, "", will_retry)? }
     let broken = c.provider_thread.status is .Error
     let native: Option<str> = match c.provider_thread.native_thread_ref { .Some(r) => r.native_id.clone(), .None => .None }
@@ -161,15 +335,23 @@ priv fn prepare(c: Context, will_retry: bool) -> Option<Refusal> needs { Startin
         expected_driver: .Some(match c.provider_thread.native_thread_ref { .Some(r) => r.driver.value.clone(), .None => c.provider_thread.driver.value.clone() }),
         resume_from: c.session.clone(), native_thread_id: if broken { .None } else { native },
         item_identity_v2: match c.provider_thread.native_metadata { .Some(m) => m.item_identity_version, .None => false },
+        prompt_suggestions: RunSettings.prompt_suggestions(),
     })
     let info = match opened {
         .Ok(i) => i.clone()
         .Err(e) => {
             if will_retry && !e.requires_sign_in() && !e.workspace_missing { fail c.failed(e.message) }
-            return .Some(Refusal { signal: "provider-session-open-failure", title: "Provider session failed to open", message: e.message.clone(), code: if e.workspace_missing { .Some("t3_workspace_missing") } else { .None } })
+            return .Refused(Refusal { signal: "provider-session-open-failure", title: "Provider session failed to open", message: e.message.clone(), code: if e.workspace_missing { .Some("t3_workspace_missing") } else { .None } })
         }
     }
-    if !(c.still_starting()?) { return .None }
+    if !(c.still_starting()?) { return .Done }
+    if is_compact(c.said) && !info.traits.inject_history && c.summary_waits(intake) {
+        return .Refused(Refusal {
+            signal: "empty-compaction", title: "Nothing to compact yet", shown: .Compaction { driver: info.driver.clone() }, ran: true,
+            message: "This thread's earlier conversation reaches the agent with your next message. Send a message before compacting.",
+        })
+    }
+    if info.traits.native_turn_kept && c.settle_dropped_turns()? is .Some(step) { return step }
     // The workspace is unchanged until the prompt is sent.
     Checkpoints.baseline(c.thread, c.run, c.scope)
     let has_native = c.provider_thread.native_thread_ref.is_some() && !broken
@@ -179,11 +361,94 @@ priv fn prepare(c: Context, will_retry: bool) -> Option<Refusal> needs { Startin
         driver: info.driver.clone(), capabilities: info.session.capabilities.clone(), will_retry, policy: policy.clone(), broken, opened_fresh,
         loaded: has_native && Engine.loaded(sid, tid) == .Some(load_key(c.provider_thread, c.run.model_selection, policy)),
     }
-    let taken = match (try take_thread(c.starter(), mut intake, able)) { .Ok(t) => t.clone(), .Err(e) => return c.untaken(e, info.driver, will_retry)? }
+    let schema: Option<str> = match c.run.output_schema { .Some(s) => .Some(contracts.encode(s)), .None => .None }
+    let said = Said { user_text: prompt_text(c.said, schema), attachments: c.said.attachments.clone(), slash: is_slash(c.said), compact: is_compact(c.said), resume: c.resume, note: c.lost_work()? }
+    let taken = match (try take_thread(c.starter(), mut intake, able, said)) { .Ok(t) => t.clone(), .Err(e) => return c.untaken(e, info.driver, will_retry)? }
     Engine.set_loaded(sid, tid, .Some(load_key(taken.thread, c.run.model_selection, policy)))
-    if !(c.still_starting()?) { return .None }
-    launch(c, info, taken, intake, policy)?
+    if !(c.still_starting()?) { return .Done }
+    if c.resume && !info.traits.resume_turn && !waits(c.starter(), intake, said) {
+        return .Refused(Refusal { signal: "resume-unsupported", title: "Native resume is unavailable", message: adapter_message(orch_model.AdapterError.of(.ResumeUnsupported, info.driver, "", "")) })
+    }
+    let sending = mark_running(c, info, taken, intake, policy, said)?
+    match sending { .Some(x) => .Send(x.clone()), .None => .Done }
+}
+
+/// The native session holds none of the conversation yet, so compacting it would summarize nothing.
+priv fn Context.summary_waits(c: Context, intake: Intake) -> bool {
+    let native: Option<str> = match c.provider_thread.native_thread_ref { .Some(r) => r.native_id.clone(), .None => .None }
+    intake.handoffs.any { h => h.strategy is .FullThreadSummary && (native.is_none() || (match h.delivery { .Some(d) => native != .Some(d.native_thread_id.clone()) || d.status is .Pending, .None => true })) }
+}
+
+/// The latest stopped turn nobody said was kept (`unsettledStoppedProviderTurn`): `(run, turn, native id)`.
+priv fn Context.cut_turn(c: Context, before: i64) -> Option<(contracts.OrchestrationV2Run, contracts.OrchestrationV2ProviderTurn, str)> {
+    let native: Option<str> = match c.provider_thread.native_thread_ref { .Some(r) => r.native_id.clone(), .None => .None }
+    let earlier: Vec<contracts.OrchestrationV2Run> = [r.clone() for r in c.runs if r.ordinal < before && r.provider_thread_id == .Some(c.provider_thread.id.clone()) && r.started_at.is_some()]
+    earlier.sort_by { a, b => b.ordinal.cmp(a.ordinal) }
+    for r in earlier {
+        let turn: Option<contracts.OrchestrationV2ProviderTurn> = .None
+        if r.active_attempt_id.is_some() { for t in c.turns { if t.run_attempt_id == r.active_attempt_id && t.provider_thread_id == c.provider_thread.id { turn = .Some(t.clone()) } } }
+        let .Some(t) = turn else { continue }
+        if t.prompt_dropped { continue }
+        let id: Option<str> = match t.native_turn_ref { .Some(x) => x.native_id.clone(), .None => .None }
+        let elsewhere = match t.native_thread_ref { .Some(x) => x.native_id != native, .None => false }
+        if !(r.status is .Cancelled | .Interrupted) || !(t.status is .Cancelled | .Interrupted) || elsewhere { return .None }
+        return match id { .Some(n) => .Some((r.clone(), t, n)), .None => .None }
+    }
     .None
+}
+
+/// Requests the provider dropped with a turn that was cut: they are marked so, and their inline context goes
+/// back to waiting, so this turn sends all of it again.
+priv fn Context.settle_dropped_turns(c: Context) -> Option<Progress> needs { Engine, orch_model.EventSink, std.sys.Clock, std.sys.Random } fails { StartFailed } {
+    let dropped: Vec<(contracts.OrchestrationV2Run, contracts.OrchestrationV2ProviderTurn, str)> = []
+    let next = c.cut_turn(c.run.ordinal)
+    while next is .Some(cut) {
+        // An unknown answer sends the request again rather than losing it.
+        if Engine.ask(c.session_id, .NativeTurnKept { provider_thread: c.provider_thread.clone(), native_turn_id: cut.2.clone() }, INTERRUPT_MS) is .Flag(true) { break }
+        dropped.push(cut.clone())
+        next = c.cut_turn(cut.0.ordinal)
+    }
+    if dropped.is_empty() { return .None }
+    let first = dropped[dropped.len() - 1].0.clone()
+    let from = first.started_at
+    for a in c.attempts { if first.active_attempt_id == .Some(a.id.clone()) && a.started_at.is_some() { from = a.started_at } }
+    let native: Option<str> = match c.provider_thread.native_thread_ref { .Some(r) => r.native_id.clone(), .None => .None }
+    let now = contracts.DateTime { epoch_ms: core.now_ms() }
+    let events: Vec<contracts.OrchestrationV2DomainEvent> = []
+    for (r, t, _native) in dropped {
+        let env = Envelope { instance_id: .Some(r.provider_instance_id.value.clone()), ..c.envelope(now).of(.Some(r.id.value.clone()), .Some(t.node_id.value.clone())) }
+        events.push(env.provider_turn(contracts.OrchestrationV2ProviderTurn { prompt_dropped: true, ..t.clone() }))
+    }
+    for h in c.handoffs {
+        let .Some(d) = h.delivery else { continue }
+        if !(d.status is .Inline) || native != .Some(d.native_thread_id.clone()) { continue }
+        let own = dropped.find_index { x => h.target_run_id == x.0.id }
+        let later = match from { .Some(at) => h.updated_at.epoch_ms >= at.epoch_ms, .None => false }
+        if own.is_none() && !later { continue }
+        let owner: contracts.OrchestrationV2Run = match own { .Some(i) => dropped[i].0.clone(), .None => first.clone() }
+        let env = Envelope { instance_id: .Some(owner.provider_instance_id.value.clone()), ..c.envelope(now).of(.Some(owner.id.value.clone()), .None) }
+        events.push(env.handoff(contracts.OrchestrationV2ContextHandoff { delivery: .None, updated_at: now, ..h.clone() }))
+    }
+    .Some(if c.write_starting(events)? { .Again } else { .Done })
+}
+
+/// What a restart or a Stop took from this conversation and no turn was told about yet.
+priv fn Context.lost_work(c: Context) -> str needs { store.Store, std.sys.Fs, std.sys.Clock } fails { StartFailed } {
+    let stopped = c.runs.any { r => r.provider_thread_id == c.run.provider_thread_id && cohort_was_stopped(r) }
+    let lost = c.run.restart_continuation_of_run_id.is_none() && c.runs.any({ r => r.id != c.run.id && r.provider_thread_id == c.run.provider_thread_id && !(r.restart_cancelled_background_work ?? []).is_empty() })
+    if !stopped && !lost { return "" }
+    let commands = match (try slash_messages(c.thread.id.value)) { .Ok(s) => s.clone(), .Err(b) => fail c.failed(b.message) }
+    if commands.contains(c.run.user_message_id.value) { return "" }
+    let parts: Vec<str> = []
+    if lost {
+        let work = untold_work(c.run, c.runs, c.turns, c.attempts, commands)
+        if !work.is_empty() { parts.push(lost_work_note(work, false)) }
+    }
+    if stopped {
+        let tasks = untold_stopped_tasks(c.run.provider_thread_id, c.runs, c.turns, c.attempts, c.subagents, commands)
+        if !tasks.is_empty() { parts.push(stopped_tasks_note(tasks)) }
+    }
+    std.text.join(parts, "\n\n")
 }
 
 priv fn Context.starter(c: Context) -> Starter {
@@ -194,41 +459,44 @@ priv fn Context.starter(c: Context) -> Starter {
 }
 
 /// The native conversation could not be had.
-priv fn Context.untaken(c: Context, e: TakeError, driver: str, will_retry: bool) -> Option<Refusal> fails { StartFailed } {
+priv fn Context.untaken(c: Context, e: TakeError, driver: str, will_retry: bool) -> Progress fails { StartFailed } {
     match e {
-        .Gone => .None
+        .Gone => .Done
         .Broken { message } => fail c.failed(message)
         .Adapter { error } => {
-            if will_retry { fail c.failed(error.message) }
-            .Some(Refusal { signal: "provider-thread-load-failure", title: "Provider turn failed to start", message: adapter_message(error) })
+            // Asked again, a provider that never answered might do it twice.
+            if will_retry && !is_outcome_unknown(error) { fail c.failed(error.message) }
+            .Refused(Refusal { signal: "provider-thread-load-failure", title: "Provider turn failed to start", message: adapter_message(error) })
         }
     }
 }
 
-/// Where and with which rights the agent works. Extra folders of a project are not passed on yet.
 priv fn mode_rank(m: contracts.RuntimeMode) -> u64 {
     match m { .ApprovalRequired => 0, .AutoAcceptEdits => 1, .Auto => 2, .FullAccess => 3 }
 }
 
-priv fn runtime_policy(c: Context) -> contracts.ProviderAdapterV2RuntimePolicy needs { orch_model.Records, orch_model.DecisionSettings } fails { StartFailed } {
+/// Where and with which rights the agent works.
+priv fn runtime_policy(c: Context) -> Result<contracts.ProviderAdapterV2RuntimePolicy, Refusal> needs { Grounds, orch_model.DecisionSettings } fails { StartFailed } {
+    let most: Option<contracts.RuntimeMode> = .None
     // Asked before every turn: a thread may predate the administrator's policy.
-    if orch_model.DecisionSettings.ceiling() is .Some(top) && mode_rank(c.thread.runtime_mode) > mode_rank(top.runtime_mode) {
-        let label: str = match top.runtime_mode { .ApprovalRequired => "Supervised", .AutoAcceptEdits => "Auto-accept edits", .Auto => "Auto", .FullAccess => "Full access" }
-        fail c.failed("${top.organization} limits threads to $label. Switch this thread's mode to continue.")
-    }
-    let cwd: str = match c.thread.worktree_path {
-        .Some(p) => p.clone()
-        .None => match (try orch_model.Records.project(c.thread.project_id.value)) {
-            .Ok(p) => match p { .Some(x) => x.workspace_root.clone(), .None => fail c.failed("Project not found.") }
-            .Err(e) => fail c.failed(read_broken(e).message)
+    if orch_model.DecisionSettings.ceiling() is .Some(top) {
+        if mode_rank(c.thread.runtime_mode) > mode_rank(top.runtime_mode) {
+            let label: str = match top.runtime_mode { .ApprovalRequired => "Supervised", .AutoAcceptEdits => "Auto-accept edits", .Auto => "Auto", .FullAccess => "Full access" }
+            return .Err(Refusal { signal: "runtime-mode-above-ceiling", title: "Thread mode is above the policy limit", message: "${top.organization} limits threads to $label. Switch this thread's mode to continue." })
         }
+        most = .Some(top.runtime_mode)
     }
-    contracts.ProviderAdapterV2RuntimePolicy { runtime_mode: c.thread.runtime_mode, interaction_mode: c.thread.interaction_mode, cwd: .Some(cwd) }
+    if c.cwd.is_empty() { fail c.failed("Project not found.") }
+    let modes = Grounds.runtime_modes(c.run.model_selection.instance_id.value)
+    let mode: contracts.RuntimeMode = if modes.is_empty() || modes.contains(c.thread.runtime_mode) { c.thread.runtime_mode } else { .ApprovalRequired }
+    .Ok(contracts.ProviderAdapterV2RuntimePolicy {
+        runtime_mode: mode, interaction_mode: c.thread.interaction_mode, cwd: .Some(c.cwd.clone()), max_runtime_mode: most, workspace: Grounds.folders(c.thread.project_id.value, c.thread.worktree_path),
+    })
 }
 
 /// Turns of earlier runs that ended without stopping their provider. They are stopped before the
 /// native conversation is used again.
-priv fn Context.recover_abandoned(c: Context, will_retry: bool) -> (Prep, bool) needs { Engine, orch_model.EventSink, std.sys.Clock, std.sys.Random } fails { StartFailed } {
+priv fn Context.recover_abandoned(mut c: Context, will_retry: bool) -> Prep needs { Engine, orch_model.EventSink, std.sys.Clock, std.sys.Random } fails { StartFailed } {
     let left: Vec<(contracts.OrchestrationV2ProviderTurn, contracts.OrchestrationV2Run)> = []
     for t in c.turns {
         if !(t.status is .Running) || t.provider_thread_id.value != c.provider_thread.id.value { continue }
@@ -240,13 +508,13 @@ priv fn Context.recover_abandoned(c: Context, will_retry: bool) -> (Prep, bool) 
             if owns { left.push((t.clone(), r.clone())) }
         }
     }
-    if left.is_empty() { return (.Going, false) }
+    if left.is_empty() { return .Going }
     if Engine.info(c.session_id).is_some() {
         let last: str = left[left.len() - 1].0.id.value.clone()
         let got = Engine.ask(c.session_id, .InterruptTurn { provider_thread: c.provider_thread.clone(), provider_turn_id: last, request_runtime_restart: true }, INTERRUPT_MS)
         if got is .Failed(e) && !(e.tag is .SessionStopped) {
             if will_retry { fail c.failed(e.message) }
-            return (.Refused(Refusal { signal: "provider-turn-recovery-failure", title: "Provider turn recovery failed", message: adapter_message(e) }), false)
+            return .Refused(Refusal { signal: "provider-turn-recovery-failure", title: "Provider turn recovery failed", message: adapter_message(e) })
         }
     }
     let now = contracts.DateTime { epoch_ms: core.now_ms() }
@@ -255,7 +523,12 @@ priv fn Context.recover_abandoned(c: Context, will_retry: bool) -> (Prep, bool) 
         let env = Envelope { instance_id: .Some(r.provider_instance_id.value.clone()), ..c.envelope(now).of(.Some(r.id.value.clone()), .Some(t.node_id.value.clone())) }
         events.push(env.provider_turn(contracts.OrchestrationV2ProviderTurn { status: .Interrupted, completed_at: .Some(now), ..t.clone() }))
     }
-    if c.write_starting(move events)? { (.Going, true) } else { (.Stopped, false) }
+    if !c.write_starting(move events)? { return .Stopped }
+    for i in 0..c.turns.len() {
+        let mine = left.any { x => x.0.id == c.turns[i].id }
+        if mine { c.turns[i] = contracts.OrchestrationV2ProviderTurn { status: .Interrupted, completed_at: .Some(now), ..c.turns[i].clone() } }
+    }
+    .Going
 }
 
 /// What a loaded thread was loaded with; a change means it must be loaded again.
@@ -264,8 +537,23 @@ priv fn load_key(t: contracts.OrchestrationV2ProviderThread, s: contracts.ModelS
     "$native ${contracts.encode(s)} ${contracts.encode(p)}"
 }
 
-/// Marks the run running and sends its prompt. From here the run tracker owns how it ends.
-priv fn launch(c: Context, i: Info, taken: Taken, intake: Intake, policy: contracts.ProviderAdapterV2RuntimePolicy) needs { Starting } fails { StartFailed } {
+/// A run that is running and whose prompt was not sent yet.
+priv struct Sending {
+    c: Context,
+    info: Info,
+    intake: Intake,
+    policy: contracts.ProviderAdapterV2RuntimePolicy,
+    said: Said,
+    thread: contracts.OrchestrationV2ProviderThread,
+    run: contracts.OrchestrationV2Run,
+    attempt: contracts.OrchestrationV2RunAttempt,
+    root: contracts.OrchestrationV2ExecutionNode,
+    /// The conversation moved to a fresh native session with a summary of itself.
+    recovered: bool,
+}
+
+/// Marks the run running. From here the run tracker owns how it ends.
+priv fn mark_running(c: Context, i: Info, taken: Taken, intake: Intake, policy: contracts.ProviderAdapterV2RuntimePolicy, said: Said) -> Option<Sending> needs { Starting } fails { StartFailed } {
     let loaded = taken.thread.clone()
     let now = contracts.DateTime { epoch_ms: core.now_ms() }
     let stored = c.provider_thread.clone()
@@ -285,9 +573,9 @@ priv fn launch(c: Context, i: Info, taken: Taken, intake: Intake, policy: contra
     let root = contracts.OrchestrationV2ExecutionNode { status: .Running, started_at: .Some(now), ..c.root.clone() }
     let env = c.envelope(now)
     let session_env = Envelope { driver: .Some(i.driver.clone()), session_id: .Some(c.session_id.clone()), ..env.of(.None, .None) }
-    let events: Vec<contracts.OrchestrationV2DomainEvent> = [session_env.session(false, i.session), session_env.provider_thread(thread)]
+    let events: Vec<contracts.OrchestrationV2DomainEvent> = [session_env.session(false, i.session), Envelope { session_id: .None, ..session_env.clone() }.provider_thread(thread)]
     if intake.fork is .Some(t) && taken.portable_fork.is_none() && thread.native_thread_ref is .Some(native_ref) {
-        events.push(session_env.of(.Some(c.run.id.value.clone()), .None).transfer(contracts.OrchestrationV2ContextTransfer {
+        events.push(Envelope { session_id: .None, ..session_env.of(.Some(c.run.id.value.clone()), .None) }.transfer(contracts.OrchestrationV2ContextTransfer {
             target_provider_instance_id: .Some(c.run.provider_instance_id.clone()), target_run_id: .Some(c.run.id.clone()), status: .Consumed,
             resolution: .Some(.NativeFork(contracts.OrchestrationV2ContextTransferResolutionNativeFork { provider_thread_ref: native_ref.clone() })), error: .None, updated_at: now, consumed_at: .Some(now), ..t.clone()
         }))
@@ -297,92 +585,161 @@ priv fn launch(c: Context, i: Info, taken: Taken, intake: Intake, policy: contra
     events.push(env.run(run))
     events.push(env.attempt(attempt))
     events.push(env.node(root))
-    let begun = c.write_starting(move events)?
-    if !begun { return }
+    if !(c.write_starting(move events)?) { return .None }
+    .Some(Sending { c: c.clone(), info: i.clone(), intake: intake.clone(), policy: policy.clone(), said: said.clone(), thread, run, attempt, root, recovered: taken.recovery_item.is_some() })
+}
 
-    let ordinal: i64 = 0
-    for t in c.turns { if t.provider_thread_id.value == stored.id.value && t.ordinal > ordinal { ordinal = t.ordinal } }
+priv fn Sending.tracker(x: Sending, ordinal: i64) -> Run needs { Starting } {
     let related: Vec<str> = []
     let related_threads: Vec<str> = []
-    for s in c.subagents {
+    for s in x.c.subagents {
         if !(s.origin is .ProviderNative) || !(s.status is .Completed) { continue }
         if s.child_thread_id is .Some(t) { related.push(t.value.clone()) }
         if s.provider_thread_id is .Some(t) { related_threads.push(t.value.clone()) }
     }
-    let tracker = Run.new(RunStart {
-        app_thread: c.thread.clone(), session_id: c.session_id.clone(), run: run.clone(), root_node: root.clone(), scope: c.scope.clone(), provider_thread: thread.clone(), attempt: attempt.clone(),
-        provider_turn_ordinal: ordinal + 1, whole_replies: RunSettings.whole_replies(c.thread.project_id.value), related_threads: related, related_provider_threads: related_threads, inherited: c.inherited(),
+    Run.new(RunStart {
+        app_thread: x.c.thread.clone(), session_id: x.c.session_id.clone(), run: x.run.clone(), root_node: x.root.clone(), scope: x.c.scope.clone(), provider_thread: x.thread.clone(), attempt: x.attempt.clone(),
+        provider_turn_ordinal: ordinal, whole_replies: RunSettings.whole_replies(x.c.thread.project_id.value), related_threads: related, related_provider_threads: related_threads, inherited: x.c.inherited(),
     })
-    let schema: Option<str> = match run.output_schema { .Some(s) => .Some(contracts.encode(s)), .None => .None }
-    let compact = is_compact(c.message)
-    let user_text: str = prompt_text(c.message, schema)
-    let handed = try hand_over(c.starter(), intake, thread, i.traits.inject_history, Said { user_text: user_text.clone(), attachments: c.message.attachments.clone(), slash: is_slash(c.message), compact })
-    let prompt: Prompt = match handed {
-        .Ok(p) => p.clone()
-        .Err(e) => {
-            let message: str = match e { .Adapter(x) => adapter_message(x), .Broken(m) => m.clone(), .Gone => "The run changed while its context was prepared." }
-            let ended = try tracker.lost(message, false, false, contracts.DateTime { epoch_ms: core.now_ms() })
-            if ended is .Err(b) { fail StartFailed { message: b.message } }
-            return
-        }
-    }
-    tracker.inline_handoffs = prompt.inline_handoffs.clone()
+}
+
+priv fn Sending.turn_input(x: Sending, prompt: Prompt, ordinal: i64) -> orch_model.TurnInput needs { store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    let c = x.c
+    let native: Option<str> = match x.thread.native_thread_ref { .Some(r) => r.native_id.clone(), .None => .None }
+    let resume = c.resume && !prompt.prompted
     let input = orch_model.TurnInput {
-        app_thread: c.thread.clone(), thread_id: c.thread.id.value.clone(), run_id: run.id.value.clone(), run_ordinal: run.ordinal, native_thread_has_turns: .Some(c.had_turns(native)),
-        provider_turn_ordinal: ordinal + 1, restart_continuation_of_run_id: match run.restart_continuation_of_run_id { .Some(r) => .Some(r.value.clone()), .None => .None },
-        attempt_id: attempt.id.value.clone(), root_node_id: root.id.value.clone(), provider_thread: thread.clone(),
+        app_thread: c.thread.clone(), thread_id: c.thread.id.value.clone(), run_id: x.run.id.value.clone(), run_ordinal: x.run.ordinal, native_thread_has_turns: .Some(c.had_turns(native)),
+        provider_turn_ordinal: ordinal, resume, agent_feedback: .None,
+        // A note about lost work is a prompt of its own, not the interrupted one again.
+        restart_continuation_of_run_id: match x.run.restart_continuation_of_run_id { .Some(r) => if is_note_continuation(x.run, c.runs, c.turns, c.attempts) { .None } else { .Some(r.value.clone()) }, .None => .None },
+        attempt_id: x.attempt.id.value.clone(), root_node_id: x.root.id.value.clone(), provider_thread: x.thread.clone(), inline_context_length: prompt.inline_length,
         message: contracts.ProviderAdapterV2TurnMessage {
-            message_id: c.message.id.clone(), text: prompt.text.clone(), attachments: prompt.attachments.clone(), created_by: c.message.created_by, creation_source: c.message.creation_source,
+            message_id: c.message.id.clone(), text: if resume { "" } else { prompt.text.clone() }, attachments: if resume { [] } else { prompt.attachments.clone() }, created_by: c.message.created_by, creation_source: c.message.creation_source,
             scheduled_task_id: c.message.scheduled_task_id.clone(), sender_thread_id: c.message.sender_thread_id.clone(),
         },
-        model_selection: run.model_selection.clone(), runtime_policy: policy.clone(),
+        model_selection: x.run.model_selection.clone(), runtime_policy: x.policy.clone(),
     }
     let notes = app_context(c.thread.id.value)
     if !notes.is_empty() { input.app_context = .Some(notes) }
-    let failed = send_turn(c, i, tracker, input, compact)
-    let handoff_env = c.envelope(now)
-    if failed.is_none() {
-        for h in prompt.delivered {
-            if persist_handoff(handoff_env, h) is .Err(why) { std.Log.warn("failed to record accepted context handoff delivery", [std.log.Field.Str("run", run.id.value), std.log.Field.Str("error", why)]) }
-        }
-    }
-    if failed is .Some(e) {
-        if e.refused_before_prompt {
-            for h in prompt.unsent {
-                if persist_handoff(handoff_env, h) is .Err(why) { std.Log.warn("failed to restore unsent context handoffs", [std.log.Field.Str("run", run.id.value), std.log.Field.Str("error", why)]) }
+    input
+}
+
+priv fn Context.next_turn_ordinal(c: Context) -> i64 {
+    let last: i64 = 0
+    for t in c.turns { if t.provider_thread_id == c.provider_thread.id && t.ordinal > last { last = t.ordinal } }
+    last + 1
+}
+
+/// Sends the prompt. A native session that turns out to be gone is replaced once, with a summary.
+priv fn deliver(first: Sending) needs { Starting } fails { StartFailed } {
+    let x = first.clone()
+    let ordinal = x.c.next_turn_ordinal()
+    let tracker = x.tracker(ordinal)
+    let now = x.run.started_at ?? contracts.DateTime { epoch_ms: core.now_ms() }
+    loop {
+        let handed = try hand_over(x.c.starter(), x.intake, x.thread, x.info.traits.inject_history, x.said, x.recovered)
+        let prompt: Prompt = match handed {
+            .Ok(p) => p.clone()
+            .Err(e) => {
+                let message: str = match e { .Adapter { error } => adapter_message(error), .Broken { message } => message.clone(), .Gone => "The run changed while its context was prepared." }
+                x.lose(mut tracker, message)?
+                return
             }
         }
-        std.Log.warn("a provider turn did not start", [std.log.Field.Str("run", run.id.value), std.log.Field.Str("message", e.message), std.log.Field.Str("cause", e.cause)])
-        Engine.unlisten(c.session_id, attempt.id.value)
-        Engine.mark_idle(c.session_id, thread.id.value, run.ordinal, core.now_ms())
+        tracker.inline_handoffs = prompt.inline_handoffs.clone()
+        let failed = send_turn(x.c, x.info, tracker, x.turn_input(prompt, ordinal), x.said.compact)
+        let handoff_env = x.c.envelope(now)
+        let .Some(e) = failed else {
+            for h in prompt.delivered {
+                if persist_handoff(handoff_env, h) is .Err(why) { std.Log.warn("failed to record accepted context handoff delivery", [std.log.Field.Str("run", x.run.id.value), std.log.Field.Str("error", why)]) }
+            }
+            return
+        }
+        if e.refused_before_prompt || e.session_lost {
+            for h in prompt.unsent {
+                if persist_handoff(handoff_env, h) is .Err(why) { std.Log.warn("failed to restore unsent context handoffs", [std.log.Field.Str("run", x.run.id.value), std.log.Field.Str("error", why)]) }
+            }
+        }
+        std.Log.warn("a provider turn did not start", [std.log.Field.Str("run", x.run.id.value), std.log.Field.Str("message", e.message), std.log.Field.Str("cause", e.cause)])
+        Engine.unlisten(x.c.session_id, x.attempt.id.value)
+        if e.session_lost && !x.recovered && !is_outcome_unknown(e) {
+            let replaced = try x.replace_lost()
+            if replaced is .Ok(.Some(next)) {
+                x = next.clone()
+                tracker = x.tracker(ordinal)
+                continue
+            }
+        }
         // Its native thread may be gone, so the next start asks for it again.
-        Engine.set_loaded(c.session_id, c.thread.id.value, .None)
-        let ended = try tracker.lost(adapter_message(e), false, false, contracts.DateTime { epoch_ms: core.now_ms() })
-        if ended is .Err(b) { fail StartFailed { message: b.message } }
+        Engine.set_loaded(x.c.session_id, x.c.thread.id.value, .None)
+        x.lose(mut tracker, adapter_message(e))?
+        return
     }
+}
+
+/// The run fails with `message` and the session is free again.
+priv fn Sending.lose(x: Sending, mut tracker: Run, message: str) needs { Starting } fails { StartFailed } {
+    Engine.mark_idle(x.c.session_id, x.thread.id.value, x.run.ordinal, core.now_ms())
+    if (try tracker.lost(message, false, false, contracts.DateTime { epoch_ms: core.now_ms() })) is .Err(b) { fail StartFailed { message: b.message } }
+}
+
+/// The start, not the resume, found the native session gone, and nothing was prompted: recover as a failed
+/// resume does, within this run.
+priv fn Sending.replace_lost(x: Sending) -> Option<Sending> needs { Starting } fails { TakeError } {
+    let s = x.c.starter()
+    let current = match (try orch_model.Records.run(s.thread.id.value, s.run.id.value)) { .Ok(.Some(r)) => r.status is .Running && r.active_attempt_id == .Some(s.attempt.id.clone()), _ => false }
+    if !current || has_work(s, x.thread) { return .None }
+    std.Log.warn("recovering provider context in a fresh native session", [std.log.Field.Str("run", s.run.id.value), std.log.Field.Str("reason", "native_session_lost_on_start")])
+    let fresh = ensure(s, x.policy, x.info.driver, contracts.OrchestrationV2ProviderThread { native_thread_ref: .None, ..s.provider_thread.clone() }, true)?
+    let .Some(native) = native_thread(fresh) else { return .None }
+    if native_thread(x.thread) == .Some(native.clone()) { return .None }
+    let made = recovery_records(s)?
+    let now = now_time()
+    let thread = contracts.OrchestrationV2ProviderThread {
+        native_thread_ref: fresh.native_thread_ref.clone(), native_conversation_head_ref: fresh.native_conversation_head_ref.clone(), native_metadata: fresh.native_metadata.clone(), context_usage: usage_at_start(s, fresh).1, updated_at: now, ..x.thread.clone()
+    }
+    let attempt = contracts.OrchestrationV2RunAttempt { native_thread_id: .Some(native), ..x.attempt.clone() }
+    let env = Envelope { driver: .Some(x.info.driver.clone()), ..x.c.envelope(now) }
+    let events = made.events.clone()
+    events.push(env.item(made.item))
+    events.push(env.provider_thread(thread))
+    events.push(env.attempt(attempt))
+    let running: orch_model.Guard = .RunCurrent { thread_id: s.thread.id.value.clone(), run_id: s.run.id.value.clone(), attempt_id: s.attempt.id.value.clone(), status: .Running, unless_interrupt: .None }
+    if !take_write(events, running)? { return .None }
+    let intake = x.intake.clone()
+    add_recovery(s, mut intake, made.handoff)
+    Engine.set_loaded(s.session_id, s.thread.id.value, .Some(load_key(thread, s.run.model_selection, x.policy)))
+    .Some(Sending { thread, attempt, intake, recovered: true, ..x.clone() })
 }
 
 /// How long a provider may take to accept a prompt.
 const ACCEPT_MS: u64 = 300_000
 
-priv fn send_turn(c: Context, i: Info, tracker: Run, input: orch_model.TurnInput, compact: bool) -> Option<orch_model.AdapterError> needs { Engine } {
+priv fn send_turn(c: Context, i: Info, tracker: Run, input: orch_model.TurnInput, compact: bool) -> Option<orch_model.AdapterError> needs { Engine, RunSettings } {
     let driver = i.driver.clone()
     if compact && !i.traits.compact_thread { return .Some(orch_model.AdapterError.of(.CompactionUnsupported, driver, c.provider_thread.id.value, "")) }
     let gone = orch_model.AdapterError { cause: "The provider session was released while the turn started.", ..orch_model.AdapterError.of(.TurnStart, driver, c.run.id.value, "") }
     // Listening comes first: the first events can arrive before the prompt is accepted.
     if !Engine.mark_busy(c.session_id, c.provider_thread.id.value, c.run.ordinal) || !Engine.listen(c.session_id, tracker.clone()) { return .Some(gone) }
-    let op: orch_model.SessionOp = if compact { .CompactThread(input.clone()) } else { .StartTurn(input.clone()) }
+    if input.resume && !i.traits.resume_turn { return .Some(orch_model.AdapterError.of(.ResumeUnsupported, driver, c.provider_thread.id.value, "")) }
+    let op: orch_model.SessionOp = if input.resume { .ResumeTurn(input.clone()) } else if compact { .CompactThread(input.clone()) } else { .StartTurn(orch_model.TurnInput { agent_feedback: .Some(RunSettings.agent_feedback()), ..input.clone() }) }
     match Engine.ask(c.session_id, op, ACCEPT_MS) { .Failed(e) => .Some(e.clone()), _ => .None }
 }
 
-/// Whether the native thread already holds a turn of this thread.
+/// Whether the native thread already holds a turn of this thread. Attempts of older servers name no native
+/// thread; they count while none that does was accepted.
 priv fn Context.had_turns(c: Context, native: Option<str>) -> bool {
+    let same = native == (match c.provider_thread.native_thread_ref { .Some(r) => r.native_id.clone(), .None => .None })
+    let named = false
+    let unnamed = false
     for a in c.attempts {
-        if a.provider_thread_id.value != c.provider_thread.id.value || a.native_thread_id.is_none() || a.native_thread_id != native { continue }
-        let delivered = c.turns.any { t => !t.prompt_dropped && (match t.run_attempt_id { .Some(x) => x.value == a.id.value, .None => false }) }
-        if delivered { return true }
+        if a.provider_thread_id != c.provider_thread.id || !c.turns.any({ t => !t.prompt_dropped && t.run_attempt_id == .Some(a.id.clone()) }) { continue }
+        if a.native_thread_id is .Some(n) {
+            if native == .Some(n.clone()) { return true }
+            named = true
+        } else { unnamed = true }
     }
-    false
+    unnamed && same && !named
 }
 
 /// Background items of stopped runs on the same provider thread that still run (`selectInheritedBackgroundTurnItems`).

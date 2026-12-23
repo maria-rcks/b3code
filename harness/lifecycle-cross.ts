@@ -16,7 +16,8 @@ import { createProject, launchThread, modelSelection, session, watchThread } fro
 import { startFakeApi, type FakeApi } from "./lib/fakeApi.ts";
 import { git, makeRepo, SERVER_DIR, start, target, type Server } from "./lib/server.ts";
 
-const only = process.argv.includes("--only") ? process.argv[process.argv.indexOf("--only") + 1] : undefined;
+// `--only a,b` runs the scenarios whose name holds one of them; LC_OUT=<folder> keeps what both servers left.
+const only = process.argv.includes("--only") ? process.argv[process.argv.indexOf("--only") + 1]!.split(",") : undefined;
 const verbose = process.argv.includes("--verbose");
 const ROOT = path.join(os.tmpdir(), "t3-lifecycle");
 const SNAP = `${ROOT}.snap`;
@@ -176,12 +177,16 @@ const normal = (text: string) =>
     .replaceAll(/,\\?"startupPhase\\?":\\?"launch\\?"/g, "")
     .replaceAll(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, "<time>")
     .replaceAll(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<uuid>")
+    // How long a plan's step took.
+    .replaceAll(/\\?"durationMs\\?":\d+/g, "<ms>")
     .replaceAll(/settle-settle-[0-9a-f]{8}/g, "settle-settle-<id>");
 
 const TABLES_SKIPPED = new Set([
   "orchestration_v2_projection_metadata",
   // Written by whichever server is running, not by the command.
   "orchestration_v2_thread_search_index",
+  // FTS5's own segments: when it merges them depends on how the writes were grouped.
+  "orchestration_v2_message_search_data",
 ]);
 
 const rows = () => {
@@ -625,12 +630,13 @@ try {
   const state = await build(api.port);
   console.log(`built ${Object.keys(state.threads).join(", ")}`);
   for (const scenario of scenarios) {
-    if (only && !scenario.name.includes(only)) continue;
+    if (only && !only.some((part) => scenario.name.includes(part))) continue;
     try {
       const ts = await runOne("ts-src", scenario, state);
       const blood = await runOne("blood", scenario, state);
       const found = differences(ts, blood);
       if (verbose) fs.writeFileSync(path.join(os.homedir(), "lc-result.json"), JSON.stringify({ ts, blood }));
+      if (process.env.LC_OUT) fs.writeFileSync(path.join(process.env.LC_OUT, `${scenario.name.replaceAll(/\W+/g, "-")}.json`), JSON.stringify({ ts, blood }));
       if (found.length) failed++;
       console.log(`${found.length ? "DIFFER" : "same  "} ${scenario.name} [${ts.answer}]`);
       for (const line of found) console.log(`  ${line}`);
