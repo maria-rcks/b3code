@@ -1,0 +1,457 @@
+/// `projects.searchContents`. A repository is searched by `git grep`, with the flags the
+/// TypeScript server uses while its content index warms up; any other folder is scanned file by
+/// file within fff's time budget.
+///
+/// Match ranges are UTF-16 offsets, as the client indexes the line.
+///
+/// Covers [[search_contents]], [[is_whole_word]].
+namespace workspace
+
+priv const MAX_PER_FILE: u64 = 100
+priv const GREP_MAX_BYTES: u64 = 4_194_304
+/// The longest line returned, in UTF-16 units.
+priv const LINE_MAX: u64 = 512
+priv const SCAN_BUDGET_NS: u64 = 250_000_000
+priv const SCAN_MAX_FILE: u64 = 10_485_760
+
+/// A half-open byte range in a line.
+priv struct Span { start: u64, end: u64 }
+
+priv struct Terms { pattern: str, filter: Query }
+
+/// Plain searches read `*.ts`, `src/`, `!test` and path globs beside the words as filters, as fff's
+/// content search does. A single word is always text.
+priv fn split_terms(input: contracts.ProjectSearchContentsInput) -> Terms {
+    let none = Query { constraints: [], parts: [] }
+    if input.use_regex { return Terms { pattern: input.query.clone(), filter: none } }
+    let tokens = words(input.query)
+    if tokens.len() < 2 { return Terms { pattern: input.query.clone(), filter: none } }
+    let filters: Vec<str> = []
+    let text: Vec<str> = []
+    for token in tokens {
+        let glob: bool = (token.contains("*") || token.contains("{")) && (token.contains("/") || (token.contains("{") && token.contains(",") && token.contains("}")))
+        let extension: bool = token.starts_with("*.") && token.len() > 2
+        let segment: bool = token.len() > 1 && (token.starts_with("/") || token.ends_with("/"))
+        let negation: bool = token.starts_with("!") && token.len() > 3
+        if glob || extension || segment || negation { filters.push(token.clone()) } else { text.push(token.clone()) }
+    }
+    if filters.len() == 0 || text.len() == 0 { return Terms { pattern: input.query.clone(), filter: none } }
+    let parsed = parse_query("${std.text.join(filters, " ")} type:text", .Files)
+    Terms { pattern: std.text.join(text, " "), filter: parsed }
+}
+
+priv fn is_word_scalar(c: std.text.Char) -> bool { c == '_' || std.text.is_alphanumeric(c) }
+
+priv fn scalar_at(line: str, at: u64) -> std.text.Char { std.text.decode_char(line, at).c }
+
+priv fn scalar_before(line: str, at: u64) -> std.text.Char {
+    let start: u64 = at - 1
+    while start > 0 && line.byte(start) >= 0x80 && line.byte(start) < 0xC0 { start -= 1 }
+    scalar_at(line, start)
+}
+
+/// Whether a match stands on its own: each edge is the line's end, or not between two word
+/// characters.
+pub fn is_whole_word(line: str, start: u64, end: u64) -> bool {
+    if end <= start { return false }
+    let left: bool = start == 0 || !is_word_scalar(scalar_before(line, start)) || !is_word_scalar(scalar_at(line, start))
+    let right: bool = end >= line.len() || !is_word_scalar(scalar_at(line, end)) || !is_word_scalar(scalar_before(line, end))
+    left && right
+}
+
+priv fn utf16_len(line: str, upto: u64) -> u64 {
+    let units: u64 = 0
+    for i in 0..std.num.min(upto, line.len()) {
+        let b: u8 = line.byte(i)
+        if b < 0x80 || b >= 0xC0 { units += if b >= 0xF0 { 2 } else { 1 } }
+    }
+    units
+}
+
+/// The first `LINE_MAX` UTF-16 units of a line, never splitting a surrogate pair.
+priv fn shown(line: str) -> str {
+    let units: u64 = 0
+    for i in 0..line.len() {
+        let b: u8 = line.byte(i)
+        if b >= 0x80 && b < 0xC0 { continue }
+        let size: u64 = if b >= 0xF0 { 2 } else { 1 }
+        if units + size > LINE_MAX { return line[0..i].clone() }
+        units += size
+    }
+    line.clone()
+}
+
+/// Every place `needle` shows up, without overlaps.
+priv fn literal_spans(line: str, needle: str, ignore_case: bool) -> Vec<Span> {
+    let out: Vec<Span> = []
+    if needle.len() == 0 || needle.len() > line.len() { return out }
+    let at: u64 = 0
+    while at + needle.len() <= line.len() {
+        let same: bool = true
+        for i in 0..needle.len() {
+            let a: u8 = line.byte(at + i)
+            let b: u8 = needle.byte(i)
+            if a != b && !(ignore_case && fold_byte(a) == fold_byte(b)) {
+                same = false
+                break
+            }
+        }
+        if same {
+            out.push(Span { start: at, end: at + needle.len() })
+            at += needle.len()
+        } else {
+            at += 1
+        }
+    }
+    out
+}
+
+priv struct Collected { matches: Vec<contracts.ProjectContentMatch>, per_file: Map<str, u64>, file_capped: bool }
+
+priv fn collected() -> Collected { Collected { matches: [], per_file: Map.new(), file_capped: false } }
+
+/// Adds one matching line. `spans` are byte ranges in `line`.
+priv fn collect(mut out: Collected, path: str, number: u64, line: str, spans: Vec<Span>, whole_word: bool) {
+    let content: str = shown(line)
+    let ranges: Vec<contracts.ProjectContentMatchRange> = []
+    let kept: u64 = 0
+    for span in spans {
+        if whole_word && !is_whole_word(line, span.start, span.end) { continue }
+        kept += 1
+        // A match that does not fit in the shown part keeps the line without its range.
+        if span.end <= content.len() {
+            ranges.push(contracts.ProjectContentMatchRange { start: utf16_len(line, span.start).to_i64(), end: utf16_len(line, span.end).to_i64() })
+        }
+    }
+    if whole_word && kept == 0 { return }
+    let count: u64 = out.per_file.lookup(path) ?? 0
+    if count >= MAX_PER_FILE {
+        out.file_capped = true
+        return
+    }
+    out.per_file.insert(path.clone(), count + 1)
+    out.matches.push(contracts.ProjectContentMatch { path: path.clone(), line_number: number.to_i64(), line_content: content, match_ranges: ranges })
+}
+
+/// Whether the nearest `.ignore` rule for `path` or one of its folders excludes it. `files` caches
+/// what each folder's `.ignore` holds.
+priv fn excluded_by_ignore(cwd: str, mut files: Map<str, str>, path: str) -> bool needs { std.sys.Fs } {
+    let segments: Vec<str> = []
+    for s in path.split("/") { segments.push(s.clone()) }
+    let candidate: str = ""
+    for depth in 0..segments.len() {
+        if depth > 0 { candidate.push("/") }
+        candidate.push(segments[depth])
+        if ignore_decision(cwd, mut files, candidate, depth + 1 < segments.len()) == .Some(true) { return true }
+    }
+    false
+}
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } {
+    match (try std.sys.Fs.read(path)) { .Ok(bytes) => utf8_lossy(bytes.view_of()), .Err(_) => "" }
+}
+
+priv fn ignore_decision(cwd: str, mut files: Map<str, str>, path: str, is_folder: bool) -> Option<bool> needs { std.sys.Fs } {
+    let end: u64 = path.len()
+    loop {
+        while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+        let folder: str = if end == 0 { "" } else { path[0..end - 1].clone() }
+        if !files.contains(folder) {
+            let at: str = if folder == "" { "$cwd/.ignore" } else { "$cwd/$folder/.ignore" }
+            let text: str = text_of(at)
+            files.insert(folder.clone(), text)
+        }
+        let text: str = files.lookup(folder) ?? ""
+        if text != "" {
+            let below: str = if end == 0 { path.clone() } else { path[end..path.len()].clone() }
+            if parse_ignore(text).decide(below, is_folder) is .Some(found) { return .Some(found) }
+        }
+        if end == 0 { return .None }
+        end -= 1
+    }
+}
+
+priv struct GrepOptions { regex: bool, ignore_case: bool, only_matching: bool, whole_word: bool }
+
+/// Paths git ignores that a `.ignore` re-includes; the standard excludes skip them, so they are
+/// grepped in a second pass.
+priv fn reincluded(cwd: str) -> Vec<str> needs { core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let files: Map<str, str> = Map.new()
+    let out: Vec<str> = []
+    let args: Vec<str> = ["-c", "core.fsmonitor=false", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]
+    let .Some(listed) = git(cwd, args, "", 10_000, 16_777_216) else { return out }
+    if listed.code != 0 || listed.truncated { return out }
+    for entry in nul_fields(listed.stdout) {
+        if entry == "" { continue }
+        let folder: bool = entry.ends_with("/")
+        let path: str = if folder { entry[0..entry.len() - 1].clone() } else { entry.clone() }
+        if ignore_decision(cwd, mut files, path, folder) == .Some(false) { out.push(path) }
+    }
+    out
+}
+
+priv fn grep_once(cwd: str, pattern: str, o: GrepOptions, extra: str, paths: Vec<str>) -> Option<GitOutput> needs { core.Bus, std.sys.Process, std.sys.Clock } {
+    let args: Vec<str> = ["-c", "core.quotePath=false", "-c", "core.fsmonitor=false", "-c", "grep.column=false", "-c", "grep.fullName=false", "-c", "submodule.recurse=false", "grep", "--untracked"]
+    if extra != "" { args.push(extra.clone()) }
+    for a in ["--no-color", "-I", "-n", "-z", "-m"] { args.push(a.clone()) }
+    args.push("${MAX_PER_FILE + 1}")
+    if o.only_matching {
+        args.push("-o")
+        args.push("--column")
+    }
+    if o.ignore_case { args.push("-i") }
+    if o.whole_word { args.push("-w") }
+    args.push(if o.regex { "-P" } else { "-F" })
+    args.push("-e")
+    args.push(pattern.clone())
+    if paths.len() > 0 {
+        args.push("--")
+        for path in paths { args.push(":(literal)$path") }
+    }
+    git(cwd, args, "", 30_000, GREP_MAX_BYTES)
+}
+
+priv fn grep(cwd: str, pattern: str, o: GrepOptions, again: Vec<str>) -> Option<GitOutput> needs { core.Bus, std.sys.Process, std.sys.Clock } {
+    let .Some(main) = grep_once(cwd, pattern, o, "", []) else { return .None }
+    // A truncated first pass ends mid-record, so nothing can follow it.
+    if again.len() == 0 || main.code > 1 || main.truncated { return .Some(main) }
+    let .Some(more) = grep_once(cwd, pattern, o, "--no-exclude-standard", again) else { return .None }
+    if more.code > 1 { return .Some(more) }
+    let joined: str = main.stdout.clone()
+    joined.push(more.stdout)
+    .Some(GitOutput { code: std.num.min(main.code, more.code), stdout: joined, stderr: main.stderr.clone(), truncated: more.truncated })
+}
+
+/// `git grep -z` records: NUL-terminated fields (names may hold newlines), then the line.
+priv fn records(text: str, fields: u64, truncated: bool) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let record: Vec<str> = []
+        let from: u64 = at
+        let i: u64 = at
+        while record.len() + 1 < fields && i < text.len() {
+            if text.byte(i) == '\0' {
+                record.push(text[from..i].clone())
+                from = i + 1
+            }
+            i += 1
+        }
+        if record.len() + 1 < fields { break }
+        let end: u64 = from
+        while end < text.len() && text.byte(end) != '\n' { end += 1 }
+        if end == text.len() && truncated { break }
+        record.push(text[from..end].clone())
+        out.push(record)
+        at = end + 1
+    }
+    out
+}
+
+priv struct LineMatches { column: u64, texts: Vec<str> }
+
+/// Git before 2.55 reports wrong columns after a line's first match, so later ones are found by
+/// their text.
+priv fn locate(line: str, column: u64, texts: Vec<str>) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let first: u64 = std.num.min(if column > 0 { column - 1 } else { 0 }, line.len())
+    let from: u64 = first
+    for text in texts {
+        let found: Option<u64> = .None
+        let i: u64 = from
+        while i + text.len() <= line.len() && text.len() > 0 {
+            if same_at(line, i, text) {
+                found = .Some(i)
+                break
+            }
+            i += 1
+        }
+        if found is .Some(start) {
+            out.push(Span { start, end: start + text.len() })
+            from = start + text.len()
+        } else if out.len() == 0 {
+            out.push(Span { start: first, end: std.num.min(first + text.len(), line.len()) })
+            from = std.num.min(first + text.len(), line.len())
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn same_at(line: str, at: u64, text: str) -> bool {
+    for i in 0..text.len() { if line.byte(at + i) != text.byte(i) { return false } }
+    true
+}
+
+priv fn result(found: Collected, limit: u64, cut: bool, fallback: Option<str>) -> contracts.ProjectSearchContentsResult {
+    let truncated: bool = found.matches.len() > limit || found.file_capped || cut
+    let matches = found.matches.clone()
+    while matches.len() > limit { let _ = matches.pop() ?? contracts.ProjectContentMatch { path: "", line_number: 0, line_content: "", match_ranges: [] } }
+    contracts.ProjectSearchContentsResult { matches, truncated, regex_fallback_error: fallback.clone() }
+}
+
+priv fn first_line_of(text: str) -> str {
+    let trimmed: str = text.trim()
+    let end: u64 = 0
+    while end < trimmed.len() && trimmed.byte(end) != '\n' { end += 1 }
+    if end == 0 { "Invalid regex" } else { trimmed[0..end].clone() }
+}
+
+/// `.None` when git cannot search this folder: not a repository, git missing, or no PCRE.
+priv fn search_with_git(cwd: str, input: contracts.ProjectSearchContentsInput, terms: Terms) -> Option<contracts.ProjectSearchContentsResult> needs { core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let limit: u64 = input.limit.to_u64()
+    let pattern: str = terms.pattern.clone()
+    let o = GrepOptions { regex: input.use_regex, ignore_case: !input.case_sensitive, only_matching: false, whole_word: input.whole_word && !input.use_regex && is_bare_word(pattern) }
+    let again = reincluded(cwd)
+    let fallback: Option<str> = .None
+    let .Some(answer) = grep(cwd, pattern, o, again) else { return .None }
+    if o.regex && answer.code == 128 {
+        if answer.stderr.contains("USE_LIBPCRE") || answer.stderr.contains("Perl-compatible") { return .None }
+        // fff searches an invalid pattern as a literal and says why.
+        fallback = .Some(first_line_of(answer.stderr))
+        o.regex = false
+        let .Some(retried) = grep(cwd, pattern, o, again) else { return .None }
+        answer = retried
+    }
+    if answer.code > 1 { return .None }
+
+    let lines: Map<str, LineMatches> = Map.new()
+    let ranges_cut: bool = false
+    if o.regex {
+        // Ranges come from git too: running the user's pattern here could backtrack without bound.
+        let only = GrepOptions { regex: true, ignore_case: o.ignore_case, only_matching: true, whole_word: o.whole_word }
+        let .Some(ranges) = grep(cwd, pattern, only, again) else { return .None }
+        if ranges.code > 1 { return .None }
+        ranges_cut = ranges.truncated
+        if ranges.code == 0 { gather(ranges, mut lines) }
+    }
+
+    let ignore_files: Map<str, str> = Map.new()
+    let found = collected()
+    let cut_off: bool = false
+    for record in records(answer.stdout, 3, answer.truncated) {
+        let path: str = record[0].clone()
+        if excluded_by_ignore(cwd, mut ignore_files, path) || !terms.filter.admits(path, 0) { continue }
+        let key: str = "$path\0${record[1]}"
+        // Lines past the cut of a truncated ranges run have no ranges; stop there.
+        if ranges_cut && !lines.contains(key) {
+            cut_off = true
+            break
+        }
+        let raw: str = record[2].clone()
+        let line: str = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        let spans: Vec<Span> = []
+        if o.regex {
+            if lines.lookup(key) is .Some(found_here) {
+                for span in locate(raw, found_here.column, found_here.texts) {
+                    if span.start < line.len() { spans.push(Span { start: span.start, end: std.num.min(span.end, line.len()) }) }
+                }
+            }
+        } else {
+            let within: str = if input.whole_word { line.clone() } else { shown(line) }
+            spans = literal_spans(within, pattern, !input.case_sensitive)
+        }
+        collect(mut found, path, std.num.parse_u64(record[1]) ?? 0, line, spans, input.whole_word)
+        if found.matches.len() > limit { break }
+    }
+    .Some(result(found, limit, answer.truncated || cut_off, fallback))
+}
+
+priv fn gather(ranges: GitOutput, mut lines: Map<str, LineMatches>) {
+    for record in records(ranges.stdout, 4, ranges.truncated) {
+        let key: str = "${record[0]}\0${record[1]}"
+        let held: LineMatches = lines.lookup(key) ?? LineMatches { column: std.num.parse_u64(record[2]) ?? 0, texts: [] }
+        held.texts.push(record[3].clone())
+        lines.insert(key, held)
+    }
+}
+
+priv fn is_bare_word(text: str) -> bool {
+    if text.len() == 0 { return false }
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        if !is_word_scalar(decoded.c) { return false }
+        at += decoded.len
+    }
+    true
+}
+
+priv fn compiled(pattern: str, ignore_case: bool) -> regex.Matcher fails { regex.Refused } {
+    let flagged: str = if ignore_case { "(?i)$pattern" } else { pattern.clone() }
+    regex.Matcher.compile(flagged, regex.CompileOptions {})?
+}
+
+/// The scan for a folder git cannot grep.
+priv fn scan(cwd: str, files: Vec<str>, input: contracts.ProjectSearchContentsInput, terms: Terms) -> contracts.ProjectSearchContentsResult needs { std.sys.Fs, std.sys.Clock } {
+    let limit: u64 = input.limit.to_u64()
+    let fallback: Option<str> = .None
+    let matcher: Option<regex.Matcher> = .None
+    if input.use_regex {
+        match (try compiled(terms.pattern, !input.case_sensitive)) {
+            .Ok(m) => { matcher = .Some(m) }
+            .Err(_) => { fallback = .Some("Invalid regex") }
+        }
+    }
+    let found = collected()
+    let started: u64 = std.sys.Clock.now()
+    let cut: bool = false
+    for path in files {
+        if found.matches.len() > limit || std.sys.Clock.now() - started > SCAN_BUDGET_NS {
+            cut = true
+            break
+        }
+        if !terms.filter.admits(path, 0) { continue }
+        let full: str = "$cwd/$path"
+        let stat = match (try stat_follow(full)) { .Ok(s) => s, .Err(_) => continue }
+        if !(stat.kind is .File) || stat.len > SCAN_MAX_FILE { continue }
+        let bytes: Vec<u8> = match (try std.sys.Fs.read(full)) { .Ok(b) => b, .Err(_) => continue }
+        if is_binary(bytes.view_of()) { continue }
+        let text: str = utf8_lossy(bytes.view_of())
+        if matcher is .None && literal_spans(text, terms.pattern, !input.case_sensitive).len() == 0 { continue }
+        scan_text(path, text, input, terms.pattern, matcher, mut found, limit)
+    }
+    result(found, limit, cut, fallback)
+}
+
+priv fn is_binary(bytes: [u8]) -> bool {
+    for i in 0..std.num.min(bytes.len(), 8192) { if bytes[i] == 0 { return true } }
+    false
+}
+
+priv fn scan_text(path: str, text: str, input: contracts.ProjectSearchContentsInput, pattern: str, matcher: Option<regex.Matcher>, mut found: Collected, limit: u64) {
+    let number: u64 = 0
+    let from: u64 = 0
+    while from < text.len() && found.matches.len() <= limit {
+        let end: u64 = from
+        while end < text.len() && text.byte(end) != '\n' { end += 1 }
+        let stop: u64 = if end > from && text.byte(end - 1) == '\r' { end - 1 } else { end }
+        let line: str = text[from..stop].clone()
+        from = end + 1
+        number += 1
+        let spans: Vec<Span> = []
+        if matcher is .Some(m) {
+            let at: u64 = 0
+            while at <= line.len() {
+                let .Some(span) = m.find_bytes_at(std.bytes.of_str(line).view_of(), at) else { break }
+                if span.hi > span.lo { spans.push(Span { start: span.lo, end: span.hi }) }
+                at = if span.hi > at { span.hi } else { at + 1 }
+            }
+        } else {
+            spans = literal_spans(line, pattern, !input.case_sensitive)
+        }
+        if spans.len() == 0 { continue }
+        collect(mut found, path, number, line, spans, input.whole_word)
+    }
+}
+
+pub fn search_contents(input: contracts.ProjectSearchContentsInput) -> contracts.ProjectSearchContentsResult needs { Indexes, core.Config, core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { EntriesError } {
+    let cwd: str = match (try normalize_root(input.cwd, home_directory(), false)) {
+        .Ok(root) => root
+        .Err(e) => fail .Root(e.clone())
+    }
+    let terms = split_terms(input)
+    if search_with_git(cwd, input, terms) is .Some(found) { return found.clone() }
+    scan(cwd, Indexes.files(cwd), input, terms)
+}

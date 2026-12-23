@@ -1,0 +1,428 @@
+/// `WorkspaceFileSystem.ts`: reading, writing and describing files.
+///
+/// Reading covers the whole OS account (`filesystem:read`), so a link may lead out of the root
+/// and an absolute path reads a host file, marked read-only. Writing stays inside a known
+/// workspace, never follows a link at the last step and never touches a git folder.
+///
+/// Covers [[read_file]], [[write_file]], [[metadata]], [[FileError]], [[is_in_git_folder]],
+/// [[header_mime_type]].
+namespace workspace
+
+priv const READ_MAX: u64 = 1_048_576
+priv const BOM: str = "\u{FEFF}"
+
+@derive(Eq, Show)
+pub enum FileError {
+    OutsideRoot,
+    ResolvedOutside { real_root: str, resolved: str },
+    NotFile { resolved: str },
+    Binary { resolved: str },
+    Operation { resolved: str, operation_path: str, operation: contracts.ProjectFileOperation },
+    Unknown,
+}
+
+priv fn operation(resolved: str, operation_path: str, op: contracts.ProjectFileOperation) -> FileError {
+    .Operation { resolved: resolved.clone(), operation_path: operation_path.clone(), operation: op }
+}
+
+/// Windows treats `/` and `\` alike, so any two leading separators name a UNC or device path.
+pub fn is_network_path(p: str) -> bool {
+    p.len() >= 2 && (p.byte(0) == '/' || p.byte(0) == '\\') && (p.byte(1) == '/' || p.byte(1) == '\\')
+}
+
+pub fn is_windows_drive_path(p: str) -> bool {
+    if p.len() < 2 || p.byte(1) != ':' { return false }
+    let c: u8 = fold_byte(p.byte(0))
+    c >= 'a' && c <= 'z' && (p.len() == 2 || p.byte(2) == '/' || p.byte(2) == '\\')
+}
+
+/// A drive path written for the Windows side of a WSL host, mapped to where it is mounted.
+priv fn to_host_path(requested: str) -> str needs { core.Bus, std.sys.Process, std.sys.Clock } {
+    if !is_windows_drive_path(requested) || requested.contains("\0") { return requested.clone() }
+    match (try core.run(core.Cmd { program: "wslpath", args: ["-u", requested.clone()], timeout_ms: 1000 })) {
+        .Ok(r) => {
+            let out: str = utf8_lossy(r.stdout.view_of())
+            let line: str = if out.ends_with("\n") { out[0..out.len() - 1].clone() } else { out.clone() }
+            if r.code == 0 && line.starts_with("/") { line } else { requested.clone() }
+        }
+        .Err(_) => requested.clone()
+    }
+}
+
+/// The server's own state: the database files and the secrets folder, which client reads refuse.
+priv fn is_server_internal(path: str) -> bool needs { core.Config, std.sys.Fs } {
+    let paths = core.Config.paths()
+    let file: str = real_or_resolved(path)
+    let state: str = real_or_resolved(paths.state_dir)
+    let secrets: str = real_or_resolved(paths.secrets_dir)
+    is_within(file, secrets)
+        || (parent_of(file) == state && base_name(file).contains(".sqlite"))
+        || is_within(file, "/dev/fd")
+}
+
+priv fn real_or_resolved(value: str) -> str needs { std.sys.Fs } {
+    match (try realpath(value)) { .Ok(r) => r, .Err(_) => resolve_path(current_dir(), value) }
+}
+
+priv struct ReadTarget { relative: str, real: Option<str>, outside: bool }
+
+priv fn read_target(input: contracts.ProjectReadFileInput) -> ReadTarget needs { core.Config, core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { FileError } {
+    let requested: str = input.relative_path.clone()
+    let allow_missing: bool = input.allow_missing == .Some(true)
+    let host: str = if requested.starts_with("~/") || requested.starts_with("~\\") {
+        expand_home(requested, home_directory())
+    } else {
+        to_host_path(requested)
+    }
+    if is_network_path(host) && !is_within(resolve_path(current_dir(), host), resolve_path(current_dir(), input.cwd)) {
+        fail .OutsideRoot
+    }
+    if host.starts_with("/") {
+        let absolute: str = if is_network_path(host) { resolve_path("/", host) } else { host.clone() }
+        return match (try realpath(absolute)) {
+            .Ok(real) => ReadTarget { relative: requested.clone(), real: .Some(real), outside: false }
+            .Err(e) => if allow_missing && e.kind is .NotFound {
+                ReadTarget { relative: requested.clone(), real: .None, outside: false }
+            } else {
+                fail operation(absolute, absolute, .RealpathTarget)
+            }
+        }
+    }
+    let .Some(target) = resolve_within_root(input.cwd, requested) else { fail .OutsideRoot }
+    let real_root: str = match (try realpath(resolve_path(current_dir(), input.cwd))) {
+        .Ok(found) => found
+        .Err(e) => {
+            // Storage cleanup removes idle worktrees but keeps their path, so nothing below them exists.
+            if allow_missing && e.kind is .NotFound {
+                return ReadTarget { relative: target.relative_path.clone(), real: .None, outside: false }
+            }
+            fail operation(target.absolute_path, input.cwd, .RealpathWorkspaceRoot)
+        }
+    }
+    let candidate: str = target.absolute_path.clone()
+    loop {
+        match (try realpath(candidate)) {
+            .Ok(found) => {
+                let exists: bool = candidate == target.absolute_path
+                let real: str = if exists { found.clone() } else { resolve_path(found, relative_path(candidate, target.absolute_path)) }
+                let outside: bool = !is_within(real, real_root)
+                if outside && is_network_path(real) { fail .ResolvedOutside { real_root: real_root.clone(), resolved: real.clone() } }
+                return ReadTarget { relative: target.relative_path.clone(), real: if exists { .Some(real) } else { .None }, outside }
+            }
+            .Err(e) => {
+                if !allow_missing || !(e.kind is .NotFound) { fail operation(target.absolute_path, target.absolute_path, .RealpathTarget) }
+                // Like writes, a missing read checks the nearest existing ancestor. An entry that
+                // exists but cannot resolve is a dangling link, not absence.
+                let found: Option<std.sys.Stat> = match (try entry_at(candidate)) {
+                    .Ok(found) => found
+                    .Err(_) => fail operation(target.absolute_path, target.absolute_path, .RealpathTarget)
+                }
+                if found is .Some(_) || parent_of(candidate) == candidate {
+                    fail operation(target.absolute_path, target.absolute_path, .RealpathTarget)
+                }
+                let above: str = parent_of(candidate)
+                candidate = above
+            }
+        }
+    }
+}
+
+priv fn absent(relative: str) -> contracts.ProjectReadFileResult {
+    contracts.ProjectReadFileResult { relative_path: relative.clone(), contents: "", byte_length: 0, truncated: false, exists: .Some(false) }
+}
+
+pub fn read_file(input: contracts.ProjectReadFileInput) -> contracts.ProjectReadFileResult needs { core.Config, core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { FileError } {
+    let target = read_target(input)?
+    let .Some(real) = target.real else { return absent(target.relative) }
+    if is_server_internal(real) { fail .OutsideRoot }
+    // Non-blocking, so a FIFO cannot hang the open before the type is checked.
+    let opened = try std.sys.Fs.open(real, .ReadNonBlock)
+    let fd = match move opened {
+        .Ok(fd) => move fd
+        .Err(e) => {
+            if input.allow_missing == .Some(true) && e.kind is .NotFound { return absent(target.relative) }
+            if e.kind is .IsDir { fail .NotFile { resolved: real.clone() } }
+            fail operation(real, real, .Open)
+        }
+    }
+    let result: Result<contracts.ProjectReadFileResult, FileError> = try { read_open(fd, real, target)? }
+    let closed = try std.sys.Fs.close(move fd)
+    let answer = match result { .Ok(r) => r.clone(), .Err(e) => fail e.clone() }
+    if closed is .Err(_) { fail operation(real, real, .Close) }
+    answer
+}
+
+priv fn read_open(fd: std.os.Fd, real: str, target: ReadTarget) -> contracts.ProjectReadFileResult needs { std.sys.Fs } fails { FileError } {
+    let stat = match (try std.sys.Fs.stat_fd(fd)) { .Ok(s) => s, .Err(_) => fail operation(real, real, .Stat) }
+    if !(stat.kind is .File) { fail .NotFile { resolved: real.clone() } }
+    let want: u64 = std.num.min(stat.len, READ_MAX)
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
+    while bytes.len() < want {
+        let got: u64 = match (try std.sys.Fs.read_at(fd, bytes.len(), want - bytes.len(), mut bytes)) {
+            .Ok(n) => n
+            .Err(_) => fail operation(real, real, .Read)
+        }
+        if got == 0 { break }
+    }
+    let view = bytes.view_of()
+    let truncated: bool = stat.len > READ_MAX
+    for b in view { if b == 0 { fail .Binary { resolved: real.clone() } } }
+    // Invalid UTF-8 is refused: saved back with replacement characters it would corrupt the file.
+    // A character the size limit split is dropped instead.
+    let .Some(whole) = utf8_valid_prefix(view, truncated) else { fail .Binary { resolved: real.clone() } }
+    let skip: u64 = if whole >= 3 && view[0] == 0xEF && view[1] == 0xBB && view[2] == 0xBF { 3 } else { 0 }
+    let contents: str = utf8_lossy(view[skip..whole])
+    contracts.ProjectReadFileResult {
+        relative_path: target.relative.clone(),
+        contents,
+        byte_length: if truncated { stat.len.to_i64() } else { bytes.len().to_i64() },
+        truncated,
+        read_only: if target.outside { .Some(true) } else { .None },
+    }
+}
+
+/// NTFS reaches `.git` through trailing dots and spaces, stream suffixes and `GIT~1`.
+priv fn is_git_metadata_name(segment: str) -> bool {
+    let end: u64 = 0
+    while end < segment.len() && segment.byte(end) != ':' { end += 1 }
+    while end > 0 && (segment.byte(end - 1) == '.' || segment.byte(end - 1) == ' ') { end -= 1 }
+    let name: str = lower_ascii(segment[0..end].clone())
+    name == ".git" || name == "git~1"
+}
+
+priv fn probe(folder: str, name: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    entry_at(resolve_path(folder, name))?
+}
+
+/// Rejects git folders, renamed bare repositories included, whose config and hooks can execute.
+/// Stops at a linked worktree's `.git` file, since worktrees can sit inside bare repositories.
+/// A folder that cannot be examined fails, so the caller refuses the write.
+pub fn is_in_git_folder(absolute: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for segment in absolute.split("/") { if is_git_metadata_name(segment.clone()) { return true } }
+    let folder: str = parent_of(absolute)
+    loop {
+        let head = probe(folder, "HEAD")?
+        let commondir = probe(folder, "commondir")?
+        let objects = probe(folder, "objects")?
+        let refs = probe(folder, "refs")?
+        let dot_git = probe(folder, ".git")?
+        if head is .Some(_) && (commondir is .Some(_) || (objects is .Some(_) && refs is .Some(_))) { return true }
+        if dot_git is .Some(found) && found.kind is .File { return false }
+        if parent_of(folder) == folder { return false }
+        let above: str = parent_of(folder)
+        folder = above
+    }
+}
+
+priv struct WriteTarget { relative: str, real: str }
+
+priv fn join_from(root: str, segments: Vec<str>, from: u64, to: u64) -> str {
+    let out: str = root.clone()
+    for i in from..to {
+        if !out.ends_with("/") { out.push("/") }
+        out.push(segments[i])
+    }
+    out
+}
+
+priv fn write_target(input: contracts.ProjectWriteFileInput) -> WriteTarget needs { std.sys.Fs } fails { FileError } {
+    let .Some(target) = resolve_within_root(input.cwd, input.relative_path) else { fail .OutsideRoot }
+    // `..` in cwd resolves the way the relative path did, before any link is followed.
+    let real_root: str = match (try realpath(resolve_path(current_dir(), input.cwd))) {
+        .Ok(found) => found
+        .Err(_) => fail operation(target.absolute_path, input.cwd, .RealpathWorkspaceRoot)
+    }
+    let segments: Vec<str> = []
+    for segment in target.relative_path.split("/") { segments.push(segment.clone()) }
+    let real: Option<str> = .None
+    let depth: u64 = segments.len()
+    while depth > 0 {
+        let candidate: str = join_from(real_root, segments, 0, depth)
+        match (try realpath(candidate)) {
+            .Ok(found) => {
+                real = .Some(join_from(found, segments, depth, segments.len()))
+                break
+            }
+            .Err(e) => {
+                // Only a missing entry is skipped; one that exists but cannot resolve is a dangling link.
+                let exists: bool = match (try std.sys.Fs.stat(candidate)) { .Ok(_) => true, .Err(_) => false }
+                if !(e.kind is .NotFound) || exists { fail operation(target.absolute_path, target.absolute_path, .RealpathTarget) }
+            }
+        }
+        depth -= 1
+    }
+    // The path as named is checked too: a `.git/config` link resolves away the `.git`.
+    let named: str = join_from(real_root, segments, 0, segments.len())
+    let resolved: str = real ?? named.clone()
+    if !is_within(resolved, real_root) || guarded(resolved, resolved)? || guarded(named, resolved)? {
+        fail .ResolvedOutside { real_root: real_root.clone(), resolved: resolved.clone() }
+    }
+    WriteTarget { relative: target.relative_path.clone(), real: resolved }
+}
+
+priv fn guarded(checked: str, resolved: str) -> bool needs { std.sys.Fs } fails { FileError } {
+    match (try is_in_git_folder(checked)) { .Ok(found) => found, .Err(_) => fail operation(resolved, checked, .Stat) }
+}
+
+priv fn starts_with_bom(path: str) -> bool needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
+    let fd = match move opened { .Ok(fd) => move fd, .Err(_) => return false }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3)
+    let _ = try std.sys.Fs.read_at(fd, 0, 3, mut bytes)
+    let _ = try std.sys.Fs.close(move fd)
+    let view = bytes.view_of()
+    view.len() == 3 && view[0] == 0xEF && view[1] == 0xBB && view[2] == 0xBF
+}
+
+/// Opens `path` for writing without following a link at the last step, creating it if need be.
+/// Anything but a regular file is refused: a FIFO would hang the writer.
+priv fn open_for_write(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let existing: Option<std.sys.Stat> = entry_at(path)?
+    if existing is .Some(found) {
+        if !(found.kind is .File) { fail std.sys.io(.Invalid, path) }
+        return std.sys.Fs.open(path, .WriteOnlyNoFollow)?
+    }
+    std.sys.Fs.open(path, .CreateNew)?
+}
+
+priv fn replace_contents(path: str, contents: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = open_for_write(path)?
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.truncate(fd, 0)?
+        std.sys.Fs.write_all(fd, std.bytes.of_str(contents).view_of())?
+    }
+    std.sys.Fs.close(move fd)?
+    if written is .Err(e) { fail e.clone() }
+}
+
+/// Returns the path written and whether it was new, which the caller's index needs to know.
+pub fn write_file(input: contracts.ProjectWriteFileInput) -> (str, bool) needs { store.Store, core.Config, core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { FileError } {
+    match (try assert_known_workspace(input.cwd)) { .Ok(_) => {}, .Err(_) => fail .Unknown }
+    let target = write_target(input)?
+    let replaces: bool = match (try std.sys.Fs.exists(target.real)) { .Ok(found) => found, .Err(_) => false }
+    // Reading drops the mark, so an editor's save would otherwise strip it from the file.
+    let keeps_bom: bool = replaces && !input.contents.starts_with(BOM) && starts_with_bom(target.real)
+    let contents: str = if keeps_bom { "$BOM${input.contents}" } else { input.contents.clone() }
+    let folder: str = parent_of(target.real)
+    if (try std.sys.Fs.make_dir_all(folder)) is .Err(_) { fail operation(target.real, folder, .MakeDirectory) }
+    if (try replace_contents(target.real, contents)) is .Err(_) { fail operation(target.real, target.real, .WriteFile) }
+    (target.relative.clone(), !replaces)
+}
+
+/// `path.extname`.
+priv fn extension_of(path: str) -> str {
+    let name: str = base_name(path)
+    let at: u64 = name.len()
+    while at > 0 && name.byte(at - 1) != '.' { at -= 1 }
+    if at <= 1 || name == ".." { return "" }
+    name[at - 1..name.len()].clone()
+}
+
+priv fn starts(bytes: [u8], signature: [u8], at: u64) -> bool {
+    if bytes.len() < at + signature.len() { return false }
+    for i in 0..signature.len() { if bytes[at + i] != signature[i] { return false } }
+    true
+}
+
+priv fn shebang_interpreter(line: str) -> str {
+    let parts = words(line)
+    if parts.len() == 0 { return "" }
+    let executable: str = base_name(parts[0])
+    if executable != "env" { return executable }
+    // env runs its first operand; options and NAME=value come before it.
+    let at: u64 = 1
+    while at < parts.len() {
+        let word: str = parts[at].replace("\"", "").replace("'", "")
+        let split: str = if word.starts_with("-S") && word.len() > 2 {
+            word[2..word.len()].clone()
+        } else if word.starts_with("--split-string=") {
+            word[15..word.len()].clone()
+        } else {
+            ""
+        }
+        if split != "" {
+            parts[at] = split
+        } else if word.starts_with("-") || word.contains("=") {
+            at += if takes_value(word) { 2 } else { 1 }
+        } else {
+            return word
+        }
+    }
+    ""
+}
+
+priv fn takes_value(option: str) -> bool {
+    if option == "--argv0" || option == "--unset" || option == "--chdir" { return true }
+    if option.len() < 2 || option.byte(0) != '-' { return false }
+    let last: u8 = option.byte(option.len() - 1)
+    if !(last == 'u' || last == 'a' || last == 'C' || last == 'P') { return false }
+    for i in 1..option.len() - 1 {
+        let c: u8 = option.byte(i)
+        if !(c == 'i' || c == 'v' || c == '0') { return false }
+    }
+    true
+}
+
+/// `word` standing alone in `text`, as `\bword\b` finds it.
+priv fn has_word(text: str, word: str) -> bool {
+    let at: u64 = 0
+    while at + word.len() <= text.len() {
+        if text[at..at + word.len()].clone() == word && (at == 0 || !is_word_byte(text.byte(at - 1))) {
+            let after: u64 = at + word.len()
+            if after == text.len() || !is_word_byte(text.byte(after)) { return true }
+        }
+        at += 1
+    }
+    false
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// The type of a file with no extension, from its first bytes.
+pub fn header_mime_type(bytes: [u8]) -> Option<str> {
+    if starts(bytes, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A], 0) { return .Some("image/png") }
+    if starts(bytes, [0xFF, 0xD8, 0xFF], 0) { return .Some("image/jpeg") }
+    if starts(bytes, [0x47, 0x49, 0x46, 0x38, 0x37, 0x61], 0) || starts(bytes, [0x47, 0x49, 0x46, 0x38, 0x39, 0x61], 0) { return .Some("image/gif") }
+    if starts(bytes, [0x52, 0x49, 0x46, 0x46], 0) && starts(bytes, [0x57, 0x45, 0x42, 0x50], 8) { return .Some("image/webp") }
+    if starts(bytes, [0x50, 0x4B, 0x03, 0x04], 0) || starts(bytes, [0x50, 0x4B, 0x05, 0x06], 0) { return .Some("application/zip") }
+    let header: str = utf8_lossy(bytes)
+    if header.starts_with("%PDF-") { return .Some("application/pdf") }
+    if header.starts_with("SQLite format 3\0") { return .Some("application/vnd.sqlite3") }
+    if !header.starts_with("#!") { return .None }
+    let end: u64 = 2
+    while end < header.len() && header.byte(end) != '\n' { end += 1 }
+    let interpreter: str = shebang_interpreter(header[2..end].clone())
+    // `python3.12` is python: digits and dots may follow the word.
+    let bare: u64 = interpreter.len()
+    while bare > 0 && (interpreter.byte(bare - 1) == '.' || (interpreter.byte(bare - 1) >= '0' && interpreter.byte(bare - 1) <= '9')) { bare -= 1 }
+    if has_word(interpreter[0..bare].clone(), "python") || has_word(interpreter, "python") { return .Some("text/x-python") }
+    if has_word(interpreter, "node") || has_word(interpreter, "nodejs") { return .Some("text/javascript") }
+    if has_word(interpreter, "ruby") { return .Some("text/x-ruby") }
+    for shell in ["sh", "bash", "zsh", "fish"] { if has_word(interpreter, shell) { return .Some("text/x-shellscript") } }
+    .None
+}
+
+priv fn sniff(path: str) -> Option<str> needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open(path, .ReadNonBlock)
+    let fd = match move opened { .Ok(fd) => move fd, .Err(_) => return .None }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    let regular: bool = match (try std.sys.Fs.stat_fd(fd)) { .Ok(s) => s.kind is .File, .Err(_) => false }
+    if regular { let _ = try std.sys.Fs.read_at(fd, 0, 512, mut bytes) }
+    let _ = try std.sys.Fs.close(move fd)
+    if regular { header_mime_type(bytes.view_of()) } else { .None }
+}
+
+/// What a file chip shows. Anything that may not be read answers like a missing path.
+pub fn metadata(requested: str) -> Option<contracts.FilesystemEntryMetadata> needs { core.Config, core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let expanded: str = expand_home(to_host_path(requested), home_directory())
+    // Chips ask as soon as a message renders, and touching a network path signs in to its host.
+    if !expanded.starts_with("/") || is_network_path(expanded) { return .None }
+    let stat = match (try stat_follow(expanded)) { .Ok(s) => s, .Err(_) => return .None }
+    if is_server_internal(expanded) { return .None }
+    if stat.kind is .Dir { return .Some(contracts.FilesystemEntryMetadata { kind: .Directory }) }
+    if !(stat.kind is .File) { return .Some(contracts.FilesystemEntryMetadata { kind: .Other }) }
+    let mime: Option<str> = if extension_of(expanded) == "" && stat.len > 0 { sniff(expanded) } else { .None }
+    .Some(contracts.FilesystemEntryMetadata { kind: .File, byte_length: .Some(stat.len.to_i64()), mime_type: mime })
+}

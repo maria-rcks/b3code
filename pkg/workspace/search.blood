@@ -1,0 +1,304 @@
+/// Ranking, as fff scores it: the match score, plus 15% for a changed file, one point for each
+/// recent commit that touched it, a bonus when the match lands in the file or folder name, and
+/// path alignment for queries that spell a path. Ties go to the newest file.
+///
+/// Covers [[search_files]], [[search_dirs]], [[search_mixed]], [[Page]].
+namespace workspace
+
+priv const SEARCH_WORKERS: u64 = 8
+priv const PARALLEL_FROM: u64 = 8192
+/// Past this many matches the second look at file names is skipped.
+priv const FILENAME_FALLBACK_MAX: u64 = 15_000
+
+priv const ENTRY_POINTS: str = "mod.rs lib.rs main.rs index.js index.jsx index.ts index.tsx index.mjs index.cjs index.vue __init__.py __main__.py main.go main.c index.php main.rb index.rb"
+
+pub struct Found { pub path: str, pub directory: bool, pub total: i64 }
+
+/// The best results and how many there were in all.
+pub struct Page { pub items: Vec<Found>, pub total: u64 }
+
+@derive(Copy)
+priv struct Candidate { index: u64, score: u64, end_col: u64, exact: bool }
+
+@derive(Copy)
+priv struct Ranked { index: u64, total: i64, tie: i64 }
+
+priv fn typos_for(first: str) -> u64 { std.num.clamp(first.len() / 4, 2, 6) }
+
+priv fn file_bytes(snapshot: Snapshot, i: u64) -> [u8] from { snapshot } {
+    let f = snapshot.files[i]
+    snapshot.arena.view_of()[f.off..f.off + f.len.to_u64()]
+}
+
+priv fn dir_bytes(snapshot: Snapshot, i: u64) -> [u8] from { snapshot } {
+    let d = snapshot.dirs[i]
+    snapshot.arena.view_of()[d.off..d.off + d.len.to_u64()]
+}
+
+priv fn item_bytes(snapshot: Snapshot, dirs: bool, i: u64) -> [u8] from { snapshot } {
+    if dirs { dir_bytes(snapshot, i) } else { file_bytes(snapshot, i) }
+}
+
+priv fn item_count(snapshot: Snapshot, dirs: bool) -> u64 {
+    if dirs { snapshot.dirs.len() } else { snapshot.files.len() }
+}
+
+/// Whether the constraints and the image filter let this item through.
+priv fn admitted(snapshot: Snapshot, q: Query, dirs: bool, images: bool, i: u64) -> bool {
+    if q.constraints.len() == 0 && !images { return true }
+    let path: str = utf8_lossy(item_bytes(snapshot, dirs, i))
+    if images && !is_image_path(path) { return false }
+    let git: u8 = if dirs { 0 } else { snapshot.files[i].git }
+    q.admits(path, git)
+}
+
+priv const IMAGE_EXTENSIONS: str = ".avif .bmp .gif .ico .jpeg .jpg .png .svg .webp .icns"
+
+pub fn is_image_path(path: str) -> bool {
+    let lower: str = lower_ascii(path)
+    for extension in words(IMAGE_EXTENSIONS) { if lower.ends_with(extension) { return true } }
+    false
+}
+
+priv fn match_range(snapshot: Snapshot, q: Query, needle: Needle, dirs: bool, images: bool, from: u64, to: u64) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    let scratch = Scratch.new()
+    for i in from..to {
+        let bytes = item_bytes(snapshot, dirs, i)
+        if !needle.matches(bytes) || !admitted(snapshot, q, dirs, images, i) { continue }
+        let hit = needle.score(mut scratch, bytes)
+        out.push(Candidate { index: i, score: hit.score, end_col: hit.end_col, exact: hit.exact })
+    }
+    out
+}
+
+priv fn match_all(snapshot: Snapshot, q: Query, needle: Needle, dirs: bool, images: bool) -> Vec<Candidate> needs { std.tasks.Tasks } {
+    let count: u64 = item_count(snapshot, dirs)
+    let workers: u64 = if count < PARALLEL_FROM { 1 } else { SEARCH_WORKERS }
+    let parts: Vec<Vec<Candidate>> = std.tasks.run_workers<Vec<Candidate>>(workers, |w: u64| -> Vec<Candidate> {
+        match_range(snapshot, q, needle, dirs, images, count * w / workers, count * (w + 1) / workers)
+    })
+    let out: Vec<Candidate> = []
+    for part in parts { for c in part { out.push(c) } }
+    out
+}
+
+/// The matches for every fuzzy part, each later part narrowing the last and averaging its score.
+priv fn match_parts(snapshot: Snapshot, q: Query, parts: Vec<str>, dirs: bool, images: bool) -> Vec<Candidate> needs { std.tasks.Tasks } {
+    let budget: u64 = typos_for(q.parts[0])
+    let first = Needle.new(parts[0], budget)
+    let matched = match_all(snapshot, q, first, dirs, images)
+    let total: u64 = parts.len()
+    for p in 1..parts.len() {
+        let needle = Needle.new(parts[p], std.num.min(budget, parts[p].len()))
+        let scratch = Scratch.new()
+        let kept: Vec<Candidate> = []
+        for c in matched {
+            let bytes = item_bytes(snapshot, dirs, c.index)
+            if !needle.matches(bytes) { continue }
+            let hit = needle.score(mut scratch, bytes)
+            kept.push(Candidate { index: c.index, score: (c.score + hit.score) / total, end_col: c.end_col, exact: c.exact && hit.exact })
+        }
+        matched = kept
+    }
+    matched
+}
+
+priv fn usable_parts(q: Query) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in q.parts { if part.len() >= 2 { out.push(part.clone()) } }
+    out
+}
+
+/// A single short word ranks by recency alone, with no matching at all.
+priv fn unmatched(q: Query) -> bool { q.parts.len() == 0 || (q.parts.len() == 1 && q.parts[0].len() < 2) }
+
+priv fn contains_separator(q: Query) -> bool {
+    for part in q.parts { if part.contains("/") { return true } }
+    false
+}
+
+priv fn folded_equal(a: str, b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if fold_byte(a.byte(i)) != fold_byte(b[i]) { return false } }
+    true
+}
+
+priv fn is_entry_point(name: [u8]) -> bool {
+    let text: str = utf8_lossy(name)
+    for known in words(ENTRY_POINTS) { if known == text { return true } }
+    false
+}
+
+/// How far a path-like query agrees with the path, counting back from the end.
+priv fn alignment_bonus(needle: str, path: [u8], base: i64) -> i64 {
+    let common: u64 = 0
+    while common < needle.len() && common < path.len() && fold_byte(needle.byte(needle.len() - 1 - common)) == fold_byte(path[path.len() - 1 - common]) {
+        common += 1
+    }
+    if common <= 10 { return 0 }
+    let coverage: u64 = common * 100 / needle.len()
+    if coverage < 30 { return 0 }
+    base * coverage.to_i64() / 100
+}
+
+priv fn score_files(snapshot: Snapshot, q: Query, matched: Vec<Candidate>) -> Vec<Ranked> {
+    let main: str = q.parts[0].clone()
+    let span: u64 = if main.len() > 0 { main.len() - 1 } else { 0 }
+    let path_query: bool = contains_separator(q)
+    let fallback: bool = !path_query && matched.len() <= FILENAME_FALLBACK_MAX
+    let name_needle = Needle.new(main, typos_for(q.parts[0]))
+    let scratch = Scratch.new()
+    let out: Vec<Ranked> = Vec.with_capacity(matched.len())
+    for c in matched {
+        let f = snapshot.files[c.index]
+        let path = file_bytes(snapshot, c.index)
+        let name_at: u64 = f.name.to_u64()
+        let name = path[name_at..path.len()]
+        let base: i64 = c.score.to_i64()
+        let start: u64 = if c.end_col > span { c.end_col - span } else { 0 }
+        let in_name: bool = start >= name_at
+        let in_name_after_all: bool = false
+        let exact_after_all: bool = false
+        let name_score: i64 = 0
+        if !in_name && fallback && name_needle.matches(name) {
+            let hit = name_needle.score(mut scratch, name)
+            in_name_after_all = true
+            exact_after_all = hit.exact
+            name_score = hit.score.to_i64()
+        }
+        let exact_name: bool = exact_after_all || (in_name && folded_equal(main, name))
+        let bonus: i64 = 0
+        if exact_name {
+            bonus = base / 5 * 2
+        } else if in_name || in_name_after_all {
+            let most: i64 = std.num.min(base / 6, 30)
+            if in_name_after_all {
+                let best: i64 = main.len().to_i64() * 16
+                bonus = if best > 0 { most * std.num.min(name_score, best) / best } else { 0 }
+            } else {
+                bonus = most
+            }
+        } else if name.len() >= 5 && name.len() <= 11 && is_entry_point(name) {
+            bonus = base * 5 / 100
+        }
+        let total: i64 = base + bonus + f.recency.to_u64().to_i64()
+        if f.git & GIT_MODIFIED != 0 { total += base * 15 / 100 }
+        if path_query { total += alignment_bonus(main, path, base) }
+        out.push(Ranked { index: c.index, total, tie: f.mtime })
+    }
+    out
+}
+
+priv fn score_dirs(snapshot: Snapshot, q: Query, matched: Vec<Candidate>) -> Vec<Ranked> {
+    let main: str = q.parts[0].clone()
+    for part in q.parts {
+        if part.len() >= 2 {
+            main = part.clone()
+            break
+        }
+    }
+    let span: u64 = if main.len() > 0 { main.len() - 1 } else { 0 }
+    let out: Vec<Ranked> = Vec.with_capacity(matched.len())
+    for c in matched {
+        let d = snapshot.dirs[c.index]
+        let path = dir_bytes(snapshot, c.index)
+        let name = path[d.last.to_u64()..path.len()]
+        let base: i64 = c.score.to_i64()
+        let start: u64 = if c.end_col > span { c.end_col - span } else { 0 }
+        let in_name: bool = start >= d.last.to_u64()
+        let bonus: i64 = 0
+        if in_name { bonus = if folded_equal(main, name) { base / 5 * 2 } else { base / 6 } }
+        out.push(Ranked { index: c.index, total: base + bonus, tie: 0 })
+    }
+    out
+}
+
+priv fn by_rank(a: Ranked, b: Ranked) -> Ordering {
+    if a.total != b.total { return if a.total > b.total { .Less } else { .Greater } }
+    if a.tie != b.tie { return if a.tie > b.tie { .Less } else { .Greater } }
+    if a.index < b.index { .Less } else if a.index > b.index { .Greater } else { .Equal }
+}
+
+/// Keeps the best `limit` of `ranked` in order without sorting the rest.
+priv fn best(move ranked: Vec<Ranked>, limit: u64) -> Vec<Ranked> {
+    if ranked.len() <= limit * 4 {
+        let all = ranked
+        all.sort_by(by_rank)
+        while all.len() > limit { let _ = all.pop() ?? Ranked { index: 0, total: 0, tie: 0 } }
+        return all
+    }
+    let held: Vec<Ranked> = Vec.with_capacity(limit * 2)
+    let floor: Option<Ranked> = .None
+    for r in ranked {
+        if floor is .Some(worst) && by_rank(r, worst) != .Less { continue }
+        held.push(r)
+        if held.len() >= limit * 2 && limit > 0 {
+            held.sort_by(by_rank)
+            while held.len() > limit { let _ = held.pop() ?? r }
+            floor = .Some(held[limit - 1])
+        }
+    }
+    held.sort_by(by_rank)
+    while held.len() > limit { let _ = held.pop() ?? Ranked { index: 0, total: 0, tie: 0 } }
+    held
+}
+
+priv fn page_of(snapshot: Snapshot, move ranked: Vec<Ranked>, dirs: bool, limit: u64) -> Page {
+    let total: u64 = ranked.len()
+    let kept = best(move ranked, limit)
+    let items: Vec<Found> = Vec.with_capacity(kept.len())
+    for r in kept {
+        let bytes = item_bytes(snapshot, dirs, r.index)
+        let path: str = utf8_lossy(if dirs { bytes[0..bytes.len() - 1] } else { bytes })
+        items.push(Found { path, directory: dirs, total: r.total })
+    }
+    Page { items, total }
+}
+
+priv fn unranked(snapshot: Snapshot, q: Query, dirs: bool, images: bool) -> Vec<Ranked> {
+    let out: Vec<Ranked> = []
+    for i in 0..item_count(snapshot, dirs) {
+        if !admitted(snapshot, q, dirs, images, i) { continue }
+        let total: i64 = if dirs { 0 } else { snapshot.files[i].recency.to_u64().to_i64() }
+        let tie: i64 = if dirs { 0 } else { snapshot.files[i].mtime }
+        out.push(Ranked { index: i, total, tie })
+    }
+    out
+}
+
+pub fn search_files(snapshot: Snapshot, q: Query, limit: u64, images: bool) -> Page needs { std.tasks.Tasks } {
+    if unmatched(q) { return page_of(snapshot, unranked(snapshot, q, false, images), false, limit) }
+    let parts = usable_parts(q)
+    if parts.len() == 0 { return Page { items: [], total: 0 } }
+    let matched = match_parts(snapshot, q, parts, false, images)
+    page_of(snapshot, score_files(snapshot, q, matched), false, limit)
+}
+
+pub fn search_dirs(snapshot: Snapshot, q: Query, limit: u64) -> Page needs { std.tasks.Tasks } {
+    let parts = usable_parts(q)
+    if unmatched(q) || parts.len() == 0 { return page_of(snapshot, unranked(snapshot, q, true, false), true, limit) }
+    let matched = match_parts(snapshot, q, parts, true, false)
+    page_of(snapshot, score_dirs(snapshot, q, matched), true, limit)
+}
+
+/// Files and folders in one ranking. A query ending in `/` asks for folders only.
+pub fn search_mixed(snapshot: Snapshot, raw: str, q: Query, limit: u64) -> Page needs { std.tasks.Tasks } {
+    let dirs = search_dirs(snapshot, q, limit * 2)
+    let dirs_only: bool = raw.ends_with("/")
+    let files: Page = if dirs_only { Page { items: [], total: 0 } } else { search_files(snapshot, q, limit * 2, false) }
+    let items: Vec<Found> = []
+    let at: u64 = 0
+    let to: u64 = 0
+    while items.len() < limit && (at < files.items.len() || to < dirs.items.len()) {
+        let take_file: bool = to >= dirs.items.len() || (at < files.items.len() && files.items[at].total >= dirs.items[to].total)
+        if take_file {
+            items.push(files.items[at].clone())
+            at += 1
+        } else {
+            items.push(dirs.items[to].clone())
+            to += 1
+        }
+    }
+    Page { items, total: files.total + dirs.total }
+}
