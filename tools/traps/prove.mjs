@@ -1386,6 +1386,7 @@ export class Walk {
 
   // Expressions --------------------------------------------------------------------------------
   arithmetic(st, x) {
+    if (this.wraps && ["+", "-", "*", "<<", ">>"].includes(x.op)) return;
     const type = this.type(st, x);
     const s = short(type);
     if (s === "f64" || s === "f32" || s === "str") return;
