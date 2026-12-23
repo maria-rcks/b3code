@@ -694,8 +694,6 @@ Nothing is known to be missing or different.
   threads), but reading a whole thread is `orch_model.Reads.projection`, which nothing implements yet, so an existing thread
   answers 500 `orchestration_thread_snapshot_failed`. Swap `Histories.Unavailable` for `Histories.FromReads` in `orch_output.Live`
   when it lands, then compare with `harness/reads/output.ts` (add an existing thread to its transcript cases).
-- **`thread-content.purge`.** The handler (`Output.Effects`) is not in `orch_output.Live`: the server has no outbox worker and no
-  `orch_model.Effects.None` to wrap. Until then a deleted thread is purged by the next history pass, within six hours.
 - **Nobody appends live output yet**, and nothing watches `orch_read.viewing_topic`: `subscribeCommandOutput` shows stored output
   until the provider hosts call `CommandOutput.append`.
 - **Causes.** The three error answers leave out `cause`; TypeScript sends its internal error text there.
