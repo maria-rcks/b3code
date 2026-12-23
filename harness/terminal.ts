@@ -1,5 +1,6 @@
 // Terminals, proved and measured from outside on both servers.
-//   node terminal.ts --servers ts-bundle,blood [--only programs,unicode,diagnostics,history,echo,flood,slow,idle] [--out f.json]
+//   node terminal.ts --servers ts-bundle,blood [--only programs,unicode,viewers,reply,paste,longline,settle,...] [--out f.json]
+// `viewers` to `settle` report what a client sees as text, and `differences` lists where the servers disagree.
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -14,7 +15,7 @@ import { percentile, round } from "./lib/stats.ts";
 const { values: args } = parseArgs({
   options: {
     servers: { type: "string", default: "ts-bundle,blood" },
-    only: { type: "string", default: "programs,unicode,diagnostics,history,echo,flood,slow,idle" },
+    only: { type: "string", default: "programs,unicode,viewers,reply,paste,longline,settle,diagnostics,history,echo,flood,slow,idle" },
     mb: { type: "string", default: "200" },
     out: { type: "string" },
   },
@@ -108,6 +109,57 @@ let marks = 0;
 const marker = () => {
   const n = ++marks;
   return { command: `echo done-$((${n}000+7))`, seen: `done-${n}007` };
+};
+
+/** One client's view of one terminal: every event its attach stream carried. */
+const viewer = async (server: Server, token: string, at: object, size: { cols: number; rows: number }) => {
+  const rpc = await Rpc.connect(server.origin, token);
+  const events: any[] = [];
+  await rpc.subscribe("terminal.attach", { ...at, ...size }, (item) => item.type === "snapshot", (item) => events.push(item));
+  const grid = () => {
+    for (const event of events.toReversed()) {
+      const source = event.type === "snapshot" ? event.snapshot : event;
+      if (typeof source.cols === "number") return `${source.cols}x${source.rows}`;
+    }
+    return "none";
+  };
+  return { rpc, events, grid };
+};
+
+/** `ok` or the typed error's tag. */
+const tagOf = (call: Promise<unknown>) =>
+  call.then(
+    () => "ok",
+    (error: any) => error?.exit?.cause?.[0]?.error?._tag ?? error?.exit?.cause?.[0]?._tag ?? String(error),
+  );
+
+const pendingAfter = (call: Promise<unknown>, ms: number) => Promise.race([tagOf(call), sleep(ms).then(() => "pending")]);
+
+const fileWhen = async (file: string, bytes: number, ms = 10_000) => {
+  const deadline = now() + ms;
+  while (now() < deadline) {
+    if (fs.existsSync(file) && fs.statSync(file).size >= bytes) break;
+    await sleep(50);
+  }
+  await sleep(200);
+  return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "missing";
+};
+
+/** A shell that reads raw and records what reaches it. */
+const recorder = (server: Server) => {
+  const file = path.join(server.root, "recorder.sh");
+  if (!fs.existsSync(file)) fs.writeFileSync(file, '#!/bin/sh\nstty raw -echo\n: > "$RECORD"\ncat >> "$RECORD"\n', { mode: 0o755 });
+  return file;
+};
+
+let recordings = 0;
+const recording = async (server: Server, rpc: Rpc) => {
+  const at = { threadId: `r-${randomUUID()}`, terminalId: "term-1" };
+  const file = path.join(server.root, `record-${++recordings}`);
+  const env = { T3CODE_TERMINAL_SHELL: recorder(server), RECORD: file };
+  await rpc.call("terminal.open", { ...at, cwd: server.project, cols: 80, rows: 24, env });
+  await fileWhen(file, 0);
+  return { at, file, env };
 };
 
 const scenarios: Record<string, (server: Server, token: string, name: string) => Promise<void>> = {
@@ -362,6 +414,180 @@ const scenarios: Record<string, (server: Server, token: string, name: string) =>
     t.rpc.close();
   },
 
+  async viewers(server, token, name) {
+    const at = { threadId: `v-${randomUUID()}`, terminalId: "term-1" };
+    const driver = await Rpc.connect(server.origin, token);
+    await driver.call("terminal.open", { ...at, cwd: server.project, cols: 100, rows: 30 });
+    await check("viewers: the shared grid", name, async () => {
+      const seen: string[] = [];
+      const wide = await viewer(server, token, at, { cols: 130, rows: 15 });
+      await sleep(500);
+      seen.push(`one=${wide.grid()}`);
+      const narrow = await viewer(server, token, at, { cols: 54, rows: 40 });
+      await sleep(500);
+      seen.push(`two=${wide.grid()},${narrow.grid()}`);
+      await narrow.rpc.call("terminal.resize", { ...at, cols: 80, rows: 12 });
+      await sleep(500);
+      seen.push(`resize=${wide.grid()},${narrow.grid()}`);
+      // A connection with no attached stream cannot override the viewers.
+      await driver.call("terminal.resize", { ...at, cols: 200, rows: 50 });
+      await sleep(500);
+      seen.push(`outsider=${wide.grid()}`);
+      narrow.rpc.close();
+      await sleep(1500);
+      seen.push(`left=${wide.grid()}`);
+      wide.rpc.close();
+      await sleep(1500);
+      await driver.call("terminal.resize", { ...at, cols: 90, rows: 20 });
+      const after = await viewer(server, token, at, { cols: 120, rows: 33 });
+      await sleep(500);
+      seen.push(`alone=${after.grid()}`);
+      after.rpc.close();
+      return seen.join(" ");
+    });
+    driver.close();
+  },
+
+  async reply(server, token, name) {
+    const first = await Rpc.connect(server.origin, token);
+    const second = await Rpc.connect(server.origin, token);
+    await check("replies: one viewer answers queries", name, async () => {
+      const { at, file } = await recording(server, first);
+      const attach = async (rpc: Rpc) => rpc.subscribe("terminal.attach", { ...at, cols: 80, rows: 24 }, (item) => item.type === "snapshot", () => {});
+      const one = await attach(first);
+      await attach(second);
+      const reply = (rpc: Rpc, data: string) => tagOf(rpc.call("terminal.write", { ...at, data, reply: true }));
+      const tags = [await reply(first, "[1]"), await reply(second, "[2]"), await tagOf(second.call("terminal.write", { ...at, data: "[typed]" }))];
+      const outsider = await Rpc.connect(server.origin, token);
+      tags.push(await reply(outsider, "[outsider]"));
+      one.interrupt();
+      await sleep(1500);
+      tags.push(await reply(first, "[1 gone]"), await reply(second, "[2 now]"), await reply(first, "[1 late]"));
+      outsider.close();
+      return `${tags.join(",")} ${await fileWhen(file, 16)}`;
+    });
+    first.close();
+    second.close();
+  },
+
+  async paste(server, token, name) {
+    const owner = await Rpc.connect(server.origin, token);
+    const other = await Rpc.connect(server.origin, token);
+    const begin = "\x1b[200~";
+    const end = "\x1b[201~";
+    for (const bracketed of [true, false]) {
+      const key = bracketed ? "bracketedPaste" : "plainWrite";
+      for (const how of ["end", "abort", "quiet", "close"]) {
+        await check(`${bracketed ? "bracketed paste" : "plain split write"}: ${how}`, name, async () => {
+          const { at, file } = await recording(server, owner);
+          const part = (rpc: Rpc, data: string, phase: string) => rpc.call("terminal.write", { ...at, data, [key]: phase });
+          const seen: string[] = [];
+          seen.push(await tagOf(part(owner, "no start", "continue")), await tagOf(part(owner, "stray", "end")));
+          if (bracketed) seen.push(await tagOf(part(owner, "no bracket", "start")));
+          seen.push(await tagOf(part(owner, bracketed ? `${begin}one` : "one", "start")));
+          seen.push(await tagOf(part(owner, bracketed ? begin : "again", "start")));
+          const waiting = other.call("terminal.write", { ...at, data: "[other]" });
+          seen.push(await pendingAfter(waiting, 500));
+          seen.push(await tagOf(part(other, "intruder", "continue")));
+          if (how === "end") {
+            if (bracketed) seen.push(await tagOf(part(owner, "no end", "end")));
+            seen.push(await tagOf(part(owner, bracketed ? "two\x1b[201" : "two", "continue")));
+            seen.push(await tagOf(part(owner, bracketed ? "~" : "three", "end")));
+          } else if (how === "abort") {
+            seen.push(await tagOf(part(owner, bracketed ? end : "", "abort")));
+          } else if (how === "close") {
+            seen.push(await tagOf(owner.call("terminal.close", { threadId: at.threadId })));
+          }
+          const began = now();
+          seen.push(await tagOf(waiting));
+          if (how === "quiet") seen.push(`after ${Math.round((now() - began) / 1000 / 5) * 5}s`);
+          return `${seen.join(",")} ${JSON.stringify(await fileWhen(file, 1, 2_000))}`;
+        });
+      }
+    }
+    owner.close();
+    other.close();
+  },
+
+  async longline(server, token, name) {
+    const rpc = await Rpc.connect(server.origin, token);
+    const open = async (script?: string) => {
+      const at = { threadId: `l-${randomUUID()}`, terminalId: "term-1" };
+      let env: Record<string, string> | undefined;
+      if (script !== undefined) {
+        const file = path.join(server.root, `slow-${++recordings}.sh`);
+        fs.writeFileSync(file, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+        env = { T3CODE_TERMINAL_SHELL: file };
+      }
+      await rpc.call("terminal.open", { ...at, cwd: server.project, cols: 80, rows: 24, ...(env ? { env } : {}) });
+      return at;
+    };
+    const long = (into: string) => `printf %s ${"x".repeat(6000)} | wc -c > ${into}\r`;
+    const counted = async (into: string, ms: number) => (await fileWhen(path.join(server.project, into), 1, ms)).trim();
+    await check("a long command typed at once into a starting shell arrives whole", name, async () => {
+      const at = await open("sleep 1.5; exec bash");
+      const sent = tagOf(rpc.call("terminal.write", { ...at, data: long("a.txt") }));
+      await sleep(300);
+      const behind = await pendingAfter(rpc.call("terminal.write", { ...at, data: "echo typed > b.txt\r" }), 200);
+      return `${await sent},${behind} ${await counted("a.txt", 10_000)} ${await counted("b.txt", 10_000)}`;
+    });
+    await check("Ctrl+C cancels a held line", name, async () => {
+      const at = await open("sleep 2; exec bash");
+      const sent = tagOf(rpc.call("terminal.write", { ...at, data: `: ${"x".repeat(6000)}` }));
+      await sleep(200);
+      const behind = tagOf(rpc.call("terminal.write", { ...at, data: "tail" }));
+      await sleep(200);
+      const cancel = await tagOf(rpc.call("terminal.write", { ...at, data: "\x03" }));
+      return `${await sent},${await behind},${cancel}`;
+    });
+    await check("a shell that never reads raw refuses a long line", name, async () => {
+      const at = await open("exec cat > never.txt");
+      const began = now();
+      const rpc2 = await Rpc.connect(server.origin, token);
+      const sent = tagOf(rpc2.call("terminal.write", { ...at, data: long("c.txt") }));
+      const result = await Promise.race([sent, sleep(75_000).then(() => "pending")]);
+      rpc2.close();
+      return `${result} after ${Math.round((now() - began) / 1000 / 10) * 10}s`;
+    });
+    rpc.close();
+  },
+
+  async settle(server, token, name) {
+    const rpc = await Rpc.connect(server.origin, token);
+    const projectId = `p-${randomUUID()}`;
+    const threadId = `s-${randomUUID()}`;
+    await check("settling a thread closes idle shells and stopOnSettle actions", name, async () => {
+      await rpc.call("projects.mutate", { type: "project.create", commandId: `c-${projectId}`, projectId, title: "Settle", workspaceRoot: server.project });
+      await rpc.call("orchestration.dispatchCommand", {
+        type: "thread.create", createdBy: "user", creationSource: "web", commandId: `c-${threadId}`, threadId, projectId, title: "Settle",
+        modelSelection: { instanceId: "claudeAgent", model: "claude-haiku-4-5" }, runtimeMode: "full-access", interactionMode: "default", branch: null, worktreePath: null,
+      });
+      const summaries = new Map<string, any>();
+      const watcher = await Rpc.connect(server.origin, token);
+      await watcher.subscribe("subscribeTerminalMetadata", {}, (item) => item.type === "snapshot", (item) => {
+        if (item.type === "upsert" && item.terminal.threadId === threadId) summaries.set(item.terminal.terminalId, item.terminal);
+        if (item.type === "remove" && item.threadId === threadId) summaries.delete(item.terminalId);
+      });
+      for (const [terminalId, stopOnSettle, command] of [["idle", false, ""], ["dev-server", false, "sleep 60"], ["action", true, "sleep 60"]] as const) {
+        const at = { threadId, terminalId };
+        await rpc.call("terminal.open", { ...at, cwd: server.project, cols: 80, rows: 24, stopOnSettle });
+        if (command) await rpc.call("terminal.write", { ...at, data: `${command}\r` });
+      }
+      for (let i = 0; i < 100 && [...summaries.values()].filter((t) => t.hasRunningSubprocess).length < 2; i++) await sleep(100);
+      const list = () => [...summaries.keys()].sort().join("+");
+      const before = list();
+      await rpc.call("orchestration.dispatchCommand", { type: "thread.settle", commandId: `settle-${threadId}`, threadId });
+      for (let i = 0; i < 100 && summaries.size > 1; i++) await sleep(100);
+      await sleep(500);
+      const after = list();
+      await rpc.call("orchestration.dispatchCommand", { type: "thread.delete", commandId: `delete-${threadId}`, threadId });
+      for (let i = 0; i < 100 && summaries.size > 0; i++) await sleep(100);
+      watcher.close();
+      return `${before} -> ${after} -> ${list() || "none"}`;
+    });
+    rpc.close();
+  },
+
   async history(server, token, name) {
     const at = { threadId: "kept-thread", terminalId: "term-2" };
     const open = async (running: Server, access: string) => {
@@ -454,7 +680,10 @@ for (const name of args.servers.split(",")) {
     process.stderr.write(`${name}: ${scenario} done\n`);
   }
 }
-const result = { date: new Date().toISOString(), mb: MB, checks, numbers };
+const differences = Object.fromEntries(
+  Object.entries(checks).filter(([, by]) => new Set(Object.values(by)).size > 1),
+);
+const result = { date: new Date().toISOString(), mb: MB, checks, numbers, differences };
 if (args.out) fs.writeFileSync(args.out, JSON.stringify(result, null, 1));
 console.log(JSON.stringify(result, null, 1));
 process.exit(0);
