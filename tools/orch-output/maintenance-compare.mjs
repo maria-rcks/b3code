@@ -124,7 +124,7 @@ const summary = await run(ts, Effect.gen(function* () {
   return `TS ${s.deletedEventCount} ${s.deletedReceiptCount} ${s.purgedRowCount} ${s.reclaimableBytes} in ${(performance.now() - started).toFixed(0)} ms`;
 }));
 console.log(summary);
-const child = spawnSync("blood", ["test", "orch_output.one pass over a database another server wrote", "--show-output", "--release"], { cwd: repo, encoding: "utf8", env: { ...process.env, T3_MAINTENANCE_DB: blood, T3_MAINTENANCE_PURGE: purge.join(",") } });
+const child = spawnSync("blood", ["test", "orch_output.a second pass finds nothing left to do", "--show-output", "--release"], { cwd: repo, encoding: "utf8", env: { ...process.env, T3_MAINTENANCE_DB: blood, T3_MAINTENANCE_PURGE: purge.join(",") } });
 console.log((child.stdout + child.stderr).split("\n").filter((l) => /purged|BLOOD|fail|passed=/.test(l)).join("\n"));
 
 // Every row of every table. What a pass stamps with its own time is alike when both stamped it.
