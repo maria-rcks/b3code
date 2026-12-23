@@ -1,0 +1,112 @@
+// Delegated tasks, their results on the way to the parent, forks and merge backs; same form as
+// scenarios.mjs. Results go to delegation.json. Every entry waits until the server's own reactions and
+// the wakes they send are stored (`settles`), so a result holds what a command led to as well.
+import { AT, at, busy, cohort, conversation, event, idle, item, model, run, session, stopped, task, thread } from "./scenarios.mjs";
+
+const INTERNAL = /^delegated_task\.remote\./;
+const cmd = (type, id, p = {}) => ({ type, commandId: `c-${id}`, ...(INTERNAL.test(type) ? { internal: true } : {}), ...p });
+const send = (id, p = {}) => cmd("message.dispatch", id, { threadId: "t2", messageId: `m-${id}`, text: `Do ${id}`, attachments: [], dispatchMode: { type: "start_immediately" }, createdBy: "user", creationSource: "web", ...p });
+const delegate = (id, p = {}) => cmd("delegated_task.request", id, { createdBy: "agent", creationSource: "mcp", parentThreadId: "t1", parentRunId: "r1", parentNodeId: "n-r1", task: "Look into the flaky test", modelSelection: model(), runtimeMode: "full-access", interactionMode: "default", ...p });
+const remote = (id, p = {}) => cmd("delegated_task.remote.request", id, { parentThreadId: "t1", parentRunId: "r1", parentNodeId: "n-r1", task: "Run the suite there.", driver: "remote", modelSelection: model(), remoteChild: { environmentId: "box", threadId: "there", label: "Box" }, completionWake: "always", ...p });
+const REMOTE = "node:delegated-task:c-a";
+const report = (id, p = {}) => cmd("delegated_task.remote.complete", id, { parentThreadId: "t1", taskId: REMOTE, status: "completed", result: "All pass.", ...p });
+const owe = (id, taskId = REMOTE) => cmd("delegated_task.remote.stop", id, { parentThreadId: "t1", taskId });
+const policy = (id, taskId, completionWake = "always") => cmd("delegated_task.wake-policy", id, { parentThreadId: "t1", taskId, completionWake });
+const read = (id, taskId, observedByRunId = "r1") => cmd("delegated_task.completion-delivery.acknowledge", id, { parentThreadId: "t1", taskId, observedByRunId });
+const dispose = (id, taskId) => cmd("delegated_task.completion-delivery.dispose", id, { parentThreadId: "t1", taskId });
+const accept = (id, messageId) => cmd("notification.delivery.accept", id, { threadId: "t1", messageId });
+const fork = (id, p = {}) => cmd("thread.fork", id, { createdBy: "user", creationSource: "mobile", sourceThreadId: "t1", targetThreadId: `to-${id}`, sourcePoint: { type: "latest_stable" }, ...p });
+const back = (id, p = {}) => cmd("thread.merge_back", id, { createdBy: "user", creationSource: "web", sourceThreadId: "t2", targetThreadId: "t1", sourcePoint: { type: "latest_stable" }, ...p });
+const made = (id, p = {}) => cmd("thread.created.record", id, { parentThreadId: "t1", parentRunId: "r1", parentNodeId: "n-r1", targetThreadId: "t3", targetRunId: null, ...p });
+
+const working = { status: "running", result: null, completedAt: null, completionDelivery: undefined };
+const pending = { completionDelivery: { state: "pending", observedByRunId: null } };
+const node = (id, p = {}) => event("node.updated", "t1", { id, threadId: "t1", runId: "r1", parentNodeId: "n-r1", rootNodeId: "n-r1", kind: "subagent", status: "running", countsForRun: false, providerThreadId: null, providerTurnId: null, nativeItemRef: null, runtimeRequestId: null, checkpointScopeId: null, startedAt: AT, completedAt: null, ...p }, { runId: "r1" });
+const card = (id, p = {}) => item(`card-${id}`, "subagent", 1_000_020, { nodeId: id, status: "running", completedAt: null, subagentId: id, origin: "app_owned", driver: "codex", providerInstanceId: "codex", childThreadId: "t2", prompt: "Look into it", result: null, ...p });
+/** `t2` works on task `k1` of `t1`. */
+const child = (p = {}, rows = run(1, { status: "running" }, { thread: "t2", reply: "Result k1" }), on = "codex") => [
+  task("k1", { childThreadId: "t2", ...working, ...p }), node("k1"), card("k1"),
+  thread({ id: "t2", creationSource: "mcp", createdBy: "agent", modelSelection: model(on), activeProviderThreadId: "t2-pt", lineage: { parentThreadId: "t1", relationshipToParent: "subagent", rootThreadId: "t1" }, forkedFrom: { type: "node", nodeId: "k1" } }),
+  session("s2", on, { threadId: "t2" }), conversation("t2-pt", "s2", on, { appThreadId: "t2" }), ...rows,
+];
+/** The provider's row for the end of a run, and what else it reports with it. */
+const ends = (n, status, p = {}, x = {}, more = []) => ({ events: [...more, { ...run(n, { status, ...p }, { turn: null, ...x })[0], type: "run.updated" }] });
+const childEnds = (n, status, p = {}, more = []) => ends(n, status, p, { thread: "t2" }, more);
+const roster = (tasks) => ({ events: [conversation("t2-pt", "s2", "codex", { appThreadId: "t2", pendingBackgroundTasks: tasks })] });
+const done = (p = {}, x = {}) => [thread({ activeProviderThreadId: "pt" }), session("s1"), conversation("pt", "s1"), ...run(1, p, { reply: "Answer 1", ...x })];
+const wakeRun = (p = {}, ids = ["k1"], x = {}) => run(2, { status: "queued", queuePosition: 1, ...p }, { message: { createdBy: "agent", creationSource: "server", text: "old", delegatedCompletion: { parentRunId: "r1", generation: 1, taskIds: ids } }, ...x });
+const stable = (n, p = {}, x = {}) => run(n, { checkpointId: `cp-${n}`, ...p }, x);
+const forkRow = (p = {}) => event("context-transfer.created", "t2", { id: "f1", type: "fork", sourceThreadId: "t1", targetThreadId: "t2", sourcePoint: { threadId: "t1", runId: "r1" }, basePoint: null, sourceProviderInstanceId: "codex", targetProviderInstanceId: null, targetRunId: null, status: "consumed", resolution: null, createdBy: "user", error: null, createdAt: AT, updatedAt: AT, consumedAt: null, ...p });
+const forked = (rows, lineage = {}) => [thread({ id: "t2", activeProviderThreadId: "t2-pt", lineage: { parentThreadId: "t1", relationshipToParent: "fork", rootThreadId: "t1", ...lineage }, forkedFrom: { type: "run", threadId: "t1", runId: "r1" } }), forkRow(), conversation("t2-pt", "s1", "codex", { appThreadId: "t2" }), ...rows];
+const question = (p = {}) => [
+  event("runtime-request.updated", "t2", { id: "q1", nodeId: "n-q1", providerTurnId: "u-t2-r1", nativeRequestRef: null, kind: "user_input", status: "pending", responseCapability: { type: "message" }, createdAt: AT, resolvedAt: null, ...p }),
+  { ...node("n-q1", { threadId: "t2", runId: "t2-r1", parentNodeId: "n-t2-r1", rootNodeId: "n-t2-r1", kind: "user_input_request", status: "waiting", runtimeRequestId: "q1" }), threadId: "t2", runId: "t2-r1" },
+  item("card-q1", "user_input_request", 1_000_030, { threadId: "t2", runId: "t2-r1", nodeId: "n-q1", providerThreadId: "t2-pt", status: "waiting", completedAt: null, requestId: "q1", questions: [{ id: "q", header: "Where", question: "Which one?", options: [{ label: "A", description: "a" }], multiSelect: false }] }),
+];
+
+/** `t2` with its first task answered and told, and a further task of it under run `n`. */
+const answered = () => [...child({ status: "completed", result: "Result k1", completedAt: AT, completionDelivery: { state: "delivered", observedByRunId: null } }, run(1, {}, { thread: "t2", reply: "Result k1" })), event("context-transfer.created", "t1", { id: "res", type: "subagent_result", sourceThreadId: "t2", targetThreadId: "t1", sourcePoint: { threadId: "t2", runId: "t2-r1" }, basePoint: null, sourceProviderInstanceId: "codex", targetProviderInstanceId: "codex", targetRunId: "r1", status: "consumed", resolution: null, createdBy: "system", error: null, createdAt: AT, updatedAt: AT, consumedAt: AT })];
+const followUp = (id, n, p) => [task(id, { childThreadId: "t2", ...working, ...pending }), node(id), card(id), ...run(n, { delegatedTaskId: id, ...p }, { thread: "t2", reply: `Result ${id}` })];
+const notice = (id, notification) => send(id, { createdBy: "agent", creationSource: "server", dispatchMode: { type: "queue_after_active" }, notification });
+
+export const delegation = [
+  // ---- starting ----
+  { name: "an agent hands work to a thread of its own", seed: busy(), commands: [delegate("a"), delegate("b", { title: "Flaky test", completionWake: "always", runtimeMode: "approval-required", interactionMode: "plan", modelSelection: model("claude", "opus") }), delegate("a")] },
+  { name: "a task in a worktree of its own waits for it", seed: busy(), commands: [delegate("a", { workspaceStrategy: { type: "worktree", baseRef: "main" } })] },
+  { name: "a long task names its thread in short", seed: busy(), commands: [delegate("a", { task: `${"x".repeat(68)}😀 and more of it` }), delegate("b", { task: "y".repeat(80) })] },
+  { name: "a task needs a run that goes on", seed: [...idle(), ...run(2, { status: "running" })], commands: [delegate("a"), delegate("b", { parentRunId: "r2", parentNodeId: "n-r1" }), delegate("c", { parentRunId: "r2", parentNodeId: "n-r2", modelSelection: model("gone") }), delegate("d", { parentRunId: "r9" }), delegate("e", { parentThreadId: "t9" }), delegate("f", { parentRunId: "r2", parentNodeId: "n-r2" })] },
+  { name: "a stopping run hands nothing on", seed: [...busy(), stopped()], commands: [delegate("a"), remote("b")] },
+  { name: "a background agent that outlives its run may delegate", seed: [thread({ activeProviderThreadId: "pt" }), session("s1"), conversation("pt", "s1", "codex", { pendingBackgroundTasks: [{ taskId: "bg", kind: "subagent" }] }), ...run(1, {}, { reply: "Answer 1" })], commands: [delegate("a")] },
+  { name: "the card of a created thread", seed: [...busy(), thread({ id: "t3", title: "Audit", modelSelection: model("claude", "opus") }), thread({ id: "t4", projectId: "other" })], commands: [made("a"), made("b", { parentNodeId: "n-r9" }), made("c", { targetThreadId: "t4" }), made("d", { targetRunId: "r7" }), made("e", { targetThreadId: "t9" })] },
+
+  // ---- linked environments ----
+  { name: "a task there wakes its parent with the first result", live: ["s1"], seed: busy(), commands: [remote("a"), owe("b"), report("c", { stoppedThere: "stopped", stopCount: 3 }), report("d", { stoppedThere: "ran-out", executedModel: "gpt-mini" }), report("e", { stoppedThere: "ran-out", result: "Late." }), owe("f"), report("g", { stoppedThere: "ran-out" }), report("h", { stoppedThere: "stopped", stopCount: 1 }), report("i", { stoppedThere: "stopped", stopCount: 1 })] },
+  { name: "a task stopped here still owes its stop there", seed: done({ delegatedCompletion: { disposition: "stopped", nextGeneration: 1, delivery: null } }), commands: [{ events: [task(REMOTE, { ...working, childThreadId: null, remoteChild: { environmentId: "box", threadId: "there", label: "Box" }, completionDelivery: { state: "disposed", observedByRunId: null } })] }, report("a", { status: "interrupted" }), report("b"), report("c", { stoppedThere: "stopped", stopCount: 1 })] },
+  { name: "a follow-up there binds to the last run", seed: [...done(), task("k1", { childThreadId: null, remoteChild: { environmentId: "box", threadId: "there", label: "Box" }, completionDelivery: { state: "delivered", observedByRunId: null } })], commands: [remote("a"), remote("b", { remoteChild: { environmentId: "box", threadId: "elsewhere", label: "Box" } })] },
+
+  // ---- results ----
+  { name: "a result for an idle parent starts a turn", seed: [...done(), ...child()], commands: [childEnds(1, "completed")] },
+  { name: "a result for a live parent that asked for it joins its turn", live: ["s1"], seed: [...busy(), ...child()], commands: [childEnds(1, "completed")] },
+  { name: "a result a live parent waits for is held, then offered when the wait ends", seed: [...busy(), ...child({ completionWake: "settled_only" })], commands: [childEnds(1, "failed"), read("a", "k1", null), ends(1, "completed", { checkpointId: "cp" }), read("b", "k1", null)] },
+  { name: "a wake policy lets a held result out", live: ["s1"], seed: [...busy(), ...child({ completionWake: "settled_only" })], commands: [policy("a", "k1", "settled_only"), childEnds(1, "completed"), policy("b", "k1"), policy("c", "k9")] },
+  { name: "a wake policy for a running task only notes it", seed: [...busy(), ...child({ completionWake: undefined })], commands: [policy("a", "k1", "settled_only"), policy("b", "k1")] },
+  { name: "an interrupted child tells how it ended and its session goes", live: ["s2"], seed: [...done(), ...child({}, run(1, { status: "running", modelSelection: model("claude", "opus") }, { thread: "t2" }), "claude")], commands: [childEnds(1, "interrupted", { modelSelection: model("claude", "opus") })] },
+  { name: "a stopped child's open question goes with it", seed: [...done(), ...child({}, [...run(1, { status: "running" }, { thread: "t2", reply: "Asking" }), ...question()])], commands: [childEnds(1, "interrupted")] },
+  { name: "work lost to a restart ends the task interrupted", seed: [...done(), ...child()], commands: [childEnds(1, "completed", { restartCancelledBackgroundWork: [{ kind: "subagent", label: "Helper" }] })] },
+  { name: "background work holds the result until it leaves the roster", seed: [...done(), ...child()], commands: [roster([{ taskId: "b1", kind: "background_task" }, { taskId: "b2", kind: "monitor" }]), childEnds(1, "completed"), roster([{ taskId: "b2", kind: "monitor" }])] },
+  { name: "a child's own task holds its result", seed: [...done(), ...child({}, [...run(1, { status: "running" }, { thread: "t2", reply: "Result k1" }), task("kk", { threadId: "t2", runId: "t2-r1", parentNodeId: "n-t2-r1", ...working, childThreadId: "t5" })])], commands: [childEnds(1, "completed"), { events: [task("kk", { threadId: "t2", runId: "t2-r1", parentNodeId: "n-t2-r1", childThreadId: "t5", completionDelivery: { state: "delivered", observedByRunId: null } })] }] },
+  { name: "a cancelled task ends interrupted and wakes nobody", seed: [...done(), ...child({ cancelledRunId: "t2-r1" })], commands: [childEnds(1, "completed")] },
+  { name: "an archived parent is told nothing", seed: [...done(), thread({ activeProviderThreadId: "pt", archivedAt: AT }), ...child()], commands: [childEnds(1, "completed")] },
+  { name: "two children end one after the other", seed: [...done(), ...child(), task("k2", { ...working, childThreadId: "t3" }), thread({ id: "t3", creationSource: "mcp", createdBy: "agent", activeProviderThreadId: "t3-pt", lineage: { parentThreadId: "t1", relationshipToParent: "subagent", rootThreadId: "t1" }, forkedFrom: { type: "node", nodeId: "k2" } }), conversation("t3-pt", "s1", "codex", { appThreadId: "t3" }), ...run(1, { status: "running" }, { thread: "t3", reply: "Result k2" })], commands: [childEnds(1, "completed"), ends(1, "failed", {}, { thread: "t3" })] },
+
+  // ---- the wake ----
+  { name: "reading results rewrites the queued wake, then cancels it", seed: [...busy({ delegatedCompletion: cohort(["k1", "k2"], "m-r2") }), task("k1"), task("k2"), ...wakeRun({ queueHeld: true }, ["k1", "k2"])], commands: [read("a", "k1"), read("b", "k1"), dispose("c", "k2"), read("d", "k2"), read("e", "k9")] },
+  { name: "reading a result no wake carries", seed: [...done(), task("k1", pending), task("k2", { runId: null, ...pending })], commands: [read("a", "k1"), dispose("b", "k2")] },
+  { name: "a wake taken in delivers and reserves the next", live: ["s1"], seed: [...busy({ delegatedCompletion: cohort(["k1"], "m-r1") }, { message: { createdBy: "agent", creationSource: "server", delegatedCompletion: { parentRunId: "r1", generation: 1, taskIds: ["k1"] } } }), task("k1"), task("k2", pending), task("k3", { ...pending, completionWake: "settled_only" })], commands: [accept("a", "m-r1"), accept("b", "m-r1"), accept("c", "gone")] },
+  { name: "the end of a wake's turn delivers it", seed: [...done({ delegatedCompletion: cohort(["k1"], "m-r2") }), task("k1"), task("k2", pending), ...wakeRun({ status: "running", queuePosition: null })], commands: [ends(2, "completed", { checkpointId: "cp" }, { message: {} })] },
+  { name: "a cancelled wake is owed again", seed: [...done({ delegatedCompletion: cohort(["k1"], "m-r2") }), task("k1"), ...wakeRun({ status: "running", queuePosition: null })], commands: [ends(2, "cancelled")] },
+
+  // ---- follow-ups ----
+  { name: "work sent to a finished child is a new task", seed: [...done(), ...answered()], commands: [send("a"), send("b", { dispatchMode: { type: "queue_after_active" } }), send("c", { createdBy: "agent", creationSource: "mcp", senderThreadId: "t2", dispatchMode: { type: "queue_after_active" } }), send("d", { text: "/compact", dispatchMode: { type: "queue_after_active" } })] },
+  { name: "a follow-up after Stop is owed a wake again", seed: [...done({ delegatedCompletion: { disposition: "stopped", nextGeneration: 2, delivery: null } }), ...child({ status: "interrupted", result: "Stopped", completedAt: AT, completionDelivery: { state: "disposed", observedByRunId: null } }, run(1, { status: "interrupted" }, { thread: "t2", reply: "Half" }))], commands: [send("a", { createdBy: "agent", creationSource: "mcp", senderThreadId: "t1" })] },
+
+  { name: "a follow-up shows its run and ends with it", seed: [...done(), ...answered(), ...followUp("k2", 2, { status: "queued", queuePosition: 1 })], commands: [...["starting", "running", "waiting"].map((status) => childEnds(2, status, { delegatedTaskId: "k2" })), childEnds(2, "completed", { delegatedTaskId: "k2" })] },
+  { name: "a held follow-up reads idle", seed: [...done(), ...answered(), ...followUp("k2", 2, { status: "queued", queuePosition: 1 })], commands: [childEnds(2, "queued", { delegatedTaskId: "k2", queueHeld: true, queuePosition: 1 }), childEnds(2, "queued", { delegatedTaskId: "k2", queuePosition: 1 })] },
+  { name: "two follow-ups end in one turn's time", seed: [...done(), ...answered(), ...followUp("k2", 2, { status: "running" }), ...followUp("k3", 3, { status: "queued", queuePosition: 1 })], commands: [childEnds(2, "completed", { delegatedTaskId: "k2" }), childEnds(3, "cancelled", { delegatedTaskId: "k3", startedAt: null })] },
+  { name: "a wake in a child continues its open follow-up", seed: [...done(), ...answered(), ...followUp("k2", 2, {})], commands: [notice("a", { source: { kind: "monitor" }, outcome: "updated", summary: "Tick" }), notice("b", { source: { kind: "command" }, outcome: "completed", summary: "Command ended" })] },
+  { name: "a wake in a finished child is a new task", seed: [...done(), ...answered()], commands: [notice("a", { source: { kind: "command" }, outcome: "completed", summary: "Command ended" })] },
+  { name: "a sibling's message to a child is work the parent waits on", seed: [...done(), ...answered(), thread({ id: "t3" })], commands: [send("a", { createdBy: "agent", creationSource: "mcp", senderThreadId: "t3" }), send("b", { createdBy: "agent", creationSource: "server", senderThreadId: "t3" })] },
+  { name: "a restart that starts again keeps the task open", seed: [...done(), ...child({}, [...run(1, { status: "cancelled" }, { thread: "t2", reply: "Half" }), ...run(2, { status: "running", restartContinuationOfRunId: "t2-r1" }, { thread: "t2", turn: null })])], commands: [childEnds(2, "failed", { restartContinuationOfRunId: "t2-r1" })] },
+  { name: "a silent last run leaves the report before it", seed: [...done(), ...child({}, [...run(1, {}, { thread: "t2", reply: "Result k1" }), ...run(2, { status: "running" }, { thread: "t2" })])], commands: [childEnds(2, "completed")] },
+  { name: "a child rewound to nothing is cancelled", seed: [...done(), ...child()], commands: [childEnds(1, "rolled_back"), childEnds(1, "failed", {}, [item("err", "error", 1_000_050, { threadId: "t2", runId: "t2-r1", nodeId: "n-t2-r1", providerThreadId: "t2-pt", status: "failed", failure: { class: "provider_error", message: "It broke", code: null, retryable: false } })])] },
+
+  // ---- forks ----
+  { name: "forks of a thread at rest", seed: [thread({ activeProviderThreadId: "pt", title: "Source", snoozedUntil: "2099-01-01T00:00:00.000Z", snoozedAt: AT, pinnedAt: AT, pinOrderKey: "a0", tags: ["x"], branch: "feature" }), session("s1"), conversation("pt", "s1"), ...stable(1, {}, { reply: "Answer 1" }), ...stable(2, { status: "failed", providerThreadId: "pw" }), conversation("pw", "s1", "codex", { nativeThreadRef: { driver: "codex", nativeId: null, strength: "weak" } }), ...run(3, { status: "rolled_back" }), ...run(4, { status: "running" })], commands: [fork("a"), fork("b", { sourcePoint: { type: "run", runId: "r2" }, title: "Second try" }), fork("c", { sourcePoint: { type: "run", runId: "r3" } }), fork("d", { sourcePoint: { type: "run", runId: "r4" } }), fork("e", { sourcePoint: { type: "run", runId: "r9" } }), fork("f", { sourcePoint: { type: "checkpoint", checkpointId: "cp-9" } }), fork("g", { targetThreadId: "t1" }), fork("h", { sideChat: true }), fork("i", { sourceThreadId: "to-h", sideChat: true }), fork("j", { sourceThreadId: "gone" })] },
+  { name: "a side chat may open during the first turn", seed: busy(), commands: [fork("a", { sideChat: true }), fork("b")] },
+  { name: "a subagent starts no side chat", seed: [...done(), ...child({}, stable(1, {}, { thread: "t2", reply: "Result k1" }))], commands: [fork("a", { sourceThreadId: "t2", sideChat: true }), fork("b", { sourceThreadId: "t2" })] },
+  { name: "a side chat waits for its worktree", seed: [thread({ worktreePath: null }), ...run(1, { status: "preparing", workspacePreparation: { type: "worktree", baseRef: "main" } }, { turn: null })], commands: [fork("a", { sideChat: true })] },
+  { name: "a limited caller forks nothing above its modes", limit: { runtimeMode: "approval-required", interactionMode: "default" }, seed: [...idle(), ...stable(2)], commands: [fork("a")] },
+  { name: "a fork merges back into an idle parent, the newest wins", seed: [...done(), ...forked(stable(1, {}, { thread: "t2", reply: "Fork answer" })), thread({ id: "t3", lineage: { parentThreadId: "t1", relationshipToParent: "fork", rootThreadId: "t1" }, forkedFrom: { type: "run", threadId: "t1", runId: "r1" } })], commands: [back("a"), back("b", { sourcePoint: { type: "run", runId: "t2-r1" } }), back("c", { sourceThreadId: "t3" }), back("d", { sourceThreadId: "t1", targetThreadId: "t2" }), back("e", { sourcePoint: { type: "run", runId: "nope" } })] },
+  { name: "a busy parent takes no merge", seed: [...busy(), ...forked(stable(1, {}, { thread: "t2" }))], commands: [back("a")] },
+  { name: "an unfinished fork has nothing to merge", seed: [...done(), ...forked(run(1, { status: "running" }, { thread: "t2" }))], commands: [back("a"), back("b", { sourcePoint: { type: "run", runId: "t2-r1" } })] },
+].map((s) => ({ settles: true, ...s }));

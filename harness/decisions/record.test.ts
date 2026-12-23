@@ -1,5 +1,5 @@
 // Runs scenarios.mjs on the TypeScript orchestrator and writes what each command stored to
-// golden.json, queue.json and threads.json.
+// golden.json, queue.json, threads.json, stops.json and delegation.json.
 // record.sh copies it into apps/server/src/orchestration-v2 of a T3 Code checkout first.
 import { it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -21,6 +21,7 @@ import * as ProviderReplayHarness from "./testkit/DecisionsHarness.ts";
 import { instances, queue, scenarios } from "./decisions-scenarios.mjs";
 import { threads } from "./decisions-threads.mjs";
 import { stops } from "./decisions-stops.mjs";
+import { delegation } from "./decisions-delegation.mjs";
 
 const plan = (target: { model: string }) =>
   target.model === "restart" ? { type: "restart_session" }
@@ -70,8 +71,10 @@ const normalizer = () => {
   return value;
 };
 
-const golden = { golden: [] as Array<unknown>, queue: [] as Array<unknown>, threads: [] as Array<unknown>, stops: [] as Array<unknown> };
-for (const [file, written] of [...(scenarios as Array<any>).map((s) => ["golden", s] as const), ...(queue as Array<any>).map((s) => ["queue", s] as const), ...(threads as Array<any>).map((s) => ["threads", s] as const), ...(stops as Array<any>).map((s) => ["stops", s] as const)]) {
+const sets = { golden: scenarios, queue, threads, stops, delegation } as Record<string, Array<any>>;
+const wanted = Object.keys(sets).filter((name) => !process.env.ONLY || process.env.ONLY.split(",").includes(name));
+const golden = Object.fromEntries(wanted.map((name) => [name, [] as Array<unknown>])) as Record<string, Array<unknown>>;
+for (const [file, written] of wanted.flatMap((name) => sets[name]!.map((s) => [name, s] as const))) {
   const scenario = JSON.parse(JSON.stringify(written).replace(/"@(\w+)"/g, (_, id) => JSON.stringify(instances.find((x: any) => x.id === id)!.capabilities)).replace(/"x\*(\d+)"/g, (_, n) => `"${"x".repeat(Number(n))}"`));
   const database = SqlitePersistence.layerMemory;
   const live = new Map<string, any>();
@@ -79,7 +82,7 @@ for (const [file, written] of [...(scenarios as Array<any>).map((s) => ["golden"
   const layer = Layer.mergeAll(
     database,
     ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest), Layer.provide(database)),
-    ProviderReplayHarness.layerWithRegistry({ name: "decisions" }, registry, { databaseLayer: database, runEffectWorker: false, session: (id: string) => {
+    ProviderReplayHarness.layerWithRegistry({ name: "decisions" }, registry, { databaseLayer: database, runEffectWorker: false, runContinuationWorker: scenario.settles === true, session: (id: string) => {
       const row = live.get(id);
       return row === undefined ? Option.none() : Option.some({ providerSession: row, hasPendingBackgroundWork: Effect.succeed(scenario.busy?.includes(id) ?? false), hasPendingBackgroundWorkForThread: () => Effect.succeed(scenario.busy?.includes(id) ?? false), ...(scenario.applies?.includes(id) ? { applyModelSelection: () => Effect.void } : {}) });
     } } as never),
@@ -98,17 +101,18 @@ for (const [file, written] of [...(scenarios as Array<any>).map((s) => ["golden"
       for (const command of scenario.commands) {
         if (command.events !== undefined) {
           yield* sink.write({ events: command.events.map((e: unknown) => decodeEvent(e)) });
-          // The server reacts on fibers of its own: done once nothing was written for a while.
+        } else {
+          const sent = orchestrator.dispatch(decodeCommand(command));
+          yield* (scenario.limit === undefined ? sent : sent.pipe(Effect.provideService(DispatchModeLimit, scenario.limit))).pipe(Effect.exit);
+        }
+        // The server reacts on fibers of its own: done once nothing was written for a while.
+        if (command.events !== undefined || scenario.settles === true)
           for (let quiet = 0, last = -1; quiet < 4; ) {
             yield* Effect.sleep("100 millis");
             const { n } = (yield* sql<{ n: number }>`SELECT (SELECT MAX(sequence) FROM orchestration_events) + (SELECT COUNT(*) FROM orchestration_v2_effect_outbox) AS n`)[0]!;
             quiet = n === last ? quiet + 1 : 0;
             last = n;
           }
-        } else {
-          const sent = orchestrator.dispatch(decodeCommand(command));
-          yield* (scenario.limit === undefined ? sent : sent.pipe(Effect.provideService(DispatchModeLimit, scenario.limit))).pipe(Effect.exit);
-        }
         const events = yield* sql<any>`SELECT sequence, command_id, event_id, stream_id, event_type, payload_json, metadata_json FROM orchestration_events WHERE sequence > ${after} ORDER BY sequence`;
         after = events.at(-1)?.sequence ?? after;
         const effects = yield* sql<any>`SELECT rowid AS n, effect_id, command_id, thread_id, payload_json FROM orchestration_v2_effect_outbox WHERE rowid > ${effectRow} ORDER BY rowid`;
@@ -120,11 +124,11 @@ for (const [file, written] of [...(scenarios as Array<any>).map((s) => ["golden"
           effects: effects.map((e: any) => ({ id: e.effect_id, command: e.command_id, thread: e.thread_id, request: JSON.parse(e.payload_json) })),
         }));
       }
-      golden[file].push({ ...written, results });
+      golden[file]!.push({ ...written, results });
     }).pipe(Effect.provide(layer as never), Effect.scoped) as never,
   );
 }
 it("writes the golden files", () => {
-  for (const file of ["golden", "queue", "threads", "stops"] as const)
-    writeFileSync(`${process.env.GOLDEN!}/${file}.json`, `{"instances":${JSON.stringify(instances)},"scenarios":[\n${golden[file].map((g) => JSON.stringify(g)).join(",\n")}\n]}\n`);
+  for (const file of wanted)
+    writeFileSync(`${process.env.GOLDEN!}/${file}.json`, `{"instances":${JSON.stringify(instances)},"scenarios":[\n${golden[file]!.map((g) => JSON.stringify(g)).join(",\n")}\n]}\n`);
 });
