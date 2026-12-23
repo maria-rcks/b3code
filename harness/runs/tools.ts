@@ -1,0 +1,97 @@
+// T3's own automation tools called by a real Claude CLI in a turn (fake API), with the credential the
+// server gives its session: open a page in the server's browser, act on it, look at it, publish a
+// page, ask for devices. Prints the results the timeline stored on each server.
+//   node runs/tools.ts [ts-src] [blood]     T3CODE_PREVIEW_BROWSER picks Blood's Chrome
+import * as http from "node:http";
+import * as path from "node:path";
+import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+
+import { createProject, dispatch, modelSelection, reportActivity, session, TERMINAL_RUN } from "../lib/client.ts";
+import { sleep } from "../lib/clock.ts";
+import { startFakeApi } from "../lib/fakeApi.ts";
+import { removeRoot, start, target } from "../lib/server.ts";
+
+const names = process.argv.length > 2 ? process.argv.slice(2) : ["ts-src", "blood"];
+const site = http.createServer((_, res) => {
+  res.setHeader("content-type", "text/html");
+  res.end("<!doctype html><title>One</title><h1>Hello</h1><button onclick=\"this.textContent='Done'\">Greet</button>");
+}).listen(5178, "127.0.0.1");
+const page = "http://127.0.0.1:5178/";
+const steps: Array<[string, object]> = [
+  ["preview_status", {}],
+  ["preview_open", { url: page }],
+  ["preview_act", { action: "click", selector: "button" }],
+  ["preview_evaluate", { expression: "document.querySelector('button').textContent" }],
+  ["preview_snapshot", {}],
+  ["preview_wait_for", { text: "never", timeoutMs: 300 }],
+  ["t3_preview_list", {}],
+  ["html_render", { html: "<!doctype html><h1>Chart</h1>", title: "Chart", height: 120 }],
+  ["html_render", { title: "Chart", height: 120 }],
+  ["device_list", {}],
+];
+
+/** What differs from run to run, and what only one browser says. */
+const settle = (text: string) => text
+  .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<uuid>")
+  .replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "<time>")
+  .replace(/tab_[\w-]+(<uuid>)?/g, "<tab>")
+  .replace(/ref=t3-[\w-]*-e(\d+)/g, "ref=e$1")
+  .replace(/"revision":\d+|\\"revision\\":\d+/g, "<revision>");
+
+const observe = async (name: string) => {
+  const seen: Record<string, string> = {};
+  const api = await startFakeApi();
+  const browser = process.env.T3CODE_PREVIEW_BROWSER;
+  const server = await start(target(name), api.port, { env: browser ? { T3CODE_PREVIEW_BROWSER: browser } : {} });
+  try {
+    const { rpc } = await session(server);
+    await reportActivity(rpc, server.project);
+    const projectId = await createProject(rpc, server.project);
+    const rows = (sql: string, ...args: string[]) => {
+      const db = new DatabaseSync(path.join(server.baseDir, "userdata/statev2.sqlite"), { readOnly: true });
+      try {
+        return db.prepare(sql).all(...args).map((r: any) => JSON.parse(r.p));
+      } finally {
+        db.close();
+      }
+    };
+    const threadId = randomUUID();
+    await rpc.call("orchestration.dispatchCommand", { type: "thread.create", commandId: randomUUID(), threadId, projectId, title: "tools", modelSelection, runtimeMode: "full-access", interactionMode: "default", branch: null, worktreePath: null, createdBy: "user", creationSource: "web" });
+    for (const [i, [tool, input]] of steps.entries()) {
+      const args = Buffer.from(JSON.stringify(input)).toString("base64url");
+      await dispatch(rpc, threadId, randomUUID(), `[[tool:mcp__t3-code__${tool}:${args}]]`);
+      for (let n = 0; n < 400; n++) {
+        const runs = rows("SELECT payload_json p FROM orchestration_v2_projection_runs WHERE thread_id = ? ORDER BY ordinal", threadId);
+        if (runs.length === i + 1 && TERMINAL_RUN.has(runs.at(-1).status)) break;
+        await sleep(100);
+      }
+      // What the model was told, from the request that followed.
+      const last = (await api.log()).filter((e: any) => e.toolResult).at(-1);
+      const items = rows("SELECT payload_json p FROM orchestration_v2_projection_turn_items WHERE thread_id = ? AND type = 'dynamic_tool' ORDER BY ordinal", threadId);
+      const item = items.at(-1);
+      seen[`${i + 1} ${tool}`] = settle(JSON.stringify({ n: items.length, status: item?.status, output: item?.output ?? null, told: last?.toolResult === true ? undefined : last?.toolResult }));
+    }
+    rpc.close();
+  } catch (error) {
+    seen.failed = String(error);
+    console.log(`${name} FAILED ${error}\n${server.output().slice(-3000)}`);
+  } finally {
+    await server.stop();
+    api.stop();
+    removeRoot(server);
+  }
+  return seen;
+};
+
+const results = [];
+for (const name of names) results.push(await observe(name));
+let differ = 0;
+for (const key of Object.keys(results[0]!)) {
+  const [a, b] = results.map((r) => r[key]);
+  if (results.length === 1 || a === b) console.log(`same    ${key}: ${a?.slice(0, 420)}`);
+  else if (++differ) console.log(`DIFFER  ${key}\n  ${names[0]}  ${a?.slice(0, 900)}\n  ${names[1]}  ${b?.slice(0, 900)}`);
+}
+console.log(`tools in a turn: ${differ} different`);
+site.close();
+process.exit(differ === 0 ? 0 : 1);
