@@ -90,11 +90,11 @@ const canon = (value) => {
 const shell = (script, cwd, extra) =>
   cp.execFileSync("/bin/sh", ["-ec", script], { cwd, env: env(extra, false), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 // `retryAt` counts from when the answer arrived, which differs between the sides: compared as seconds
-// from the start of the case, to the nearest ten.
+// from the start of the case, to the nearest ten. One more than a day ahead is a time the reply named.
 const relative = (value, from) => {
   if (Array.isArray(value)) return value.map((v) => relative(v, from));
   if (value === null || typeof value !== "object") return value;
-  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, k === "retryAt" && typeof v === "number" ? `+${Math.round((v - from) / 10_000) * 10}s` : relative(v, from)]));
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, k === "retryAt" && typeof v === "number" && v - from < 86_400_000 ? `+${Math.round((v - from) / 10_000) * 10}s` : relative(v, from)]));
 };
 const scrub = (value, from) => JSON.parse(JSON.stringify(value).replaceAll(from, "<cwd>").replace(/\/tmp\/[\w./-]+/g, "<tmp>").replace(UUID, "<uuid>"));
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/g;
