@@ -75,7 +75,7 @@ const sequences = (id: string): number[] =>
   facts.prepare("SELECT sequence FROM orchestration_events WHERE stream_id = ? ORDER BY sequence").all(id).map((row: any) => Number(row.sequence));
 
 // The TypeScript codec writes these as null where the value is absent; both decode to absent.
-const absent = new Set(["progress", "explanation"]);
+const absent = new Set(["progress", "explanation", "output"]);
 const canon = (v: any): any =>
   Array.isArray(v) ? v.map(canon) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().filter((k) => v[k] !== null || !absent.has(k)).map((k) => [k, canon(v[k])])) : v;
 const difference = (a: any, b: any, at = ""): string | null => {

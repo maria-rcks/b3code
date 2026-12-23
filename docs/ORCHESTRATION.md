@@ -13,7 +13,7 @@ STATUS.md says they landed.
 |---|---|---|
 | `Orchestrator.dispatch` | orch_core | everyone who changes a thread |
 | `EventSink`, `Commits`, `Outbox`, `Records` | orch_core | orch_run, orch_threads, reactors, mcp |
-| `Reads` | orch_read | mcp, workflows, orch_threads |
+| `Reads` | orch_thread_view | orch_output (transcripts), mcp, orch_threads |
 | `SessionHost`, `LiveSessions` | orch_run | provider packages; orch_core |
 | `Adapters` (chain) | one layer per driver: provider_claude, provider_codex, provider_acp, ... | orch_run, orch_core |
 | `Instances` | providers | orch_run, orch_core |
