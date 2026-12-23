@@ -14,7 +14,7 @@ echo '{ "defaultProvider": "fake", "defaultModel": "model-one", "compaction": { 
 blood build provider_pi.live.main -o "$dir/live"
 node "$here/fake_model.mjs" "$port" live-token >"$dir/api.log" 2>&1 &
 api=$!
-trap 'kill $api; rm -rf "$dir"' EXIT
+trap 'kill $api; rm -rf "${dir:?}"' EXIT
 sleep 1
 status=0
 env -i HOME="$dir/home" PATH="$PATH" "$dir/live" "$dir/work" "$dir/base" "$port" live-token || status=$?
