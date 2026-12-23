@@ -72,9 +72,19 @@ layer that answers from a table.
 
 ## URL and remote rules
 
-The definitions of all eight hosts (`recognizeRemote`, URL parsing, terminology,
-`packages/source-control-*/src/shared/definition.ts`) live in `pkg/forge`, written by
-`forge-github`. Host packages do not repeat them.
+The definitions of all eight hosts live in `pkg/forge`; a host is its kind (`"github"`), and an unknown
+kind behaves as the TypeScript generic definition. Pure functions, no services. Do not repeat them.
+
+| File | TypeScript | Functions |
+|---|---|---|
+| remote.blood | `packages/shared` `git.ts`, `sourceControl.ts`, `cloneUrl.ts` | `normalize_git_remote_url`, `parse_git_remote_repository`, `parse_git_remote_host`, `canonical_repository_path`, `repository_path_from_remote_url`, `is_ssh_remote`, `userless_scp_remote_host`, `clone_url_protocol`, `clone_url_for_protocol`, `without_remote_url_credentials` |
+| definition.blood | `sourceControlDefinitions` | `definition(kind)` (label, terminology, public host, actions), `recognize_remote`, `repository_key_from_remote`, `canonical_repository_key`, `repository_key_owner`, `public_host_kind`, `parse_change_request_url`, `parse_issue_url`, `parse_commit_url`, `change_request_url`, `commit_url`, `change_request_host`, `change_request_head_ref`, `repository_selector`, `issue_scope`, `issue_bindings`, `is_change_request_in_repository`, `can_read_change_request_on_host`, `repository_url_from_page` |
+| hosts.blood | each `definition.ts` | `is_change_request_reference`, `checkout_command`, `checkout_command_argument`, `canonicalize_gitcafe_url` |
+| commands.blood | `changeRequestsClosedBy` | `is_change_request_close_command`, `is_change_request_create_command`, `change_requests_closed_by` |
+| media.blood | `mediaUrl`, `rawFileUrl` | `media_url`, `raw_file_url`, `github_lfs_media_url` |
+| thread_links.blood | `threadPullRequests` | `normalize_thread_key`, `thread_link_key`, `legacy_thread_key`, `thread_chains`, `thread_pull_requests_of`, `apply_thread_link_update` |
+
+Projects and git code persist `repository_key_from_remote`, never `normalize_git_remote_url`.
 
 ## Workspace
 
