@@ -26,7 +26,7 @@ const settings: any = { providerInstances: { [driver]: { driver, enabled: true, 
 // Registry agents with behavior of their own, each the scripted agent under the name T3 knows it by.
 const bin = fs.mkdtempSync(path.join(process.env.TMPDIR ?? "/tmp", "acp-agents-"));
 if (driver === "acpRegistry") {
-  for (const id of ["hermes-acp", "vibe-acp", "copilot", "kimi"]) {
+  for (const id of ["hermes-acp", "vibe-acp", "copilot", "kimi", "mcp-acp"]) {
     const copy = path.join(bin, id);
     fs.copyFileSync(agent, copy);
     fs.chmodSync(copy, 0o755);
@@ -210,6 +210,15 @@ if (driver === "acpRegistry") {
     await woke(t, "DELEGATE", "delegated", "the agent is done");
     expect("subagent", rows("subagents", t).map((s) => s.status), ["completed"]);
     return "the background agent finished after the turn and its report got one";
+  });
+  // Blood only: the TypeScript server answers this scripted agent's `mcp/message` with -32603.
+  if (!name.startsWith("ts-")) await step("mcp over acp", async () => {
+    const t = await thread("full-access", "mcp-acp");
+    expect("run", (await ended(t, await send(t, "TOOLS"))).status, "completed");
+    expect("replies", replies(t), ["tools listed: true"]);
+    const tool = rows("turn_items", t).find((i) => i.type === "dynamic_tool");
+    expect("recovered output", [tool?.toolName, tool?.status, tool?.output != null], ["t3-code.send_to_user", "completed", true]);
+    return `T3's tools answered over ACP, and the row has the result: ${JSON.stringify(tool.output).slice(0, 80)}`;
   });
   await step("kimi outcome", async () => {
     const t = await thread("full-access", "kimi");

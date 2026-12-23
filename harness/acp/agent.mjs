@@ -20,6 +20,12 @@ const state = () => { try { return JSON.parse(fs.readFileSync(store, "utf8")); }
 const save = (s) => fs.writeFileSync(store, JSON.stringify(s));
 const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
 const update = (sessionId, u) => send({ method: "session/update", params: { sessionId, update: u } });
+const servers = new Map();
+const call = (method, params) => new Promise((resolve) => {
+  const request = nextId++;
+  asked.set(request, (result, error) => resolve(result ?? { error }));
+  send({ id: request, method, params });
+});
 const say = (sessionId, text) => update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
 // The name the script runs under picks the agent it stands in for.
 const self = path.basename(process.argv[1]);
@@ -41,6 +47,26 @@ const prompt = (id, { sessionId, prompt: blocks }) => {
   if (all.includes("needsRefinement")) {
     say(sessionId, JSON.stringify({ title: "Titled by the ACP agent", needsRefinement: false }));
     send({ id, result: { stopReason: "end_turn" } });
+  } else if (text.includes("TOOLS")) {
+    // T3's server reached over ACP itself, then a tool row without the result.
+    (async () => {
+      const server = servers.get(sessionId)?.find((s) => s.type === "acp");
+      if (server === undefined) return say(sessionId, "no MCP over ACP server");
+      const { connectionId } = await call("mcp/connect", { serverId: server.id });
+      const mcp = (method, params) => call("mcp/message", { connectionId, method, params });
+      const hello = await mcp("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "scripted", version: "1" } });
+      if (hello.error) throw new Error(`initialize: ${JSON.stringify(hello.error)}`);
+      send({ method: "mcp/message", params: { connectionId, method: "notifications/initialized" } });
+      const listed = await mcp("tools/list", {});
+      const { tools } = listed.tools ? listed : (() => { throw new Error(JSON.stringify(listed)); })();
+      const args = { message: "from the agent" };
+      await mcp("tools/call", { name: "send_to_user", arguments: args });
+      const rawInput = { ServerName: "t3-code", ToolName: "send_to_user", Arguments: args };
+      update(sessionId, { sessionUpdate: "tool_call", toolCallId: "mcp-1", title: "send_to_user", kind: "other", status: "pending", rawInput });
+      update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "mcp-1", status: "completed" });
+      await call("mcp/disconnect", { connectionId });
+      say(sessionId, `tools listed: ${tools.some((t) => t.name === "send_to_user")}`);
+    })().catch((error) => say(sessionId, String(error))).finally(() => send({ id, result: { stopReason: "end_turn" } }));
   } else if (text.includes("LATER")) {
     // A background process of the agent exits after the prompt ended.
     say(sessionId, "started");
@@ -100,16 +126,17 @@ const prompt = (id, { sessionId, prompt: blocks }) => {
 };
 
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
-  const { id, method, params, result } = JSON.parse(line);
-  if (method === undefined) return asked.get(id)?.(result);
+  const { id, method, params, result, error } = JSON.parse(line);
+  if (method === undefined) return asked.get(id)?.(result, error);
   if (method === "initialize")
-    return send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } }, authMethods: [], ...(self === "hermes-acp" ? { agentInfo: { name: "hermes-agent", version: "1.0.0" } } : {}) } });
+    return send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } }, authMethods: [], ...(self === "mcp-acp" ? { agentCapabilities: { loadSession: true, mcpCapabilities: { acp: true } } } : {}), ...(self === "hermes-acp" ? { agentInfo: { name: "hermes-agent", version: "1.0.0" } } : {}) } });
   if (method === "_kiro/config/template")
     return send({ id, result: { configOptions: [{ id: "mode", type: "select", currentValue: "one", options: ["one", "two"].map((value) => ({ value, name: value })) }] } });
   if (method === "session/new") {
     const s = state();
     const sessionId = `scripted-${s.next++}`;
     save(s);
+    servers.set(sessionId, params.mcpServers);
     return send({ id, result: { sessionId, ...(options ? { configOptions: options } : {}) } });
   }
   if (method === "session/load") {
