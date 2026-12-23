@@ -95,6 +95,27 @@ export const connectGroups: Group[] = [
         t.http(`HTTP POST ${tickets}`, "POST", tickets, { label, ignore, headers: { authorization: `DPoP ${token}`, ...(proof ? { dpop: proof } : {}) } });
       await ticket("dpop: ticket", mine("POST", `${origin}${tickets}`, { token }));
       await ticket("dpop: ticket without proof");
+      // Sockets cannot set headers, so their proof travels in the query and names the ticket. Only a
+      // ticket asked for the RPC socket is bound to the key.
+      const opens = (ticketValue: string, query: string) =>
+        new Promise<boolean>((resolve) => {
+          const open = new WebSocket(`${origin.replace(/^http/, "ws")}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(ticketValue)}${query}`);
+          open.addEventListener("open", () => (open.close(), resolve(true)), { once: true });
+          open.addEventListener("error", () => resolve(false), { once: true });
+        });
+      const mintFor = async (route: string, label: string) =>
+        (await t.http(`HTTP POST ${tickets}`, "POST", route, { label, ignore, headers: { authorization: `DPoP ${token}`, dpop: mine("POST", `${origin}${route}`, { token }) } }))?.body?.ticket as string;
+      const rpcTicket = await mintFor(`${tickets}/rpc`, "dpop: ticket for the RPC socket");
+      const proofFor = (ticketValue: string, named = ticketValue) => `&dpop=${encodeURIComponent(mine("GET", `${origin}/ws`, { token: named }))}`;
+      const upgrade = proofFor(rpcTicket);
+      const sockets = {
+        bare: await opens(rpcTicket, ""),
+        namesAnotherToken: await opens(rpcTicket, proofFor(rpcTicket, token)),
+        proven: await opens(rpcTicket, upgrade),
+        replayed: await opens(rpcTicket, upgrade),
+        unnamedTicketBare: await opens(await mintFor(tickets, "dpop: ticket with no use"), ""),
+      };
+      t.check(`HTTP POST ${tickets}`, "dpop: an RPC socket needs its own unused proof", !sockets.bare && !sockets.namesAnotherToken && sockets.proven && !sockets.replayed, sockets);
 
       await exchange("dpop: renew without proof", await form(token, access));
       await exchange("dpop: renew with another key", await form(token, access), other("POST", url));
