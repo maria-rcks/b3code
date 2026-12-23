@@ -1,0 +1,479 @@
+/// Pi in the chain of drivers: one session per call of `run`, between `orch_model.SessionHost` and
+/// the `pi` process its thread owns.
+namespace provider_pi;
+
+pub const DRIVER: str = "pi"
+
+/// SIGTERM's grace, as the TypeScript client gives it.
+const KILL_GRACE_MS: u64 = 1_000
+/// Pi repeats images in a record, so one line can hold sixteen of the largest.
+const MAX_RECORD_BYTES: u64 = 232_000_000
+/// How often a host without a wake descriptor is asked for calls.
+const UNWAKEABLE_POLL_MS: u64 = 50
+
+/// What a session needs from the server around it. Every call may touch the disk.
+pub shareable service Host {
+    /// Endpoint and `Authorization` header of T3's MCP server for this thread, or two empty strings.
+    fn mcp_access(thread_id: str, instance_id: str) -> (str, str)
+    /// Where a `ChatAttachment` (as wire JSON) is saved.
+    fn attachment_path(attachment: std.json.Value) -> Option<str>
+    fn extracted_text_path(path: str) -> Option<str>
+    /// Asks for a turn that owns work Pi started by itself; `false` when the server cannot give one,
+    /// and the session then stops it.
+    fn offer_wake(provider_session_id: str, app_thread_id: str, provider_thread_id: str) -> bool
+    fn warn(thread_id: str, message: str)
+}
+
+/// Continuation turns have no way into the orchestrator yet, so `offer_wake` declines (docs/GAPS.md).
+pub layer Pi.Host: Host needs { mcp.Credentials, core.Config, std.sys.Fs, std.sys.Stdio } {
+    fn mcp_access(thread_id: str, instance_id: str) -> (str, str) {
+        let issued = mcp.Credentials.issue(mcp.Issue { thread_id: thread_id.clone(), provider_instance_id: instance_id.clone() })
+        (issued.endpoint, issued.authorization_header)
+    }
+    fn attachment_path(attachment: std.json.Value) -> Option<str> {
+        let decoded = try from_wire<contracts.ChatAttachment>(attachment)
+        match decoded {
+            .Ok(a) => assets.attachment_path(core.Config.paths().attachments_dir, a)
+            .Err(_) => .None
+        }
+    }
+    fn extracted_text_path(path: str) -> Option<str> {
+        let sibling = "$path.txt"
+        if std.sys.Fs.exists(sibling) ?? false { .Some(sibling) } else { .None }
+    }
+    fn offer_wake(_provider_session_id: str, _app_thread_id: str, _provider_thread_id: str) -> bool { false }
+    fn warn(thread_id: str, message: str) { std.sys.Stdio.eprintln("pi [$thread_id]: $message") }
+}
+
+pub layer Pi.Adapters: orch_model.Adapters needs {
+    orch_model.Adapters, orch_model.SessionHost, Host, processes.AgentScope, core.Config, agentproc.Os, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    /// Context windows Pi reported, by instance and model.
+    let windows: std.sync.Shared<std.sync.Mutex<Map<str, u64>>> = no_windows()
+
+    fn list(mut out: Vec<orch_model.DriverInfo>) {
+        out.push(orch_model.DriverInfo { driver: DRIVER.clone() })
+        orch_model.Adapters.list(mut out)
+    }
+    fn capabilities(at: orch_model.Instance) -> contracts.OrchestrationV2ProviderCapabilities fails { orch_model.AdapterError } {
+        if at.driver != DRIVER { return orch_model.Adapters.capabilities(at)? }
+        try { from_wire<contracts.OrchestrationV2ProviderCapabilities>(capabilities())? } catch { contracts.DecodeError { at: byte, expected } => fail misfit("Pi's capability record", byte, expected) }
+    }
+    /// Pi takes a model, a thinking level and a service tier with each turn.
+    fn plan_selection(at: orch_model.Instance, current: contracts.ModelSelection, target: contracts.ModelSelection, caps: contracts.OrchestrationV2ProviderCapabilities) -> orch_model.SelectionPlan fails { orch_model.AdapterError } {
+        if at.driver != DRIVER { return orch_model.Adapters.plan_selection(at, current, target, caps)? }
+        .ApplyOnNextTurn
+    }
+    fn needs_own_turn(at: orch_model.Instance, words: str, provider_thread_id: str) -> bool {
+        if at.driver == DRIVER { false } else { orch_model.Adapters.needs_own_turn(at, words, provider_thread_id) }
+    }
+    fn context_window(at: orch_model.Instance, selection: contracts.ModelSelection, cwd: Option<str>) -> Option<i64> {
+        if at.driver != DRIVER { return orch_model.Adapters.context_window(at, selection, cwd) }
+        let key = window_key(at.instance_id, selection.model)
+        std.sync.Shared.with_mutex(windows, { mut w => if w.lookup(key) is .Some(size) { Option<i64>.Some(size.to_i64()) } else { Option<i64>.None } })
+    }
+    fn run(input: orch_model.OpenSession) fails { orch_model.AdapterError } {
+        if input.instance.driver != DRIVER { return orch_model.Adapters.run(input)? }
+        run_session(input, windows)?
+    }
+}
+
+fn no_windows() -> std.sync.Shared<std.sync.Mutex<Map<str, u64>>> { std.sync.Shared.new_mutex<Map<str, u64>>(Map.new()) }
+fn window_key(instance: str, model: str) -> str { "$instance\n$model" }
+
+// ---- contract values ---------------------------------------------------------------------------
+
+fn wire<T: contracts.Codec>(x: T) -> std.json.Value { parsed(contracts.encode(x)) ?? .Null }
+
+fn from_wire<T: contracts.Codec>(v: std.json.Value) -> T fails { contracts.DecodeError } {
+    let words = encode(v)
+    contracts.decode<T>(words)?
+}
+
+fn Obj.put<T: contracts.Codec>(mut o: Obj, key: str, value: Option<T>) { if value is .Some(v) { o.v(key, wire(v)) } }
+
+fn misfit(what: str, at: u64, expected: str) -> orch_model.AdapterError {
+    orch_model.AdapterError.of(.Protocol, DRIVER, "$what does not fit the contract", "expected $expected at byte $at")
+}
+
+// ---- the process behind a session --------------------------------------------------------------
+
+struct Slot {
+    proc: agentproc.Proc
+    unit: str
+    /// Why its stdout ended, once it has.
+    ended: str = ""
+}
+
+/// A running session: its processes, the events not handed over yet and the open tickets.
+struct Running {
+    id: str
+    thread_id: str
+    slots: Vec<Slot> = []
+    events: Vec<contracts.ProviderAdapterV2Event> = []
+    tickets: Map<u64, TicketFor> = Map.new()
+    closing: Option<u64> = .None
+    /// The server wants no more events.
+    unwanted: bool = false
+    broke: str = ""
+}
+
+/// What a ticket asked, for its reply and its error's text.
+struct TicketFor {
+    tag: orch_model.AdapterErrorTag
+    subject: str
+}
+
+fn Running.start(mut r: Running, launch: Launch) -> u64 needs { processes.AgentScope, agentproc.Os } fails { Failure } {
+    let path = launch.env.get("PATH") ?? ""
+    let scoped = processes.AgentScope.wrap(processes.Wrap { command: launch.program.clone(), args: launch.args.clone(), name: "pi", thread_id: r.thread_id.clone(), path })
+    let spec = agentproc.Spec.new(scoped.command)
+    spec.args = scoped.args.clone()
+    spec.cwd = launch.cwd.clone()
+    spec.env = launch.env.clone().into_entries()
+    spec.limits = agentproc.Limits { max_line: MAX_RECORD_BYTES, max_pending_input: MAX_RECORD_BYTES, kill_grace_ms: KILL_GRACE_MS }
+    let proc = try { agentproc.spawn(spec)? } catch { agentproc.SpawnError { program, code } => fail rpc_failure("spawn", "cannot start $program (errno $code)") }
+    r.slots.push(Slot { proc, unit: scoped.unit.clone() })
+    r.slots.len()
+}
+
+fn Running.read(mut r: Running, process: u64, mut lines: Vec<str>) needs { agentproc.Os } {
+    let at = process - 1
+    if !r.slots[at].ended.is_empty() { return }
+    r.slots[at].proc.pump(mut lines)
+    if r.slots[at].proc.finished() is .Some(exit) {
+        r.slots[at].ended = if exit.code is .Some(code) { "pi process exited with code $code" } else { "pi process closed stdout" }
+    }
+}
+
+/// Waits for something to do on `process`, or for a call when `wake` is a descriptor.
+fn Running.wait(mut r: Running, process: u64, wait_ms: u64, wake: i32, now_ms: u64) needs { agentproc.Os } {
+    let limit = std.num.min<u64>(wait_ms, 3_600_000)
+    if r.slots[process - 1].proc.tick(now_ms) is .Some(due) { limit = std.num.min(limit, if due > now_ms { due - now_ms } else { 0 }) }
+    let watches = r.slots[process - 1].proc.watches()
+    let first = std.os.poll_batch(wake, std.os.POLLIN)
+    for i in 0..watches.len() {
+        first.items[i + 1] = std.os.PollFd { fd: watches[i].fd, events: if watches[i].write { std.os.POLLOUT } else { std.os.POLLIN }, revents: 0i16 }
+    }
+    // An interrupted or failed poll only means an early read.
+    let _ = try std.os.Libc.poll(mut first, std.ffi.CNfds.from_u64(watches.len() + 1), limit.to_i32())
+}
+
+fn mono_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Ends a process: SIGTERM, a second to clean up, then SIGKILL, and what it left in its scope.
+fn Running.end(mut r: Running, process: u64) needs { processes.AgentScope, agentproc.Os, std.sys.Clock } {
+    let at = process - 1
+    if r.slots[at].ended.is_empty() {
+        r.slots[at].proc.terminate(mono_ms())
+        let ignored: Vec<str> = []
+        while r.slots[at].ended.is_empty() {
+            let _ = r.slots[at].proc.tick(mono_ms())
+            r.slots[at].proc.wait(20)
+            r.read(process, mut ignored)
+            ignored.clear()
+        }
+    }
+    let unit = std.mem.take(mut r.slots[at].unit)
+    if !unit.is_empty() { processes.AgentScope.stop(unit) }
+}
+
+/// Hands buffered events over, in order.
+fn publish(run: view std.sync.Shared<std.sync.Mutex<Running>>) needs { orch_model.SessionHost } {
+    let (id, events) = std.sync.Shared.with_mutex(run, { mut r => (r.id.clone(), std.mem.take(mut r.events)) })
+    if events.is_empty() { return }
+    if !orch_model.SessionHost.emit(id, events) { std.sync.Shared.with_mutex(run, { mut r => r.unwanted = true }) }
+}
+
+layer Link.Live(run: view std.sync.Shared<std.sync.Mutex<Running>>): Link needs {
+    orch_model.SessionHost, Host, processes.AgentScope, agentproc.Os, std.sys.Clock, std.sys.Random,
+} {
+    fn spawn(launch: Launch) -> u64 fails { Failure } {
+        match move std.sync.Shared.with_mutex(run, { mut r => try r.start(launch) }) {
+            .Ok(process) => process
+            .Err(f) => fail f
+        }
+    }
+    fn send(process: u64, line: str) -> bool {
+        std.sync.Shared.with_mutex(run, { mut r => (try r.slots[process - 1].proc.send(line)).is_ok() })
+    }
+    fn poll(process: u64, wait_ms: u64, for_calls: bool, mut lines: Vec<str>) -> Stream {
+        std.sync.Shared.with_mutex(run, { mut r => r.read(process, mut lines) })
+        let (id, ended) = std.sync.Shared.with_mutex(run, { mut r => (r.id.clone(), r.slots[process - 1].ended.clone()) })
+        if !ended.is_empty() { return .Closed(ended) }
+        if !lines.is_empty() { return .Open }
+        publish(run)
+        if wait_ms == 0 { return .Open }
+        let wake: i32 = if for_calls { orch_model.SessionHost.wake_fd(id) } else { -1 }
+        let wait = if for_calls && wake < 0 { std.num.min<u64>(wait_ms, UNWAKEABLE_POLL_MS) } else { wait_ms }
+        let now = mono_ms()
+        std.sync.Shared.with_mutex(run, { mut r => r.wait(process, wait, wake, now) })
+        std.sync.Shared.with_mutex(run, { mut r => r.read(process, mut lines) })
+        let closed = std.sync.Shared.with_mutex(run, { mut r => r.slots[process - 1].ended.clone() })
+        if closed.is_empty() { .Open } else { .Closed(closed) }
+    }
+    fn stop(process: u64) { std.sync.Shared.with_mutex(run, { mut r => r.end(process) }) }
+    fn now() -> i64 { core.now_ms() }
+    fn unique() -> str { core.uuid() }
+    fn emit(event: std.json.Value) {
+        let decoded = try from_wire<contracts.ProviderAdapterV2Event>(event)
+        match move decoded {
+            .Ok(typed_event) => std.sync.Shared.with_mutex(run, { mut r => r.events.push(typed_event.clone()) })
+            .Err(bad) => {
+                let thread = std.sync.Shared.with_mutex(run, { mut r => r.thread_id.clone() })
+                Host.warn(thread, "event ${text(event, "type")} does not fit the contract: expected ${bad.expected} at byte ${bad.at}")
+            }
+        }
+    }
+    fn ended(error: Option<str>) {
+        publish(run)
+        if error is .Some(why) { std.sync.Shared.with_mutex(run, { mut r => r.broke = why.clone() }) }
+    }
+    fn next_call() -> Option<Call> {
+        publish(run)
+        let id = std.sync.Shared.with_mutex(run, { mut r => r.id.clone() })
+        loop {
+            let .Some(ticket) = orch_model.SessionHost.next(id) else { return .None }
+            let asked = request_of(ticket.op)
+            if asked.op == "close" {
+                std.sync.Shared.with_mutex(run, { mut r => r.closing = .Some(ticket.id) })
+                return .Some(Call { ticket: ticket.id, op: "close", input: .Null })
+            }
+            if asked.op.is_empty() {
+                orch_model.SessionHost.reply(ticket.id, .Failed(orch_model.AdapterError.of(.Unsupported, DRIVER, "this operation", "")))
+                continue
+            }
+            std.sync.Shared.with_mutex(run, { mut r => r.tickets.insert(ticket.id, TicketFor { tag: asked.tag, subject: asked.subject.clone() }) })
+            return .Some(Call { ticket: ticket.id, op: asked.op.clone(), input: asked.input.clone() })
+        }
+    }
+    fn answer(ticket: u64, outcome: Outcome) {
+        // An answer follows the events that led to it.
+        publish(run)
+        let asked = std.sync.Shared.with_mutex(run, { mut r => r.tickets.shift_remove(ticket) })
+        if asked is .Some(t) { orch_model.SessionHost.reply(ticket, reply_of(t, outcome)) }
+    }
+    fn wake(app_thread_id: str, provider_thread_id: str, _serial: u64) -> bool {
+        let id = std.sync.Shared.with_mutex(run, { mut r => r.id.clone() })
+        Host.offer_wake(id, app_thread_id, provider_thread_id)
+    }
+    fn attachment_path(attachment: std.json.Value) -> Option<str> { Host.attachment_path(attachment) }
+    fn extracted_text_path(path: str) -> Option<str> { Host.extracted_text_path(path) }
+}
+
+// ---- operations --------------------------------------------------------------------------------
+
+struct Request {
+    /// The adapter's name for it; "" when Pi does not have it.
+    op: str
+    tag: orch_model.AdapterErrorTag = .Unsupported
+    subject: str = ""
+    input: std.json.Value = .Null
+}
+
+fn turn_record(t: orch_model.TurnInput) -> std.json.Value {
+    let o = obj()
+    o.v("appThread", wire(t.app_thread))
+    o.s("threadId", t.thread_id)
+    o.s("runId", t.run_id)
+    o.v("runOrdinal", std.json.Value.from_i64(t.run_ordinal))
+    o.v("providerTurnOrdinal", std.json.Value.from_i64(t.provider_turn_ordinal))
+    o.s("attemptId", t.attempt_id)
+    o.s("rootNodeId", t.root_node_id)
+    o.v("providerThread", wire(t.provider_thread))
+    o.v("message", wire(t.message))
+    o.v("modelSelection", wire(t.model_selection))
+    o.v("runtimePolicy", wire(t.runtime_policy))
+    o.done()
+}
+
+fn turns_record(turns: Vec<contracts.OrchestrationV2ProviderTurn>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for t in turns { out.push(wire(t)) }
+    list(out)
+}
+
+fn target_record(target: orch_model.RollbackTarget) -> std.json.Value {
+    match target {
+        .ThreadStart { checkpoint_id } => {
+            let o = typed("thread_start")
+            o.s("checkpointId", checkpoint_id)
+            o.done()
+        }
+        .ProviderTurn { checkpoint_id, provider_turn, .. } => {
+            let o = typed("provider_turn")
+            o.s("checkpointId", checkpoint_id)
+            o.v("providerTurn", wire(provider_turn))
+            o.done()
+        }
+    }
+}
+
+fn request_of(op: orch_model.SessionOp) -> Request {
+    let o = obj()
+    match op {
+        .EnsureThread { thread_id, model_selection, runtime_policy, existing, .. } => {
+            o.s("threadId", thread_id)
+            o.v("modelSelection", wire(model_selection))
+            o.v("runtimePolicy", wire(runtime_policy))
+            o.put("existingProviderThread", existing)
+            Request { op: "ensureThread", tag: .EnsureThread, subject: thread_id.clone(), input: o.done() }
+        }
+        .ResumeThread { provider_thread, thread_id, .. } => {
+            o.v("providerThread", wire(provider_thread))
+            o.maybe("threadId", thread_id)
+            Request { op: "resumeThread", tag: .ResumeThread, subject: provider_thread.id.value.clone(), input: o.done() }
+        }
+        .StartTurn(t) => Request { op: "startTurn", tag: .TurnStart, subject: t.run_id.clone(), input: turn_record(t) }
+        .CompactThread(t) => Request { op: "compactThread", tag: .TurnStart, subject: t.run_id.clone(), input: turn_record(t) }
+        .SteerTurn(s) => {
+            o.v("providerThread", wire(s.provider_thread))
+            o.s("providerTurnId", s.provider_turn_id)
+            o.v("message", wire(s.message))
+            Request { op: "steerTurn", tag: .SteerRun, subject: s.run_id.clone(), input: o.done() }
+        }
+        .InterruptTurn { provider_thread, provider_turn_id, request_runtime_restart } => {
+            o.v("providerThread", wire(provider_thread))
+            o.s("providerTurnId", provider_turn_id)
+            o.b("requestRuntimeRestart", request_runtime_restart)
+            Request { op: "interruptTurn", tag: .Interrupt, subject: provider_turn_id.clone(), input: o.done() }
+        }
+        .RespondToRuntimeRequest { request_id, decision, answers_json, .. } => {
+            o.s("requestId", request_id)
+            o.put("decision", decision)
+            if answers_json is .Some(a) { o.v("answers", parsed(a) ?? .Null) }
+            Request { op: "respondToRuntimeRequest", tag: .RuntimeRequestResponse, subject: request_id.clone(), input: o.done() }
+        }
+        .ReadThreadSnapshot { provider_thread } => {
+            o.v("providerThread", wire(provider_thread))
+            Request { op: "readThreadSnapshot", tag: .ReadThreadSnapshot, subject: provider_thread.id.value.clone(), input: o.done() }
+        }
+        .RollbackThread { provider_thread, target, provider_thread_turns } => {
+            o.v("providerThread", wire(provider_thread))
+            o.v("target", target_record(target))
+            o.v("providerThreadTurns", turns_record(provider_thread_turns))
+            Request { op: "rollbackThread", tag: .RollbackThread, subject: provider_thread.id.value.clone(), input: o.done() }
+        }
+        .ForkThread(f) => {
+            o.v("sourceProviderThread", wire(f.source_provider_thread))
+            o.v("sourceProviderTurns", turns_record(f.source_provider_turns ?? []))
+            o.maybe("providerTurnId", f.provider_turn_id)
+            o.s("targetThreadId", f.target_thread_id)
+            o.maybe("ownerNodeId", f.owner_node_id)
+            Request { op: "forkThread", tag: .ForkThread, subject: f.source_provider_thread.id.value.clone(), input: o.done() }
+        }
+        .HasBackgroundWork { provider_thread_id, include_subagents } => {
+            o.maybe("id", provider_thread_id)
+            o.b("includeSubagents", include_subagents)
+            Request { op: "hasPendingBackgroundWorkForThread", tag: .Protocol, input: o.done() }
+        }
+        .Close => Request { op: "close" }
+        _ => Request { op: "" }
+    }
+}
+
+fn reply_of(asked: TicketFor, outcome: Outcome) -> orch_model.SessionReply {
+    match outcome {
+        .Failed(f) => {
+            let error = orch_model.AdapterError.of(asked.tag, DRIVER, if asked.tag == .Protocol { f.detail } else { asked.subject }, f.message())
+            if !f.reason.is_empty() { error.reason = .Some(f.reason.clone()) }
+            .Failed(error)
+        }
+        .Done(value) => {
+            if value.is_null() { return .Done }
+            if value.as_bool() is .Some(b) { return .Flag(b) }
+            let made = try thread_or_snapshot(value)
+            match move made {
+                .Ok(reply) => reply
+                .Err(bad) => .Failed(misfit("Pi's answer", bad.at, bad.expected))
+            }
+        }
+    }
+}
+
+fn thread_or_snapshot(value: std.json.Value) -> orch_model.SessionReply fails { contracts.DecodeError } {
+    if !has(value, "messages") { return .Thread(from_wire<contracts.OrchestrationV2ProviderThread>(value)?) }
+    let messages: Vec<contracts.OrchestrationV2ConversationMessage> = []
+    for m in items_at(value, "messages") { messages.push(from_wire<contracts.OrchestrationV2ConversationMessage>(m)?) }
+    .Snapshot(orch_model.ThreadSnapshot {
+        provider_thread: from_wire<contracts.OrchestrationV2ProviderThread>(get(value, "providerThread"))?
+        messages
+    })
+}
+
+// ---- a session ---------------------------------------------------------------------------------
+
+fn session_config(input: orch_model.OpenSession) -> Config needs { Host, core.Config } {
+    let settings = parsed(input.instance.config_json) ?? .Null
+    let env = agentproc.Env.empty()
+    for line in core.Config.environ() { if split_at(line, "=") is .Some((name, value)) { env.set(name, value) } }
+    for pair in input.instance.environment { env.set(pair.0, pair.1) }
+    let (endpoint, authorization) = Host.mcp_access(input.thread_id, input.instance.instance_id)
+    let binary = trim(text(settings, "binaryPath"))
+    Config {
+        instance_id: input.instance.instance_id.clone()
+        binary: if binary.is_empty() { "pi" } else { binary }
+        launch_args: text(settings, "launchArgs")
+        env
+        server_cwd: core.Config.info().cwd
+        cache_dir: core.Config.paths().caches_dir
+        mcp_endpoint: endpoint
+        mcp_authorization: authorization
+    }
+}
+
+fn open_record(input: orch_model.OpenSession) -> std.json.Value {
+    let o = obj()
+    o.s("threadId", input.thread_id)
+    o.s("providerSessionId", input.provider_session_id)
+    o.v("modelSelection", wire(input.model_selection))
+    o.v("runtimePolicy", wire(input.runtime_policy))
+    o.maybe("initialNativeThreadId", input.initial_native_thread_id)
+    o.done()
+}
+
+const TRAITS: orch_model.SessionTraits = orch_model.SessionTraits { can_resume_after_restart: true, background_tasks_end_with_process: true, compact_thread: true }
+
+fn run_session(input: orch_model.OpenSession, windows: view std.sync.Shared<std.sync.Mutex<Map<str, u64>>>) needs {
+    orch_model.SessionHost, Host, processes.AgentScope, core.Config, agentproc.Os, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} fails { orch_model.AdapterError } {
+    let config = session_config(input)
+    let run = std.sync.Shared.new_mutex(Running { id: input.provider_session_id.clone(), thread_id: input.thread_id.clone() })
+    defer std.sync.Shared.release_mutex(move run)
+    let refusal = ""
+    provide { Link.Live(run) } { refusal = drive(input, move config, run, windows) }
+    let (closing, broke, left) = std.sync.Shared.with_mutex(run, { mut r => (r.closing, r.broke.clone(), r.tickets.keys()) })
+    for ticket in left { orch_model.SessionHost.reply(ticket, .Failed(orch_model.AdapterError.of(.SessionStopped, DRIVER, "", ""))) }
+    if closing is .Some(ticket) { orch_model.SessionHost.reply(ticket, .Done) }
+    if !refusal.is_empty() { fail orch_model.AdapterError.of(.OpenSession, DRIVER, input.provider_session_id, refusal) }
+    if closing.is_none() && !broke.is_empty() { fail orch_model.AdapterError.of(.EventStream, DRIVER, input.provider_session_id, broke) }
+}
+
+/// Runs the session to its end. Returns why it could not open, or "".
+fn drive(input: orch_model.OpenSession, move config: Config, run: view std.sync.Shared<std.sync.Mutex<Running>>, windows: view std.sync.Shared<std.sync.Mutex<Map<str, u64>>>) -> str needs { World, orch_model.SessionHost } {
+    let opened = try Adapter.open(open_record(input), move config)
+    let a = match move opened {
+        .Ok(made) => made
+        .Err(f) => return f.message()
+    }
+    let session = try from_wire<contracts.OrchestrationV2ProviderSession>(a.provider_session())
+    match move session {
+        .Ok(s) => orch_model.SessionHost.opened(input.provider_session_id, orch_model.OpenedSession { session: s, traits: TRAITS })
+        .Err(bad) => {
+            a.close()
+            return "the session record does not fit the contract: expected ${bad.expected} at byte ${bad.at}"
+        }
+    }
+    let known: u64 = 0
+    while !a.is_over() {
+        a.round(IDLE_POLL_MS)
+        let found = a.known_windows()
+        if found.len() != known {
+            known = found.len()
+            found.for_each { model, size => std.sync.Shared.with_mutex(windows, { mut w => w.insert(window_key(input.instance.instance_id, model), size) }) }
+        }
+        if std.sync.Shared.with_mutex(run, { mut r => r.unwanted }) { break }
+    }
+    a.close()
+    ""
+}

@@ -16,6 +16,7 @@ touches a child `needs { agentproc.Os }`.
 | `p.finished()` | `Exit { code, signal }` once the child ended and stdout is drained. |
 | `p.stderr_tail()` | The newest `stderr_tail` bytes of stderr. |
 | `p.stop(now_ms)` then `p.tick(now_ms)` | Close stdin, then SIGTERM, then SIGKILL on the group. `tick` returns the next deadline; call it while the child runs too, for the tree reads below. |
+| `p.terminate(now_ms)` | SIGTERM at once with stdin left open, then SIGKILL after `kill_grace_ms`. |
 | `p.kill()` | SIGKILL the group and everything else the child started, now. |
 | `p.work()`, `p.settle()` | Optional: read the child's tree every second only while it works. Call `work` when a prompt is sent and `settle` when its turn ends. |
 | `p.wait(timeout_ms)` | Blocking poll on one child, for callers without a loop and for tests. |
