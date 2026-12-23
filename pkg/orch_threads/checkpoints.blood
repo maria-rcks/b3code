@@ -1,0 +1,440 @@
+/// The checkpoints a run records (`CheckpointService.ts`, `CheckpointCaptureService.ts`): the root
+/// scope, the baseline before a turn, and the `checkpoint.capture` effect after it.
+///
+/// A capture holds its folder's lock, so two threads sharing one never stage it at once. Tracked
+/// repositories inside a workspace do not get scopes of their own yet (docs/GAPS.md).
+namespace orch_threads
+
+const BASELINE_BUDGET_MS: u64 = 5000
+
+/// Folders being captured or restored, and how often a capture of each ran out of time.
+pub struct Folders { busy: Set<str>, timeouts: Map<str, u64> }
+
+pub fn empty_folders() -> Folders {
+    let busy: Set<str> = []
+    let timeouts: Map<str, u64> = Map.new()
+    Folders { busy, timeouts }
+}
+
+pub shareable service FolderLocks {
+    /// Waits until no one else captures or restores `cwd`.
+    fn acquire(cwd: str)
+    fn release(cwd: str)
+    fn timeouts(cwd: str) -> u64
+    /// Counts a capture that ran out of time; any other outcome clears the count.
+    fn finished(cwd: str, timed_out: bool)
+}
+
+priv fn take_folder(mut f: Folders, cwd: str) -> bool { f.busy.insert(cwd.clone()) }
+
+priv fn note_capture(mut f: Folders, cwd: str, timed_out: bool) {
+    if !timed_out {
+        let _ = f.timeouts.remove(cwd)
+        return
+    }
+    let before = f.timeouts.lookup(cwd) ?? 0
+    f.timeouts.insert(cwd.clone(), before + 1)
+}
+
+pub layer FolderLocks.Live: FolderLocks needs { std.tasks.Tasks } {
+    let held: std.sync.Shared<std.sync.Mutex<Folders>> = std.sync.Shared.new_mutex<Folders>(empty_folders())
+
+    fn acquire(cwd: str) {
+        while !std.sync.Shared.with_mutex(held, { mut f => take_folder(mut f, cwd) }) {
+            let _ = try std.tasks.sleep(std.time.millis(20))
+        }
+    }
+    fn release(cwd: str) { std.sync.Shared.with_mutex(held, { mut f => { let _ = f.busy.remove(cwd) } }) }
+    fn timeouts(cwd: str) -> u64 { std.sync.Shared.with_mutex(held, { mut f => f.timeouts.lookup(cwd) ?? 0 }) }
+    fn finished(cwd: str, timed_out: bool) { std.sync.Shared.with_mutex(held, { mut f => note_capture(mut f, cwd, timed_out) }) }
+}
+
+pub bundle CheckpointNeeds = { orch_model.EventSink, FolderLocks, store.Store, core.Bus, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio }
+
+/// Whether `cwd` is inside a git work tree. `.None` when git could not say, which is not proof that
+/// there is no repository.
+priv fn repository(cwd: str) -> Option<bool> needs { core.Bus, std.sys.Process, std.sys.Clock } {
+    let r = try git("CheckpointStore.isGitRepository", GitCmd { cwd: cwd.clone(), args: ["rev-parse", "--is-inside-work-tree"], allow_nonzero: true })
+    let .Ok(out) = r else { return .None }
+    if out.code == 0 { return .Some(out.text().trim() == "true") }
+    if out.err.contains("not a git repository") { .Some(false) } else { .None }
+}
+
+/// The scope of a run's own folder. Its id depends only on the thread.
+pub fn root_scope(thread_id: str, run_id: str, root_node_id: str, provider_thread_id: str, cwd: str, created_at: contracts.DateTime) -> contracts.OrchestrationV2CheckpointScope {
+    contracts.OrchestrationV2CheckpointScope {
+        id: contracts.CheckpointScopeId { value: orch_model.checkpoint_scope_id(thread_id, "root") },
+        thread_id: contracts.ThreadId { value: thread_id.clone() },
+        run_id: .Some(contracts.RunId { value: run_id.clone() }),
+        node_id: contracts.NodeId { value: root_node_id.clone() },
+        parent_scope_id: .None,
+        provider_thread_id: .Some(contracts.ProviderThreadId { value: provider_thread_id.clone() }),
+        kind: .RootRun,
+        ordinal_within_parent: 0,
+        advances_app_run_count: true,
+        cwd: cwd.clone(),
+        created_at,
+    }
+}
+
+priv fn capture_locked(cwd: str, ref: str, previous_ref: str, budget_ms: u64) -> Option<Range> needs { FolderLocks, core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { GitError } {
+    let done = try capture(Capture { cwd: cwd.clone(), ref: ref.clone(), previous_ref: previous_ref.clone(), stage_timeout_ms: budget_ms })
+    match done {
+        .Ok(range) => {
+            FolderLocks.finished(cwd, false)
+            range.clone()
+        }
+        .Err(e) => {
+            // A baseline running out of its short budget is not a post-turn capture timing out.
+            FolderLocks.finished(cwd, e.timed_out)
+            fail e.clone()
+        }
+    }
+}
+
+/// The snapshot before a turn. It never fails the turn: without one, the turn's checkpoint lists no
+/// files. After two captures of the folder ran out of time it is not tried.
+pub fn capture_baseline(scope: contracts.OrchestrationV2CheckpointScope, ordinal_within_scope: u64) needs { CheckpointNeeds } {
+    let cwd: str = scope.cwd.clone()
+    if FolderLocks.timeouts(cwd) >= 2 {
+        std.sys.Stdio.eprintln("Checkpoint baseline skipped after repeated capture timeouts in $cwd")
+        return
+    }
+    FolderLocks.acquire(cwd)
+    let done = try baseline_now(cwd, checkpoint_ref(scope.id.value, ordinal_within_scope))
+    FolderLocks.release(cwd)
+    if done is .Err(e) && !e.unsupported { std.sys.Stdio.eprintln("Checkpoint baseline failed in $cwd: ${e.detail}") }
+}
+
+priv fn baseline_now(cwd: str, ref: str) needs { FolderLocks, core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { GitError } {
+    if !(repository(cwd) is .Some(true)) || has_checkpoint(cwd, ref)? { return }
+    let _ = capture_locked(cwd, ref, "", BASELINE_BUDGET_MS)?
+}
+
+priv fn checkpoint_record(scope: contracts.OrchestrationV2CheckpointScope, run_id: Option<str>, node_id: str, ordinal: i64, app_ordinal: Option<i64>, status: contracts.OrchestrationV2CheckpointStatus, files: Vec<contracts.OrchestrationV2CheckpointFileSummary>, at: contracts.DateTime) -> contracts.OrchestrationV2Checkpoint {
+    let parent: Option<contracts.CheckpointId> = .None
+    if !(run_id is .None) && ordinal > 0 { parent = .Some(contracts.CheckpointId { value: orch_model.checkpoint_id(scope.id.value, "${ordinal - 1}") }) }
+    let run: Option<contracts.RunId> = .None
+    if run_id is .Some(r) { run = .Some(contracts.RunId { value: r.clone() }) }
+    contracts.OrchestrationV2Checkpoint {
+        id: contracts.CheckpointId { value: orch_model.checkpoint_id(scope.id.value, "$ordinal") },
+        thread_id: contracts.ThreadId { value: scope.thread_id.value.clone() },
+        scope_id: contracts.CheckpointScopeId { value: scope.id.value.clone() },
+        run_id: run,
+        node_id: contracts.NodeId { value: node_id.clone() },
+        parent_checkpoint_id: parent,
+        ordinal_within_scope: ordinal,
+        app_run_ordinal: app_ordinal,
+        ref: contracts.CheckpointRef { value: checkpoint_ref(scope.id.value, ordinal.to_u64()) },
+        status,
+        files: files.clone(),
+        captured_at: at,
+    }
+}
+
+/// A baseline's record, as the snapshot left it. Side chats share a parent's folder and record a
+/// missing one without touching git.
+priv fn materialize(scope: contracts.OrchestrationV2CheckpointScope, ordinal: i64, node_id: str, at: contracts.DateTime, force_missing: bool) -> contracts.OrchestrationV2Checkpoint needs { core.Bus, std.sys.Process, std.sys.Clock } {
+    let status: contracts.OrchestrationV2CheckpointStatus = .Missing
+    if !force_missing {
+        let found = repository(scope.cwd)
+        if found is .None { status = .Error }
+        if found is .Some(true) {
+            match (try has_checkpoint(scope.cwd, checkpoint_ref(scope.id.value, ordinal.to_u64()))) {
+                .Ok(exists) => status = if exists { .Ready } else { .Missing },
+                .Err(_) => status = .Error,
+            }
+        }
+    }
+    checkpoint_record(scope, .None, node_id, ordinal, .None, status, [], at)
+}
+
+/// The files the turn changed: the diff against the checkpoint before it, without what arrived
+/// through git. A summary that cannot be computed is empty.
+priv fn turn_files(scope: contracts.OrchestrationV2CheckpointScope, ordinal: i64, range: Option<Range>) -> Vec<contracts.OrchestrationV2CheckpointFileSummary> needs { core.Bus, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let previous = checkpoint_ref(scope.id.value, if ordinal > 0 { (ordinal - 1).to_u64() } else { 0 })
+    let next = checkpoint_ref(scope.id.value, ordinal.to_u64())
+    let exists: bool = false
+    if range is .Some(r) {
+        if r.unchanged { return [] }
+        exists = true
+    } else {
+        exists = has_checkpoint(scope.cwd, previous) ?? false
+    }
+    if !exists { return [] }
+    let numstat = try diff(Diff { cwd: scope.cwd.clone(), from_ref: previous.clone(), to_ref: next.clone(), numstat: true, range: range.clone() })
+    let .Ok(out) = numstat else {
+        std.sys.Stdio.eprintln("Checkpoint diff summary failed for ${scope.cwd}")
+        return []
+    }
+    // A pull or rebase can change thousands of files the turn did not write.
+    let found = try authored_paths(scope.cwd, previous, next, range.clone())
+    let files: Vec<contracts.OrchestrationV2CheckpointFileSummary> = []
+    for f in parse_numstat(out) {
+        if found is .Ok(.Some(authored)) && is_git_import(f, authored) { continue }
+        files.push(contracts.OrchestrationV2CheckpointFileSummary { path: f.path.clone(), kind: "modified", additions: f.additions.to_i64(), deletions: f.deletions.to_i64() })
+    }
+    files
+}
+
+/// The run's own checkpoint, taken now.
+priv fn capture_run(scope: contracts.OrchestrationV2CheckpointScope, run_id: str, node_id: str, ordinal: i64, at: contracts.DateTime, force_missing: bool) -> contracts.OrchestrationV2Checkpoint needs { CheckpointNeeds } {
+    let found: Option<bool> = if force_missing { .Some(false) } else { repository(scope.cwd) }
+    if !(found is .Some(true)) {
+        let status: contracts.OrchestrationV2CheckpointStatus = if found is .None { .Error } else { .Missing }
+        return checkpoint_record(scope, .Some(run_id.clone()), node_id, ordinal, .Some(ordinal), status, [], at)
+    }
+    let previous: str = if ordinal > 0 { checkpoint_ref(scope.id.value, (ordinal - 1).to_u64()) } else { "" }
+    let done = try capture_locked(scope.cwd, checkpoint_ref(scope.id.value, ordinal.to_u64()), previous, 30_000)
+    match done {
+        .Ok(range) => checkpoint_record(scope, .Some(run_id.clone()), node_id, ordinal, .Some(ordinal), .Ready, turn_files(scope, ordinal, range.clone()), at)
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Checkpoint capture failed for ${scope.cwd}: ${e.detail}")
+            let status: contracts.OrchestrationV2CheckpointStatus = if e.unsupported { .Missing } else { .Error }
+            checkpoint_record(scope, .Some(run_id.clone()), node_id, ordinal, .Some(ordinal), status, [], at)
+        }
+    }
+}
+
+/// What the effect reads before it touches git.
+priv struct CaptureTarget {
+    thread_found: bool = false,
+    side_chat: bool = false,
+    records: Option<contracts.OrchestrationV2ThreadProjection> = .None,
+    preserved: Vec<i64> = [],
+    driver: str = "",
+}
+
+priv fn read_target(mut d: db.Db, thread_id: str, run_id: str, scope_id: str) -> CaptureTarget needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let out = CaptureTarget {}
+    let thread = orch_core.find_thread(mut d, thread_id)?
+    let .Some(t) = thread else { return out }
+    out.thread_found = true
+    out.side_chat = t.lineage.side_chat is .Some(true)
+    out.records = orch_core.records(mut d, thread_id, [.Runs, .Nodes, .CheckpointScopes], orch_model.Filter { run_ids: .Some([run_id.clone()]), node_run_id: .Some(run_id.clone()) })?
+    let rows = db.query(mut d, "SELECT ordinal_within_scope FROM orchestration_v2_projection_checkpoints WHERE thread_id = ? AND scope_id = ? AND (status = 'ready' OR (status IN ('missing', 'error') AND run_id IS NOT NULL))", [db.text(thread_id), db.text(scope_id)])?
+    out.preserved = [rows.int(i, 0) for i in 0..rows.len()]
+    let provider = db.query(mut d, "SELECT json_extract(p.payload_json, '$$.driver') FROM orchestration_v2_projection_provider_threads p JOIN orchestration_v2_projection_runs r ON r.provider_thread_id = p.provider_thread_id WHERE r.run_id = ?", [db.text(run_id)])?
+    out.driver = provider.text(0, 0)
+    out
+}
+
+priv fn read_stop_items(mut d: db.Db, thread_id: str, run_id: str) -> Option<contracts.OrchestrationV2ThreadProjection> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    orch_core.records(mut d, thread_id, [.TurnItems, .Runs], orch_model.Filter { run_ids: .Some([run_id.clone()]), turn_item_types: .Some(["run_interrupt_request", "run_interrupt_result"]), turn_item_statuses: .Some(["completed", "interrupted"]), turn_item_run_ids: .Some([.Some(run_id.clone())]) })?
+}
+
+priv fn settled_status(s: contracts.OrchestrationV2RunStatus) -> bool { s is .Completed || s is .Interrupted || s is .Cancelled }
+
+priv fn decoded_item(json: str) -> Option<contracts.OrchestrationV2TurnItem> {
+    let done = try contracts.decode<contracts.OrchestrationV2TurnItem>(std.bytes.of_str(json).view_of())
+    match done { .Ok(v) => .Some(v.clone()), .Err(_) => .None }
+}
+
+priv struct Ids { thread_id: str, run_id: str, node_id: str, provider_thread_id: str, provider_turn_id: str, driver: str }
+
+priv fn item_common(ids: Ids, id: str, parent: str, ordinal: i64, status: str, title: str, at: str) -> str {
+    let turn: str = if ids.provider_turn_id.is_empty() { "null" } else { contracts.encode(ids.provider_turn_id.clone()) }
+    let parent_id: str = if parent.is_empty() { "null" } else { contracts.encode(parent.clone()) }
+    let name: str = if title.is_empty() { "null" } else { contracts.encode(title.clone()) }
+    "\"id\":${contracts.encode(id.clone())},\"threadId\":${contracts.encode(ids.thread_id.clone())},\"runId\":${contracts.encode(ids.run_id.clone())},\"nodeId\":${contracts.encode(ids.node_id.clone())},\"providerThreadId\":${contracts.encode(ids.provider_thread_id.clone())},\"providerTurnId\":$turn,\"nativeItemRef\":null,\"parentItemId\":$parent_id,\"ordinal\":$ordinal,\"status\":\"$status\",\"title\":$name,\"startedAt\":\"$at\",\"completedAt\":\"$at\",\"updatedAt\":\"$at\""
+}
+
+priv fn checkpoint_item(ids: Ids, c: contracts.OrchestrationV2Checkpoint, run_ordinal: i64, at: str) -> Option<contracts.OrchestrationV2TurnItem> {
+    let id = orch_model.native_item_id("turn-item", ids.driver, "checkpoint:${c.id.value}")
+    let files: str = "["
+    for i in 0..c.files.len() {
+        if i > 0 { files.push(",") }
+        files.push(contracts.encode(c.files[i]))
+    }
+    files.push("]")
+    decoded_item("{${item_common(ids, id, "", run_ordinal * 100 + 99, "completed", "", at)},\"type\":\"checkpoint\",\"checkpointId\":${contracts.encode(c.id.value.clone())},\"scopeId\":${contracts.encode(c.scope_id.value.clone())},\"files\":$files}")
+}
+
+priv fn interrupt_result(ids: Ids, reason: str, run_ordinal: i64, at: str) -> Option<contracts.OrchestrationV2TurnItem> {
+    let id = orch_model.run_signal_turn_item_id(ids.run_id, "interrupt-result")
+    let parent = orch_model.run_signal_turn_item_id(ids.run_id, "interrupt-request")
+    let message: str = if reason.is_empty() { "Run stopped by the provider." } else { reason.clone() }
+    decoded_item("{${item_common(ids, id, parent, run_ordinal * 100 + 98, "interrupted", "Interrupted", at)},\"type\":\"run_interrupt_result\",\"message\":${contracts.encode(message)}}")
+}
+
+priv fn item_event(ids: Ids, instance: str, item: contracts.OrchestrationV2TurnItem, at: contracts.DateTime) -> contracts.OrchestrationV2DomainEvent needs { std.sys.Random } {
+    .TurnItemUpdated(contracts.OrchestrationV2DomainEventTurnItemUpdated {
+        id: contracts.EventId { value: orch_model.new_event_id(ids.thread_id, .None) },
+        thread_id: contracts.ThreadId { value: ids.thread_id.clone() },
+        run_id: .Some(contracts.RunId { value: ids.run_id.clone() }),
+        node_id: .Some(contracts.NodeId { value: ids.node_id.clone() }),
+        driver: .Some(contracts.ProviderDriverKind { value: ids.driver.clone() }),
+        provider_instance_id: .Some(contracts.ProviderInstanceId { value: instance.clone() }),
+        occurred_at: at,
+        payload: item.clone(),
+    })
+}
+
+priv fn captured_event(thread_id: str, driver: str, instance: str, c: contracts.OrchestrationV2Checkpoint, at: contracts.DateTime) -> contracts.OrchestrationV2DomainEvent needs { std.sys.Random } {
+    let run: Option<contracts.RunId> = .None
+    if c.run_id is .Some(r) { run = .Some(contracts.RunId { value: r.value.clone() }) }
+    .CheckpointCaptured(contracts.OrchestrationV2DomainEventCheckpointCaptured {
+        id: contracts.EventId { value: orch_model.new_event_id(thread_id, .None) },
+        thread_id: contracts.ThreadId { value: thread_id.clone() },
+        run_id: run,
+        node_id: .Some(contracts.NodeId { value: c.node_id.value.clone() }),
+        driver: .Some(contracts.ProviderDriverKind { value: driver.clone() }),
+        provider_instance_id: .Some(contracts.ProviderInstanceId { value: instance.clone() }),
+        occurred_at: at,
+        payload: c.clone(),
+    })
+}
+
+/// The `checkpoint.capture` effect. `.Err` holds why it should be tried again.
+pub fn run_capture(thread_id: str, run_id: str, scope_id: str) -> Result<(), str> needs { CheckpointNeeds } {
+    let loaded = try store.read { mut d => read_target(mut d, thread_id, run_id, scope_id)? }
+    let .Ok(target) = loaded else { return .Err("The run could not be read.") }
+    if !target.thread_found { return .Err("Thread $thread_id does not exist.") }
+    let .Some(records) = target.records else { return .Err("Thread $thread_id does not exist.") }
+    if records.runs.is_empty() { return .Err("The persisted checkpoint capture target is incomplete or was discarded.") }
+    let run = records.runs[0].clone()
+    // A checkpoint on a settled run proves this at-least-once effect already committed.
+    if !(run.checkpoint_id is .None) && settled_status(run.status) { return .Ok(()) }
+    // Rollback uses the same lane and can precede a retry; keep the restored folder.
+    if run.status is .RolledBack { return .Ok(()) }
+    let root: Option<contracts.OrchestrationV2ExecutionNode> = .None
+    for n in records.nodes { if run.root_node_id is .Some(id) && n.id.value == id.value { root = .Some(n.clone()) } }
+    let scope: Option<contracts.OrchestrationV2CheckpointScope> = .None
+    for s in records.checkpoint_scopes { if s.id.value == scope_id { scope = .Some(s.clone()) } }
+    let .Some(node) = root else { return .Err("The persisted checkpoint capture target is incomplete or was discarded.") }
+    let .Some(folder) = scope else { return .Err("The persisted checkpoint capture target is incomplete or was discarded.") }
+    let rooted: bool = node.checkpoint_scope_id is .Some(s) && s.value == folder.id.value
+    if !(run.status is .Waiting || settled_status(run.status)) || !rooted || target.driver.is_empty() { return .Err("The persisted checkpoint capture target is incomplete or was discarded.") }
+
+    let at = contracts.DateTime { epoch_ms: core.now_ms() }
+    let ordinal = run.ordinal
+    let baseline_ordinal: i64 = if ordinal > 1 { ordinal - 1 } else { 0 }
+    let instance: str = run.provider_instance_id.value.clone()
+    let baselines: Vec<contracts.OrchestrationV2Checkpoint> = []
+    FolderLocks.acquire(folder.cwd)
+    // Root records come in this order: a client that takes the latest ordinal-0 baseline gets the thread's.
+    if baseline_ordinal != 0 && !target.preserved.contains(0) { baselines.push(materialize(folder, 0, node.id.value, run.requested_at, target.side_chat)) }
+    if !target.preserved.contains(baseline_ordinal) { baselines.push(materialize(folder, baseline_ordinal, node.id.value, run.requested_at, target.side_chat)) }
+    let checkpoint = capture_run(folder, run_id, node.id.value, ordinal, at, target.side_chat)
+    FolderLocks.release(folder.cwd)
+
+    let events: Vec<contracts.OrchestrationV2DomainEvent> = []
+    for b in baselines { events.push(captured_event(thread_id, target.driver, instance, b, at)) }
+    let thread: str = thread_id.clone()
+    let run_key: str = run_id.clone()
+    // Stop and deletion may commit while git captures, so the run is read again, and the write
+    // refused if it moved meanwhile.
+    for _attempt in 0..5 {
+        match finalize_capture(thread, run_key, target.driver, events, checkpoint, at) {
+            .Ok(true) => return .Ok(())
+            .Ok(false) => ()
+            .Err(e) => return .Err(e.clone())
+        }
+    }
+    .Err("The run kept changing while its checkpoint was recorded.")
+}
+
+/// `.Ok(false)` when the run changed under the write.
+priv fn finalize_capture(thread_id: str, run_id: str, driver: str, baselines: Vec<contracts.OrchestrationV2DomainEvent>, checkpoint: contracts.OrchestrationV2Checkpoint, at: contracts.DateTime) -> Result<bool, str> needs { CheckpointNeeds } {
+    let loaded = try store.read { mut d => read_stop_items(mut d, thread_id, run_id)? }
+    let .Ok(found) = loaded else { return .Err("The run could not be read.") }
+    let .Some(now) = found else { return .Ok(true) }
+    if now.runs.is_empty() { return .Ok(true) }
+    let run = now.runs[0].clone()
+    if !(run.active_attempt_id is .Some(_)) { return .Ok(true) }
+    let waiting: bool = run.status is .Waiting
+    if !waiting && !settled_status(run.status) { return .Ok(true) }
+    // A Stop accepted once the provider's turn had ended stored only its request: the terminal
+    // already wrote `completed` or `waiting`. That Stop still wins here.
+    let stopped: bool = false
+    let requested: bool = false
+    let reason: str = ""
+    if waiting || run.status is .Completed {
+        for item in now.turn_items {
+            if item is .RunInterruptResult(_) { stopped = true }
+            if item is .RunInterruptRequest(r) {
+                requested = true
+                reason = r.message.clone()
+            }
+        }
+    }
+    let stop_wins = requested && !stopped
+    let settles = waiting || stop_wins
+    let attempt: str = ""
+    if run.active_attempt_id is .Some(a) { attempt = a.value.clone() }
+    let at_text = core.iso(at.epoch_ms)
+    let events: Vec<contracts.OrchestrationV2DomainEvent> = [e.clone() for e in baselines]
+    events.push(captured_event(thread_id, driver, run.provider_instance_id.value, checkpoint, at))
+
+    let ids = Ids { thread_id: thread_id.clone(), run_id: run_id.clone(), node_id: checkpoint.node_id.value.clone(), provider_thread_id: "", provider_turn_id: "", driver: driver.clone() }
+    if run.provider_thread_id is .Some(p) { ids.provider_thread_id = p.value.clone() }
+    let node = stored_node(thread_id, run_id)
+    if node is .Some(n) && n.provider_turn_id is .Some(t) { ids.provider_turn_id = t.value.clone() }
+    let instance: str = run.provider_instance_id.value.clone()
+    let .Some(item) = checkpoint_item(ids, checkpoint, run.ordinal, at_text) else { return .Err("The checkpoint item does not decode.") }
+    events.push(item_event(ids, instance, item, at))
+    if stop_wins && interrupt_result(ids, reason, run.ordinal, at_text) is .Some(result) { events.push(item_event(ids, instance, result.clone(), at)) }
+
+    let next = contracts.OrchestrationV2Run { ..run.clone() }
+    // Left out so the cohort written since this capture read the run is kept.
+    next.delegated_completion = .None
+    next.checkpoint_id = .Some(contracts.CheckpointId { value: checkpoint.id.value.clone() })
+    if settles {
+        next.status = if stop_wins { .Interrupted } else { .Completed }
+        next.completed_at = .Some(at)
+    }
+    events.push(.RunUpdated(contracts.OrchestrationV2DomainEventRunUpdated {
+        id: contracts.EventId { value: orch_model.new_event_id(thread_id, .None) },
+        thread_id: contracts.ThreadId { value: thread_id.clone() },
+        run_id: .Some(contracts.RunId { value: run_id.clone() }),
+        node_id: .Some(contracts.NodeId { value: checkpoint.node_id.value.clone() }),
+        provider_instance_id: .Some(contracts.ProviderInstanceId { value: instance.clone() }),
+        occurred_at: at,
+        payload: next,
+    }))
+    if settles && node is .Some(n) {
+        let done = contracts.OrchestrationV2ExecutionNode { ..n.clone() }
+        done.status = if stop_wins { .Interrupted } else { .Completed }
+        done.completed_at = .Some(at)
+        done.checkpoint_scope_id = .Some(contracts.CheckpointScopeId { value: checkpoint.scope_id.value.clone() })
+        events.push(.NodeUpdated(contracts.OrchestrationV2DomainEventNodeUpdated {
+            id: contracts.EventId { value: orch_model.new_event_id(thread_id, .None) },
+            thread_id: contracts.ThreadId { value: thread_id.clone() },
+            run_id: .Some(contracts.RunId { value: run_id.clone() }),
+            node_id: .Some(contracts.NodeId { value: n.id.value.clone() }),
+            provider_instance_id: .Some(contracts.ProviderInstanceId { value: instance.clone() }),
+            occurred_at: at,
+            payload: done,
+        }))
+    }
+    let guard: orch_model.Guard = .RunCurrent { thread_id: thread_id.clone(), run_id: run_id.clone(), attempt_id: attempt, status: run.status, unless_interrupt: .None }
+    let command: str = "command:effect:checkpoint.capture:$run_id"
+    match (try orch_model.EventSink.write(orch_model.Write { events, guard, command_id: .Some(command) })) {
+        .Ok(w) => .Ok(w.committed)
+        .Err(e) => .Err(e.message.clone())
+    }
+}
+
+priv fn read_node(mut d: db.Db, thread_id: str, run_id: str) -> Option<contracts.OrchestrationV2ThreadProjection> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    orch_core.records(mut d, thread_id, [.Nodes], orch_model.Filter { node_run_id: .Some(run_id.clone()) })?
+}
+
+/// The run's root node.
+priv fn stored_node(thread_id: str, run_id: str) -> Option<contracts.OrchestrationV2ExecutionNode> needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    let loaded = try store.read { mut d => read_node(mut d, thread_id, run_id)? }
+    let .Ok(.Some(records)) = loaded else { return .None }
+    for n in records.nodes { if n.parent_node_id is .None { return .Some(n.clone()) } }
+    .None
+}
+
+pub layer Checkpoints.Effects: orch_model.Effects needs { orch_model.Effects, CheckpointNeeds } {
+    fn run(e: orch_model.Effect, will_retry: bool) -> orch_model.EffectEnd {
+        match e.request {
+            .CheckpointCapture(r) => match run_capture(e.thread_id, r.run_id.value, r.scope_id.value) {
+                .Ok(_) => .Done
+                .Err(why) => .Failed { error: why.clone() }
+            }
+            _ => orch_model.Effects.run(e, will_retry)
+        }
+    }
+}
