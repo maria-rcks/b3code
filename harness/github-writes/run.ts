@@ -36,7 +36,7 @@ interface Recorded {
 const clean = (value: any, ids: Map<string, string>): unknown => {
   if (Array.isArray(value)) return value.map((v) => clean(v, ids));
   if (value !== null && typeof value === "object")
-    return Object.fromEntries(Object.entries(value).filter(([k]) => k !== "cause" && k !== "stack" && k !== "fetchedAt" && k !== "staleAt" && k !== "observedAt").map(([k, v]) => [k, clean(v, ids)]));
+    return Object.fromEntries(Object.entries(value).filter(([k]) => k !== "cause" && k !== "stack" && k !== "fetchedAt" && k !== "staleAt" && k !== "observedAt" && k !== "expiresAt").map(([k, v]) => [k, clean(v, ids)]));
   if (typeof value !== "string") return value;
   let text = value;
   for (const [id, name] of ids) text = text.replaceAll(id, name);
