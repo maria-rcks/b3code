@@ -1,0 +1,611 @@
+/// Linking this environment to a T3 Connect account and answering the relay about it
+/// (`cloud/CloudLink.ts`).
+///
+/// `lock` covers every change to what is stored about the link together with the tunnel client that
+/// follows from it, so an unlink and a relink never leave half of each.
+///
+/// Covers [[Registration]], [[Link]], [[Link.Live]], [[local_origin]].
+namespace remote
+
+/// What became of telling the relay about this machine's tunnel.
+pub enum Registration {
+    NotLinked
+    /// Something newer replaced the config meanwhile.
+    Superseded
+    /// The relay no longer accepts the link. Linking again is the person's choice.
+    Revoked
+    RecoveryRequired { config: contracts.RelayManagedEndpointRuntimeConfig }
+    Ready { status: TunnelStatus }
+}
+
+pub shareable service Link {
+    /// Signs what the relay needs to link this environment, always for this server's own address.
+    fn link_proof(request: contracts.RelayLinkProofRequest) -> str fails { LinkError }
+    fn apply_relay_config(payload: contracts.RelayEnvironmentConfigRequest) -> contracts.EnvironmentCloudRelayConfigResult fails { LinkError }
+    fn state() -> contracts.EnvironmentCloudLinkStateResult fails { LinkError }
+    fn unlink() -> contracts.EnvironmentCloudRelayConfigResult fails { LinkError }
+    fn update_preferences(input: contracts.EnvironmentCloudPreferencesRequest) -> contracts.EnvironmentCloudLinkStateResult fails { LinkError }
+    fn update_live_activity(enabled: bool) -> bool fails { LinkError }
+    fn answer_health(proof: str) -> contracts.RelayEnvironmentHealthResponse fails { LinkError }
+    fn mint(proof: str) -> contracts.RelayEnvironmentMintResponse fails { LinkError }
+    /// Makes the link `t3 connect` asked for. `.None` when it no longer wants one.
+    fn reconcile(origin: str) -> Option<LinkMode> fails { LinkError }
+    /// `patient` keeps starting a tunnel client that fails for passing reasons.
+    fn register(origin: str, patient: bool) -> Registration fails { LinkError }
+    /// Asks for a new tunnel. `expected` skips a request about one that was already replaced.
+    fn recover(origin: str, expected: Option<contracts.RelayManagedEndpointRuntimeConfig>, patient: bool) -> bool fails { LinkError }
+    /// Starts the stored tunnel if the relay confirmed it for exactly this address.
+    fn start_confirmed(origin: str) -> bool fails { LinkError }
+    /// Gives a tunnel of the CLI's link back at shutdown: Cloudflare bills for it while nobody is home.
+    fn release() -> bool fails { LinkError }
+}
+
+priv bundle Hold = {
+    core.Config, core.Secrets, core.Spawner, core.Identity, environment.Environment, SigningKey, Tunnel, Reachability, CliTokens,
+    Credentials, Access, Net, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+}
+
+pub layer Link.Live: Link needs { Hold } {
+    let lock: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    let preferences: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn link_proof(request: contracts.RelayLinkProofRequest) -> str fails { LinkError } {
+        allowed()?
+        make_link_proof(request)?
+    }
+    fn apply_relay_config(payload: contracts.RelayEnvironmentConfigRequest) -> contracts.EnvironmentCloudRelayConfigResult fails { LinkError } {
+        allowed()?
+        apply_from_client(lock, payload)?
+    }
+    fn state() -> contracts.EnvironmentCloudLinkStateResult fails { LinkError } { read_state("Could not read environment relay configuration.")? }
+    fn unlink() -> contracts.EnvironmentCloudRelayConfigResult fails { LinkError } {
+        match (std.sync.Shared.with_mutex(lock, { mut _l => try remove_link() })) { .Ok(r) => r.clone(), .Err(e) => fail e.clone() }
+    }
+    fn update_preferences(input: contracts.EnvironmentCloudPreferencesRequest) -> contracts.EnvironmentCloudLinkStateResult fails { LinkError } {
+        allowed()?
+        if std.sync.Shared.with_mutex(preferences, { mut _p => try save_preferences(input) }) is .Err(e) { fail e.clone() }
+        read_state("Could not read environment cloud preferences.")?
+    }
+    fn update_live_activity(enabled: bool) -> bool fails { LinkError } {
+        allowed()?
+        match (std.sync.Shared.with_mutex(lock, { mut _l => try push_live_activity(enabled) })) { .Ok(b) => b, .Err(e) => fail e.clone() }
+    }
+    fn answer_health(proof: str) -> contracts.RelayEnvironmentHealthResponse fails { LinkError } {
+        allowed()?
+        health_answer(proof)?
+    }
+    fn mint(proof: str) -> contracts.RelayEnvironmentMintResponse fails { LinkError } {
+        allowed()?
+        mint_answer(proof)?
+    }
+    fn reconcile(origin: str) -> Option<LinkMode> fails { LinkError } {
+        if Access.refusal().is_some() { return .None }
+        match (std.sync.Shared.with_mutex(lock, { mut _l => try link_as_wished(origin) })) { .Ok(m) => m, .Err(e) => fail e.clone() }
+    }
+    fn register(origin: str, patient: bool) -> Registration fails { LinkError } {
+        if Access.refusal().is_some() { return .NotLinked }
+        register_tunnel(lock, origin, patient)?
+    }
+    fn recover(origin: str, expected: Option<contracts.RelayManagedEndpointRuntimeConfig>, patient: bool) -> bool fails { LinkError } {
+        if Access.refusal().is_some() { return false }
+        recover_tunnel(lock, origin, expected, patient)?
+    }
+    fn start_confirmed(origin: str) -> bool fails { LinkError } {
+        if Access.refusal().is_some() { return false }
+        match (std.sync.Shared.with_mutex(lock, { mut _l => try start_if_confirmed(origin) })) { .Ok(b) => b, .Err(e) => fail e.clone() }
+    }
+    fn release() -> bool fails { LinkError } { release_tunnel()? }
+}
+
+priv fn allowed() needs { Access } fails { LinkError } { if Access.refusal() is .Some(message) { fail .Refused { message } } }
+
+const UNREADABLE: str = "Could not read environment relay configuration."
+
+/// The server's address as a program on this machine opens it. A server bound to one network address has
+/// no loopback origin, and a tunnel to it is refused.
+pub fn local_origin() -> str needs { core.Config, std.sys.Fs } {
+    let info = core.Config.info()
+    let host = info.host ?? "127.0.0.1"
+    let shown = if host == "0.0.0.0" || host == "::" || host == "localhost" { "127.0.0.1" } else { host.clone() }
+    "http://$shown:${bound_port(info)}"
+}
+/// `--port 0` lets the system choose; the runtime record says what it chose.
+priv fn bound_port(info: core.ServerInfo) -> i64 needs { std.sys.Fs } {
+    if info.port != 0 { return info.port.to_i64() }
+    let text: Option<str> = try std.sys.Fs.read_text(info.paths.runtime_state)
+    match (try std.json.Value.parse(text ?? "")) { .Ok(v) => number_at(v, "port") ?? 0, .Err(_) => 0 }
+}
+
+priv fn own_origin() -> contracts.RelayManagedEndpointOrigin needs { core.Config, std.sys.Fs } fails { LinkError } {
+    let .Some(o) = parse_local_origin(local_origin()) else { fail .Internal { message: "Could not resolve the local server origin.", cause: "" } }
+    if !is_loopback_host(o.origin.local_http_host) { fail .BadLocalOrigin }
+    o.origin.clone()
+}
+
+// Proofs this environment signs.
+
+priv fn environment_name() -> str needs { core.Identity } { "t3-env:${core.Identity.environment_id()}" }
+priv fn this_environment() -> contracts.EnvironmentId needs { core.Identity } { contracts.EnvironmentId { value: core.Identity.environment_id() } }
+
+priv fn signed(typ: str, claims: str, failed: str) -> str needs { SigningKey } fails { LinkError } {
+    SigningKey.sign(typ, claims) catch { SignError { .. } => fail .Internal { message: failed.clone(), cause: "the environment's signing key cannot be used" } }
+}
+
+priv fn make_link_proof(q: contracts.RelayLinkProofRequest) -> str needs { Hold } fails { LinkError } {
+    let managed = q.endpoint.provider_kind is .CloudflareTunnel
+    if !managed && !(q.endpoint.provider_kind is .Manual) { fail .BadEndpoint }
+    // The tunnel must reach this server, so the caller's own idea of the origin is ignored.
+    let origin = own_origin()?
+    // Only the relay's clock is borrowed; the relay still checks and spends the challenge.
+    let at = challenge_time(q.challenge) ?? core.now_ms() / 1000
+    let claims = contracts.RelayEnvironmentLinkProofPayload {
+        iss: environment_name(),
+        aud: normal_issuer(q.relay_issuer),
+        sub: core.Identity.environment_id(),
+        jti: core.uuid(),
+        iat: at,
+        exp: at + 300,
+        challenge: q.challenge.clone(),
+        descriptor: environment.Environment.descriptor(),
+        environment_id: this_environment(),
+        environment_public_key: SigningKey.public_key().trim(),
+        endpoint: q.endpoint.clone(),
+        origin,
+        scopes: if managed { [.AgentActivityNotifications, .ManagedTunnels] } else { [.AgentActivityNotifications] },
+    }
+    signed(LINK_PROOF, contracts.encode(claims), "Failed to sign cloud link JWT.")?
+}
+
+/// What a recovery proof is for: naming the tunnel in use, or asking for a new one.
+priv fn recovery_proof(user: str, relay: str, tunnel_id: Option<str>, origin: contracts.RelayManagedEndpointOrigin) -> str needs { Hold } fails { LinkError } {
+    let issuer = secret_text(RELAY_ISSUER, UNREADABLE)? ?? relay.clone()
+    let at = core.now_ms() / 1000
+    let claims: contracts.RelayManagedEndpointRecoveryProofPayload = match tunnel_id {
+        .Some(id) => .Register(contracts.RelayManagedEndpointRecoveryProofPayloadRegister {
+            iss: environment_name(), aud: normal_issuer(issuer), sub: core.Identity.environment_id(), jti: core.uuid(), iat: at, exp: at + 60,
+            environment_id: this_environment(), cloud_user_id: user.clone(), tunnel_id: id.clone(), origin: origin.clone(),
+        })
+        .None => .Recover(contracts.RelayManagedEndpointRecoveryProofPayloadRecover {
+            iss: environment_name(), aud: normal_issuer(issuer), sub: core.Identity.environment_id(), jti: core.uuid(), iat: at, exp: at + 60,
+            environment_id: this_environment(), cloud_user_id: user.clone(), origin: origin.clone(),
+        })
+    }
+    signed(TUNNEL_RECOVERY, contracts.encode(claims), "Could not sign the managed tunnel recovery request.")?
+}
+
+// What is stored.
+
+priv fn secret_text(name: str, failed: str) -> Option<str> needs { core.Secrets } fails { LinkError } {
+    match (try read_text(name)) { .Ok(v) => v.clone(), .Err(e) => fail stored(failed, e) }
+}
+priv fn keep(name: str, value: str, failed: str) needs { core.Secrets } fails { LinkError } { if (try write_text(name, value)) is .Err(e) { fail stored(failed, e) } }
+priv fn drop_secrets(names: [str], failed: str) needs { core.Secrets } fails { LinkError } {
+    for n in names { if (try core.Secrets.remove(n)) is .Err(e) { fail stored(failed, e) } }
+}
+
+const NOT_SAVED: str = "Could not persist environment relay configuration."
+
+priv fn result_of(status: TunnelStatus) -> contracts.EnvironmentCloudRelayConfigResult { contracts.EnvironmentCloudRelayConfigResult { ok: true, endpoint_runtime_status: status.json() } }
+
+priv fn check_payload(p: contracts.RelayEnvironmentConfigRequest) fails { LinkError } {
+    if secure_relay_url(p.relay_url).is_none() { fail .BadConfig { message: "Relay URL must be a secure absolute HTTPS URL." } }
+    if p.relay_issuer is .Some(i) && secure_relay_url(i).is_none() { fail .BadConfig { message: "Relay issuer must be a secure absolute HTTPS URL." } }
+    if p.environment_credential.trim().is_empty() { fail .BadConfig { message: "Relay environment credential is required." } }
+    if p.cloud_user_id.trim().is_empty() { fail .BadConfig { message: "Cloud user id is required." } }
+    if parse_public_pem(p.cloud_mint_public_key).is_none() { fail .BadConfig { message: "Cloud mint public key must be a valid Ed25519 public key." } }
+}
+
+/// Stores a link. `confirmed` is the address the relay just routed the tunnel to: only then does its
+/// client start here. `explicit` is a person linking, who may replace a revoked link; a clock that is
+/// wrong can make a live link look revoked, so startup may not.
+priv fn store_link(p: contracts.RelayEnvironmentConfigRequest, confirmed: Option<contracts.RelayManagedEndpointOrigin>, explicit: bool, failed: str) -> contracts.EnvironmentCloudRelayConfigResult needs { Hold } fails { LinkError } {
+    check_payload(p)?
+    // Before anything stops a tunnel that works.
+    if p.endpoint_runtime is .Some(r) && !(r.provider_kind is .CloudflareTunnel) { fail .ClientDown { status: .Unsupported { provider: r.provider_kind } } }
+    if explicit { replace_revoked(p.cloud_user_id, failed)? }
+    if (try read_text(LINKED_USER)) is .Ok(.Some(user)) && user != p.cloud_user_id { fail .OtherAccount }
+    if (try read_text(LINKED_USER)) is .Err(e) { fail stored("Could not verify the linked cloud account.", e) }
+    let _ = Tunnel.apply(.None)
+    // The tunnel config is stored last, so an interrupted link never looks managed or starts an old tunnel.
+    drop_secrets([CONFIRMED_ORIGIN, RUNTIME_CONFIG], failed)?
+    keep(RELAY_URL, p.relay_url, failed)?
+    keep(RELAY_ISSUER, p.relay_issuer ?? p.relay_url, failed)?
+    keep(LINKED_USER, p.cloud_user_id, failed)?
+    keep(ENVIRONMENT_CREDENTIAL, p.environment_credential, failed)?
+    drop_secrets([LINK_REVOKED], failed)?
+    keep(MINT_PUBLIC_KEY, p.cloud_mint_public_key, failed)?
+    core.Spawner.start("relay.catch-up", "")
+    let .Some(config) = p.endpoint_runtime else { return result_of(.Disabled) }
+    keep(RUNTIME_CONFIG, contracts.encode(config), failed)?
+    let .Some(origin) = confirmed else { return result_of(.Disabled) }
+    let status = Tunnel.apply(.Some(config.clone()))
+    if !status.is_running() { fail .ClientDown { status } }
+    keep(CONFIRMED_ORIGIN, Confirmed { config: config.clone(), origin: origin.clone() }.encode(), failed)?
+    result_of(status)
+}
+
+/// The CLI's wish may belong to the old account. It goes first, so a failed write leaves the mark for
+/// another try; an earlier try may have left no user id.
+priv fn replace_revoked(user: str, failed: str) needs { core.Secrets } fails { LinkError } {
+    let revoked = secret_text(LINK_REVOKED, failed)?
+    let before = secret_text(LINKED_USER, failed)?
+    if revoked.is_some() && before != .Some(user.clone()) { if (try set_cli_link(.None)) is .Err(e) { fail stored(failed, e) } }
+    if (try drop_revoked()) is .Err(e) { fail stored(failed, e) }
+}
+
+priv fn apply_from_client(lock: std.sync.Shared<std.sync.Mutex<u64>>, p: contracts.RelayEnvironmentConfigRequest) -> contracts.EnvironmentCloudRelayConfigResult needs { Hold } fails { LinkError } {
+    let kept = std.sync.Shared.with_mutex(lock, { mut _l => try store_link(p, .None, true, NOT_SAVED) })
+    let result: contracts.EnvironmentCloudRelayConfigResult = match kept { .Ok(r) => r.clone(), .Err(e) => fail e.clone() }
+    if p.endpoint_runtime.is_none() { return result }
+    let origin = local_origin()
+    let tries: u64 = 0
+    while true {
+        match (try register_tunnel(lock, origin, false)) {
+            .Ok(.Ready { status }) => return result_of(status)
+            .Ok(.Superseded) => fail .Superseded
+            .Ok(.RecoveryRequired { config }) => {
+                Tunnel.request_recovery(config)
+                fail .OriginUnconfirmed
+            }
+            .Ok(_) => fail .OriginUnconfirmed
+            .Err(e) => {
+                if tries >= 2 || !e.retryable() || e.is_client_down() { fail saved_as(e) }
+                tries += 1
+            }
+        }
+    }
+    result
+}
+/// A secret that cannot be read here is part of a link that could not be stored.
+priv fn saved_as(e: LinkError) -> LinkError { match e { .Internal { message, cause } if message == UNREADABLE => .Internal { message: NOT_SAVED, cause: cause.clone() }, _ => e.clone() } }
+
+/// Starts the client for the config `text` stands for, unless another replaced it, and notes the address
+/// the relay confirmed. `.None` when it was replaced.
+priv fn activate(config: contracts.RelayManagedEndpointRuntimeConfig, text: str, origin: contracts.RelayManagedEndpointOrigin) -> Option<TunnelStatus> needs { Hold } fails { LinkError } {
+    if secret_text(RUNTIME_CONFIG, UNREADABLE)? != .Some(text.clone()) { return .None }
+    let status = Tunnel.apply(.Some(config.clone()))
+    if !status.is_running() { fail .ClientDown { status } }
+    keep(CONFIRMED_ORIGIN, Confirmed { config: config.clone(), origin: origin.clone() }.encode(), UNREADABLE)?
+    .Some(status)
+}
+
+priv fn activate_patiently(lock: std.sync.Shared<std.sync.Mutex<u64>>, config: contracts.RelayManagedEndpointRuntimeConfig, text: str, origin: contracts.RelayManagedEndpointOrigin, patient: bool) -> Option<TunnelStatus> needs { Hold } fails { LinkError } {
+    let wait: i64 = 1_000
+    while true {
+        match (std.sync.Shared.with_mutex(lock, { mut _l => try activate(config, text, origin) })) {
+            .Ok(s) => return s.clone()
+            .Err(e) => {
+                let passing = e is .ClientDown { status } && status.retryable()
+                if !patient || !passing || (try std.tasks.sleep(std.time.millis(jittered(wait)))).is_err() { fail e.clone() }
+            }
+        }
+        wait = std.num.min(wait * 2, 30_000)
+    }
+    .None
+}
+
+/// Between 0.8 and 1.2 times `ms`, so machines that failed together do not come back together.
+priv fn jittered(ms: i64) -> i64 needs { std.sys.Random } {
+    let b = core.random_bytes(2)
+    let r: i64 = b[0].to_i64() * 256 + b[1].to_i64()
+    ms * 8 / 10 + ms * 4 / 10 * r / 65_536
+}
+
+/// The four secrets every relay request about the tunnel needs.
+priv struct Stored { text: str, relay: str, user: str, credential: str }
+priv fn stored_link() -> Option<Stored> needs { core.Secrets } fails { LinkError } {
+    let text = secret_text(RUNTIME_CONFIG, UNREADABLE)?
+    let relay = secret_text(RELAY_URL, UNREADABLE)?
+    let user = secret_text(LINKED_USER, UNREADABLE)?
+    let credential = secret_text(ENVIRONMENT_CREDENTIAL, UNREADABLE)?
+    if text is .Some(t) && relay is .Some(r) && user is .Some(u) && credential is .Some(c) { return .Some(Stored { text: t.clone(), relay: r.clone(), user: u.clone(), credential: c.clone() }) }
+    .None
+}
+
+/// Notes that the relay refused the credential, and keeps it: a wrong clock is refused too. `false` when a
+/// relink already replaced it.
+priv fn mark_revoked(credential: str, why: RelayError) -> bool needs { core.Secrets, std.Log } fails { LinkError } {
+    if secret_text(ENVIRONMENT_CREDENTIAL, UNREADABLE)? != .Some(credential.clone()) { return false }
+    std.Log.warn("T3 Connect no longer accepts this environment's link. Link it again to restore remote access.", [std.log.Field.Str("cause", why.message)])
+    keep(LINK_REVOKED, "true", UNREADABLE)?
+    true
+}
+
+priv fn register_tunnel(lock: std.sync.Shared<std.sync.Mutex<u64>>, local: str, patient: bool) -> Registration needs { Hold } fails { LinkError } {
+    let .Some(s) = stored_link()? else { return .NotLinked }
+    let .Some(config) = runtime_config(s.text) else { return .NotLinked }
+    if !(config.provider_kind is .CloudflareTunnel) { return .NotLinked }
+    let .Some(at) = parse_local_origin(local) else { fail .BadLocalOrigin }
+    let .Some(tunnel_id) = config.tunnel_id else { return .RecoveryRequired { config } }
+    let proof = recovery_proof(s.user, s.relay, config.tunnel_id, at.origin)?
+    let body = contracts.encode(contracts.RelayManagedEndpointRecoveryRegistrationRequest { cloud_user_id: s.user.clone(), tunnel_id: tunnel_id.clone(), origin: at.origin.clone(), proof })
+    let answer = try relay_post<contracts.RelayManagedEndpointRecoveryRegistrationResponse>("${s.relay}/v1/environments/${escape_segment(core.Identity.environment_id())}/tunnel/recovery", s.credential, body)
+    let ready: bool = match answer {
+        .Ok(r) => r.status is .Ready
+        .Err(e) => {
+            if !(e.rejection is .Unauthorized) { fail .Relay(e.clone()) }
+            match (std.sync.Shared.with_mutex(lock, { mut _l => try mark_revoked(s.credential, e) })) {
+                .Ok(marked) => return if marked { .Revoked } else { .Superseded }
+                .Err(failed) => fail failed.clone()
+            }
+        }
+    }
+    drop_secrets([LINK_REVOKED], UNREADABLE)?
+    if !ready { return .RecoveryRequired { config } }
+    match activate_patiently(lock, config, s.text, at.origin, patient)? { .Some(status) => .Ready { status: status.clone() }, .None => .Superseded }
+}
+
+const PROVISION_TIMEOUT_MS: u64 = 120_000
+
+priv fn recover_tunnel(lock: std.sync.Shared<std.sync.Mutex<u64>>, local: str, expected: Option<contracts.RelayManagedEndpointRuntimeConfig>, patient: bool) -> bool needs { Hold } fails { LinkError } {
+    let .Some(s) = stored_link()? else { return false }
+    if expected is .Some(want) {
+        let same = match runtime_config(s.text) { .Some(now) => same_config(now, want), .None => false }
+        if !same { return false }
+    }
+    let .Some(at) = parse_local_origin(local) else { fail .BadLocalOrigin }
+    let proof = recovery_proof(s.user, s.relay, .None, at.origin)?
+    let body = contracts.encode(contracts.RelayManagedEndpointRecoveryRequest { cloud_user_id: s.user.clone(), origin: at.origin.clone(), proof })
+    let made = try relay_post<contracts.RelayManagedEndpointRecoveryResponse>("${s.relay}/v1/environments/${escape_segment(core.Identity.environment_id())}/tunnel", s.credential, body, PROVISION_TIMEOUT_MS)
+    let next: contracts.RelayManagedEndpointRuntimeConfig = match made {
+        .Ok(r) => r.endpoint_runtime.clone()
+        .Err(e) => {
+            if e.rejection is .Unauthorized { if std.sync.Shared.with_mutex(lock, { mut _l => try mark_revoked(s.credential, e) }) is .Err(failed) { fail failed.clone() } }
+            fail .Relay(e.clone())
+        }
+    }
+    if !(next.provider_kind is .CloudflareTunnel) { fail .Internal { message: "T3 Connect returned an unsupported managed tunnel configuration.", cause: "" } }
+    let text = contracts.encode(next)
+    match (std.sync.Shared.with_mutex(lock, { mut _l => try swap_config(s.text, text) })) { .Ok(done) => if !done { return false }, .Err(e) => fail e.clone() }
+    activate_patiently(lock, next, text, at.origin, patient)?.is_some()
+}
+priv fn swap_config(old: str, new: str) -> bool needs { core.Secrets } fails { LinkError } {
+    if secret_text(RUNTIME_CONFIG, UNREADABLE)? != .Some(old.clone()) { return false }
+    keep(RUNTIME_CONFIG, new, UNREADABLE)?
+    drop_secrets([CONFIRMED_ORIGIN, LINK_REVOKED], UNREADABLE)?
+    true
+}
+
+/// Cloudflare sends the public address to whatever the relay confirmed, and another program can hold any
+/// other port: only an exact match of config and address starts the client.
+priv fn start_if_confirmed(local: str) -> bool needs { Hold } fails { LinkError } {
+    let .Some(at) = parse_local_origin(local) else { fail .BadLocalOrigin }
+    let .Some(text) = secret_text(RUNTIME_CONFIG, UNREADABLE)? else { return false }
+    let .Some(config) = runtime_config(text) else { return false }
+    let .Some(mark) = secret_text(CONFIRMED_ORIGIN, UNREADABLE)? else { return false }
+    let .Some(c) = Confirmed.decode(mark) else { return false }
+    if !(config.provider_kind is .CloudflareTunnel) || !same_config(c.config, config) || c.origin.local_http_host != at.origin.local_http_host || c.origin.local_http_port != at.origin.local_http_port { return false }
+    let status = Tunnel.apply(.Some(config.clone()))
+    if !status.is_running() { fail .ClientDown { status } }
+    true
+}
+
+priv fn link_as_wished(local: str) -> Option<LinkMode> needs { Hold } fails { LinkError } {
+    let failed = "Could not persist desired T3 Connect link state."
+    if secret_text(CLI_DESIRED_LINK, failed)?.is_none() { return .None }
+    let .Some(at) = parse_local_origin(local) else { fail .BadLocalOrigin }
+    let token: CliToken = match (try CliTokens.existing()) {
+        .Ok(.Some(t)) => t.clone()
+        .Ok(.None) => fail .NoSignIn
+        .Err(e) => fail .SignIn(e.clone())
+    }
+    let mode: LinkMode = match (try cli_link_mode()) { .Ok(m) => m, .Err(e) => fail stored(failed, e) }
+    let managed = mode is .Managed
+    let .Some(relay) = relay_url() else { fail .Internal { message: "T3CODE_RELAY_URL must be configured as a secure absolute HTTPS origin.", cause: "" } }
+    let ask = contracts.encode(contracts.RelayEnvironmentLinkChallengeRequest { notifications_enabled: true, live_activities_enabled: true, managed_tunnels_enabled: managed })
+    let challenge: str = match (try relay_post<contracts.RelayEnvironmentLinkChallengeResponse>("$relay/v1/client/environment-link-challenges", token.access_token, ask)) { .Ok(c) => c.challenge.clone(), .Err(e) => fail .Relay(e.clone()) }
+    let proof = make_link_proof(contracts.RelayLinkProofRequest {
+        challenge,
+        relay_issuer: relay.clone(),
+        endpoint: contracts.RelayManagedEndpoint { http_base_url: at.http_base.clone(), ws_base_url: at.ws_base.clone(), provider_kind: if managed { .CloudflareTunnel } else { .Manual } },
+        origin: at.origin.clone(),
+    })?
+    let body = contracts.encode(contracts.RelayEnvironmentLinkRequest { proof, notifications_enabled: true, live_activities_enabled: true, managed_tunnels_enabled: managed })
+    let made = try relay_post<contracts.RelayEnvironmentLinkResponse>("$relay/v1/client/environment-links", token.access_token, body, PROVISION_TIMEOUT_MS)
+    match made {
+        .Err(e) => fail .Relay(e.clone())
+        .Ok(l) => {
+            if (try set_cli_link(.Some(mode))) is .Err(e) { fail stored(failed, e) }
+            let _ = store_link(contracts.RelayEnvironmentConfigRequest {
+                relay_url: relay.clone(),
+                relay_issuer: .Some(l.relay_issuer.clone()),
+                cloud_user_id: l.cloud_user_id.clone(),
+                environment_credential: l.environment_credential.clone(),
+                cloud_mint_public_key: l.cloud_mint_public_key.clone(),
+                endpoint_runtime: l.endpoint_runtime.clone(),
+            }, .Some(at.origin.clone()), false, failed)?
+            .Some(mode)
+        }
+    }
+}
+
+// Reading and changing the link.
+
+priv fn read_state(failed: str) -> contracts.EnvironmentCloudLinkStateResult needs { Hold } fails { LinkError } {
+    let user = secret_text(LINKED_USER, failed)?
+    let managed = secret_text(RUNTIME_CONFIG, failed)?.is_some()
+    let revoked = secret_text(LINK_REVOKED, failed)?.is_some()
+    let latest = Reachability.latest()
+    // A "not linked" from before the tunnel was stored; the next check replaces it.
+    if managed && latest is .Some(.Unreachable(u)) && u.cause is .NotLinked { latest = .None }
+    contracts.EnvironmentCloudLinkStateResult {
+        linked: user.is_some(),
+        link_revoked: .Some(user.is_some() && revoked),
+        cloud_user_id: user.clone(),
+        relay_url: secret_text(RELAY_URL, failed)?,
+        relay_issuer: secret_text(RELAY_ISSUER, failed)?,
+        managed_tunnel_active: .Some(managed),
+        publish_agent_activity: secret_text(PUBLISH_ACTIVITY, failed)? == .Some("true"),
+        hold_webhooks_while_offline: .Some(secret_text(HOLD_WEBHOOKS, failed)? == .Some("true")),
+        reachability: latest,
+        // Known once cloudflared connects, before any check has passed.
+        tunnel_hostname: if managed { match Tunnel.inspect() { .Some(f) => f.hostname.clone(), .None => .None } } else { .None },
+    }
+}
+
+priv fn remove_link() -> contracts.EnvironmentCloudRelayConfigResult needs { Hold } fails { LinkError } {
+    let status = Tunnel.apply(.None)
+    if (try clear_link()) is .Err(e) { fail stored("Could not remove environment relay configuration.", e) }
+    result_of(status)
+}
+
+priv fn push_hold(value: bool) needs { Hold } fails { LinkError } {
+    let .Some(c) = relay_connection() else { fail .NotLinked }
+    let body = contracts.encode(contracts.RelayEnvironmentLinkPreferencesRequest { hold_webhooks_while_offline: value })
+    let sent = try relay_post<contracts.RelayEnvironmentLinkPreferencesRequest>("${c.url}/v1/environments/${escape_segment(core.Identity.environment_id())}/link-preferences", c.credential, body)
+    if sent is .Err(e) { fail .Internal { message: "Could not update T3 Connect webhook settings.", cause: e.message.clone() } }
+}
+
+/// The relay hears about held webhooks before the setting is kept here, and both settings go back when
+/// either side fails.
+priv fn save_preferences(input: contracts.EnvironmentCloudPreferencesRequest) needs { Hold } fails { LinkError } {
+    let unread = "Could not read environment cloud preferences."
+    let unsaved = "Could not persist environment cloud preferences."
+    let old_activity = secret_text(PUBLISH_ACTIVITY, unread)?
+    let old_hold = secret_text(HOLD_WEBHOOKS, unread)? == .Some("true")
+    keep(PUBLISH_ACTIVITY, if input.publish_agent_activity { "true" } else { "false" }, unsaved)?
+    if input.hold_webhooks_while_offline is .Some(next) {
+        let done = try save_hold(next, old_hold, unsaved)
+        if done is .Err(e) {
+            let back = match old_activity { .Some(v) => try write_text(PUBLISH_ACTIVITY, v), .None => try core.Secrets.remove(PUBLISH_ACTIVITY) }
+            if back.is_err() { std.Log.warn("Could not roll back a T3 Connect preference") }
+            fail e.clone()
+        }
+    }
+    core.Spawner.start("relay.catch-up", "")
+}
+priv fn save_hold(next: bool, old: bool, unsaved: str) needs { Hold } fails { LinkError } {
+    push_hold(next)?
+    if (try keep(HOLD_WEBHOOKS, if next { "true" } else { "false" }, unsaved)) is .Err(e) {
+        if old != next && (try push_hold(old)).is_err() { std.Log.warn("Could not roll back a T3 Connect preference") }
+        fail e.clone()
+    }
+}
+
+priv fn push_live_activity(enabled: bool) -> bool needs { Hold } fails { LinkError } {
+    let failed = "Could not update T3 Connect Live Activity preferences."
+    let user = secret_text(LINKED_USER, failed)?
+    let revoked = secret_text(LINK_REVOKED, failed)?
+    let .Some(c) = relay_connection() else { return false }
+    let .Some(who) = user else { return false }
+    if revoked.is_some() { return false }
+    let body = "{\"cloudUserId\":${std.json.encode<str>(who)},\"liveActivitiesEnabled\":$enabled}"
+    match (try relay_post<contracts.RelayOkResponse>("${c.url}/v1/environments/${escape_segment(core.Identity.environment_id())}/live-activity-preference", c.credential, body)) {
+        .Ok(r) => r.ok
+        .Err(e) => fail .Internal { message: failed, cause: e.message.clone() }
+    }
+}
+
+// Answering the relay.
+
+/// Whom a relay proof must come from and be about.
+priv struct Trust { key: Option<[u8; 32]>, issuer: str, user: str }
+
+priv fn trusted(failed: str) -> Trust needs { core.Secrets } fails { LinkError } {
+    let .Some(pem) = secret_text(MINT_PUBLIC_KEY, failed)? else { fail .Internal { message: "Cloud mint public key is not installed for this environment.", cause: "" } }
+    let issuer = secret_text(RELAY_ISSUER, failed)?
+    if issuer.is_none() { issuer = secret_text(RELAY_URL, failed)? }
+    let .Some(from) = issuer else { fail .Internal { message: "Cloud relay issuer is not installed for this environment.", cause: "" } }
+    let .Some(user) = secret_text(LINKED_USER, "Could not read the linked cloud account.")? else { fail .Internal { message: "Cloud linked user is not installed for this environment.", cause: "" } }
+    Trust { key: parse_public_pem(pem), issuer: normal_issuer(from), user }
+}
+
+priv fn read_proof<T: contracts.Codec>(t: Trust, token: str, typ: str, now_s: i64) -> Option<T> needs { core.Identity } {
+    let .Some(key) = t.key else { return .None }
+    verify_claims<T>(token, key, Expect { typ: typ.clone(), issuer: t.issuer.clone(), audience: environment_name(), now_s })
+}
+
+/// Text the relay signed must not name a file, and a digest is short and safe.
+priv fn marker(prefix: str, value: str) -> str { "$prefix${core.hex(std.crypto.sha256(value))}" }
+
+/// Leaves both marks. `false` when either was there: the proof was used before.
+priv fn spend(names: [str], at: str, failed: str) -> bool needs { core.Secrets } fails { LinkError } {
+    let fresh = true
+    for n in names { match (try core.Secrets.create(n, at)) { .Ok(made) => if !made { fresh = false }, .Err(e) => fail stored(failed, e) } }
+    fresh
+}
+
+priv fn health_answer(proof: str) -> contracts.RelayEnvironmentHealthResponse needs { Hold } fails { LinkError } {
+    let failed = "Could not answer cloud health request."
+    let t = trusted(failed)?
+    let now = core.now_ms()
+    let now_s = now / 1000
+    let .Some(p) = read_proof<contracts.RelayCloudEnvironmentHealthProofPayload>(t, proof, HEALTH_REQUEST, now_s) else { fail .ProofRejected { request: .Health } }
+    // The contract only decodes the one scope there is, so its count is all that is left to check.
+    if p.environment_id.value != core.Identity.environment_id() || p.sub != t.user || !bounded_lifetime(p.iat, p.exp, now_s) || p.scope_.len() != 1 { fail .ProofRejected { request: .Health } }
+    let at = core.iso(now)
+    if !spend([marker("cloud-health-jti-", p.jti), marker("cloud-health-nonce-", p.nonce)], at, failed)? { fail .ProofReplayed { request: .Health } }
+    let descriptor = environment.Environment.descriptor()
+    let claims = contracts.RelayEnvironmentHealthResponseProofPayload {
+        iss: environment_name(), aud: t.issuer.clone(), sub: core.Identity.environment_id(), jti: core.uuid(), iat: now_s, exp: (now + 300_000) / 1000,
+        environment_id: this_environment(), request_nonce: p.nonce.clone(), descriptor: descriptor.clone(), checked_at: at.clone(),
+    }
+    let made = signed(HEALTH_RESPONSE, contracts.encode(claims), "Failed to sign cloud health JWT.")?
+    contracts.RelayEnvironmentHealthResponse { environment_id: this_environment(), descriptor, checked_at: at, proof: made }
+}
+
+priv fn mint_answer(proof: str) -> contracts.RelayEnvironmentMintResponse needs { Hold } fails { LinkError } {
+    let failed = "Could not issue cloud connection credential."
+    let t = trusted(failed)?
+    let now = core.now_ms()
+    let now_s = now / 1000
+    let .Some(p) = read_proof<contracts.RelayCloudMintCredentialProofPayload>(t, proof, MINT_REQUEST, now_s) else { fail .ProofRejected { request: .Mint } }
+    let good = p.environment_id.value == core.Identity.environment_id() && p.sub == t.user && p.cnf.jkt == p.client_proof_key_thumbprint && bounded_lifetime(p.iat, p.exp, now_s) && p.scope_.len() == 1
+    if !good { fail .ProofRejected { request: .Mint } }
+    if !spend([marker("cloud-mint-jti-", p.jti), marker("cloud-mint-nonce-", p.nonce)], core.iso(now), failed)? { fail .ProofReplayed { request: .Mint } }
+    let held: bool = match (try Access.requires_approval()) { .Ok(b) => b, .Err(_) => fail .Internal { message: failed, cause: "the settings cannot be read" } }
+    let .Some(made) = Credentials.issue(p.client_proof_key_thumbprint, held) else { fail .Internal { message: "Failed to create pairing link.", cause: "" } }
+    let claims = contracts.RelayEnvironmentMintResponseProofPayload {
+        iss: environment_name(), aud: t.issuer.clone(), sub: core.Identity.environment_id(), jti: core.uuid(), iat: now_s, exp: made.expires_ms / 1000,
+        environment_id: this_environment(), client_proof_key_thumbprint: p.client_proof_key_thumbprint.clone(), request_nonce: p.nonce.clone(), credential: made.code.clone(),
+    }
+    let answer = signed(MINT_RESPONSE, contracts.encode(claims), "Failed to sign cloud mint JWT.")?
+    contracts.RelayEnvironmentMintResponse { credential: made.code.clone(), expires_at: core.iso(made.expires_ms), proof: answer }
+}
+
+// Shutting down.
+
+/// Whether this stop is a restart into an update, which should find the tunnel where it was: a new one
+/// takes a minute or two to become reachable.
+priv fn restarting() -> bool needs { core.Config, std.sys.Fs, std.sys.Clock } {
+    let dir = std.path.join(core.Config.paths().base_dir, "runtime")
+    let mark = std.path.join(dir, "desktop-update-restart")
+    let written = try std.sys.Fs.stat(mark)
+    if written is .Ok(st) {
+        // Reading it spends it.
+        let _ = drop_path(mark)
+        if core.now_ms() - st.modified.ns / 1_000_000 < 60_000 { return true }
+    }
+    let state: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, lifecycle.STATE_FILE))
+    let .Some(text) = state else { return false }
+    lifecycle.state_is_pending(text) && !(std.sys.Fs.exists(std.path.join(dir, lifecycle.STOP_MARKER)) ?? false)
+}
+
+priv fn release_tunnel() -> bool needs { Hold } fails { LinkError } {
+    let .Some(text) = secret_text(RUNTIME_CONFIG, UNREADABLE)? else { return false }
+    // A link made in a browser or a phone recovers with its own credential and ends through the relay.
+    if secret_text(CLI_DESIRED_LINK, UNREADABLE)?.is_none() { return false }
+    match (try cli_link_mode()) { .Ok(m) => if !(m is .Managed) { return false }, .Err(e) => fail stored(UNREADABLE, e) }
+    if restarting() {
+        std.Log.info("Keeping the managed tunnel across the update restart")
+        return false
+    }
+    let .Some(relay) = relay_url() else { return false }
+    let installed = secret_text(RELAY_URL, UNREADABLE)? ?? ""
+    if secure_relay_url(installed) != .Some(relay.clone()) { return false }
+    let token: CliToken = match (try CliTokens.existing()) { .Ok(.Some(t)) => t.clone(), .Ok(.None) => return false, .Err(e) => fail .SignIn(e.clone()) }
+    let _ = Tunnel.apply(.None)
+    let got = try Net.send(Ask { method: "DELETE", url: "$relay/v1/client/environment-links/${escape_segment(core.Identity.environment_id())}/tunnel", bearer: token.access_token.clone() })
+    let released: bool = match got {
+        .Err(e) => fail .Relay(from_net_error(e))
+        .Ok(g) => {
+            if (try check_reply(g, core.now_ms())) is .Err(e) { fail .Relay(e.clone()) }
+            match (try contracts.decode<contracts.RelayOkResponse>(g.body)) { .Ok(r) => r.ok, .Err(_) => fail .Relay(bad_reply()) }
+        }
+    }
+    // Not released means a new tunnel is being made right now, and its config must stay.
+    if !released { return false }
+    // Only this shutdown's config: a fast restart may already have stored the next one.
+    if secret_text(RUNTIME_CONFIG, UNREADABLE)? == .Some(text) { drop_secrets([RUNTIME_CONFIG, CONFIRMED_ORIGIN], UNREADABLE)? }
+    true
+}

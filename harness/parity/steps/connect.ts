@@ -1,0 +1,147 @@
+// T3 Connect: the routes clients link with and the two the relay calls. The harness plays the relay: it
+// signs the proofs with its own key and checks what the server signs. Nothing leaves the machine, since
+// the relay's address is a port nobody listens on.
+import * as NodeCrypto from "node:crypto";
+
+import type { Group } from "./index.ts";
+
+const RELAY = "https://127.0.0.1:9";
+const keys = (seed: number) => {
+  const der = Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.alloc(32, seed)]);
+  const privateKey = NodeCrypto.createPrivateKey({ key: der, format: "der", type: "pkcs8" });
+  return { privateKey, pem: NodeCrypto.createPublicKey(privateKey).export({ format: "pem", type: "spki" }) as string };
+};
+const b64 = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+const sign = (key: NodeCrypto.KeyObject, typ: string, claims: object) => {
+  const input = `${b64({ alg: "EdDSA", typ })}.${b64(claims)}`;
+  return `${input}.${NodeCrypto.sign(null, Buffer.from(input), key).toString("base64url")}`;
+};
+
+/** The claims of a token this server signed, or why it is not good. */
+const open = (token: unknown, typ: string, pem?: string): { claims: any; ok: boolean } => {
+  const [head, body, signature] = String(token).split(".");
+  try {
+    const claims = JSON.parse(Buffer.from(body!, "base64url").toString());
+    const header = JSON.parse(Buffer.from(head!, "base64url").toString());
+    const key = NodeCrypto.createPublicKey(pem ?? claims.environmentPublicKey);
+    const signed = NodeCrypto.verify(null, Buffer.from(`${head}.${body}`), key, Buffer.from(signature!, "base64url"));
+    return { claims, ok: signed && header.alg === "EdDSA" && header.typ === typ };
+  } catch {
+    return { claims: {}, ok: false };
+  }
+};
+
+export const connectGroups: Group[] = [
+  {
+    name: "connect",
+    async run(t) {
+      const { token } = t;
+      const post = (route: string, label: string, json: unknown, options: object = {}) =>
+        t.http(`HTTP POST ${route}`, "POST", route, { token, json, label, ...options });
+      const state = (label: string) =>
+        t.http("HTTP GET /api/connect/link-state", "GET", "/api/connect/link-state", { token, label, shapeKeys: ["reachability"] });
+
+      const known = (await t.http("HTTP GET /.well-known/t3/environment", "GET", "/.well-known/t3/environment", { shape: true, label: "before linking" }))!.body;
+      const environmentId = known.environmentId as string;
+      const relay = keys(7);
+
+      await state("not linked");
+      await t.http("HTTP GET /api/connect/link-state", "GET", "/api/connect/link-state", { label: "anonymous", ignore: ["traceId"] });
+      await post("/api/connect/reachability", "not linked", undefined, { ignore: ["checkedAt"] });
+      await post("/api/connect/unlink", "not linked", undefined);
+      await post("/api/connect/live-activity-preference", "not linked", { liveActivitiesEnabled: true });
+      await post("/api/connect/live-activity-preference", "bad body", { liveActivitiesEnabled: "yes" });
+      await post("/api/connect/preferences", "hold webhooks, not linked", { publishAgentActivity: true, holdWebhooksWhileOffline: true });
+      await post("/api/t3-connect/health", "not linked", { proof: "x" });
+      await post("/api/t3-connect/mint-credential", "not linked", { proof: "x" });
+      await post("/api/t3-connect/mint-credential", "bad body", {});
+
+      // What this server signs, checked by node with the key it presents.
+      const request = {
+        challenge: `x.${b64({ iat: 1_800_000_000 })}.x`,
+        relayIssuer: `${RELAY}/`,
+        endpoint: { httpBaseUrl: "https://env.example.test", wsBaseUrl: "wss://env.example.test", providerKind: "cloudflare_tunnel" },
+        origin: { localHttpHost: "172.24.162.233", localHttpPort: 5432 },
+      };
+      const proof = open((await post("/api/connect/link-proof", "managed", request))?.body, "t3-env-link+jwt");
+      t.check("HTTP POST /api/connect/link-proof", "node verifies the signature", proof.ok);
+      t.check("HTTP POST /api/connect/link-proof", "claims", proof.ok, {
+        keys: Object.keys(proof.claims),
+        iss: proof.claims.iss === `t3-env:${environmentId}`,
+        aud: proof.claims.aud,
+        iat: proof.claims.iat,
+        exp: proof.claims.exp,
+        host: proof.claims.origin?.localHttpHost,
+        ownPort: proof.claims.origin?.localHttpPort === Number(new URL(t.server.origin).port),
+        scopes: proof.claims.scopes,
+        endpoint: proof.claims.endpoint,
+        descriptor: JSON.stringify(proof.claims.descriptor?.environmentId) === JSON.stringify(environmentId),
+      });
+      await post("/api/connect/link-proof", "unsupported endpoint", { ...request, endpoint: { ...request.endpoint, providerKind: "t3_relay" } });
+      await post("/api/connect/link-proof", "bad body", { challenge: 1 });
+
+      const config = { relayUrl: RELAY, cloudUserId: "user_1", environmentCredential: "credential-1", cloudMintPublicKey: relay.pem, endpointRuntime: null };
+      await post("/api/connect/relay-config", "plain http", { ...config, relayUrl: "http://relay.example.test" });
+      await post("/api/connect/relay-config", "bad issuer", { ...config, relayIssuer: "relay" });
+      await post("/api/connect/relay-config", "no credential", { ...config, environmentCredential: " " });
+      await post("/api/connect/relay-config", "no user", { ...config, cloudUserId: "" });
+      await post("/api/connect/relay-config", "not a key", { ...config, cloudMintPublicKey: "test-public-key" });
+      await post("/api/connect/relay-config", "unsupported tunnel", { ...config, endpointRuntime: { providerKind: "t3_relay", connectorToken: "t" } });
+      await post("/api/connect/relay-config", "links", config);
+      await state("linked");
+      await post("/api/connect/relay-config", "another account", { ...config, cloudUserId: "user_2" });
+      await post("/api/connect/relay-config", "same account again", { ...config, relayIssuer: `${RELAY}/` });
+
+      const now = Math.floor(Date.now() / 1000);
+      const base = { iss: RELAY, aud: `t3-env:${environmentId}`, sub: "user_1", iat: now, exp: now + 120, environmentId };
+      let serial = 0;
+      for (const [route, typ, extra, answerTyp] of [
+        ["/api/t3-connect/health", "t3-cloud-health+jwt", { scope: ["environment:status"] }, "t3-env-health+jwt"],
+        ["/api/t3-connect/mint-credential", "t3-cloud-mint+jwt", { scope: ["environment:connect"], clientProofKeyThumbprint: "jkt-1", cnf: { jkt: "jkt-1" } }, "t3-env-mint+jwt"],
+      ] as const) {
+        const claims = (change: object = {}) => ({ ...base, ...extra, jti: `jti-${++serial}`, nonce: `nonce-${serial}`, ...change });
+        const send = (label: string, value: string) => post(route, label, { proof: value }, { token: undefined, ignore: ["proof", "credential", "checkedAt", "expiresAt"], shapeKeys: ["descriptor"] });
+        const refused: Array<[string, string]> = [
+          ["another key", sign(keys(9).privateKey, typ, claims())],
+          ["another type", sign(relay.privateKey, "t3-link-challenge+jwt", claims())],
+          ["another audience", sign(relay.privateKey, typ, claims({ aud: "t3-env:other" }))],
+          ["another issuer", sign(relay.privateKey, typ, claims({ iss: "https://evil.example.test" }))],
+          ["another user", sign(relay.privateKey, typ, claims({ sub: "user_2" }))],
+          ["another environment", sign(relay.privateKey, typ, claims({ environmentId: "other" }))],
+          ["another scope", sign(relay.privateKey, typ, claims({ scope: ["environment:other"] }))],
+          ["expired", sign(relay.privateKey, typ, claims({ iat: now - 300, exp: now - 61 }))],
+          ["too old", sign(relay.privateKey, typ, claims({ iat: now - 400, exp: now - 101 }))],
+          ["from the future", sign(relay.privateKey, typ, claims({ iat: now + 120, exp: now + 200 }))],
+          ["lives too long", sign(relay.privateKey, typ, claims({ exp: now + 301 }))],
+          ["no expiry", sign(relay.privateKey, typ, claims({ exp: undefined }))],
+        ];
+        const genuine = claims();
+        const good = sign(relay.privateKey, typ, genuine);
+        const [head, , signature] = good.split(".");
+        refused.push(["changed after signing", `${head}.${b64({ ...genuine, sub: "user_2" })}.${signature}`]);
+        refused.push(["unsigned", `${b64({ alg: "none", typ })}.${b64(genuine)}.`]);
+        for (const [label, value] of refused) await send(label, value);
+        const answer = (await send("good", good))?.body ?? {};
+        const said = open(answer.proof, answerTyp, proof.claims.environmentPublicKey);
+        t.check(`HTTP POST ${route}`, "node verifies the answer", said.ok, {
+          keys: Object.keys(said.claims),
+          aud: said.claims.aud,
+          nonce: said.claims.requestNonce === genuine.nonce,
+          credential: said.claims.credential === answer.credential,
+        });
+        await send("used again", good);
+        await send("same nonce, new id", sign(relay.privateKey, typ, claims({ nonce: genuine.nonce })));
+        await send("same id, new nonce", sign(relay.privateKey, typ, claims({ jti: genuine.jti })));
+      }
+
+      await post("/api/connect/preferences", "publish activity", { publishAgentActivity: true });
+      await t.http("HTTP GET /.well-known/t3/environment", "GET", "/.well-known/t3/environment", { shape: true, label: "publishing activity" });
+      await post("/api/connect/preferences", "relay away", { publishAgentActivity: false, holdWebhooksWhileOffline: true });
+      await state("preferences rolled back");
+      await post("/api/connect/live-activity-preference", "relay away", { liveActivitiesEnabled: true });
+      await post("/api/connect/unlink", "linked", undefined);
+      await state("unlinked");
+      await post("/api/t3-connect/health", "after unlinking", { proof: "x" });
+    },
+  },
+];

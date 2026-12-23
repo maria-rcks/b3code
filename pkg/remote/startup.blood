@@ -1,0 +1,264 @@
+/// What a server does about its link without being asked: bring the tunnel back when it starts, replace
+/// one the relay lost, notice traffic that goes elsewhere, and hand a billed tunnel back when it stops
+/// (`cloud/managedTunnelStartup.ts`, `server.ts`).
+///
+/// Every host shares one relay, so each wait here grows and is spread out.
+///
+/// Covers [[Keeper]], [[Keeper.Live]], [[Pace]].
+namespace remote
+
+const WINDOW_MS: i64 = 600_000
+const RECOVERY_COOLDOWN_MS: i64 = 120_000
+const RECOVERY_COOLDOWN_MAX_MS: i64 = 1_800_000
+/// Recovery that worked ends the requests, so one this long after the cooldown means the last one did.
+const RECOVERY_SETTLED_MS: i64 = 600_000
+const ORIGIN_CHECK_MS: i64 = 60_000
+/// Updates restart many hosts at once; spreading them turns a spike at the relay into a ramp.
+const FIRST_REGISTRATION_JITTER_MS: i64 = 30_000
+const MARKER_KEPT_MS: i64 = 86_400_000
+
+/// Delays between tries: doubling from a second, spread by a fifth either way, at most `cap`, and never
+/// less than the relay asked for.
+@derive(Copy)
+pub struct Pace { pub next: i64 = 1_000, pub cap: i64 = 300_000, pub floor: i64 = 0 }
+
+/// `spread` is `next` with its jitter.
+pub fn Pace.delay(mut p: Pace, spread: i64, asked: i64) -> i64 {
+    p.next = std.num.min(p.next * 2, p.cap * 2)
+    std.num.max(std.num.max(std.num.min(spread, p.cap), asked), p.floor)
+}
+
+pub shareable service Keeper {
+    /// `remote.link`: once, when the server starts.
+    fn start()
+    /// `remote.recover`: one recovery at a time, however often one is asked for.
+    fn recover()
+    /// `remote.origin`: each minute.
+    fn watch_origin()
+    /// `remote.release`: when the server stops.
+    fn stop()
+    /// `remote.markers`: forgets proofs that expired long ago.
+    fn prune_markers()
+}
+
+@derive(Copy)
+priv struct KeeperState {
+    recovering: bool = false,
+    recovered_ms: Option<i64> = .None,
+    cooldown: i64 = 120_000,
+    origin_due_ms: i64 = 0,
+    origin_wait: i64 = 60_000,
+}
+
+pub layer Keeper.Live: Keeper needs { core.Config, core.Secrets, Link, Tunnel, Access, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let st: std.sync.Shared<std.sync.Mutex<KeeperState>> = std.sync.Shared.new_mutex<KeeperState>(KeeperState {})
+
+    fn start() {
+        if Access.refusal().is_some() {
+            // Clients can still see the old link and leave it.
+            match (try Link.unlink()) { .Ok(_) => std.Log.info("T3 Connect is off by managed policy; unlinked."), .Err(e) => warn("Failed to unlink T3 Connect turned off by managed policy", e) }
+            return
+        }
+        bring_back(local_origin())
+    }
+    fn recover() {
+        if std.sync.Shared.with_mutex(st, { mut s => std.mem.replace(mut s.recovering, true) }) { return }
+        while !std.tasks.scope_cancelled() {
+            let .Some(config) = Tunnel.take_recovery() else { break }
+            recover_once(st, config)
+        }
+        std.sync.Shared.with_mutex(st, { mut s => s.recovering = false })
+    }
+    fn watch_origin() {
+        let now = core.now_ms()
+        let due = std.sync.Shared.with_mutex(st, { mut s => s.origin_due_ms })
+        if now < due { return }
+        let seen: Option<str> = match Tunnel.inspect() { .Some(f) => f.origin.clone(), .None => .None }
+        let elsewhere = match seen { .Some(o) => url_origin(o) != url_origin(local_origin()), .None => false }
+        std.sync.Shared.with_mutex(st, { mut s => plan_origin(mut s, seen.is_some(), elsewhere, now) })
+        if elsewhere { register_again(seen ?? "") }
+    }
+    fn stop() {
+        match (try Link.release()) {
+            .Ok(released) => if released { std.Log.info("Released the managed tunnel on shutdown") }
+            .Err(e) => warn("Failed to release the managed tunnel on shutdown; the next link reuses it", e)
+        }
+    }
+    fn prune_markers() { drop_old_markers(core.now_ms() - MARKER_KEPT_MS) }
+}
+
+priv fn warn(what: str, e: LinkError) needs { std.Log } {
+    let cause: str = match e { .Internal { cause, message } => if cause.is_empty() { message.clone() } else { "$message ($cause)" }, _ => e.message() }
+    std.Log.warn(what, [std.log.Field.Str("cause", cause)])
+}
+
+/// Unknown says nothing, so it keeps the wait that is running.
+priv fn plan_origin(mut s: KeeperState, known: bool, elsewhere: bool, now: i64) {
+    if elsewhere { s.origin_wait = std.num.min(s.origin_wait * 2, RECOVERY_COOLDOWN_MAX_MS) } else if known { s.origin_wait = ORIGIN_CHECK_MS }
+    // The loop comes by once a minute and a little late.
+    s.origin_due_ms = now + s.origin_wait - ORIGIN_CHECK_MS / 2
+}
+
+/// Only this server runs the client, so an address that leads elsewhere is a dead registration.
+priv fn register_again(ingress: str) needs { core.Config, core.Secrets, Link, Tunnel, std.Log, std.sys.Fs } {
+    // A link that only publishes activity never sends the tunnel here.
+    if (try cli_link_mode()) is .Ok(.PublishOnly) { return }
+    let local = local_origin()
+    std.Log.warn("T3 Connect routes this server's tunnel to another origin; registering this server again", [std.log.Field.Str("ingress", url_origin(ingress) ?? "unparseable"), std.log.Field.Str("local", local)])
+    match (try Link.register(local, false)) {
+        .Ok(.RecoveryRequired { config }) => Tunnel.request_recovery(config)
+        .Ok(_) => {}
+        .Err(e) => warn("Failed to register this server's T3 Connect origin again", e)
+    }
+}
+
+/// Recovery replaces only the relay's side. When the client fails for local reasons it keeps asking and
+/// recovery cannot help, so each request right after one doubles the wait.
+priv fn cooldown_after(current: i64, since: i64) -> i64 {
+    if since >= current + RECOVERY_SETTLED_MS { RECOVERY_COOLDOWN_MS } else { std.num.min(current * 2, RECOVERY_COOLDOWN_MAX_MS) }
+}
+
+/// How long to wait before the next recovery.
+priv fn plan_recovery(mut s: KeeperState, now: i64) -> i64 {
+    let .Some(last) = s.recovered_ms else {
+        s.cooldown = RECOVERY_COOLDOWN_MS
+        return 0
+    }
+    let since = now - last
+    s.cooldown = cooldown_after(s.cooldown, since)
+    std.num.max(s.cooldown - since, 0)
+}
+
+priv fn recover_once(st: std.sync.Shared<std.sync.Mutex<KeeperState>>, config: contracts.RelayManagedEndpointRuntimeConfig) needs { core.Config, Link, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let started = core.now_ms()
+    let wait = std.sync.Shared.with_mutex(st, { mut s => plan_recovery(mut s, started) })
+    if wait > 0 && (try std.tasks.sleep(std.time.millis(wait))).is_err() { return }
+    let pace = Pace { floor: RECOVERY_COOLDOWN_MS }
+    while true {
+        match (try Link.recover(local_origin(), .Some(config.clone()), true)) {
+            .Ok(done) => {
+                if done { std.Log.info("T3 Connect managed tunnel recovered") }
+                break
+            }
+            .Err(e) => {
+                let again = e.retryable() && !e.is_client_down()
+                let ms = pace.delay(jittered(pace.next), e.retry_after())
+                if !again || (try std.tasks.sleep(std.time.millis(ms))).is_err() {
+                    if !std.tasks.scope_cancelled() { warn("Failed to recover the T3 Connect managed tunnel", e) }
+                    break
+                }
+            }
+        }
+    }
+    // From the end: one that waited out a long outage must not look settled at once.
+    let ended = core.now_ms()
+    std.sync.Shared.with_mutex(st, { mut s => s.recovered_ms = .Some(ended) })
+}
+
+/// `.None` once the server stops or the relay says no.
+priv fn register_patiently(local: str, fall_back: bool) -> Option<Registration> needs { Link, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let pace = Pace {}
+    let began = core.now_ms()
+    let late = false
+    while true {
+        match (try Link.register(local, true)) {
+            .Ok(r) => {
+                if r is .Ready { .. } { std.Log.info("T3 Connect managed tunnel recovery registered") }
+                return .Some(r.clone())
+            }
+            .Err(e) => {
+                let ms = pace.delay(jittered(pace.next), e.retry_after())
+                let again = e.retryable() && !e.is_client_down()
+                if again && !late && core.now_ms() - began + ms >= WINDOW_MS {
+                    // The relay may be away for long. A tunnel it already confirmed for this address can
+                    // serve meanwhile; one it did not never starts.
+                    late = true
+                    if fall_back { let _ = start_known(local) }
+                }
+                if !again || (try std.tasks.sleep(std.time.millis(ms))).is_err() {
+                    if !std.tasks.scope_cancelled() { warn("Failed to register T3 Connect managed tunnel recovery", e) }
+                    return .None
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn start_known(local: str) -> bool needs { Link, std.Log } {
+    match (try Link.start_confirmed(local)) {
+        .Ok(b) => b
+        .Err(e) => { warn("Failed to start the confirmed T3 Connect tunnel", e); false }
+    }
+}
+
+/// Past the window it goes on only while the relay itself is away: a host without a person has nobody to
+/// restart it, but a client that cannot run here would link again, and bill a tunnel, forever.
+priv fn link_patiently(local: str) -> Option<LinkMode> needs { Link, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let pace = Pace {}
+    let began = core.now_ms()
+    let late = false
+    while true {
+        match (try Link.reconcile(local)) {
+            .Ok(mode) => {
+                if mode.is_some() { std.Log.info("T3 Connect desired link reconciled on startup") }
+                return mode
+            }
+            .Err(e) => {
+                let ms = pace.delay(jittered(pace.next), e.retry_after())
+                if !late && core.now_ms() - began + ms >= WINDOW_MS {
+                    late = true
+                    if e.relay_away() { std.Log.warn("T3 Connect relay is still unavailable; retrying the desired link in the background") }
+                }
+                let again = if late { e.relay_away() } else { e.retryable() }
+                if !again || (try std.tasks.sleep(std.time.millis(ms))).is_err() {
+                    if !std.tasks.scope_cancelled() { warn("Failed to reconcile T3 Connect desired link on startup", e) }
+                    return .None
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn bring_back(local: str) needs { core.Config, core.Secrets, Link, Tunnel, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let wished = has_public_config() && (wants_cli_link() ?? false)
+    // Only publishing must not expose this machine through an old tunnel config.
+    let publish_only = wished && (try cli_link_mode()) is .Ok(.PublishOnly)
+    let started = !publish_only && start_known(local)
+    let known: Option<Registration> = .Some(.NotLinked)
+    if !publish_only {
+        if !started && (has_secret(RUNTIME_CONFIG) ?? true) {
+            let spread = jittered(FIRST_REGISTRATION_JITTER_MS) - FIRST_REGISTRATION_JITTER_MS * 8 / 10
+            if (try std.tasks.sleep(std.time.millis(spread * 5 / 2))).is_err() { return }
+        }
+        known = register_patiently(local, !started)
+        if known.is_none() && !started { let _ = start_known(local) }
+    }
+    match known {
+        .Some(.RecoveryRequired { config }) => Tunnel.request_recovery(config)
+        // Linking again after a revocation is the person's choice, so nothing happens here.
+        .Some(.NotLinked) => if wished && link_patiently(local) == .Some(.Managed) {
+            if register_patiently(local, true) is .Some(.RecoveryRequired { config }) { Tunnel.request_recovery(config) }
+        }
+        _ => {}
+    }
+}
+
+const MARKER_PREFIXES: [str; 4] = ["cloud-mint-nonce-", "cloud-mint-jti-", "cloud-health-nonce-", "cloud-health-jti-"]
+
+/// A proof is refused for its age after seven minutes, so its marks matter no longer than that.
+priv fn drop_old_markers(before_ms: i64) needs { core.Config, std.Log, std.sys.Fs } {
+    let dir = core.Config.paths().secrets_dir
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    let failed: u64 = 0
+    for e in entries {
+        if !e.name.ends_with(".bin") { continue }
+        let mine = false
+        for p in MARKER_PREFIXES { if e.name.starts_with(p) { mine = true } }
+        if !mine { continue }
+        let path = std.path.join(dir, e.name)
+        if (try std.sys.Fs.stat(path)) is .Ok(st) && st.modified.ns / 1_000_000 < before_ms && !drop_path(path) { failed += 1 }
+    }
+    if failed > 0 { std.Log.warn("Failed to prune some replay markers", [std.log.Field.Uint("failed", failed)]) }
+}

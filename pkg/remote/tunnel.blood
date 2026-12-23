@@ -1,0 +1,845 @@
+/// The managed tunnel: one `cloudflared` child kept running for the link's config
+/// (`cloud/ManagedEndpointRuntime.ts`).
+///
+/// Each client has one loop, `remote.connector`, that starts it, reads what it prints, asks whether it is
+/// connected, and replaces it when it ends. Everything that decides which client should run goes through
+/// `gate`, one at a time. Losing the race to an unlink or a newer config is seen by comparing ids.
+///
+/// Covers [[TunnelStatus]], [[Facts]], [[Timing]], [[Setup]], [[Tunnel]], [[Tunnel.Live]], [[Health]],
+/// [[Health.Live]].
+namespace remote
+
+pub enum TunnelStatus {
+    Disabled
+    Running { pid: u64, config: contracts.RelayManagedEndpointRuntimeConfig }
+    /// `retryable`: not installed or not started, which may pass. An unsupported machine does not.
+    Failed { failure: str, reason: str, config: contracts.RelayManagedEndpointRuntimeConfig, retryable: bool }
+    Unsupported { provider: contracts.RelayManagedEndpointProviderKind }
+}
+
+pub fn TunnelStatus.is_running(s: TunnelStatus) -> bool { s is .Running { .. } }
+pub fn TunnelStatus.retryable(s: TunnelStatus) -> bool { s is .Failed { retryable: true, .. } }
+
+/// The status as clients receive it.
+pub fn TunnelStatus.json(s: TunnelStatus) -> contracts.Json {
+    let text: str = match s {
+        .Disabled => "{\"status\":\"disabled\"}"
+        .Unsupported { provider } => "{\"status\":\"unsupported\",\"providerKind\":${contracts.encode(provider)}}"
+        .Running { pid, config } => "{\"status\":\"running\",\"providerKind\":\"cloudflare_tunnel\",\"pid\":$pid${tunnel_names(config)}}"
+        .Failed { failure, reason, config, .. } => "{\"status\":\"failed\",\"providerKind\":\"cloudflare_tunnel\",\"failure\":\"$failure\",\"reason\":${std.json.encode<str>(reason)}${tunnel_names(config)}}"
+    }
+    contracts.Json { text }
+}
+
+priv fn tunnel_names(c: contracts.RelayManagedEndpointRuntimeConfig) -> str {
+    let out: str = ""
+    if c.tunnel_id is .Some(v) { out.push(",\"tunnelId\":${std.json.encode<str>(v)}") }
+    if c.tunnel_name is .Some(v) { out.push(",\"tunnelName\":${std.json.encode<str>(v)}") }
+    out
+}
+
+/// What the running client says about itself. `.None` means not known yet.
+@derive(Eq, Show)
+pub struct Facts {
+    pub pid: u64,
+    pub ready_connections: Option<i64> = .None,
+    pub hostname: Option<str> = .None,
+    /// The local address Cloudflare routes the public hostname to.
+    pub origin: Option<str> = .None,
+    pub protocol: Option<str> = .None,
+}
+
+/// Milliseconds, except the counts. Tests shorten them.
+pub struct Timing {
+    /// A client that ends sooner than this, or never connected, is restarted with a growing delay.
+    pub stable: i64 = 30_000,
+    pub backoff: i64 = 1_000,
+    pub backoff_max: i64 = 60_000,
+    /// Unknown refusal wording can leave a dead tunnel unconnected, so recovery is asked for this often.
+    pub registration: i64 = 180_000,
+    pub readiness: i64 = 30_000,
+    pub request: u64 = 5_000,
+    /// cloudflared on a dead HTTP/2 socket can ignore SIGTERM for minutes.
+    pub kill_after: i64 = 5_000,
+    pub install_retry: i64 = 600_000,
+    pub settle: i64 = 3_000,
+    /// How often to look for an exit its output does not show, because a process it started holds the pipe.
+    pub exit_check: i64 = 2_000,
+}
+
+/// A new tunnel can be refused briefly while its token spreads through Cloudflare.
+const REFUSALS_BEFORE_RECOVERY: u64 = 4
+/// cloudflared finds the edge only at startup and can keep dialing old addresses after a network change.
+const NOT_READY_BEFORE_RESTART: u64 = 6
+const NOT_READY_MAX: u64 = 60
+/// Registering resets cloudflared's own fallback even when QUIC stalls again at once.
+const QUIC_STALLS: u64 = 30
+const QUIC_STALL_WINDOW_MS: i64 = 300_000
+/// cloudflared exits when its first QUIC registration times out, before its own fallback runs.
+const QUIC_START_FAILURES: u64 = 3
+const HTTP2_FOR_MS: i64 = 86_400_000
+const HTTP2_SECRET: str = "cloud-endpoint-http2-fallback"
+const START_WAIT_MS: i64 = 30_000
+
+/// What tests change about this package: how long things take, which release is pinned, and whose
+/// clients the ledger holds.
+pub shareable service Setup {
+    fn timing() -> Timing
+    fn asset() -> Option<Asset>
+    fn owner() -> u64
+}
+pub layer Setup.Standard: Setup needs { std.sys.Process } {
+    fn timing() -> Timing { Timing {} }
+    fn asset() -> Option<Asset> { .None }
+    fn owner() -> u64 { std.sys.Process.pid().to_u64() }
+}
+pub layer Setup.Of(move time: Timing, move pinned: Option<Asset>, pid: u64): Setup {
+    fn timing() -> Timing { time.clone() }
+    fn asset() -> Option<Asset> { pinned.clone() }
+    fn owner() -> u64 { pid }
+}
+
+// A layer's `let` takes a plain function, not another service's operation.
+priv fn set_timing() -> Timing needs { Setup } { Setup.timing() }
+priv fn set_asset() -> Option<Asset> needs { Setup } { Setup.asset() }
+priv fn set_owner() -> u64 needs { Setup } { Setup.owner() }
+
+pub shareable service Tunnel {
+    /// Makes the running client match `config`, and answers once it has started or failed to.
+    fn apply(config: Option<contracts.RelayManagedEndpointRuntimeConfig>) -> TunnelStatus
+    /// `.None` when no client runs.
+    fn inspect() -> Option<Facts>
+    /// Restarts the client if it still runs as `pid` and no check since `streak` found it healthy, with
+    /// `order` still the newest check.
+    fn restart(pid: u64, order: u64, streak: u64) -> bool
+    /// Asks for the relay to replace the tunnel. Requests made while one runs become one.
+    fn request_recovery(config: contracts.RelayManagedEndpointRuntimeConfig)
+    fn take_recovery() -> Option<contracts.RelayManagedEndpointRuntimeConfig>
+    /// The bodies of `remote.connector`, `remote.http2`, `remote.install` and `remote.install-retry`.
+    fn tend(id: u64)
+    fn use_http2(id: u64)
+    fn install(only_if_due: bool)
+    fn retry_installs()
+}
+
+/// Which reachability check is newest and which last found the tunnel healthy. Kept apart because both
+/// the checks and [[Tunnel.restart]] read it.
+pub shareable service Health {
+    fn begin() -> u64
+    fn healthy(order: u64)
+    fn last_healthy() -> u64
+    /// Records a result; `false` when a newer check already did.
+    fn report(order: u64) -> bool
+    fn is_newest(order: u64) -> bool
+}
+
+@derive(Copy)
+priv struct HealthState { started: u64 = 0, healthy: u64 = 0, reported: u64 = 0 }
+
+pub layer Health.Live: Health {
+    let st: std.sync.Shared<std.sync.Mutex<HealthState>> = std.sync.Shared.new_mutex<HealthState>(HealthState {})
+    fn begin() -> u64 { std.sync.Shared.with_mutex(st, { mut s => s.started += 1; s.started }) }
+    fn healthy(order: u64) { std.sync.Shared.with_mutex(st, { mut s => s.healthy = std.num.max(s.healthy, order) }) }
+    fn last_healthy() -> u64 { std.sync.Shared.with_mutex(st, { mut s => s.healthy }) }
+    fn report(order: u64) -> bool {
+        std.sync.Shared.with_mutex(st, { mut s =>
+            let newest = s.reported <= order
+            if newest { s.reported = order }
+            newest
+        })
+    }
+    fn is_newest(order: u64) -> bool { std.sync.Shared.with_mutex(st, { mut s => s.reported <= order }) }
+}
+
+priv struct Connector {
+    config: contracts.RelayManagedEndpointRuntimeConfig,
+    key: str,
+    found: Found,
+    http2: bool,
+    /// Kept running until this one connects, when a new release replaces an old one.
+    previous: u64 = 0,
+    /// The start has an outcome: a pid, or a reason.
+    settled: bool = false,
+    pid: u64 = 0,
+    failed: str = "",
+    started_ms: i64 = 0,
+    registered: bool = false,
+    metrics: Option<str> = .None,
+    protocol: Option<str> = .None,
+    /// Set before its pid is given back to the system, after which nothing may signal it.
+    ending: bool = false,
+    stopped: bool = false,
+}
+
+priv struct Tunnels {
+    next: u64 = 1,
+    /// The client that should run; `0` for none.
+    active: u64 = 0,
+    desired: Option<contracts.RelayManagedEndpointRuntimeConfig> = .None,
+    all: Map<u64, Connector>,
+    restart_delay: i64 = 0,
+    http2: bool,
+    stalls: Vec<i64> = [],
+    start_failures: u64 = 0,
+    pruned: bool = false,
+    installing: bool = false,
+    retrying: bool = false,
+    install_failed_ms: Option<i64> = .None,
+    not_ready_limit: u64 = 6,
+    recovery: Option<contracts.RelayManagedEndpointRuntimeConfig> = .None,
+}
+
+/// The state, the lock for deciding which client runs, and the clockwork.
+priv linear struct Rig { book: std.sync.Shared<std.sync.Mutex<Tunnels>>, gate: std.sync.Shared<std.sync.Mutex<u64>>, time: Timing }
+
+priv bundle Works = { core.Config, core.Bus, core.Secrets, core.Spawner, RelayClient, Ledger, Net, TunnelLog, Health, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+
+priv fn no_tunnels() -> std.sync.Shared<std.sync.Mutex<Tunnels>> needs { core.Secrets, core.Config, std.sys.Clock } {
+    std.sync.Shared.new_mutex<Tunnels>(Tunnels { all: Map.new(), http2: remembers_http2() })
+}
+priv fn lend(book: std.sync.Shared<std.sync.Mutex<Tunnels>>, gate: std.sync.Shared<std.sync.Mutex<u64>>, time: Timing) -> Rig {
+    Rig { book: book.share(), gate: gate.share(), time: time.clone() }
+}
+priv fn Rig.release(move r: Rig) {
+    let Rig { book, gate, time: _ } = move r
+    std.sync.Shared.release_mutex(move book)
+    std.sync.Shared.release_mutex(move gate)
+}
+
+pub layer Tunnel.Live: Tunnel needs { Works, Access, Setup } {
+    let time: Timing = set_timing()
+    let book: std.sync.Shared<std.sync.Mutex<Tunnels>> = no_tunnels()
+    let gate: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn apply(config: Option<contracts.RelayManagedEndpointRuntimeConfig>) -> TunnelStatus {
+        // Without T3 Connect no client ever runs, whoever asks for one.
+        let wanted: Option<contracts.RelayManagedEndpointRuntimeConfig> = if Access.refusal().is_some() { .None } else { config.clone() }
+        let r = lend(book, gate, time)
+        defer Rig.release(move r)
+        std.sync.Shared.with_mutex(gate, { mut _g => settle_on(r, wanted) })
+    }
+    fn inspect() -> Option<Facts> {
+        let r = lend(book, gate, time)
+        defer Rig.release(move r)
+        inspect_active(r)
+    }
+    fn restart(pid: u64, order: u64, streak: u64) -> bool {
+        let r = lend(book, gate, time)
+        defer Rig.release(move r)
+        std.sync.Shared.with_mutex(gate, { mut _g => restart_dead(r, pid, order, streak) })
+    }
+    fn request_recovery(config: contracts.RelayManagedEndpointRuntimeConfig) {
+        let r = lend(book, gate, time)
+        defer Rig.release(move r)
+        ask_recovery(r, config)
+    }
+    fn take_recovery() -> Option<contracts.RelayManagedEndpointRuntimeConfig> { std.sync.Shared.with_mutex(book, { mut b => std.mem.replace(mut b.recovery, .None) }) }
+    fn tend(id: u64) {
+        let r = lend(book, gate, time)
+        defer Rig.release(move r)
+        tend_client(r, id)
+    }
+    fn use_http2(id: u64) {
+        let r = lend(book, gate, time)
+        defer Rig.release(move r)
+        std.sync.Shared.with_mutex(gate, { mut _g => switch_to_http2(r, id) })
+    }
+    fn install(only_if_due: bool) {
+        let r = lend(book, gate, time)
+        defer Rig.release(move r)
+        install_pinned(r, only_if_due)
+    }
+    fn retry_installs() {
+        let r = lend(book, gate, time)
+        defer Rig.release(move r)
+        keep_installing(r)
+    }
+}
+
+priv fn config_key(c: contracts.RelayManagedEndpointRuntimeConfig) -> str { contracts.encode(c) }
+
+/// A transport named in the environment is the person's own choice.
+priv fn transport_chosen() -> bool needs { core.Config } { core.Config.env("TUNNEL_TRANSPORT_PROTOCOL").is_some() }
+
+/// Whether QUIC failed here in the last day. Using the memory does not renew it, so QUIC gets another try.
+priv fn remembers_http2() -> bool needs { core.Secrets, core.Config, std.sys.Clock } {
+    if transport_chosen() { return false }
+    let .Ok(.Some(text)) = try read_text(HTTP2_SECRET) else { return false }
+    let .Ok(v) = try std.json.Value.parse(text) else { return false }
+    let at: i64 = number_at(v, "fellBackAt") ?? return false
+    let age = core.now_ms() - at
+    age >= 0 && age < HTTP2_FOR_MS
+}
+
+/// A copy of one client's facts; the book is never held while anything slow happens.
+priv fn peek(r: Rig, id: u64) -> Option<Connector> { std.sync.Shared.with_mutex(r.book, { mut b => b.all.get_cloned(id) }) }
+priv fn active_id(r: Rig) -> u64 { std.sync.Shared.with_mutex(r.book, { mut b => b.active }) }
+priv fn desired(r: Rig) -> Option<contracts.RelayManagedEndpointRuntimeConfig> { std.sync.Shared.with_mutex(r.book, { mut b => b.desired.clone() }) }
+priv fn Connector.alive(c: Connector) -> bool { c.settled && c.pid > 0 && !c.ending }
+
+priv fn change(r: Rig, id: u64, f: (mut Connector) -> ()) {
+    std.sync.Shared.with_mutex(r.book, { mut b => change_in(mut b, id, f) })
+}
+priv fn change_in(mut b: Tunnels, id: u64, f: (mut Connector) -> ()) {
+    let .Some(at) = b.all.index_of_opt(id) else { return }
+    let all: [Connector] = b.all.values_view_mut()
+    f(mut all[at])
+}
+
+priv fn facts_of(pid: u64, c: contracts.RelayManagedEndpointRuntimeConfig) -> Vec<Fact> {
+    let out: Vec<Fact> = []
+    if pid > 0 { out.push(.Number("pid", pid.to_i64())) }
+    if c.tunnel_id is .Some(v) { out.push(.Text("tunnelId", v.clone())) }
+    if c.tunnel_name is .Some(v) { out.push(.Text("tunnelName", v.clone())) }
+    out
+}
+
+priv fn ask_recovery(r: Rig, config: contracts.RelayManagedEndpointRuntimeConfig) needs { core.Spawner } {
+    std.sync.Shared.with_mutex(r.book, { mut b => b.recovery = .Some(config.clone()) })
+    core.Spawner.start("remote.recover", "")
+}
+
+// Deciding which client runs. Everything below holds the gate.
+
+priv fn settle_on(r: Rig, wanted: Option<contracts.RelayManagedEndpointRuntimeConfig>) -> TunnelStatus needs { Works } {
+    let key: str = match wanted { .Some(c) => config_key(c), .None => "" }
+    std.sync.Shared.with_mutex(r.book, { mut b => note_wish(mut b, wanted, key) })
+    reconcile(r, wanted)
+}
+priv fn note_wish(mut b: Tunnels, wanted: Option<contracts.RelayManagedEndpointRuntimeConfig>, key: str) {
+    // Kept when recovery returns the same tunnel, or every recovery would start a crash loop afresh.
+    let same = b.desired is .Some(d) && !key.is_empty() && config_key(d) == key
+    if !same { b.restart_delay = 0 }
+    b.desired = wanted.clone()
+}
+
+priv fn reconcile(r: Rig, wanted: Option<contracts.RelayManagedEndpointRuntimeConfig>) -> TunnelStatus needs { Works } {
+    let .Some(config) = wanted else {
+        stop_active(r)
+        return .Disabled
+    }
+    if !(config.provider_kind is .CloudflareTunnel) {
+        stop_active(r)
+        return .Unsupported { provider: config.provider_kind }
+    }
+    let key = config_key(config)
+    if peek(r, active_id(r)) is .Some(c) && c.key == key && c.alive() { return .Running { pid: c.pid, config: c.config.clone() } }
+    stop_active(r)
+    let found = RelayClient.resolve()
+    if needs_pin(found) { arrange_install(r) }
+    match found {
+        .Available(f) => start_client(r, config, f)
+        .Missing => .Failed { failure: "not-installed", reason: "The relay client is not installed.", config: config.clone(), retryable: true }
+        .Unsupported => {
+            let (os, arch) = RelayClient.platform()
+            .Failed { failure: "unsupported-platform", reason: "Relay client is unsupported on $os-$arch.", config: config.clone(), retryable: false }
+        }
+    }
+}
+
+/// A binary the person chose, or found on PATH, is left as it is.
+priv fn needs_pin(s: Status) -> bool { match s { .Missing => true, .Available(f) => f.source is .Managed && !f.is_pinned(), .Unsupported => false } }
+
+priv fn arrange_install(r: Rig) needs { core.Spawner } {
+    core.Spawner.start("remote.install", "due")
+    let first = std.sync.Shared.with_mutex(r.book, { mut b => !std.mem.replace(mut b.retrying, true) })
+    if first { core.Spawner.start("remote.install-retry", "") }
+}
+
+priv fn enlist(mut b: Tunnels, config: contracts.RelayManagedEndpointRuntimeConfig, found: Found) -> u64 {
+    let id = b.next
+    b.next += 1
+    b.all.insert(id, Connector { config: config.clone(), key: config_key(config), found: found.clone(), http2: b.http2 })
+    b.active = id
+    id
+}
+
+priv fn start_client(r: Rig, config: contracts.RelayManagedEndpointRuntimeConfig, found: Found) -> TunnelStatus needs { Works } {
+    let id = std.sync.Shared.with_mutex(r.book, { mut b => enlist(mut b, config, found) })
+    core.Spawner.start("remote.connector", "$id")
+    let deadline = core.now_ms() + START_WAIT_MS
+    while core.now_ms() < deadline {
+        if peek(r, id) is .Some(c) && c.settled { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    // A start that comes later than this finds itself refused.
+    std.sync.Shared.with_mutex(r.book, { mut b => give_up(mut b, id) })
+    let .Some(c) = peek(r, id) else { return .Disabled }
+    if c.pid > 0 { return .Running { pid: c.pid, config: config.clone() } }
+    std.sync.Shared.with_mutex(r.book, { mut b => forget(mut b, id) })
+    TunnelLog.note(true, "Failed to start relay client", facts_of(0, config))
+    .Failed { failure: "spawn-failed", reason: c.failed.clone(), config: config.clone(), retryable: true }
+}
+priv fn give_up(mut b: Tunnels, id: u64) {
+    change_in(mut b, id, { mut c =>
+        if !c.settled {
+            c.settled = true
+            c.failed = "Relay client did not start."
+        }
+    })
+}
+priv fn forget(mut b: Tunnels, id: u64) {
+    if b.active == id { b.active = 0 }
+    let _ = b.all.remove(id)
+}
+
+priv fn stop_active(r: Rig) needs { Works } {
+    let id = std.sync.Shared.with_mutex(r.book, { mut b => std.mem.replace(mut b.active, 0) })
+    stop_client(r, id)
+}
+
+/// Signals a client that still owns its pid.
+priv fn signal_client(r: Rig, id: u64, sig: i32) needs { std.sys.Process } {
+    std.sync.Shared.with_mutex(r.book, { mut b => change_in(mut b, id, { mut c => if c.alive() { let _ = send_signal(c.pid, sig) } }) })
+}
+
+priv fn await_stop(r: Rig, id: u64, for_ms: i64) -> bool needs { std.sys.Clock } {
+    let deadline = core.now_ms() + for_ms
+    while true {
+        match peek(r, id) { .Some(c) => if c.stopped { return true }, .None => return true }
+        if core.now_ms() >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+/// Ends the process: asked first, then made to.
+priv fn end_client(r: Rig, id: u64) needs { std.sys.Process, std.sys.Clock } {
+    signal_client(r, id, std.os.SIGTERM)
+    if await_stop(r, id, r.time.kill_after) { return }
+    signal_client(r, id, std.sys.SIGKILL)
+    let _ = await_stop(r, id, r.time.kill_after)
+}
+
+priv fn stop_client(r: Rig, id: u64) needs { Works } {
+    let .Some(c) = peek(r, id) else { return }
+    end_client(r, id)
+    std.sync.Shared.with_mutex(r.book, { mut b => forget(mut b, id) })
+    if c.pid > 0 { TunnelLog.note(false, "Relay client stopped", [.Number("pid", c.pid.to_i64())]) }
+}
+
+priv fn restart_dead(r: Rig, pid: u64, order: u64, streak: u64) -> bool needs { Works } {
+    let id = active_id(r)
+    let .Some(c) = peek(r, id) else { return false }
+    if !c.alive() || c.pid != pid || !Health.is_newest(order) || Health.last_healthy() >= streak { return false }
+    TunnelLog.note(true, "Cloudflare has no live connection from the relay client; restarting it", facts_of(pid, c.config))
+    // Its own loop starts the next one, with the usual delay for a crash loop.
+    end_client(r, id)
+    true
+}
+
+priv fn remember_http2(r: Rig) needs { core.Secrets, TunnelLog, std.sys.Clock } {
+    std.sync.Shared.with_mutex(r.book, { mut b => b.http2 = true })
+    if (try write_text(HTTP2_SECRET, "{\"fellBackAt\":${core.now_ms()}}")).is_err() { TunnelLog.note(true, "Could not persist the relay client HTTP/2 fallback", []) }
+}
+
+priv fn switch_to_http2(r: Rig, id: u64) needs { Works } {
+    let wanted = desired(r)
+    let already = std.sync.Shared.with_mutex(r.book, { mut b => b.http2 })
+    if already || active_id(r) != id || wanted.is_none() { return }
+    remember_http2(r)
+    if peek(r, id) is .Some(c) { TunnelLog.note(true, "Relay client keeps losing QUIC connections; switching to HTTP/2", facts_of(c.pid, c.config)) }
+    stop_active(r)
+    // A client that did not start has no loop to ask for recovery.
+    if !reconcile(r, wanted).is_running() && wanted is .Some(c) { ask_recovery(r, c) }
+}
+
+// One client's life. Runs in its own loop and takes the gate only to be replaced.
+
+priv fn tend_client(r: Rig, id: u64) needs { Works } {
+    let .Some(c) = peek(r, id) else { return }
+    if c.settled { return }
+    let started = try std.sys.spawn_io(client_command(c), std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true })
+    match move started {
+        .Err(e) => change(r, id, { mut k => k.settled = true; k.failed = "${e.kind}: ${e.path}" })
+        .Ok(child) => {
+            let pid = child.pid().to_u64()
+            Ledger.track(pid)
+            let facts = facts_of(pid, c.config)
+            facts.push(.Text("source", match c.found.source { .Override => "override", .Managed => "managed", .Path => "path" }))
+            facts.push(.Text("version", c.found.version.clone()))
+            facts.push(.Text("protocol", if c.http2 { "http2" } else { "auto" }))
+            TunnelLog.note(false, "Relay client process started; waiting for tunnel connection", facts)
+            let now = core.now_ms()
+            if !std.sync.Shared.with_mutex(r.book, { mut b => admit(mut b, id, pid, now) }) {
+                child.abort()
+                Ledger.forget(pid)
+                return
+            }
+            let code = watch_client(r, id, pid, c, move child)
+            Ledger.forget(pid)
+            change(r, id, { mut k => k.stopped = true })
+            replace_ended(r, id, pid, code)
+        }
+    }
+}
+
+/// Whether the client is still wanted now that it runs.
+priv fn admit(mut b: Tunnels, id: u64, pid: u64, now: i64) -> bool {
+    let .Some(at) = b.all.index_of_opt(id) else { return false }
+    let all: [Connector] = b.all.values_view_mut()
+    if all[at].settled { return false }
+    all[at].pid = pid
+    all[at].started_ms = now
+    all[at].settled = true
+    true
+}
+
+priv fn client_command(c: Connector) -> std.sys.Command needs { core.Config } {
+    let cmd = std.sys.command(c.found.path)
+    cmd.args = ["tunnel", "--no-autoupdate", "--loglevel", "info", "--output", "default", "--metrics", "127.0.0.1:0"]
+    if c.http2 { cmd.args.push("--protocol"); cmd.args.push("http2") }
+    cmd.args.push("run")
+    // The token goes through the environment: arguments are visible to every user of the machine.
+    let set: Vec<str> = ["TUNNEL_TOKEN=${c.config.connector_token}"]
+    // cloudflared otherwise still offers the edge a classical key agreement.
+    if (core.Config.env("TUNNEL_POST_QUANTUM") ?? "").trim().is_empty() { set.push("TUNNEL_POST_QUANTUM=true") }
+    cmd.env = .Some(core.env_with(set))
+    cmd
+}
+
+priv struct Watch {
+    partial: std.bytes.Bytes,
+    refusals: u64 = 0,
+    /// When to ask for recovery next because nothing connected.
+    unregistered_at: i64,
+    /// When to ask for readiness next; `0` until the metrics address is known.
+    ready_at: i64 = 0,
+    was_ready: Option<bool> = .None,
+    not_ready: u64 = 0,
+    /// Set once this loop asked the client to end: when to stop asking.
+    kill_at: Option<i64> = .None,
+}
+
+const NEVER: i64 = 9_007_199_254_740_991
+
+/// Reads the client until it ends. The exit code, when it had one.
+priv fn watch_client(r: Rig, id: u64, pid: u64, c: Connector, move child: std.sys.IoChild) -> Option<u64> needs { Works } {
+    let w = Watch { partial: std.bytes.Bytes.new(), unregistered_at: core.now_ms() + r.time.registration }
+    let chunk = std.bytes.Bytes.new()
+    while true {
+        let next = std.num.min(w.unregistered_at, if w.ready_at > 0 { w.ready_at } else { NEVER })
+        if w.kill_at is .Some(at) { next = std.num.min(next, at) }
+        let wait = std.num.clamp(next - core.now_ms(), 0, r.time.exit_check)
+        chunk.clear()
+        match (try child.read_stdout_within(mut chunk, wait.to_u64() * 1_000_000)) {
+            .Ok(0) => break
+            .Ok(_) => read_lines(r, id, pid, c, mut w, chunk)
+            .Err(e) => {
+                if std.tasks.scope_cancelled() {
+                    // The server is stopping.
+                    signal_client(r, id, std.os.SIGTERM)
+                    break
+                }
+                if !(e.kind is .TimedOut) || std.sync.Shared.with_mutex(r.book, { mut b => has_ended(mut b, id, mut child) }) { break }
+            }
+        }
+        tick(r, id, pid, c, mut w)
+    }
+    let deadline = core.now_ms() + r.time.kill_after
+    while !std.sync.Shared.with_mutex(r.book, { mut b => has_ended(mut b, id, mut child) }) && core.now_ms() < deadline { std.sys.Clock.sleep(std.time.millis(10)) }
+    change(r, id, { mut k => k.ending = true })
+    let code: Option<u64> = match (try child.try_wait()) { .Ok(.Some(.Code { code: n })) => .Some(n.to_u64()), _ => .None }
+    // Reaps it, and ends anything it left in its process group.
+    child.abort()
+    code
+}
+
+/// Looks for the exit while holding the book: finding it gives the pid back to the system, and nobody
+/// may signal it after that.
+priv fn has_ended(mut b: Tunnels, id: u64, mut child: std.sys.IoChild) -> bool {
+    let ended = match (try child.try_wait()) { .Ok(.None) => false, _ => true }
+    if ended { change_in(mut b, id, { mut c => c.ending = true }) }
+    ended
+}
+
+const LINE_MAX: u64 = 1_048_576
+
+priv fn read_lines(r: Rig, id: u64, pid: u64, c: Connector, mut w: Watch, chunk: std.bytes.Bytes) needs { Works } {
+    w.partial.push_bytes(chunk)
+    let all = std.text.from_utf8_lossy(w.partial.view_of())
+    let parts = all.split("\n")
+    w.partial.clear()
+    // A line without end is noted once it is as long as the log takes, and dropped.
+    let last: str = parts[parts.len() - 1].clone()
+    if last.len() < LINE_MAX { w.partial.push_str(last) }
+    for i in 0..parts.len() {
+        if i + 1 == parts.len() && last.len() < LINE_MAX { continue }
+        let line = parts[i].trim()
+        if !line.is_empty() { heard(r, id, pid, c, mut w, line) }
+    }
+}
+
+priv fn heard(r: Rig, id: u64, pid: u64, c: Connector, mut w: Watch, line: str) needs { Works } {
+    let facts = facts_of(pid, c.config)
+    facts.push(.Text("output", line.replace(c.config.connector_token, "<redacted>")))
+    match classify(line) {
+        .Connected { protocol } => {
+            w.refusals = 0
+            w.unregistered_at = NEVER
+            connected(r, id, c, protocol)
+            TunnelLog.note(false, "Relay client tunnel connection registered", facts)
+        }
+        .Unregistered => TunnelLog.note(false, "Relay client tunnel connection unregistered", facts)
+        .Metrics { address } => {
+            change(r, id, { mut k => k.metrics = .Some(address.clone()) })
+            w.ready_at = core.now_ms() + r.time.readiness
+        }
+        .Warning => {
+            if is_quic_stall(line) { note_stall(r, id) } else if is_quic_start_failure(line) { note_start_failure(r, id, pid, c) } else if is_rejection(line) {
+                w.refusals += 1
+                if w.refusals >= REFUSALS_BEFORE_RECOVERY {
+                    w.refusals = 0
+                    TunnelLog.note(true, "Relay client tunnel was rejected; requesting recovery", facts)
+                    ask_recovery(r, c.config)
+                    return
+                }
+            }
+            TunnelLog.note(true, "Relay client reported a transport warning", facts)
+        }
+        .Other => {}
+    }
+}
+
+priv fn connected(r: Rig, id: u64, c: Connector, protocol: Option<str>) needs { Works } {
+    let (previous, prune): (u64, bool) = std.sync.Shared.with_mutex(r.book, { mut b => mark_connected(mut b, id, protocol, c.found.is_pinned()) })
+    // cloudflared fell back on its own; later starts skip QUIC too.
+    let http2 = std.sync.Shared.with_mutex(r.book, { mut b => b.http2 })
+    if protocol == .Some("http2") && !transport_chosen() && !http2 { remember_http2(r) }
+    if previous > 0 { stop_client(r, previous) }
+    if prune { RelayClient.prune() }
+    core.Spawner.start("remote.readiness", "")
+    // `relay` asks for webhooks held while this environment was away.
+    core.Spawner.start("relay.connected", "")
+}
+priv fn mark_connected(mut b: Tunnels, id: u64, protocol: Option<str>, pinned: bool) -> (u64, bool) {
+    let previous = take_previous(mut b, id)
+    change_in(mut b, id, { mut c => c.registered = true; c.protocol = protocol.clone() })
+    b.start_failures = 0
+    let prune = pinned && !b.pruned
+    if prune { b.pruned = true }
+    (previous, prune)
+}
+priv fn take_previous(mut b: Tunnels, id: u64) -> u64 {
+    let .Some(at) = b.all.index_of_opt(id) else { return 0 }
+    let all: [Connector] = b.all.values_view_mut()
+    let was = all[at].previous
+    all[at].previous = 0
+    was
+}
+
+priv fn note_stall(r: Rig, id: u64) needs { core.Config, core.Spawner, std.sys.Clock } {
+    if transport_chosen() { return }
+    let now = core.now_ms()
+    if std.sync.Shared.with_mutex(r.book, { mut b => count_stall(mut b, id, now) }) { core.Spawner.start("remote.http2", "$id") }
+}
+priv fn count_stall(mut b: Tunnels, id: u64, now: i64) -> bool {
+    if b.http2 || b.active != id { return false }
+    b.stalls.retain { at => now - at < QUIC_STALL_WINDOW_MS }
+    b.stalls.push(now)
+    b.stalls.len() >= QUIC_STALLS
+}
+
+priv fn note_start_failure(r: Rig, id: u64, pid: u64, c: Connector) needs { Works } {
+    if transport_chosen() || !std.sync.Shared.with_mutex(r.book, { mut b => count_start_failure(mut b, id) }) { return }
+    // This client is about to exit, and the next one starts with HTTP/2.
+    remember_http2(r)
+    TunnelLog.note(true, "Relay client keeps failing QUIC registration; switching to HTTP/2", facts_of(pid, c.config))
+}
+priv fn count_start_failure(mut b: Tunnels, id: u64) -> bool {
+    if b.http2 || b.active != id { return false }
+    b.start_failures += 1
+    if b.start_failures < QUIC_START_FAILURES { return false }
+    b.start_failures = 0
+    true
+}
+
+priv fn tick(r: Rig, id: u64, pid: u64, c: Connector, mut w: Watch) needs { Works } {
+    let now = core.now_ms()
+    if w.kill_at is .Some(at) && now >= at {
+        signal_client(r, id, std.sys.SIGKILL)
+        w.kill_at = .Some(NEVER)
+    }
+    if now >= w.unregistered_at {
+        TunnelLog.note(true, "Relay client has not registered a tunnel connection; requesting recovery", facts_of(pid, c.config))
+        ask_recovery(r, c.config)
+        w.unregistered_at = now + r.time.registration
+    }
+    if w.ready_at > 0 && now >= w.ready_at {
+        ask_ready(r, id, pid, c, mut w)
+        w.ready_at = core.now_ms() + r.time.readiness
+    }
+}
+
+/// Only an explicit 503 counts against the client: a failed request says nothing about the tunnel.
+priv fn ask_ready(r: Rig, id: u64, pid: u64, c: Connector, mut w: Watch) needs { Works } {
+    let .Some(k) = peek(r, id) else { return }
+    let .Some(address) = k.metrics else { return }
+    let .Ok(got) = try Net.send(Ask { url: "http://$address/ready", timeout_ms: r.time.request, loopback: true }) else { return }
+    if got.status != 200 && got.status != 503 { return }
+    let ready = got.status == 200
+    if w.was_ready != .Some(ready) { core.Spawner.start("remote.readiness", "") }
+    w.was_ready = .Some(ready)
+    if ready {
+        w.not_ready = 0
+        std.sync.Shared.with_mutex(r.book, { mut b => b.not_ready_limit = NOT_READY_BEFORE_RESTART })
+        return
+    }
+    w.not_ready += 1
+    let limit = std.sync.Shared.with_mutex(r.book, { mut b => b.not_ready_limit })
+    if w.not_ready < limit { return }
+    w.not_ready = 0
+    std.sync.Shared.with_mutex(r.book, { mut b => b.not_ready_limit = std.num.min(limit * 2, NOT_READY_MAX) })
+    let facts = facts_of(pid, c.config)
+    facts.push(.Number("notReadyChecks", limit.to_i64()))
+    TunnelLog.note(true, "Relay client has no tunnel connection; restarting it", facts)
+    signal_client(r, id, std.os.SIGTERM)
+    w.kill_at = .Some(core.now_ms() + r.time.kill_after)
+}
+
+/// How long to wait before the next start, and what the one after waits.
+priv fn next_delay(mut b: Tunnels, stable: bool, t: Timing) -> i64 {
+    if stable {
+        b.restart_delay = t.backoff
+        return 0
+    }
+    let now = b.restart_delay
+    b.restart_delay = if now == 0 { t.backoff } else { std.num.min(now * 2, t.backoff_max) }
+    now
+}
+
+priv fn replace_ended(r: Rig, id: u64, pid: u64, code: Option<u64>) needs { Works } {
+    let previous = std.sync.Shared.with_mutex(r.book, { mut b => take_previous(mut b, id) })
+    if previous > 0 { stop_client(r, previous) }
+    let .Some(c) = peek(r, id) else { return }
+    if std.tasks.scope_cancelled() || active_id(r) != id { return }
+    // Time alone is not stability: without DNS cloudflared keeps looking for the edge past the limit.
+    let uptime = core.now_ms() - c.started_ms
+    let stable = uptime >= r.time.stable && c.registered
+    let delay = std.sync.Shared.with_mutex(r.book, { mut b => next_delay(mut b, stable, r.time) })
+    if delay > 0 {
+        let facts = facts_of(pid, c.config)
+        facts.push(.Number("uptimeMillis", uptime))
+        facts.push(.Number("restartDelayMillis", delay))
+        TunnelLog.note(true, "Relay client is crash-looping; delaying restart", facts)
+        // Outside the gate, so a new config is not kept waiting.
+        if (try std.tasks.sleep(std.time.millis(delay))).is_err() { return }
+    }
+    std.sync.Shared.with_mutex(r.gate, { mut _g => start_again(r, id, c, code) })
+}
+
+priv fn start_again(r: Rig, id: u64, c: Connector, code: Option<u64>) needs { Works } {
+    if active_id(r) != id { return }
+    stop_active(r)
+    let wanted = desired(r)
+    let .Some(config) = wanted else { return }
+    if config_key(config) != c.key { return }
+    let facts = facts_of(c.pid, c.config)
+    if code is .Some(n) { facts.push(.Number("exitCode", n.to_i64())) }
+    TunnelLog.note(true, "Relay client exited; restarting", facts)
+    ask_recovery(r, c.config)
+    let _ = reconcile(r, wanted)
+}
+
+// Moving to the pinned release.
+
+priv fn install_pinned(r: Rig, only_if_due: bool) needs { Works } {
+    let now = core.now_ms()
+    let mine = std.sync.Shared.with_mutex(r.book, { mut b => claim_install(mut b, only_if_due, now, r.time.install_retry) })
+    if !mine { return }
+    TunnelLog.note(false, "Installing the pinned relay client", [.Text("version", VERSION)])
+    let made = try RelayClient.install(.None)
+    let failed_at: Option<i64> = if made.is_err() { .Some(core.now_ms()) } else { .None }
+    match made {
+        .Ok(f) => std.sync.Shared.with_mutex(r.gate, { mut _g => adopt(r, f) })
+        .Err(e) => TunnelLog.note(true, "Could not install the pinned relay client", [.Text("reason", std.json.decode<str>(contracts.encode(e.reason)) ?? ""), .Text("message", e.message.clone())])
+    }
+    std.sync.Shared.with_mutex(r.book, { mut b =>
+        b.installing = false
+        b.install_failed_ms = failed_at
+    })
+}
+priv fn claim_install(mut b: Tunnels, only_if_due: bool, now: i64, retry: i64) -> bool {
+    if only_if_due && b.install_failed_ms is .Some(at) && now - at < retry { return false }
+    !std.mem.replace(mut b.installing, true)
+}
+
+/// Starts the new release beside the old one, which goes once the new one has connected.
+priv fn adopt(r: Rig, f: Found) needs { Works } {
+    let wanted = desired(r)
+    let .Some(config) = wanted else { return }
+    if !(config.provider_kind is .CloudflareTunnel) { return }
+    let old = active_id(r)
+    // Releases share a path when cloudflared updated itself, so the version decides.
+    if peek(r, old) is .Some(c) && c.found.path == f.path && c.found.version == f.version { return }
+    // A scanner can hold a new file: moving to an older one instead would gain nothing.
+    if RelayClient.resolve() != .Available(f.clone()) { return }
+    TunnelLog.note(false, "Relay client installed; moving the connector to it", [.Text("version", f.version.clone())])
+    std.sync.Shared.with_mutex(r.book, { mut b => b.active = 0 })
+    let status = reconcile(r, wanted)
+    if !status.is_running() {
+        TunnelLog.note(true, "Relay client did not start after the update", [])
+        if peek(r, old) is .Some(c) && c.alive() {
+            std.sync.Shared.with_mutex(r.book, { mut b => b.active = old })
+        } else {
+            stop_client(r, old)
+            ask_recovery(r, config)
+        }
+        return
+    }
+    let id = active_id(r)
+    if old > 0 && std.sync.Shared.with_mutex(r.book, { mut b => hand_over(mut b, id, old) }) { stop_client(r, old) }
+}
+/// Whether the new client already connected, or ended, before it could be told about the old one.
+priv fn hand_over(mut b: Tunnels, id: u64, old: u64) -> bool {
+    let .Some(at) = b.all.index_of_opt(id) else { return true }
+    let all: [Connector] = b.all.values_view_mut()
+    if all[at].registered || all[at].ending { return true }
+    all[at].previous = old
+    false
+}
+
+priv fn keep_installing(r: Rig) needs { Works } {
+    while (try std.tasks.sleep(std.time.millis(r.time.install_retry))).is_ok() {
+        let .Some(config) = desired(r) else { break }
+        if !(config.provider_kind is .CloudflareTunnel) { break }
+        if peek(r, active_id(r)) is .Some(c) && !needs_pin(.Available(c.found.clone())) { break }
+        install_pinned(r, false)
+    }
+    std.sync.Shared.with_mutex(r.book, { mut b => b.retrying = false })
+}
+
+// What the client says.
+
+priv fn metrics_json(url: str, timeout_ms: u64) -> Option<std.json.Value> needs { Net } {
+    let .Ok(got) = try Net.send(Ask { url: url.clone(), timeout_ms, loopback: true }) else { return .None }
+    (try std.json.Value.parse(got.text())).ok()
+}
+
+priv fn number_at(v: std.json.Value, key: str) -> Option<i64> { match v.get_view(key) { .Some(n) => n.as_i64(), .None => .None } }
+priv fn text_at(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) { .Some(.Str(s)) => if s.is_empty() { .None } else { .Some(s.clone()) }, _ => .None }
+}
+
+/// The first ingress rule with a hostname is the public one.
+priv fn ingress_of(v: std.json.Value) -> (Option<str>, Option<str>) {
+    let .Some(config) = v.get_view("config") else { return (.None, .None) }
+    let .Some(rules) = config.get_view("ingress") else { return (.None, .None) }
+    let i: u64 = 0
+    while rules.at_view(i) is .Some(rule) {
+        if text_at(rule, "hostname") is .Some(host) { return (.Some(host), text_at(rule, "service")) }
+        i += 1
+    }
+    (.None, .None)
+}
+
+priv fn inspect_active(r: Rig) -> Option<Facts> needs { Net } {
+    let c = peek(r, active_id(r))?
+    if !c.alive() { return .None }
+    let .Some(address) = c.metrics else { return .Some(Facts { pid: c.pid, protocol: c.protocol.clone() }) }
+    let ready = metrics_json("http://$address/ready", r.time.request)
+    let config = metrics_json("http://$address/config", r.time.request)
+    let (hostname, origin): (Option<str>, Option<str>) = match config { .Some(v) => ingress_of(v), .None => (.None, .None) }
+    let connections: Option<i64> = match ready { .Some(v) => number_at(v, "readyConnections"), .None => .None }
+    .Some(Facts { pid: c.pid, ready_connections: connections, hostname, origin, protocol: c.protocol.clone() })
+}

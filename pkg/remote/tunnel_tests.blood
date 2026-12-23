@@ -1,0 +1,386 @@
+/// The tunnel against a stand-in for cloudflared: a script that notes how it was started and then
+/// prints whatever the test appends to `out.<n>`, where `n` counts the starts.
+namespace remote
+
+const FAKE: str = r#"#!/bin/sh
+[ "$1" = version ] && { echo "cloudflared version @VERSION@ (built 2026-01-01-00:00 UTC)"; exit 0; }
+echo "$*|$TUNNEL_TOKEN|$TUNNEL_POST_QUANTUM|$TUNNEL_TRANSPORT_PROTOCOL" >> "@DIR@/starts"
+n=$(wc -l < "@DIR@/starts" | tr -d ' ')
+: >> "@DIR@/out.$n"
+[ -e "@DIR@/deaf" ] && trap '' TERM
+[ -e "@DIR@/crash" ] && exit 3
+if [ -e "@DIR@/deaf" ]; then tail -n +1 -f "@DIR@/out.$n" & while :; do sleep 0.05; done; fi
+exec tail -n +1 -f "@DIR@/out.$n"
+"#
+
+priv fn put_fake(path: str, dir: str, version: str = "2026.10.4") needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    save_program(path, FAKE.replace("@DIR@", dir).replace("@VERSION@", version).trim())?
+}
+
+priv fn cfg(token: str) -> contracts.RelayManagedEndpointRuntimeConfig {
+    contracts.RelayManagedEndpointRuntimeConfig { provider_kind: .CloudflareTunnel, connector_token: token.clone(), tunnel_id: .Some("tunnel-1") }
+}
+
+/// cloudflared's metrics server, and nothing else.
+priv layer Net.Metrics: Net {
+    fn send(ask: Ask) -> Got fails { NetError } {
+        if ask.url == "http://127.0.0.1:20241/ready" { return Got { status: 200, body: std.bytes.of_str("{\"status\":200,\"readyConnections\":4}") } }
+        if ask.url == "http://127.0.0.1:20241/config" { return Got { status: 200, body: std.bytes.of_str(r#"{"version":3,"config":{"ingress":[{"hostname":"env.example.t3.codes","service":"http://127.0.0.1:3773"},{"service":"http_status:404"}]}}"#) } }
+        fail .Transport { detail: "nothing listens" }
+    }
+    fn can_connect(_host: str, _port: u16, _timeout_ms: u64) -> bool { false }
+}
+/// Hands out the program `RelayClient` is told to expect, read from the file the test left.
+priv layer Net.Program: Net needs { core.Config, std.sys.Fs } {
+    fn send(_ask: Ask) -> Got fails { NetError } { Got { status: 200, body: std.bytes.of_str(read_file("${core.Config.paths().base_dir}/release")) } }
+    fn can_connect(_host: str, _port: u16, _timeout_ms: u64) -> bool { false }
+}
+priv layer AccessTest(move refused: Option<str>): Access {
+    fn refusal() -> Option<str> { refused.clone() }
+    fn requires_approval() -> bool { false }
+}
+priv layer Tunnel.TestLoops: core.Loops needs { core.Loops, Tunnel } {
+    fn list(mut out: Vec<core.Loop>) { core.Loops.list(mut out) }
+    fn run(name: str, arg: str) {
+        match name {
+            "remote.connector" => Tunnel.tend(std.num.parse_u64(arg) ?? 0)
+            "remote.http2" => Tunnel.use_http2(std.num.parse_u64(arg) ?? 0)
+            "remote.install" => Tunnel.install(arg == "due")
+            "remote.install-retry" => Tunnel.retry_installs()
+            _ => {}
+        }
+    }
+}
+
+const QUICK: Timing = Timing { stable: 60_000, backoff: 20, backoff_max: 100, registration: 60_000, readiness: 60_000, request: 1_000, kill_after: 300, install_retry: 60_000, settle: 10, exit_check: 30 }
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } {
+    let t: Option<str> = try std.sys.Fs.read_text(path)
+    t ?? ""
+}
+priv fn starts(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    for l in read_file("$dir/starts").split("\n") { if !l.is_empty() { all.push(l.clone()) } }
+    all
+}
+priv fn say_line(dir: str, n: u64, text: str) needs { std.sys.Fs } { assert (try append_line("$dir/out.$n", "$text\n")).is_ok() }
+priv fn append_line(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+priv fn kill9(pid: u64) needs { std.sys.Process } { assert (try std.sys.Process.kill(pid, std.sys.SIGKILL)).is_ok() }
+priv fn touch(path: str) needs { std.sys.Fs } { assert (try std.sys.write_text(path, "")).is_ok() }
+/// Waits up to ten seconds for `ready`.
+priv fn until(ready: () -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..2000 {
+        if ready() { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+priv fn pid_now() -> u64 needs { Tunnel } { match Tunnel.inspect() { .Some(f) => f.pid, .None => 0 } }
+priv fn protocol_now() -> Option<str> needs { Tunnel } { match Tunnel.inspect() { .Some(f) => f.protocol.clone(), .None => .None } }
+
+priv bundle Machine = { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, core.Bus.Live, core.Spawner.Live, core.Loops.None }
+
+/// Runs `body` beside the server's loops. Its assertions end the test by trapping.
+priv fn with_loops(body: () -> ()) needs { core.Loops, core.Spawner, std.sys.Clock, std.tasks.Tasks } {
+    let stop = std.sync.WaitFlag.new()
+    scope {
+        let t = fork { core.run_loops(stop) }
+        body()
+        stop.notify_all()
+        std.tasks.Task.join_ok(move t)
+    }
+    std.sync.WaitFlag.close(move stop)
+}
+priv bundle Hands = { Tunnel, Health, RelayClient, std.sys.Fs, std.sys.Process, std.sys.Clock }
+
+const STALL: str = r#"2026-10-16T20:29:43Z ERR Failed to dial a quic connection error="failed to dial to edge with quic: timeout: no recent network activity" connIndex=1"#
+const START_FAILED: str = r#"2026-12-03T11:10:33Z ERR initial tunnel connection failed error="control stream error: context deadline exceeded""#
+const UP: str = "2026-10-06T00:00:01Z INF Registered tunnel connection connIndex=0 protocol=quic"
+const REFUSED: str = r#"2026-09-15T06:30:43Z ERR Register tunnel error from server side error="Failed to get tunnel" connIndex=0 event=0 ip=198.41.200.23"#
+
+test "a config starts one client, keeps it, replaces it when it changes, and stops it" {
+    provide { Machine } {
+        let tmp = std.test.TempDir.with_prefix("tunnel")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("ctl")?
+        std.sys.Fs.make_dir_all(dir)?
+        put_fake("$dir/bin/cloudflared", dir)?
+        let info = home(tmp.join("home")?)
+        core.ensure_dirs(info.paths)?
+        provide { core.Config.Of(info.clone(), ["PATH=$dir/bin:/usr/bin:/bin"]), core.Secrets.Live, Net.Metrics, Setup.Of(QUICK.clone(), .None, std.sys.Process.pid().to_u64()), RelayClient.Cloudflared, Ledger.Live, TunnelLog.Live, Health.Live, AccessTest(.None), Tunnel.Live, Tunnel.TestLoops } {
+            with_loops() { starts_and_stops(dir, info) }
+        }
+    }
+}
+
+test "a client that ends is replaced with a growing delay, and the relay is asked to recover" {
+    provide { Machine } {
+        let tmp = std.test.TempDir.with_prefix("tunnel")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("ctl")?
+        std.sys.Fs.make_dir_all(dir)?
+        put_fake("$dir/bin/cloudflared", dir)?
+        let info = home(tmp.join("home")?)
+        core.ensure_dirs(info.paths)?
+        provide { core.Config.Of(info.clone(), ["PATH=$dir/bin:/usr/bin:/bin"]), core.Secrets.Live, Net.Metrics, Setup.Of(QUICK.clone(), .None, std.sys.Process.pid().to_u64()), RelayClient.Cloudflared, Ledger.Live, TunnelLog.Live, Health.Live, AccessTest(.None), Tunnel.Live, Tunnel.TestLoops } {
+            with_loops() { replaces(dir, info) }
+        }
+    }
+}
+
+test "output is noted without the token, and four refusals in a row ask for recovery" {
+    provide { Machine } {
+        let tmp = std.test.TempDir.with_prefix("tunnel")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("ctl")?
+        std.sys.Fs.make_dir_all(dir)?
+        put_fake("$dir/bin/cloudflared", dir)?
+        let info = home(tmp.join("home")?)
+        core.ensure_dirs(info.paths)?
+        provide { core.Config.Of(info.clone(), ["PATH=$dir/bin:/usr/bin:/bin"]), core.Secrets.Live, Net.Metrics, Setup.Of(QUICK.clone(), .None, std.sys.Process.pid().to_u64()), RelayClient.Cloudflared, Ledger.Live, TunnelLog.Live, Health.Live, AccessTest(.None), Tunnel.Live, Tunnel.TestLoops } {
+            with_loops() { notes_output(dir, info) }
+        }
+    }
+}
+
+test "a client is restarted for a dead tunnel only while the finding still stands, even if it ignores SIGTERM" {
+    provide { Machine } {
+        let tmp = std.test.TempDir.with_prefix("tunnel")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("ctl")?
+        std.sys.Fs.make_dir_all(dir)?
+        put_fake("$dir/bin/cloudflared", dir)?
+        std.sys.write_text("$dir/deaf", "")?
+        let info = home(tmp.join("home")?)
+        core.ensure_dirs(info.paths)?
+        provide { core.Config.Of(info.clone(), ["PATH=$dir/bin:/usr/bin:/bin"]), core.Secrets.Live, Net.Metrics, Setup.Of(QUICK.clone(), .None, std.sys.Process.pid().to_u64()), RelayClient.Cloudflared, Ledger.Live, TunnelLog.Live, Health.Live, AccessTest(.None), Tunnel.Live, Tunnel.TestLoops } {
+            with_loops() { restarts_dead(dir, info) }
+        }
+    }
+}
+
+test "QUIC that keeps stalling moves the client to HTTP/2, which is remembered unless the person chose" {
+    provide { Machine } {
+        let tmp = std.test.TempDir.with_prefix("tunnel")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("ctl")?
+        std.sys.Fs.make_dir_all(dir)?
+        put_fake("$dir/bin/cloudflared", dir)?
+        let info = home(tmp.join("home")?)
+        core.ensure_dirs(info.paths)?
+        provide { core.Config.Of(info.clone(), ["PATH=$dir/bin:/usr/bin:/bin"]), core.Secrets.Live, Net.Metrics, Setup.Of(QUICK.clone(), .None, std.sys.Process.pid().to_u64()), RelayClient.Cloudflared, Ledger.Live, TunnelLog.Live, Health.Live, AccessTest(.None), Tunnel.Live, Tunnel.TestLoops } {
+            with_loops() { stalls(dir, info) }
+            assert remembers_http2()
+        }
+        // A new server starts with it; a day later QUIC gets another try.
+        provide { core.Config.Of(info.clone(), []), core.Secrets.Live } {
+            assert remembers_http2()
+            write_text(HTTP2_SECRET, "{\"fellBackAt\":${core.now_ms() - 86_400_001}}")?
+            assert !remembers_http2()
+            write_text(HTTP2_SECRET, "{\"fellBackAt\":${core.now_ms() - 1000}}")?
+        }
+        provide { core.Config.Of(info.clone(), ["PATH=$dir/bin:/usr/bin:/bin", "TUNNEL_TRANSPORT_PROTOCOL=quic"]), core.Secrets.Live, Net.Metrics, Setup.Of(QUICK.clone(), .None, std.sys.Process.pid().to_u64()), RelayClient.Cloudflared, Ledger.Live, TunnelLog.Live, Health.Live, AccessTest(.None), Tunnel.Live, Tunnel.TestLoops } {
+            with_loops() { respects_choice(dir, info) }
+        }
+    }
+}
+
+test "QUIC that cannot register three starts in a row moves the client to HTTP/2" {
+    provide { Machine } {
+        let tmp = std.test.TempDir.with_prefix("tunnel")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("ctl")?
+        std.sys.Fs.make_dir_all(dir)?
+        put_fake("$dir/bin/cloudflared", dir)?
+        let info = home(tmp.join("home")?)
+        core.ensure_dirs(info.paths)?
+        // cloudflared exits after its first QUIC registration fails, before its own fallback runs.
+        provide { core.Config.Of(info.clone(), ["PATH=$dir/bin:/usr/bin:/bin"]), core.Secrets.Live, Net.Metrics, Setup.Of(QUICK.clone(), .None, std.sys.Process.pid().to_u64()), RelayClient.Cloudflared, Ledger.Live, TunnelLog.Live, Health.Live, AccessTest(.None), Tunnel.Live, Tunnel.TestLoops } {
+            with_loops() { fails_to_start(dir, info) }
+        }
+    }
+}
+
+test "a missing client is installed and started; an older one runs until its replacement connects" {
+    provide { Machine } {
+        let tmp = std.test.TempDir.with_prefix("tunnel")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("ctl")?
+        std.sys.Fs.make_dir_all(dir)?
+        let program = FAKE.replace("@DIR@", dir).replace("@VERSION@", VERSION).trim()
+        let info = home(tmp.join("home")?)
+        core.ensure_dirs(info.paths)?
+        std.sys.write_text("${info.paths.base_dir}/release", program)?
+        provide { core.Config.Of(info.clone(), ["PATH=/usr/bin:/bin"]), core.Secrets.Live, Net.Program, Setup.Of(QUICK.clone(), .Some(asset_of(program)), std.sys.Process.pid().to_u64()), RelayClient.Cloudflared, Ledger.Live, TunnelLog.Live, Health.Live, AccessTest(.None), Tunnel.Live, Tunnel.TestLoops } {
+            with_loops() { installs(dir, info) }
+        }
+        // The next server finds a release older than its pin.
+        let root = "${info.paths.base_dir}/tools/cloudflared"
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.remove("$dir/starts")?
+        provide { core.Config.Of(info.clone(), ["PATH=/usr/bin:/bin"]), core.Secrets.Live, Net.Program, Setup.Of(QUICK.clone(), .Some(asset_of(program)), std.sys.Process.pid().to_u64()), RelayClient.Cloudflared, Ledger.Live, TunnelLog.Live, Health.Live, AccessTest(.None), Tunnel.Live, Tunnel.TestLoops } {
+            let (os, arch) = RelayClient.platform()
+            put_fake("$root/2026.10.3/$os-$arch/cloudflared", dir, "2026.10.3")?
+            with_loops() { upgrades(dir, info) }
+        }
+    }
+}
+
+test "no client runs when an administrator turned T3 Connect off" {
+    provide { Machine } {
+        let tmp = std.test.TempDir.with_prefix("tunnel")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let info = home(tmp.join("home")?)
+        core.ensure_dirs(info.paths)?
+        provide { core.Config.Of(info.clone(), []), core.Secrets.Live, Net.Metrics, Setup.Of(QUICK.clone(), .None, std.sys.Process.pid().to_u64()), RelayClient.Cloudflared, Ledger.Live, TunnelLog.Live, Health.Live, AccessTest(.Some("no")), Tunnel.Live, Tunnel.TestLoops } {
+            assert Tunnel.apply(.Some(cfg("tok-1"))) is .Disabled
+        }
+    }
+}
+
+priv fn leftover_entries(info: core.ServerInfo) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } { std.sys.Fs.list("${info.paths.state_dir}/relay-clients") ?? [] }
+
+priv fn starts_and_stops(dir: str, info: core.ServerInfo) needs { Hands } {
+    assert Tunnel.inspect().is_none()
+    let .Running { pid, config } = Tunnel.apply(.Some(cfg("secret-token"))) else { assert false; return }
+    assert running(pid) && config.tunnel_id == .Some("tunnel-1")
+    assert until() { !starts(dir).is_empty() }
+    // The token is in the environment only.
+    assert starts(dir) == ["tunnel --no-autoupdate --loglevel info --output default --metrics 127.0.0.1:0 run|secret-token|true|"]
+    assert std.sys.Fs.exists("${info.paths.state_dir}/relay-clients/$pid.json") ?? false
+    // The same config changes nothing.
+    assert Tunnel.apply(.Some(cfg("secret-token"))) is .Running { pid: same, .. } && same == pid
+
+    // Before the client says so, nothing is known but its pid.
+    assert Tunnel.inspect() == .Some(Facts { pid })
+    say_line(dir, 1, "2026-10-06T00:00:01Z INF Starting metrics server on 127.0.0.1:20241/metrics")
+    say_line(dir, 1, UP)
+    assert until() { protocol_now() == .Some("quic") }
+    assert Tunnel.inspect() == .Some(Facts { pid, ready_connections: .Some(4), hostname: .Some("env.example.t3.codes"), origin: .Some("http://127.0.0.1:3773"), protocol: .Some("quic") })
+
+    let .Running { pid: second, .. } = Tunnel.apply(.Some(cfg("other-token"))) else { assert false; return }
+    assert second != pid && !running(pid) && running(second)
+    assert Tunnel.apply(.None).json().text == "{\"status\":\"disabled\"}"
+    assert !running(second) && Tunnel.inspect().is_none()
+    assert leftover_entries(info).is_empty()
+    // Another kind of endpoint needs no client.
+    let manual = cfg("x")
+    manual.provider_kind = .Manual
+    assert Tunnel.apply(.Some(manual)).json().text == "{\"status\":\"unsupported\",\"providerKind\":\"manual\"}"
+}
+
+priv fn replaces(dir: str, info: core.ServerInfo) needs { Hands } {
+    let .Running { pid, .. } = Tunnel.apply(.Some(cfg("secret-token"))) else { assert false; return }
+    kill9(pid)
+    assert until() { pid_now() != 0 && pid_now() != pid }
+    assert Tunnel.take_recovery() is .Some(c) && c.connector_token == "secret-token"
+    // Every start fails at once: the delays grow from 20 ms to 100 ms, so starts stay few.
+    say_line(dir, 2, UP)
+    assert until() { protocol_now().is_some() }
+    touch("$dir/crash")
+    kill9(pid_now())
+    assert until() { starts(dir).len() >= 6 }
+    let log = read_file("${info.paths.logs_dir}/relay-client.ndjson")
+    assert log.contains("\"restartDelayMillis\":20") && log.contains("\"restartDelayMillis\":40") && log.contains("\"restartDelayMillis\":80") && log.contains("\"restartDelayMillis\":100") && !log.contains("\"restartDelayMillis\":160")
+    assert log.contains("\"exitCode\":3")
+    // An unlink ends the loop.
+    let _ = Tunnel.apply(.None)
+    let count = starts(dir).len()
+    std.sys.Clock.sleep(std.time.millis(250))
+    assert starts(dir).len() == count
+}
+
+priv fn notes_output(dir: str, info: core.ServerInfo) needs { Hands } {
+    let path = "${info.paths.logs_dir}/relay-client.ndjson"
+    let _ = Tunnel.apply(.Some(cfg("secret-token")))
+    assert until() { !starts(dir).is_empty() }
+    for _ in 0..3 { say_line(dir, 1, REFUSED) }
+    say_line(dir, 1, UP)
+    for _ in 0..3 { say_line(dir, 1, REFUSED) }
+    say_line(dir, 1, "2026-10-06T00:00:00Z INF Unregistered tunnel connection connIndex=0 token=secret-token")
+    assert until() { read_file(path).contains("unregistered") }
+    assert Tunnel.take_recovery().is_none()
+    say_line(dir, 1, REFUSED)
+    assert until() { read_file(path).contains("requesting recovery") }
+    assert until() { Tunnel.take_recovery().is_some() }
+    let _ = Tunnel.apply(.None)
+    let log = read_file(path)
+    assert log.contains("token=<redacted>") && !log.contains("secret-token")
+    assert log.contains("[\"Relay client process started; waiting for tunnel connection\"") && log.contains("[\"Relay client stopped\"")
+    for line in log.trim().split("\n") { assert (try std.json.Value.parse(line)).is_ok() }
+}
+
+priv fn restarts_dead(dir: str, info: core.ServerInfo) needs { Hands } {
+    assert !Tunnel.restart(800, 1, 1)
+    let .Running { pid, .. } = Tunnel.apply(.Some(cfg("tok-1"))) else { assert false; return }
+    assert until() { !starts(dir).is_empty() }
+    let first = Health.begin()
+    assert Health.report(first) && !Tunnel.restart(pid + 1, first, first)
+    // A newer check found it healthy while this one waited.
+    let second = Health.begin()
+    Health.healthy(second)
+    assert Health.report(second) && !Tunnel.restart(pid, first, first) && !Tunnel.restart(pid, second, first) && running(pid)
+    let third = Health.begin()
+    assert Health.report(third) && Tunnel.restart(pid, third, third)
+    assert !running(pid)
+    assert until() { pid_now() != 0 && pid_now() != pid }
+    let _ = Tunnel.apply(.None)
+}
+
+priv fn stalls(dir: str, info: core.ServerInfo) needs { Hands } {
+    let _ = Tunnel.apply(.Some(cfg("tok-1")))
+    assert until() { !starts(dir).is_empty() }
+    for _ in 0..30 { say_line(dir, 1, STALL) }
+    assert until() { starts(dir).len() == 2 }
+    assert starts(dir)[1].contains("--metrics 127.0.0.1:0 --protocol http2 run|")
+    let _ = Tunnel.apply(.None)
+}
+
+priv fn respects_choice(dir: str, info: core.ServerInfo) needs { Hands } {
+    let _ = Tunnel.apply(.Some(cfg("tok-1")))
+    assert until() { starts(dir).len() == 3 }
+    assert starts(dir)[2].ends_with("127.0.0.1:0 run|tok-1|true|quic")
+    for _ in 0..30 { say_line(dir, 3, STALL) }
+    say_line(dir, 3, UP)
+    assert until() { protocol_now() == .Some("quic") }
+    assert starts(dir).len() == 3
+    let _ = Tunnel.apply(.None)
+}
+
+priv fn fails_to_start(dir: str, info: core.ServerInfo) needs { Hands } {
+    let _ = Tunnel.apply(.Some(cfg("tok-1")))
+    let log = "${info.paths.logs_dir}/relay-client.ndjson"
+    for n in 1..=3 {
+        assert until() { starts(dir).len() == n }
+        let seen = read_file(log).split("initial tunnel connection failed").len()
+        say_line(dir, n, START_FAILED)
+        assert until() { read_file(log).split("initial tunnel connection failed").len() > seen }
+        kill9(pid_now())
+    }
+    assert until() { starts(dir).len() == 4 }
+    assert starts(dir)[3].contains("--protocol http2 run|")
+    let _ = Tunnel.apply(.None)
+}
+
+priv fn installs(dir: str, info: core.ServerInfo) needs { Hands } {
+    assert Tunnel.apply(.Some(cfg("tok-1"))) is .Failed { failure: "not-installed", retryable: true, .. }
+    assert until() { pid_now() != 0 }
+    let _ = Tunnel.apply(.None)
+}
+
+priv fn upgrades(dir: str, info: core.ServerInfo) needs { Hands } {
+    let .Running { pid: old, .. } = Tunnel.apply(.Some(cfg("tok-1"))) else { assert false; return }
+    assert until() { pid_now() != 0 && pid_now() != old }
+    let new = pid_now()
+    assert until() { starts(dir).len() == 2 }
+    assert running(old) && running(new)
+    say_line(dir, 2, UP)
+    assert until() { !running(old) }
+    assert pid_now() == new && running(new)
+    let _ = Tunnel.apply(.None)
+}
