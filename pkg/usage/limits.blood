@@ -1,0 +1,329 @@
+/// The quota hubs a user added: what each account behind them has left, kept fresh while someone
+/// looks, pushed to clients that ask for it, and asked when a turn runs out
+/// (`UsageLimitSources.ts`).
+///
+/// Covers [[LimitSources]], [[LimitSources.Live]], [[LimitSources.Rpc]], [[LimitSources.Contrib]],
+/// [[LimitSources.Loops]], [[pool_reset_at]], [[LimitResets]].
+namespace usage
+
+pub const LIMITS_TOPIC: str = "server.config.usageLimitSources"
+
+pub shareable service LimitSources {
+    fn current() -> Vec<contracts.UsageLimitSourceSnapshot>
+    /// Asks every enabled hub. Ends when all have answered or timed out.
+    fn refresh()
+    fn consume(input: contracts.UsageLimitSourceConsumeResetCreditInput) -> contracts.ProviderConsumeResetCreditResult fails { HubFault }
+}
+
+pub layer LimitSources.Live: LimitSources needs { core.Bus, settings.Settings, secrets.Resolver, Outbound, std.sys.Clock, std.tasks.Tasks } {
+    let held: std.sync.Shared<std.sync.Mutex<ReadSources>> = nothing_read()
+    /// A slow read made with old settings must not bring a removed hub back.
+    let gate: std.sync.Shared<std.sync.Mutex<u64>> = no_fetch()
+
+    fn current() -> Vec<contracts.UsageLimitSourceSnapshot> { std.sync.Shared.with_mutex(held, { mut h => h.sources.clone() }) }
+    fn refresh() { std.sync.Shared.with_mutex(gate, { mut _g => refresh_gated(held) }) }
+    fn consume(input: contracts.UsageLimitSourceConsumeResetCreditInput) -> contracts.ProviderConsumeResetCreditResult fails { HubFault } {
+        std.sync.Shared.with_mutex(gate, { mut _g => consume_gated(held, input)? })?
+    }
+}
+
+pub struct ReadSources { sources: Vec<contracts.UsageLimitSourceSnapshot> = [], seq: u64 = 0 }
+
+priv fn nothing_read() -> std.sync.Shared<std.sync.Mutex<ReadSources>> { std.sync.Shared.new_mutex<ReadSources>(ReadSources {}) }
+
+priv fn sources_event(sources: Vec<contracts.UsageLimitSourceSnapshot>) -> str {
+    contracts.encode(contracts.ServerConfigStreamEvent.UsageLimitSourcesUpdated(contracts.ServerConfigStreamUsageLimitSourcesUpdatedEvent { payload: contracts.ServerConfigUsageLimitSourcesUpdatedPayload { sources: sources.clone() } }))
+}
+
+priv fn publish(held: std.sync.Shared<std.sync.Mutex<ReadSources>>, next: Vec<contracts.UsageLimitSourceSnapshot>) needs { core.Bus } {
+    let seq = std.sync.Shared.with_mutex(held, { mut h => take_sources(mut h, next) })
+    if seq is .Some(n) { core.Bus.publish(core.Event { topic: LIMITS_TOPIC, seq: n, json: sources_event(next) }) }
+}
+
+priv fn take_sources(mut h: ReadSources, next: Vec<contracts.UsageLimitSourceSnapshot>) -> Option<u64> {
+    if sources_event(h.sources) == sources_event(next) { return .None }
+    h.sources = next.clone()
+    h.seq += 1
+    .Some(h.seq)
+}
+
+priv fn hub_settings() -> Option<contracts.ServerSettings> needs { settings.Settings } {
+    let s: Option<contracts.ServerSettings> = try read_settings()
+    s
+}
+
+priv fn refresh_gated(held: std.sync.Shared<std.sync.Mutex<ReadSources>>) needs { core.Bus, settings.Settings, secrets.Resolver, Outbound, std.sys.Clock, std.tasks.Tasks } {
+    let found = hub_settings()
+    let ids: Vec<str> = []
+    let configs: Vec<contracts.UsageLimitSourceConfig> = []
+    if found is .Some(s) {
+        for id in s.usage_limit_sources.keys_view() {
+            if s.usage_limit_sources.get_view(id) is .Some(c) && c.enabled { ids.push(id.clone()); configs.push(c.to_owned()) }
+        }
+    }
+    let next: Vec<contracts.UsageLimitSourceSnapshot> = std.tasks.for_n_bounded(ids.len(), 16) { i => read_source(ids[i], configs[i]) }
+    let before = std.sync.Shared.with_mutex(held, { mut h => h.sources.clone() })
+    publish(held, keep_last_good(before, move next))
+}
+
+/// The key as text; `.None` when its secret provider did not give it.
+priv fn management_key(c: contracts.UsageLimitSourceConfig) -> Option<str> needs { secrets.Resolver } {
+    match c.management_key {
+        .Str(s) => .Some(s.clone())
+        .SecretReference(r) => {
+            let got = secrets.Resolver.read([secrets.Ref { provider: r.provider.value.clone(), reference: r.reference.clone() }], false)
+            got.get_cloned(0) ?? .None
+        }
+    }
+}
+
+priv fn missing_key(c: contracts.UsageLimitSourceConfig) -> str {
+    if c.management_key is .Str(_) { "No management key configured." } else { "Could not read the management key from its secret provider." }
+}
+
+priv fn source_label(id: str, c: contracts.UsageLimitSourceConfig) -> str {
+    if c.label is .Some(l) && !l.is_empty() { return l.clone() }
+    if parse_url(c.url) is .Some(u) && !u.host.is_empty() { return u.host.clone() }
+    if id.trim().is_empty() { "Usage limit source" } else { id.trim() }
+}
+
+priv fn read_source(id: str, c: contracts.UsageLimitSourceConfig) -> contracts.UsageLimitSourceSnapshot needs { secrets.Resolver, Outbound, std.sys.Clock, std.tasks.Tasks } {
+    let url = parse_url(c.url)
+    let out = contracts.UsageLimitSourceSnapshot { id: contracts.UsageLimitSourceId { value: id.clone() }, kind: c.kind, label: source_label(id, c), checked_at: core.now_iso(), accounts: [] }
+    if c.kind is .Cliproxy && url is .Some(u) && u.is_http() {
+        out.origin = .Some(u.origin())
+        out.endpoint = .Some("${u.origin()}${u.hub_path()}")
+    }
+    let key = management_key(c)
+    if c.kind is .Http {
+        let safe = url is .Some(u) && u.is_http() && !u.userinfo
+        if !safe { out.error = .Some("Invalid HTTP quota source URL.") }
+        else if key is .None { out.error = .Some("Could not resolve the quota source token.") }
+        else if read_quota(c.url, key ?? "") is .Some(accounts) { out.quota_accounts = .Some(accounts) }
+        else { out.error = .Some("Could not read the HTTP quota source.") }
+        return out
+    }
+    if (key ?? "").is_empty() {
+        out.error = .Some(missing_key(c))
+        return out
+    }
+    match (try read_accounts(Hub { url: c.url.clone(), key: key ?? "" })) {
+        .Ok(got) => {
+            out.accounts = got.accounts.clone()
+            if !got.unread.is_empty() { out.unread_providers = .Some(got.unread.clone()) }
+        }
+        .Err(e) => { out.error = .Some(e.detail.clone()) }
+    }
+    out
+}
+
+priv const MAX_QUOTA_BYTES: u64 = 1_048_576
+
+priv fn read_quota(url: str, token: str) -> Option<Vec<contracts.HttpQuotaAccount>> needs { Outbound } {
+    let headers: Vec<(str, str)> = [("accept", "application/json")]
+    if !token.is_empty() { headers.push(("authorization", "Bearer $token")) }
+    let got: Option<Got> = try Outbound.send(Ask { url: url.clone(), headers, max_bytes: MAX_QUOTA_BYTES })
+    let .Some(g) = got else { return .None }
+    if !g.ok() || g.body.len() > MAX_QUOTA_BYTES { return .None }
+    let r: Option<contracts.HttpQuotaResponse> = try contracts.decode<contracts.HttpQuotaResponse>(g.body)
+    match r { .Some(x) => .Some(x.accounts.clone()), .None => .None }
+}
+
+/// A refused read of one account keeps its last good reading, as provider probes keep theirs. Only
+/// the same hub and the same login may lend one: hubs reuse file names.
+pub fn keep_last_good(before: Vec<contracts.UsageLimitSourceSnapshot>, move next: Vec<contracts.UsageLimitSourceSnapshot>) -> Vec<contracts.UsageLimitSourceSnapshot> {
+    for i in 0..next.len() {
+        let at = before.find_index { b => b.id == next[i].id && b.endpoint == next[i].endpoint }
+        let .Some(b) = at else { continue }
+        for k in 0..next[i].accounts.len() {
+            let a = next[i].accounts[k].clone()
+            let failed = a.usage_limits.unavailable is .Some(u) && u.reason is .ProbeFailed
+            if !failed || (a.email is .None && a.workspace_id is .None) { continue }
+            for last in before[b].accounts {
+                if last.id != a.id || last.driver != a.driver || last.usage_limits.credential_fingerprint.is_some() || last.email != a.email || last.workspace_id != a.workspace_id { continue }
+                // Only the reading is lent; a model list that was not read stays unknown.
+                if last.usage_limits.unavailable is .None { next[i].accounts[k] = contracts.UsageLimitSourceAccount { models: a.models.clone(), ..last.clone() } }
+                break
+            }
+        }
+    }
+    next
+}
+
+priv fn consume_gated(held: std.sync.Shared<std.sync.Mutex<ReadSources>>, input: contracts.UsageLimitSourceConsumeResetCreditInput) -> contracts.ProviderConsumeResetCreditResult needs { core.Bus, settings.Settings, secrets.Resolver, Outbound, std.sys.Clock, std.tasks.Tasks } fails { HubFault } {
+    let .Some(s) = hub_settings() else { fail fault("Could not read hub settings.") }
+    let config = s.usage_limit_sources.lookup(input.source_id.value)
+    let .Some(c) = config else { fail fault("The usage limit source is missing or disabled.") }
+    if !c.enabled || !(c.kind is .Cliproxy) { fail fault("The usage limit source is missing or disabled.") }
+    let key = management_key(c) ?? ""
+    if key.is_empty() { fail fault(missing_key(c)) }
+    let result = consume_credit(Hub { url: c.url.clone(), key }, input.account_id, input.credit_id)?
+    // The reading just changed, so a refused read now must not bring the old one back.
+    let fresh = read_source(input.source_id.value, c)
+    let list = std.sync.Shared.with_mutex(held, { mut h => h.sources.clone() })
+    for i in 0..list.len() { if list[i].id == fresh.id { list[i] = fresh.clone() } }
+    publish(held, list)
+    result
+}
+
+/// Clients that ask get the sources with the first config and every change after it.
+pub layer LimitSources.Contrib: environment.Contrib needs { environment.Contrib, LimitSources } {
+    fn config(ask: environment.ConfigAsk, mut out: contracts.ServerConfig) {
+        if ask.input.usage_limit_sources == .Some(true) { out.usage_limit_sources = .Some(LimitSources.current()) }
+        environment.Contrib.config(ask, mut out)
+    }
+    fn topics(ask: environment.ConfigAsk, mut out: Vec<str>) {
+        if ask.input.usage_limit_sources == .Some(true) { out.push(LIMITS_TOPIC) }
+        environment.Contrib.topics(ask, mut out)
+    }
+    fn capabilities(mut out: contracts.ExecutionEnvironmentCapabilities) { environment.Contrib.capabilities(mut out) }
+}
+
+/// Two methods of `providers` also concern hubs: this handles the hub's part and passes on the rest.
+pub layer LimitSources.Rpc: rpc.Methods needs { rpc.Methods, LimitSources } {
+    fn list(mut out: rpc.Table) {
+        rpc.Methods.list(mut out)
+        if out.find(.ProviderConsumeResetCredit) is .None { out.add(.ProviderConsumeResetCredit, .Slow) }
+    }
+    fn call(c: rpc.Call) -> rpc.Exit {
+        match c.method {
+            .ProviderConsumeResetCredit => match (try c.input<contracts.ProviderConsumeResetCreditInput>()) {
+                .Ok(.UsageLimitSourceConsumeResetCreditInput(input)) => match (try LimitSources.consume(input)) {
+                    .Ok(r) => rpc.Exit.ok(r)
+                    .Err(e) => rpc.Exit.fail(contracts.ProviderConsumeResetCreditError.UsageLimitSourceError(contracts.UsageLimitSourceError { detail: e.detail.clone() }))
+                }
+                _ => rpc.Methods.call(c)
+            }
+            .ServerRefreshProviders => {
+                let input = try c.input<contracts.ServerRefreshProvidersPayload>()
+                if input is .Ok(x) && x.instance_id is .None && x.model_catalog_only != .Some(true) { LimitSources.refresh() }
+                rpc.Methods.call(c)
+            }
+            _ => rpc.Methods.call(c)
+        }
+    }
+    fn open(c: rpc.Call) -> rpc.Exit { rpc.Methods.open(c) }
+    fn pull(c: rpc.Call) -> rpc.Exit { rpc.Methods.pull(c) }
+}
+
+/// `resolveServerBackgroundActivitySettings(...).providerHealthRefreshInterval`.
+pub fn refresh_interval_ms(s: contracts.ServerSettings) -> f64 {
+    let v: Option<J> = try parse(contracts.encode(s.background_activity))
+    let .Some(a) = v else { return 300000.0 }
+    let profile = a.text("profile") ?? "balanced"
+    let base = if profile == "custom" { a.text("baseProfile") ?? "balanced" } else { profile }
+    if profile == "custom" && a.get("overrides") is .Some(o) && o.num("providerHealthRefreshInterval") is .Some(ms) { return ms }
+    match base { "performance" => 60000.0, "battery-saver" => 900000.0, _ => 300000.0 }
+}
+
+priv const LIMITS_TICK_MS: i64 = 1000
+
+pub layer LimitSources.Loops: core.Loops needs { core.Loops, LimitSources, settings.Settings, scheduled.BackgroundPolicy, std.sys.Clock, std.tasks.Tasks } {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: "usage.limits" })
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) { if name == "usage.limits" { watch_limits() } else { core.Loops.run(name, arg) } }
+}
+
+/// Reads at once, again when the hubs in the settings change, and in between while a client watches.
+priv fn watch_limits() needs { LimitSources, settings.Settings, scheduled.BackgroundPolicy, std.sys.Clock, std.tasks.Tasks } {
+    let version: u64 = std.u64.MAX
+    let hubs: str = "{}"
+    let read_at = now()
+    let every: f64 = 300000.0
+    loop {
+        let v = settings.Settings.version()
+        if v != version {
+            version = v
+            if hub_settings() is .Some(s) {
+                let list = contracts.encode(s.usage_limit_sources)
+                every = refresh_interval_ms(s)
+                if list != hubs {
+                    hubs = list
+                    LimitSources.refresh()
+                    read_at = now()
+                }
+            }
+        }
+        let wait = if every > 0.0 { every } else { 60000.0 }
+        if hubs != "{}" && now() - read_at >= wait {
+            if every > 0.0 && scheduled.BackgroundPolicy.should_run_scope("provider-status") { LimitSources.refresh() }
+            read_at = now()
+        }
+        if (try std.tasks.sleep(std.time.millis(LIMITS_TICK_MS))).is_err() { return }
+    }
+}
+
+// ---- when a turn runs out ---------------------------------------------------------------------------
+
+/// The accounts a hub sends a model to: those that list it, else every account of the driver.
+priv struct Routes { driver: str, slug: Option<str>, serving: Vec<str> }
+
+priv fn lists_model(sources: Vec<contracts.UsageLimitSourceSnapshot>, model: str) -> bool {
+    for s in sources { for a in s.accounts { if a.models is .Some(m) && m.contains(model) { return true } } }
+    false
+}
+
+priv fn routes_of(sources: Vec<contracts.UsageLimitSourceSnapshot>, driver: str, model: Option<str>) -> Routes {
+    let out = Routes { driver: driver.clone(), slug: .None, serving: [] }
+    let .Some(m) = model else { return out }
+    // Claude Code's 1M-context mark is not part of the id a hub knows.
+    let full: str = if std.text.ascii_lower_str(m).ends_with("[1m]") { m[0..m.len() - 4].clone() } else { m.clone() }
+    // A thinking suffix such as `gpt-5.2(high)` goes to its base model when a hub lists that.
+    let base: str = full.clone()
+    if base.ends_with(")") && base.find("(") is .Ok(cut) { base = base[0..cut].clone() }
+    let slug = if lists_model(sources, base) { base } else { full }
+    for s in sources { for a in s.accounts { if a.models is .Some(l) && l.contains(slug) && !out.serving.contains(a.driver.value) { out.serving.push(a.driver.value.clone()) } } }
+    out.slug = .Some(slug)
+    out
+}
+
+priv fn Routes.takes(r: Routes, a: contracts.UsageLimitSourceAccount) -> bool {
+    // Names such as `opus` are aliases no hub lists.
+    if r.serving.is_empty() { return a.driver.value == r.driver && !(a.models is .Some(m) && m.is_empty()) }
+    // An account whose list could not be read may serve the model too.
+    match a.models { .Some(m) => r.slug is .Some(s) && m.contains(s), .None => r.serving.contains(a.driver.value) || a.driver.value == r.driver }
+}
+
+/// When a hub has room for a model again: it reports a limit only when every account it sends the
+/// model to is spent. `.None` when that cannot be told.
+pub fn pool_reset_at(sources: Vec<contracts.UsageLimitSourceSnapshot>, driver: str, model: Option<str>, at: f64) -> Option<str> {
+    let routes = routes_of(sources, driver, model)
+    let earliest: Option<f64> = .None
+    for s in sources {
+        for a in s.accounts {
+            if !routes.takes(a) { continue }
+            // One that was not read may be the one still in the way.
+            if a.usage_limits.unavailable.is_some() { return .None }
+            let back: Option<f64> = .None
+            for w in a.usage_limits.windows {
+                if w.used_percent < 100.0 || !provider_claude.window_limits_model(w.id, model ?? "") { continue }
+                let .Some(text) = w.resets_at else { return .None }
+                let .Some(t) = parse_date(text, time.TimeZone.utc()) else { return .None }
+                back = .Some(larger(back ?? t, t))
+            }
+            let .Some(t) = back else { return .None }
+            if t <= at { return .None }
+            earliest = .Some(smaller(earliest ?? t, t))
+        }
+    }
+    match earliest { .Some(t) => iso_or_none(t), .None => .None }
+}
+
+/// `UsageLimitResetFallback`: a turn that failed on a limit without naming its reset asks the hub it
+/// went through.
+pub shareable service LimitResets { fn reset_at(driver: str, endpoint: str, model: Option<str>) -> Option<str> }
+
+pub layer LimitResets.Live: LimitResets needs { LimitSources, core.Spawner, std.sys.Clock } {
+    fn reset_at(driver: str, endpoint: str, model: Option<str>) -> Option<str> {
+        let here = LimitSources.current()
+        here.retain { s => s.origin == .Some(endpoint) }
+        if here.is_empty() { return .None }
+        // The pool usually ran out after the last look, so the kept readings still show room.
+        LimitSources.refresh()
+        let fresh = LimitSources.current()
+        fresh.retain { s => s.origin == .Some(endpoint) }
+        pool_reset_at(fresh, driver, model, now())
+    }
+}
