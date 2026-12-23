@@ -1,0 +1,490 @@
+/// `t3 __service-launcher`: what the service manager runs (`serviceLauncher.ts`). It starts the selected
+/// runtime, starts it again when the manager wants it, and moves to another one when its server asks:
+/// stop, back up the database, start the new one on trial, commit when it says it is prepared, and go
+/// back, database included, when it does not.
+///
+/// One thread. Everything that waits (a trial, a full disk, another server owning the home) is a due time
+/// of the same loop, so a signal or a message is never behind anything but a copy in progress.
+///
+/// Covers [[run_launcher]], [[OOMD_SCRIPT]], [[state_dir_owned]].
+namespace service
+
+const HANDOFF_MS: i64 = 2_000
+/// Migrations count toward it, and a missed window pays their cost again.
+const PREPARED_MS: i64 = 1_800_000
+const MIN_FREE: u64 = 67_108_864
+const SPACE_RETRY_MS: i64 = 30_000
+const OWNER_POLL_MS: i64 = 30_000
+const LOG_CHECK_MS: i64 = 600_000
+const LOG_MAX: u64 = 10_485_760
+/// The server's `SERVER_EXIT_CODE_STATE_DIR_OWNED`.
+const EXIT_OWNED: i32 = 78
+
+/// Run after `systemctl --user daemon-reload`, which makes the system manager forget to watch the user's
+/// slice for memory pressure (systemd/systemd#43174). Copies the policy back. Exits 0 when there is none.
+pub const OOMD_SCRIPT: str = """
+    unit=$$(systemctl --user show --property=ControlGroup --value -- -.slice) || exit 0
+    unit=$${unit##*/}
+    case $$unit in user@*.service) ;; *) exit 0 ;; esac
+    show() { systemctl show --property="$$1" --value "$$unit"; }
+    [ "$$(show ManagedOOMMemoryPressure)" = kill ] || exit 0
+    limit=$$(show ManagedOOMMemoryPressureLimit)
+    case $$limit in '' | *[!0-9]*) exit 0 ;; esac
+    p=$$(( (limit * 10000 + 2147483648) / 4294967296 ))
+    set -- ManagedOOMMemoryPressure=kill "ManagedOOMMemoryPressureLimit=$$((p / 100)).$$(printf %02d $$((p % 100)))%"
+    duration=$$(show ManagedOOMMemoryPressureDurationUSec)
+    case $$duration in "" | infinity | "[not set]") ;; *) set -- "$$@" "ManagedOOMMemoryPressureDurationSec=$$duration" ;; esac
+    exec systemctl --user set-property --runtime -- -.slice "$$@"
+    """
+
+/// What happens when the time comes.
+@derive(Eq, Show)
+priv enum Due {
+    /// The accepted update's server had time to answer its client.
+    BeginTrial
+    TrialTimeout
+    /// The disk was full; try the same start again.
+    Space(Again)
+    /// Another server owns the home; look whether it still does.
+    Owner
+}
+
+@derive(Eq, Show)
+priv enum Again {
+    Trial(lifecycle.Update)
+    Start { version: str, trial: bool }
+    Back { update: lifecycle.Update, status: str, reason: str }
+}
+
+priv struct Launcher {
+    home: str,
+    state: lifecycle.ServiceState,
+    env: Vec<str>,
+    unit: Option<str>,
+    child: Option<Child> = .None,
+    due: Option<(i64, Due)> = .None,
+    /// Times in a row the home was free.
+    free_looks: u64 = 0,
+    stopping: bool = false,
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("[service-launcher] $line") }
+
+priv fn state_path(home: str) -> str { "$home/runtime/${lifecycle.STATE_FILE}" }
+
+pub fn read_state(home: str) -> lifecycle.ServiceState needs { std.sys.Fs } fails { ServiceError } {
+    let text: str = text_at(state_path(home)) ?? fail problem("Service state could not be read.")
+    lifecycle.parse_state(text) ?? lifecycle.parse_legacy_state(text) ?? fail problem("Service state is invalid or unsupported.")
+}
+
+/// The unit named in the launcher's environment.
+priv fn unit_path(env: Vec<str>) -> Option<str> needs { core.Bus, std.sys.Process, std.sys.Clock } {
+    let name = value_of(env, lifecycle.UNIT_ENV)
+    let home = value_of(env, "HOME")
+    if name.is_empty() || home.is_empty() { return .None }
+    if name.ends_with(".plist") { return .Some("$home/Library/LaunchAgents/$name") }
+    let dir: str = lifecycle.ask_systemd_folder(.None) ?? lifecycle.parent_of(lifecycle.default_unit_path(home, value_of(env, "XDG_CONFIG_HOME")) ?? return .None)
+    .Some("$dir/$name")
+}
+
+pub fn value_of(env: Vec<str>, name: str) -> str {
+    for kv in env { if kv.starts_with("$name=") { return kv[name.len() + 1..kv.len()].clone().trim() } }
+    ""
+}
+
+/// The runtime the unit starts, else the newest whole one: without the state file no start would work.
+priv fn recover_state(home: str, unit: Option<str>) -> lifecycle.ServiceState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { ServiceError } {
+    let held = lock_selection(state_path(home))?
+    defer unlock_selection(held)
+    if there(state_path(home)) { return read_state(home)? }
+    let best: Option<str> = .None
+    for e in (try std.sys.Fs.list(lifecycle.versions_dir(home))).ok() ?? [] {
+        let newer = match best { .Some(b) => lifecycle.is_exact_version(e.name) && lifecycle.compare_versions(e.name, b) > 0, .None => lifecycle.is_exact_version(e.name) }
+        if newer && lifecycle.runtime_of(home, e.name).is_complete(e.name) { best = .Some(e.name.clone()) }
+    }
+    if unit is .Some(path) {
+        let program = lifecycle.unit_program(text_at(path) ?? "") ?? ""
+        let v = lifecycle.last_part(lifecycle.parent_of(program))
+        if lifecycle.is_exact_version(v) && lifecycle.runtime_of(home, v).is_complete(v) { best = .Some(v) }
+    }
+    let active: str = best ?? fail problem("Service state is missing and no installed runtime was found.")
+    let state = lifecycle.ServiceState { active }
+    write_durably(state_path(home), lifecycle.render_state(state))?
+    state
+}
+
+/// Whether another server owns this home: its lock, or a live server from before the lock existed.
+pub fn state_dir_owned(home: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let dir = "$home/userdata"
+    if !there("$dir/server-owner.sqlite") { return legacy_owner(dir) }
+    let got = try db.hold_lock("$dir/server-owner.sqlite")
+    match move got {
+        .Err(_) => false
+        .Ok(held) => match move held {
+            .None => true
+            .Some(lock) => { db.release_lock(move lock); legacy_owner(dir) }
+        }
+    }
+}
+
+priv fn legacy_owner(dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let v: std.json.Value = (try std.json.Value.parse(text_at("$dir/server-runtime.json") ?? "")).ok() ?? return false
+    if !(v is .Object { .. }) || v.get_view("ownerId").is_some() { return false }
+    let pid: i64 = match v.get_view("pid") { .Some(p) => p.as_i64() ?? 0, .None => 0 }
+    if pid <= 0 || !is_alive(pid.to_u64()) { return false }
+    // The number may be another process's by now: one that started after the record was written.
+    let recorded: i64 = match v.get_view("startedAt") { .Some(.Str { value }) => core.parse_iso(value) ?? return true, _ => return true }
+    match started_ms(pid) { .Some(at) => at <= recorded + 1000, .None => true }
+}
+
+/// When a Linux process started, from its ticks since boot.
+priv fn started_ms(pid: i64) -> Option<i64> needs { std.sys.Fs } {
+    let stat: str = text_at("/proc/$pid/stat") ?? return .None
+    let close: u64 = 0
+    for i in 0..stat.len() { if stat.byte(i) == ')' { close = i } }
+    let ticks: i64 = std.num.parse_i64(stat[close + 2..stat.len()].clone().split(" ").get_cloned(19) ?? return .None) ?? return .None
+    for line in (text_at("/proc/stat") ?? "").lines() {
+        if line.starts_with("btime ") { return .Some((std.num.parse_i64(line[6..line.len()].clone().trim()) ?? return .None) * 1000 + ticks * 10) }
+    }
+    .None
+}
+
+/// Copies the log aside and empties it in place: the manager holds it open.
+priv fn bound_log(path: str) needs { std.sys.Fs } {
+    let size: u64 = match (try std.sys.Fs.stat(path)) { .Ok(st) => st.len, .Err(_) => 0 }
+    if size <= LOG_MAX { return }
+    if (try std.sys.Fs.copy_file(path, "$path.1.tmp")).is_ok() { let _ = try std.sys.Fs.rename("$path.1.tmp", "$path.1") } else { let _ = try std.sys.Fs.remove("$path.1.tmp") }
+    let opened = try std.sys.Fs.open(path, .WriteOnly)
+    if move opened is .Ok(fd) {
+        let _ = try std.sys.Fs.truncate(fd, 0)
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+/// Free bytes of the nearest folder that exists.
+priv fn free_near(dir: str) -> u64 needs { storage.Disk, std.sys.Fs } {
+    let here = dir.clone()
+    while !there(here) && here != "/" { here = lifecycle.parent_of(here) }
+    (try storage.Disk.free_bytes(here)).ok() ?? std.u64.MAX
+}
+
+priv fn Launcher.update(l: Launcher) -> Option<lifecycle.Update> { l.state.update.clone() }
+priv fn pending(l: Launcher) -> Option<lifecycle.Update> { match l.state.update { .Some(u) => if u.status == "pending" { .Some(u.clone()) } else { .None }, .None => .None } }
+
+/// A server that opens its database on a full disk only fails; wait for room instead of looping.
+priv fn wait_for_space(mut l: Launcher, again: Again, mut serving: Option<db.Lock>) -> bool needs { storage.Disk, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let database = match pending(l) { .Some(u) => u.db_path, .None => "${l.home}/userdata/statev2.sqlite" }
+    let free = std.num.min(free_near(l.home), free_near(lifecycle.parent_of(lifecycle.real_path(database))))
+    if free >= MIN_FREE { return false }
+    let first = !(l.due is .Some((_, .Space(_))))
+    l.due = .Some((core.now_ms() + SPACE_RETRY_MS, .Space(again.clone())))
+    let_go(mut serving)
+    if first { say("T3 Code needs at least $MIN_FREE bytes free before starting the server; $free bytes available. Waiting for free space before retrying.") }
+    true
+}
+
+/// Advisory: an SSH launch waits for the server this launcher has, or is about to start.
+priv fn claim(home: str, mut serving: Option<db.Lock>) needs { std.sys.Fs, std.tasks.Tasks } {
+    if serving.is_some() { return }
+    for _i in 0..5 {
+        let got = try db.hold_lock("$home/runtime/${lifecycle.SERVING_LOCK}")
+        match move got {
+            .Err(_) => return
+            .Ok(held) => if move held is .Some(lock) {
+                let before = std.mem.replace(mut serving, .Some(move lock))
+                if move before is .Some(old) { db.release_lock(move old) }
+                return
+            }
+        }
+        // A launch probes it for a moment.
+        let _ = try std.tasks.sleep(std.time.millis(50))
+    }
+}
+
+priv fn let_go(mut serving: Option<db.Lock>) needs { std.sys.Fs } {
+    let had = std.mem.replace(mut serving, .None)
+    if move had is .Some(lock) { db.release_lock(move lock) }
+}
+
+/// Writes the next state, unless a local install selected something else since.
+priv fn select(mut l: Launcher, next: lifecycle.ServiceState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { ServiceError } {
+    let held = lock_selection(state_path(l.home))?
+    defer unlock_selection(held)
+    if !same_selection(read_state(l.home)?, l.state) { fail problem("Service selection changed. Restart the service before updating.") }
+    write_durably(state_path(l.home), lifecycle.render_state(next))?
+    l.state = next.clone()
+}
+
+priv fn same_selection(a: lifecycle.ServiceState, b: lifecycle.ServiceState) -> bool {
+    a.active == b.active && update_mark(a) == update_mark(b)
+}
+priv fn update_mark(s: lifecycle.ServiceState) -> str { match s.update { .Some(u) => "${u.id} ${u.status}", .None => "" } }
+
+/// Points the unit at the committed runtime. The state is what counts, so a failure is only told.
+priv fn repoint_unit(l: Launcher, version: str) needs { core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let path: str = l.unit.clone() ?? return
+    if (try repoint_locked(l, path, version)) is .Err(e) { say("Could not point $path at t3@$version: ${e.message}") }
+}
+
+priv fn repoint_locked(l: Launcher, path: str, version: str) needs { core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { ServiceError } {
+    // An installer takes the state's lock, then this one; so the state is only read here.
+    let held = lock_selection(path)?
+    defer unlock_selection(held)
+    if !same_selection(read_state(l.home)?, l.state) { return }
+    let text: str = text_at(path) ?? fail problem("it could not be read.")
+    let theirs: str = lifecycle.unit_base_dir(text) ?? return
+    if lifecycle.real_path(theirs) != lifecycle.real_path(l.home) { return }
+    let next = lifecycle.repoint(text, version)
+    if next != text { write_durably(path, next)? }
+    if path.ends_with(".plist") { return }
+    let ran = try core.run(core.Cmd { program: "systemctl", args: ["--user", "daemon-reload"], timeout_ms: 30_000 })
+    let reloaded = ran is .Ok(r) && r.code == 0
+    if !reloaded { fail problem("systemctl --user daemon-reload failed") }
+    let _ = try core.run(core.Cmd { program: "/bin/sh", args: ["-c", OOMD_SCRIPT], timeout_ms: 30_000 })
+}
+
+priv fn start(mut l: Launcher, version: str, trial: bool, mut serving: Option<db.Lock>) needs { Sys, storage.Disk, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ServiceError } {
+    if wait_for_space(mut l, .Start { version: version.clone(), trial }, mut serving) { return }
+    let r = lifecycle.runtime_of(l.home, version)
+    if !r.is_complete(version) { fail problem("Selected t3@$version runtime is missing or incomplete.") }
+    let context = lifecycle.LaunchContext { protocol: lifecycle.LAUNCHER_PROTOCOL, version: version.clone(), update: l.update() }
+    let env = l.env.clone()
+    env.push("${lifecycle.CONTEXT_ENV}=${context.json()}")
+    l.child = .Some(start_child(r.entry, version, trial, env)?)
+    l.due = if trial { .Some((core.now_ms() + PREPARED_MS, .TrialTimeout)) } else { .None }
+}
+
+/// Needs everything a transition may do.
+priv bundle Work = { Sys, storage.Disk, core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+
+priv fn start_trial(mut l: Launcher, u: lifecycle.Update, mut serving: Option<db.Lock>) needs { Work } fails { ServiceError } {
+    if wait_for_space(mut l, .Trial(u.clone()), mut serving) { return }
+    if (try back_up(l.home, u)).is_err() { return go_back(mut l, u, "failed", "db-backup-failed", mut serving)? }
+    if (try start(mut l, u.target, true, mut serving)).is_err() { go_back(mut l, u, "failed", "candidate-start-failed", mut serving)? }
+}
+
+/// The version before the update, with its database.
+priv fn go_back(mut l: Launcher, u: lifecycle.Update, status: str, reason: str, mut serving: Option<db.Lock>) needs { Work } fails { ServiceError } {
+    stop_child(mut l, 15)
+    if wait_for_space(mut l, .Back { update: u.clone(), status: status.clone(), reason: reason.clone() }, mut serving) { return }
+    restore(l.home, u)?
+    select(mut l, lifecycle.ServiceState { active: u.from.clone(), update: .Some(lifecycle.Update { status: status.clone(), db_path: "", reason: .Some(reason.clone()), ..u.clone() }) })?
+    let _ = discard(l.home, u.id)
+    let started = try start(mut l, u.from, false, mut serving)
+    repoint_unit(l, u.from)
+    if started is .Err(e) { fail e }
+}
+
+priv fn stop_child(mut l: Launcher, signal: i32) needs { Sys, std.sys.Clock, std.tasks.Tasks } {
+    let had = std.mem.replace(mut l.child, .None)
+    if move had is .Some(c) { c.terminate(signal) }
+}
+
+/// The first start: finish what an earlier launcher left.
+priv fn recover(mut l: Launcher, mut serving: Option<db.Lock>) needs { Work } fails { ServiceError } {
+    claim(l.home, mut serving)
+    let runtime = "${l.home}/runtime"
+    let _ = try std.sys.Fs.remove("$runtime/${lifecycle.STOP_MARKER}")
+    clear_restart_mark(l, "$runtime/${lifecycle.RESTART_PENDING}")
+    let u: lifecycle.Update = match l.state.update {
+        .None => return start(mut l, l.state.active.clone(), false, mut serving)?
+        .Some(u) => u.clone()
+    }
+    if u.status != "pending" {
+        let _ = discard(l.home, u.id)
+        let started = try start(mut l, l.state.active.clone(), false, mut serving)
+        repoint_unit(l, l.state.active)
+        if started is .Err(e) { fail e }
+        return
+    }
+    if restore_pending(l.home, u.id) { return go_back(mut l, u, "failed", "rollback-interrupted", mut serving)? }
+    if !lifecycle.runtime_of(l.home, u.target).is_complete(u.target) { return go_back(mut l, u, "failed", "target-runtime-missing", mut serving)? }
+    start_trial(mut l, u, mut serving)?
+}
+
+/// An install left a mark for the version it wants running; this start is that one, or a newer.
+priv fn clear_restart_mark(l: Launcher, mark: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let wanted = (text_at(mark) ?? return).trim()
+    let cleared = try {
+        let held = lock_selection(state_path(l.home))?
+        defer unlock_selection(held)
+        if same_selection(read_state(l.home)?, l.state) && lifecycle.is_exact_version(wanted) && lifecycle.compare_versions(wanted, l.state.active) <= 0 { let _ = try std.sys.Fs.remove(mark) }
+    }
+    if cleared is .Err(e) { say("Could not clear $mark: ${e.message}") }
+}
+
+/// A request to update. The server hears yes or no before anything stops.
+priv fn asked(mut l: Launcher, target: str, database: str) needs { Work } {
+    let c: view Child = match l.child { .Some(found) => found, .None => return }
+    let why: str = if c.trial { "Only the active server can request an update." }
+        else if c.version != l.state.active { "The requesting server is not the selected active version." }
+        else if pending(l).is_some() { "Another server update is already pending." }
+        else if !lifecycle.is_exact_version(target) { "The requested target is not an exact version." }
+        else if lifecycle.compare_versions(target, c.version) <= 0 { "Remote updates must select a newer server version." }
+        else if !database.starts_with("/") { "The requested database path is not absolute." }
+        else if !lifecycle.runtime_of(l.home, target).is_complete(target) { "The requested target runtime is missing or incomplete." }
+        else { backup_blocker(l.home, database) ?? "" }
+    let from = c.version.clone()
+    if !why.is_empty() { tell_child(l, .Rejected { reason: why }); return }
+    let u = lifecycle.Update { id: core.uuid(), from, target: target.clone(), status: "pending", db_path: database.clone() }
+    let next = lifecycle.ServiceState { active: l.state.active.clone(), update: .Some(u.clone()) }
+    if (try select(mut l, next)) is .Err(e) { tell_child(l, .Rejected { reason: e.message }); return }
+    tell_child(l, .Accepted { id: u.id })
+    l.due = .Some((core.now_ms() + HANDOFF_MS, .BeginTrial))
+}
+
+priv fn tell_child(l: Launcher, m: lifecycle.ParentMessage) needs { Sys } { if l.child is .Some(c) { let _ = c.tell(m) } }
+
+/// The server on trial is up.
+priv fn prepared(mut l: Launcher, id: str, mut serving: Option<db.Lock>) needs { Work } fails { ServiceError } {
+    let trial: bool = match l.child { .Some(c) => c.trial, .None => return }
+    let u: Option<lifecycle.Update> = pending(l)
+    let version = match l.child { .Some(c) => c.version.clone(), .None => "" }
+    let matches = u is .Some(p) && trial && p.id == id && p.target == version
+    if !matches {
+        if trial { if u is .Some(p) { return go_back(mut l, p, "rolled-back", "invalid-prepared", mut serving)? } }
+        fail problem("Trial child reported prepared for an unexpected update.")
+    }
+    let done = lifecycle.Update { status: "committed", db_path: "", ..(u ?? return) }
+    l.due = .None
+    select(mut l, lifecycle.ServiceState { active: done.target.clone(), update: .Some(done.clone()) })?
+    let settled = std.mem.replace(mut l.child, .None)
+    if move settled is .Some(c) {
+        c.trial = false
+        l.child = .Some(move c)
+    }
+    // The commit is written, so the answer goes out before the cleanup, which can take longer than it waits.
+    tell_child(l, .Committed { id: done.id.clone() })
+    let _ = discard(l.home, done.id)
+    repoint_unit(l, done.target)
+}
+
+priv fn ended(mut l: Launcher, how: Ended, trial: bool, version: str, mut serving: Option<db.Lock>) needs { Work } fails { ServiceError } {
+    l.child = .None
+    if how.code == .Some(EXIT_OWNED) { return idle(mut l, mut serving)? }
+    let u = pending(l)
+    if trial {
+        l.due = .None
+        match u { .Some(p) => go_back(mut l, p, "rolled-back", "candidate-exited:${how.text()}", mut serving)?, .None => fail problem("Trial child exited without matching pending state.") }
+        return
+    }
+    l.due = .None
+    if u is .Some(p) { return start_trial(mut l, p, mut serving)? }
+    if wait_for_space(mut l, .Start { version: version.clone(), trial: false }, mut serving) { return }
+    fail problem("Active child exited unexpectedly (${how.text()}).")
+}
+
+/// Another server owns the home. Wait for it instead of failing, which the manager would answer with a
+/// restart every few seconds. An update stays pending only once its backup is gone: the other server's
+/// writes must never be undone by a later trial.
+priv fn idle(mut l: Launcher, mut serving: Option<db.Lock>) needs { Work } fails { ServiceError } {
+    if pending(l) is .Some(u) {
+        if !discard(l.home, u.id) {
+            select(mut l, lifecycle.ServiceState { active: u.from.clone(), update: .Some(lifecycle.Update { status: "failed", db_path: "", reason: .Some("state-dir-owned"), ..u.clone() }) })?
+            repoint_unit(l, u.from)
+        }
+    }
+    let_go(mut serving)
+    say("Another T3 Code server owns this T3 home. This service starts again once it stops.")
+    l.free_looks = 0
+    l.due = .Some((core.now_ms() + OWNER_POLL_MS, .Owner))
+}
+
+priv fn on_due(mut l: Launcher, what: Due, mut serving: Option<db.Lock>) needs { Work } fails { ServiceError } {
+    match what {
+        .BeginTrial => {
+            let u: lifecycle.Update = pending(l) ?? return
+            l.due = .None
+            stop_child(mut l, 15)
+            start_trial(mut l, u, mut serving)?
+        }
+        .TrialTimeout => if pending(l) is .Some(u) { go_back(mut l, u, "rolled-back", "prepared-timeout", mut serving)? }
+        .Space(again) => {
+            // Each of them looks at the free space first and waits again when there is none.
+            claim(l.home, mut serving)
+            match again {
+                .Trial(u) => start_trial(mut l, u, mut serving)?
+                .Start { version, trial } => if trial { if pending(l) is .Some(u) { start_trial(mut l, u, mut serving)? } } else { start(mut l, version, false, mut serving)? }
+                .Back { update, status, reason } => go_back(mut l, update, status, reason, mut serving)?
+            }
+        }
+        .Owner => {
+            // A desktop app that starts again frees the home for a few seconds; leave it that gap.
+            l.free_looks = if state_dir_owned(l.home) { 0 } else { l.free_looks + 1 }
+            if l.free_looks < 2 { l.due = .Some((core.now_ms() + OWNER_POLL_MS, .Owner)); return }
+            l.due = .None
+            claim(l.home, mut serving)
+            say("The T3 home is free again. Starting the server.")
+            if pending(l) is .Some(u) { start_trial(mut l, u, mut serving)? } else { start(mut l, l.state.active.clone(), false, mut serving)? }
+        }
+    }
+}
+
+/// Runs until a signal stops it. A failure ends it, and the service manager starts it again.
+pub fn run_launcher(env: Vec<str>) needs { Work, std.sys.Signals } fails { ServiceError } {
+    let home = value_of(env, "T3CODE_HOME")
+    if home.is_empty() { fail problem("T3CODE_HOME is required by the T3 Code service launcher.") }
+    let server_env = server_environment(home, env)?
+    server_env.retain { kv => !kv.starts_with("${lifecycle.CONTEXT_ENV}=") }
+    let unit = unit_path(env)
+    let state = if there(state_path(home)) { read_state(home)? } else { recover_state(home, unit)? }
+    let log: Option<str> = match unit { .Some(u) => lifecycle.unit_log(text_at(u) ?? ""), .None => .None }
+    if log is .Some(path) { bound_log(path) }
+    let watcher = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { path, kind } => fail problem("$path: $kind") }
+    let l = Launcher { home, state, env: server_env, unit }
+    let serving: Option<db.Lock> = .None
+    let result = try serve_until_stopped(mut l, watcher, log, mut serving)
+    // Whatever ended it, no server is left without its launcher.
+    stop_child(mut l, 15)
+    let_go(mut serving)
+    let _: Option<()> = match move serving { .Some(lock) => { db.release_lock(move lock); .None }, .None => .None }
+    let _ = try watcher.close()
+    if result is .Err(e) { fail e }
+}
+
+priv fn serve_until_stopped(mut l: Launcher, watcher: std.sys.SignalWatcher, log: Option<str>, mut serving: Option<db.Lock>) needs { Work, std.sys.Signals } fails { ServiceError } {
+    recover(mut l, mut serving)?
+    let next_log = core.now_ms() + LOG_CHECK_MS
+    loop {
+        let now = core.now_ms()
+        // The channel closes when the server ends, so a second is only for one that closed it early.
+        let wait = std.num.min(next_log - now, if l.child is .Some(c) && !c.is_connected() { 1000 } else { 60_000 })
+        if l.due is .Some((at, _)) { wait = std.num.min(wait, at - now) }
+        wait_for(watcher, match l.child { .Some(c) => c.channel(), .None => -1 }, std.num.max(wait, 0))
+        if (try std.sys.Signals.try_recv(watcher)) is .Ok(.Some(sig)) {
+            // The server reads the mark while it shuts down, so it is written before the signal goes on.
+            let _ = try core.secret_write("${l.home}/runtime/${lifecycle.STOP_MARKER}", [])
+            stop_child(mut l, if sig is .Int { 2 } else { 15 })
+            return
+        }
+        let messages: Vec<str> = []
+        let done: Option<(Ended, bool, str)> = .None
+        let running = std.mem.replace(mut l.child, .None)
+        if move running is .Some(c) {
+            if c.poll(mut messages) is .Some(how) { done = .Some((how, c.trial, c.version.clone())) }
+            l.child = .Some(move c)
+        }
+        for m in messages {
+            match lifecycle.parse_child_message(m) {
+                .Some(.RequestUpdate { target, db_path }) => asked(mut l, target, db_path)
+                .Some(.Prepared { id }) => prepared(mut l, id, mut serving)?
+                .None => {}
+            }
+        }
+        if done is .Some(d) { ended(mut l, d.0, d.1, d.2, mut serving)? }
+        let due = l.due.clone()
+        if due is .Some((at, what)) { if at <= core.now_ms() { on_due(mut l, what, mut serving)? } }
+        if core.now_ms() >= next_log {
+            if log is .Some(path) { bound_log(path) }
+            next_log = core.now_ms() + LOG_CHECK_MS
+        }
+    }
+}
+
+/// Sleeps until a signal, a message or `ms`.
+priv fn wait_for(watcher: std.sys.SignalWatcher, channel: i32, ms: i64) needs { Sys, std.sys.Signals } {
+    let sig: i32 = match std.sys.Signals.poll_fd(watcher) { .Some(fd) => fd.raw_fd(), .None => -1 }
+    let fds = std.os.poll_batch(sig, std.os.POLLIN)
+    fds.items[1] = std.os.PollFd { fd: channel, events: std.os.POLLIN, revents: 0i16 }
+    let _ = try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), ms.to_i32())
+}

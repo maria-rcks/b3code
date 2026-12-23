@@ -1,0 +1,143 @@
+/// The copy of the database an update can go back to: `<home>/runtime/db-backup/<update>`. Copied while no
+/// server runs, whole or not at all, and restored so that a restore cut short is finished by the next start.
+///
+/// Covers [[backup_blocker]], [[back_up]], [[restore]], [[restore_pending]], [[discard]].
+namespace service
+
+const SUFFIXES: [str; 3] = ["", "-wal", "-shm"]
+const RESTORE_MARK: str = ".restore-pending"
+const GIB: i64 = 1_073_741_824
+
+pub fn backup_dir(home: str, id: str) -> str { "$home/runtime/db-backup/$id" }
+priv fn copy_name(dir: str, suffix: str) -> str { "$dir/database$suffix" }
+
+/// `cp`, which clones blocks where the file system can.
+priv fn copy(from: str, to: str, clone_only: bool) -> bool needs { core.Bus, std.sys.Process, std.sys.Clock } {
+    let args: Vec<str> = if std.os.target() is .MacOs { ["-c", from.clone(), to.clone()] } else { [if clone_only { "--reflink=always" } else { "--reflink=auto" }, from.clone(), to.clone()] }
+    match (try core.run(core.Cmd { program: "cp", args, timeout_ms: 86_400_000 })) { .Ok(r) => r.code == 0, .Err(_) => false }
+}
+
+priv fn copy_file(from: str, to: str) needs { core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServiceError } {
+    if copy(from, to, false) { return }
+    let _ = std.sys.Fs.copy_file(from, to) catch { std.sys.IoError { path, kind } => fail problem("$path: $kind") }
+}
+
+priv fn sync_file(path: str) needs { std.sys.Fs } fails { ServiceError } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch { std.sys.IoError { path: at, kind } => fail problem("$at: $kind") }
+}
+
+priv fn sync_dir(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path)) }
+
+/// Whether a copy of the database would share its blocks.
+priv fn can_clone(database: str, root: str) -> bool needs { core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !(std.os.target() is .Linux) { return false }
+    let trial = "$root/.clone-probe-${core.uuid()}"
+    let ok = copy(database, trial, true)
+    let _ = try std.sys.Fs.remove(trial)
+    ok
+}
+
+priv fn gb(bytes: i64) -> str { let t = (bytes * 10 + GIB / 2) / GIB; "${t / 10}.${t % 10}" }
+
+/// Why the backup would not fit, asked while the server still runs.
+pub fn backup_blocker(home: str, database: str) -> Option<str> needs { storage.Disk, core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let root = "$home/runtime/db-backup"
+    let unknown = "Could not check that the database backup fits before updating"
+    if (try std.sys.Fs.make_dir_all(root)).is_err() { return .Some("$unknown: $root could not be made. The server was not stopped.") }
+    // No update is running when one is asked for, so what an interrupted copy left can go.
+    for e in (try std.sys.Fs.list(root)).ok() ?? [] { if e.name.ends_with(".staging") { drop_quietly("$root/${e.name}") } }
+    let size: i64 = 0
+    for s in SUFFIXES {
+        match (try std.sys.Fs.stat("$database$s")) {
+            .Ok(st) => size += st.len.to_i64()
+            .Err(e) => if s.is_empty() || !(e.kind is .NotFound) { return .Some("$unknown: ${e.path}: ${e.kind}. The server was not stopped.") }
+        }
+    }
+    let free: i64 = match (try storage.Disk.free_bytes(root)) { .Ok(n) => n.to_i64(), .Err(_) => return .Some("$unknown: free space could not be read. The server was not stopped.") }
+    let whole = size + size / 20 + 268_435_456
+    if free >= whole { return .None }
+    // A cloned copy costs only what the trial's writes and migrations change.
+    let needed = if can_clone(database, root) { std.num.max(GIB, size / 10) } else { whole }
+    if free >= needed { return .None }
+    .Some("Not enough free disk space to back up the database before updating: ${gb(needed)} GB needed, ${gb(free)} GB free. Free up disk space and try again. The server was not stopped.")
+}
+
+/// Keeps a finished backup: a trial that ran before may have changed the live database already.
+pub fn back_up(home: str, u: lifecycle.Update) needs { core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServiceError } {
+    let dir = backup_dir(home, u.id)
+    if there(dir) { return }
+    let staging = "$dir.staging"
+    drop_quietly(staging)
+    let done = try fill_backup(staging, dir, u.db_path)
+    if done is .Err(e) {
+        drop_quietly(staging)
+        fail e
+    }
+}
+
+priv fn fill_backup(staging: str, dir: str, database: str) needs { core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServiceError } {
+    try {
+        std.sys.Fs.make_dir_all(lifecycle.parent_of(staging))?
+        std.sys.Fs.create_dir_mode(staging, 0o700)?
+    } catch { std.sys.IoError { path, kind } => fail problem("$path: $kind") }
+    for s in SUFFIXES {
+        if !s.is_empty() && !there("$database$s") { continue }
+        copy_file("$database$s", copy_name(staging, s))?
+        sync_file(copy_name(staging, s))?
+    }
+    std.sys.Fs.rename(staging, dir) catch { std.sys.IoError { path, kind } => fail problem("$path: $kind") }
+    sync_dir(lifecycle.parent_of(dir))
+}
+
+pub fn restore_pending(home: str, id: str) -> bool needs { std.sys.Fs } { there("${backup_dir(home, id)}/$RESTORE_MARK") }
+
+/// Where writing `path` really writes, even when the last link's target is missing.
+priv fn write_target(path: str) -> str needs { std.sys.Fs } {
+    let here = path.clone()
+    for _i in 0..40 {
+        if (try std.sys.Fs.resolve(here)) is .Ok(r) { return r }
+        match (try std.sys.Fs.read_link(here)) {
+            .Err(_) => return here
+            .Ok(link) => here = if link.starts_with("/") { link } else { "${lifecycle.real_path(lifecycle.parent_of(here))}/$link" }
+        }
+    }
+    here
+}
+
+pub fn restore(home: str, u: lifecycle.Update) needs { core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServiceError } {
+    let dir = backup_dir(home, u.id)
+    if !there(dir) { return }
+    // Marked before the live files change, so no start boots half a restore.
+    let mark = "$dir/$RESTORE_MARK"
+    if !there(mark) {
+        core.secret_write(mark, []) catch { std.sys.IoError { path, kind } => fail problem("$path: $kind") }
+        sync_dir(dir)
+    }
+    // SQLite keeps its side files beside the real database, not beside a link to it.
+    let main = write_target(u.db_path)
+    for s in SUFFIXES {
+        let live = if s.is_empty() { main.clone() } else { "$main$s" }
+        if !s.is_empty() && live != "${u.db_path}$s" { let _ = try std.sys.Fs.remove("${u.db_path}$s") }
+        if there(copy_name(dir, s)) {
+            copy_file(copy_name(dir, s), live)?
+            sync_file(live)?
+        } else {
+            storage.remove_if_there(live) catch { std.sys.IoError { path, kind } => fail problem("$path: $kind") }
+        }
+    }
+    sync_dir(lifecycle.parent_of(main))
+    sync_dir(lifecycle.parent_of(u.db_path))
+}
+
+/// `false` when it is still there.
+pub fn discard(home: str, id: str) -> bool needs { std.sys.Fs } {
+    let dir = backup_dir(home, id)
+    if !there(dir) { return true }
+    let gone = (try std.sys.Fs.remove_tree(dir)).is_ok()
+    sync_dir(lifecycle.parent_of(dir))
+    gone
+}
