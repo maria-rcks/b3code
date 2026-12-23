@@ -1,0 +1,105 @@
+/// Cursor's billed history, from the account rather than this machine. `provider_cursor` knows the
+/// protocol and the cache; this decides when to ask and answers with what is there.
+///
+/// Covers [[CursorState]], [[cursor_scan]], [[cursor_refresh]], [[cursor_persist]].
+namespace usage
+
+pub struct CursorState {
+    accounts: provider_cursor.Accounts = provider_cursor.Accounts {},
+    loaded: bool = false,
+    /// Keys being read now, and what each read must reach back to.
+    running: Vec<str> = [],
+    waiting: Map<str, (str, i64)> = Map.new(),
+}
+
+priv fn load_cursor(mut s: CursorState, dir: str) needs { std.sys.Fs } {
+    if s.loaded { return }
+    s.loaded = true
+    let text: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, provider_cursor.CACHE_FILE))
+    if text is .Some(t) { s.accounts = provider_cursor.Accounts.load(t) }
+}
+
+/// The key an instance is set up with, else the one from signing in to T3.
+priv fn api_keys(instances: Vec<Instance>) -> Vec<str> needs { core.Config, core.Secrets, std.sys.Clock } {
+    let out: Vec<str> = []
+    for i in instances {
+        let key = (i.env("CURSOR_API_KEY") ?? "").trim()
+        if key.is_empty() {
+            let held: Option<Option<Vec<u8>>> = try core.Secrets.get(provider_cursor.credential_secret(i.id))
+            if held is .Some(.Some(bytes)) { key = provider_cursor.stored_key(bytes, core.now_ms().to_u64()) }
+        }
+        if !key.is_empty() && !out.contains(key) { out.push(key) }
+    }
+    out
+}
+
+/// Marks a key for reading when its records are not current. Two reads run at a time.
+priv fn mark(mut s: CursorState, key: str, at: i64, retention: i64) -> bool {
+    if s.running.contains(key) || !s.accounts.is_stale(key, at, retention) { return false }
+    s.running.push(key.clone())
+    s.waiting.insert(provider_cursor.credential_key(key), (key.clone(), retention))
+    true
+}
+
+pub fn cursor_scan(st: std.sync.Shared<std.sync.Mutex<CursorState>>, instances: Vec<Instance>, ask: ScanAsk) -> Scan needs { core.Config, core.Secrets, core.Spawner, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Clock } {
+    let keys = api_keys(instances)
+    let out = Scan {}
+    if keys.is_empty() { return out }
+    let dir = state_dir()
+    let retention = ask.retention.to_i64()
+    std.sync.Shared.with_mutex(st, { mut s => load_cursor(mut s, dir) })
+    // One more round: a read that was already running may have reached less far back.
+    for _round in 0..2 {
+        let at = core.now_ms()
+        for key in keys {
+            if !std.sync.Shared.with_mutex(st, { mut s => mark(mut s, key, at, retention) }) { continue }
+            let id = provider_cursor.credential_key(key)
+            if ask.wait { cursor_refresh(st, id) } else { core.Spawner.start("usage.cursor", id) }
+        }
+        if !ask.wait { break }
+        while std.sync.Shared.with_mutex(st, { mut s => keys.any({ k => s.running.contains(k) }) }) && !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+    let found = std.sync.Shared.with_mutex(st, { mut s => s.accounts.scan(keys, floor_ms(ask.window_start), s.running) })
+    for a in found { out.sources.push(account_source(a, ask.window_start, mut out.strings)) }
+    out
+}
+
+priv fn account_source(a: provider_cursor.AccountScan, since: f64, mut names: Strings) -> ScanSource {
+    let status: Option<SourceStatus> = match a.status { "ok" => .Some(.Ok), "partial" => .Some(.Partial), _ => .None }
+    let message: Option<str> = if a.message.is_empty() { .None } else { .Some(a.message.clone()) }
+    if a.account.is_empty() { return ScanSource { dir: a.dir.clone(), files: if a.refreshing { .Some([]) } else { .None }, message, refreshing: a.refreshing } }
+    let file = SourceFile { path: a.dir.clone() }
+    for r in a.records {
+        if r.timestamp_ms.to_f64() < since { continue }
+        file.records.push(Rec {
+            ts: r.timestamp_ms.to_f64(), cost: r.cost_usd, model: names.id(r.model), rate_model: names.id(cursor_rate_model(r.model)), session: names.id(r.session_id),
+            totals: Totals { uncached: r.uncached.to_f64(), cached: r.cached.to_f64(), creation: r.created.to_f64(), output: r.output.to_f64() },
+            key: names.opt_id(r.key), provider: .Cursor,
+        })
+    }
+    // The history spans machines: one name for it keeps two servers from counting it twice.
+    ScanSource { dir: a.dir.clone(), host: .Some("cursor.com"), volume: .Some(a.account.clone()), files: .Some([file]), status, message, refreshing: a.refreshing }
+}
+
+/// Reads an account until its history is complete or a read fails. The state is free while Cursor
+/// answers.
+pub fn cursor_refresh(st: std.sync.Shared<std.sync.Mutex<CursorState>>, id: str) needs { core.Config, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Clock } {
+    let job = std.sync.Shared.with_mutex(st, { mut s => s.waiting.remove(id) })
+    let .Some(j) = job else { return }
+    let at = core.now_ms()
+    let r = std.sync.Shared.with_mutex(st, { mut s => s.accounts.begin(j.0, at, j.1) })
+    let done = false
+    while !done && !std.tasks.scope_cancelled() {
+        let range = std.sync.Shared.with_mutex(st, { mut s => s.accounts.next_range(r) })
+        let read = provide { remote.ExtraRoots, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } { provider_cursor.read_account_usage(j.0, range.since, range.until) }
+        done = std.sync.Shared.with_mutex(st, { mut s => s.accounts.absorb(mut r, range, read) })
+        cursor_persist(st, state_dir())
+    }
+    std.sync.Shared.with_mutex(st, { mut s => s.running.retain { k => k != j.0 } })
+}
+
+pub fn cursor_persist(st: std.sync.Shared<std.sync.Mutex<CursorState>>, dir: str) needs { std.sys.Fs, std.sys.Random } {
+    let text: Option<str> = std.sync.Shared.with_mutex(st, { mut s => if s.accounts.dirty { .Some(s.accounts.save()) } else { .None } })
+    let .Some(json) = text else { return }
+    if (try write_text_atomically(std.path.join(dir, provider_cursor.CACHE_FILE), json)).is_err() { std.sync.Shared.with_mutex(st, { mut s => { s.accounts.dirty = true } }) }
+}
