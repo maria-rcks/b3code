@@ -48,8 +48,7 @@ The adapter reproduces the TypeScript event stream for the 37 recorded Claude tr
 - The unanswered-request and provider-retry watchdogs, and the "conversation not found" recovery.
 - MCP: T3's own elicitations (`findApprovalRequest`, `answerApprovalRequests`) are shown as any server's, with "Always allow this session", because `pkg/mcp` asks
   none yet. An app tool that finishes between turns, before its continuation turn starts, keeps a plain row. A CLI that does not register its MCP servers in time
-  fails the turn at once, where TypeScript opens it a second time. Sub-agents are not told about device tools (`SubagentStart` hook). `${NAME}` references read the
-  server's environment, not the login shell's.
+  fails the turn at once, where TypeScript opens it a second time. `${NAME}` references read the server's environment, not the login shell's.
 - Attachments other than images (PDF budget, file paths), skills, app context, session titles, prompt suggestions, usage-limit publishing.
 - Task-list tools (`TaskCreate`/`TaskUpdate`) do not feed the todo list; `TodoWrite` does.
 - Most of `ClaudeAdapterV2.test.ts` (116 cases): ported are the runtime query policy, approval presentation and permission-decision cases; behavior is otherwise pinned by the replay fixtures.
@@ -430,7 +429,6 @@ Gaps in what is ported:
 ## mcp
 
 - **Tool handlers.** See the table in [MCP.md](MCP.md). An unported tool answers `OrchestratorMcpFailure`.
-- **Thread credentials are never issued** by the server yet: no provider session calls `mcp.Credentials.issue`.
 - **Outside MCP clients** cannot sign in: `/oauth/mcp/*` is missing from auth, so `Clients.None` refuses them.
 - **MCP events** (milestones, workflow events, webhooks with their pinned client) and `subscriptions/listen`
   are not ported and not advertised.
