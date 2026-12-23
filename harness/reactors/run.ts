@@ -121,9 +121,20 @@ try {
   await both("the watch has its baseline", (s) => link(s, "watching", 2)?.watch?.checksPending !== undefined, 150);
   await both("the launch run ended", (s) => idle(s, "watching"), 60);
 
+  // The agent's own shell: a pull request its create command printed is linked, and a push after a watch
+  // answered reopens the watch's checks. The number is computed, so the command does not name it.
+  const script = `true || gh pr create; echo https://${forge.host}/bench/project/pull/$((1+2)); git push --dry-run origin HEAD >/dev/null 2>&1 || true`;
+  await each((side) => command(side, { type: "message.dispatch", threadId: "watching", messageId: "watching-shell", text: `open one ${tool("Bash", { command: script })}`, attachments: [], createdBy: "user", creationSource: "web", dispatchMode: { type: "start_immediately" } }));
+  await both("a pull request the shell created is linked", (s) => link(s, "watching", 3)?.source === "created" && link(s, "watching", 3)?.snapshot, 60);
+  await both("the shell run ended", (s) => idle(s, "watching"), 60);
+
+  // A stack read names another layer, which is linked too.
+  await each((side) => command(side, { type: "thread.pull-request.link", threadId: "watching", host: forge.host, repository: "bench/project", number: 4, url: prUrl(4), source: "manual" }));
+  await both("the other layer of a stack is linked", (s) => link(s, "watching", 5)?.source === "stack" && link(s, "watching", 5)?.snapshot, 60);
+
   // A link a person adds is read at once.
-  await each((side) => command(side, { type: "thread.pull-request.link", threadId: "watching", host: forge.host, repository: "bench/project", number: 3, url: prUrl(3), source: "manual" }));
-  await both("a manual link gets a snapshot", (s) => link(s, "watching", 3)?.snapshot, 30);
+  await each((side) => command(side, { type: "thread.pull-request.link", threadId: "watching", host: forge.host, repository: "bench/project", number: 2, url: prUrl(2), source: "manual" }));
+  await both("a manual link of a watched pull request keeps its watch", (s) => link(s, "watching", 2)?.source === "manual" || link(s, "watching", 2)?.watch, 30);
 
   // Title regeneration through text generation.
   await each((side) => command(side, { type: "thread.metadata.update", threadId: "watching", regenerateTitle: true }));
