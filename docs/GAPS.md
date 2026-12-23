@@ -240,8 +240,6 @@ method is registered for any of it, so clients get the "not available" defect:
   without a typed message answer a `TextGenerationError`.
 - **Setup scripts** are not run after a worktree is created. `vcs.Setups` tracks and publishes a setup's progress
   (`subscribeWorktreeSetup`, `worktreeSetup.cancel`); the thread launch and the terminal have to drive it.
-- **Task folders** (a project that tracks several repositories) are not built or removed by `vcs.createWorktree` and
-  `vcs.removeWorktree`; only the one repository's worktree is.
 - **After a stacked action** the pull request is not linked to the thread and pushed pull requests are not refreshed
   (`linkCreatedPullRequest`, `refreshPushedPullRequests`): both dispatch orchestrator commands.
 - **`GitManager.createPullRequest`** (the agents' tool: draft, private, labels, push-hook approval) is not ported.
@@ -461,3 +459,20 @@ Every operation of the two TypeScript trackers is ported. What differs:
 - **Jira dates** in a form other than ISO 8601 are shown as sent; JavaScript's `Date.parse` reads more forms.
 - **Header values** outside ASCII are sent as UTF-8; `fetch` sends Latin-1. No API key has such characters.
 - **Answers over 64 MB** are refused; the TypeScript clients have no limit.
+
+## folders
+
+- **Thread launches, turn start and terminals do not call it yet.** `vcs.createWorktree` and `vcs.removeWorktree` make and
+  remove task folders. A worktree launch has to call `folders.plan` and `folders.create`, storage cleanup and thread
+  deletion `folders.remove`, turn start and terminal launch `folders.restore`, a branch rename
+  `TaskFolders.rename_branch`, and a provider session `TaskFolders.for_thread` for the folders to grant.
+- **`Repos.Cli`** makes worktrees with plain git calls. Missing against `GitVcsDriver.createWorktree`: checkout and
+  submodule progress, the index refresh after a checkout, the shared-config lock (two creations in one repository can
+  lose a config write; the worktree is still made), and removing a worktree whose creation was cancelled mid-checkout
+  while Git still locks it. Removal is `git worktree remove`, so a folder Git can only partly delete is no longer
+  registered.
+- **Threads** are read with SQL here. Move `Records.thread` to `orch_model.Records` once a live layer exists.
+- **`TaskFolderError.cause`** is not sent; causes go to the log.
+- **Windows** is not handled: POSIX paths and `sh` only.
+- An empty folder where a checkout belongs counts as gone when a task folder is removed. The TypeScript server keeps it and
+  its record for good, which happens whenever a layout command is refused in a project that is a repository.

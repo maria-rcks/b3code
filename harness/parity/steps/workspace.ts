@@ -55,6 +55,31 @@ export const workspaceGroups: Group[] = [
     },
   },
   {
+    name: "workspace folders",
+    async run(t) {
+      const root = t.path("wrapper");
+      makeRepo(t.path("wrapper", "services/api"));
+      const web = makeRepo(t.path("wrapper", "web"));
+      makeRepo(t.path("wrapper", "vendor/big"));
+      t.write(t.path("wrapper", "docs/x.md"), "x\n");
+      t.write(t.path("wrapper", "team.code-workspace"), '{ // ours\n "folders": [{ "path": "docs", "name": " Docs " }, { "path": "gone" }, { "path": "." }], }');
+      const layout = { create: "exit 0", remove: "exit 0" };
+      t.write(t.path("wrapper", "t3.json"), JSON.stringify({ ignoreRepositories: ["vendor/big"], worktreeLayout: layout }));
+      await t.call("workspace.scanFolders", { workspaceRoot: ` ${root}/ ` }, { label: "wrapper" });
+      await t.call("workspace.scanFolders", { workspaceRoot: t.path("wrapper", "gone") }, { label: "missing" });
+      await t.call("workspace.taskFolder", { worktreePath: "relative" }, { label: "relative" });
+      await t.call("workspace.listFolders", { projectId: "nope" }, { label: "missing project" });
+      await t.call("workspace.layoutCommands", { projectId: "nope" }, { label: "missing project" });
+      const projectId = "harness-wrapper";
+      await t.call("projects.mutate", { type: "project.create", commandId: "w1", projectId, title: "wrapper", workspaceRoot: root });
+      await t.call("workspace.listFolders", { projectId }, { label: "wrapper" });
+      await t.call("workspace.layoutCommands", { projectId }, { label: "unapproved" });
+      await t.call("workspace.approveLayoutCommands", { projectId, approvals: [{ kind: "create", command: layout.create }, { kind: "remove", command: "exit 1" }] }, { label: "one of two" });
+      await t.call("workspace.approveLayoutCommands", { projectId, approvals: [{ kind: "create", command: null }] }, { label: "withdrawn" });
+      await t.call("workspace.addTaskFolderRepository", { threadId: "nope", repositoryPath: web }, { label: "no thread" });
+    },
+  },
+  {
     name: "filesystem",
     async run(t) {
       t.write(t.path("browse", "one", "f.txt"), "x");
