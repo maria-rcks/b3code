@@ -1,5 +1,7 @@
 // The HTTP routes: discovery, sign-in, sessions, snapshots, guests and MCP.
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
 
 import { PROTOCOL } from "../../lib/rpc.ts";
 import type { Group } from "./index.ts";
@@ -128,16 +130,62 @@ export const httpGroups: Group[] = [
     },
   },
   {
+    // Neither server has a T3 Connect tunnel here, so no share opens: these compare every refusal, with
+    // sessions and invites signed by the server's own key. What an open share allows is proved by
+    // pkg/guest's tests.
     name: "guest",
     async run(t) {
-      for (const [method, url] of [
-        ["POST", "/api/guest/redeem"],
-        ["POST", "/api/guest/messages"],
-        ["GET", "/api/guest/stream"],
-        ["GET", "/api/guest/session"],
-        ["GET", "/api/guest/history"],
+      const file = path.join(t.server.baseDir, "userdata/secrets/guest-share-signing-key.bin");
+      if (!fs.existsSync(file)) {
+        fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(file, Buffer.alloc(32, 7), { mode: 0o600 });
+      }
+      const key = fs.readFileSync(file);
+      await t.call("guestShare.create", { threadId: "nope" }, { label: "no tunnel" });
+      const mac = (text: string) => createHmac("sha256", key).update(text).digest();
+      const signed = (claims: object) => {
+        const body = Buffer.from(JSON.stringify(claims)).toString("base64url");
+        return `${body}.${mac(body).toString("base64url")}`;
+      };
+      const share = "AAECAwQFBgcICQoLDA0ODw";
+      // A server that cannot run a turn yet still answers these: the share is what is missing.
+      const threadId = await t.thread().then((thread) => thread.id, () => "nope");
+      const good = signed({ kind: "session", threadId, shareId: share });
+      const sessions: Array<[string, string | undefined]> = [
+        ["no cookie", undefined],
+        ["not a token", "a.b"],
+        ["tampered", `${good}A`],
+        ["three parts", `${good}.x`],
+        ["wrong kind", signed({ kind: "invite", threadId, shareId: share })],
+        ["no such share", good],
+        ["no such thread", signed({ kind: "session", threadId: "nope", shareId: share })],
+      ];
+      const routes = ["session", "stream", "item?item=x", "history?cursor=x", "command-output?item=x", "render?item=x", "attachment?id=x", "media?path=/etc/x.png"];
+      for (const route of routes) {
+        const [name, query] = route.split("?");
+        const at = `/api/guest/${name}?share=${share}${query ? `&${query}` : ""}`;
+        for (const [label, token] of sessions)
+          await t.http(`HTTP GET /api/guest/${name}`, "GET", at, { label, headers: token ? { cookie: `t3_guest_${share}=${token}` } : {} });
+        await t.http(`HTTP GET /api/guest/${name}`, "GET", `/api/guest/${name}?share=other${query ? `&${query}` : ""}`, { label: "another share's cookie", headers: { cookie: `t3_guest_${share}=${good}` } });
+        await t.http(`HTTP GET /api/guest/${name}`, "GET", `/api/guest/${name}?share=${share}`, { label: "nothing asked for", headers: { cookie: `t3_guest_${share}=${good}` } });
+      }
+      const invite = `${share}.${mac(`guest-invite:${share}`).subarray(0, 16).toString("base64url")}`;
+      for (const [label, json] of [
+        ["empty", {}],
+        ["not signed", { credential: "a.b", name: "Sam" }],
+        ["no such share", { credential: invite, name: "Sam" }],
+        ["a session", { credential: good, name: "Sam" }],
+        ["name of two lines", { credential: invite, name: "Sam\nEve" }],
+        ["name with an override", { credential: invite, name: "Sam\u202Eeve" }],
+        ["name too long", { credential: invite, name: "x".repeat(41) }],
+        ["body too large", { credential: invite, name: "x".repeat(70_000) }],
       ] as const)
-        await t.http(`HTTP ${method} ${url}`, method, url, method === "POST" ? { json: {} } : {});
+        await t.http("HTTP POST /api/guest/redeem", "POST", "/api/guest/redeem", { label, json });
+      const to = `/api/guest/messages?share=${share}`;
+      const cookie = { cookie: `t3_guest_${share}=${good}` };
+      await t.http("HTTP POST /api/guest/messages", "POST", "/api/guest/messages", { label: "no share", json: {} });
+      await t.http("HTTP POST /api/guest/messages", "POST", to, { label: "no cookie", json: { shareId: share, text: "hi" } });
+      await t.http("HTTP POST /api/guest/messages", "POST", to, { label: "no such share", headers: cookie, json: { shareId: share, text: "hi" } });
     },
   },
   {

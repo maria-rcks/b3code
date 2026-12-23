@@ -1,4 +1,8 @@
 import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+import { sleep } from "../../lib/clock.ts";
 import { CLAUDE_MODEL } from "../../lib/server.ts";
 import type { Group } from "./index.ts";
 
@@ -88,6 +92,23 @@ export const serverGroups: Group[] = [
     name: "subscriptions",
     async run(t) {
       await t.stream("subscribeServerConfig", {}, { shape: true, until: (i) => i.type === "snapshot" });
+      const themes = path.join(t.server.baseDir, "userdata/themes");
+      const theme = { name: "Nightfall", appearance: "dark", canvas: "#1a1b26", accent: "#7aa2f7" };
+      fs.mkdirSync(themes, { recursive: true });
+      fs.writeFileSync(path.join(themes, "nightfall.json"), JSON.stringify(theme));
+      fs.writeFileSync(path.join(themes, "broken.json"), "{");
+      let sets = 0;
+      const seen = await t.stream("subscribeServerConfig", { environmentThemes: true }, {
+        label: "themes", shape: true, timeoutMs: 8_000,
+        until: (i) => i.type === "environmentThemesUpdated" && ++sets === 2,
+        during: async () => {
+          await sleep(500);
+          fs.writeFileSync(path.join(themes, "second.json"), JSON.stringify({ ...theme, version: 1, name: "Second", css: "a { color: red }" }));
+        },
+      });
+      const updates = seen.filter((i) => i.type === "environmentThemesUpdated").map((i) => i.payload.themes);
+      t.check("subscribeServerConfig", "published themes", updates.length === 2, { updates });
+      fs.rmSync(themes, { recursive: true });
       await t.stream("subscribeServerLifecycle", {}, { shape: true });
       await t.stream("subscribeAuthAccess", {}, { shape: true });
       await t.stream("subscribeResourceTelemetry", {}, { shape: true });

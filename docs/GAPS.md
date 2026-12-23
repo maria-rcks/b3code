@@ -832,3 +832,45 @@ and Cursor's dashboard from local fakes) and by the `usage` and `usage-hubs` par
 - **`UsageReadError`** carries no `cause`.
 - **Windows and macOS** paths (drive letters, `%APPDATA%`, `~/Library`) are ported where they are plain path rules, and none
   of it has run there.
+
+## guest
+
+Guest links (`pkg/guest`, `pkg/guest_model`). A link opens a thread to someone without an account, so read this list before
+turning the beta on.
+
+**Security decisions that rest on Blood's unaudited cryptography** (`std.crypto`, nothing of our own):
+
+- Whether an invite is genuine: HMAC-SHA256 truncated to 128 bits, compared with `std.crypto.ct_eq` (`token.blood`, `open_invite`).
+  A wrong answer lets anyone make a link to any thread that has one open.
+- Whether a guest's cookie is genuine, on every guest request: `std.crypto.hmac_sha256_verify` (`open_session`). A wrong answer
+  lets anyone read a shared thread and what its replies show from the host.
+- Whether an unauthenticated request may send a 10 MB body at all: the same check, on the head (`GuestShares.Gate`).
+- That share ids and the signing key cannot be guessed: the kernel's generator through `std.sys.Random` (`core.random_bytes`, 16
+  and 32 bytes, the key in `secrets/guest-share-signing-key.bin`).
+- That comparing takes the same time for any wrong token: `ct_eq` and `hmac_sha256_verify` claim it; nobody measured it here.
+
+Token bytes were compared with tokens the TypeScript signer made, both ways. That proves the format, not the timing or the
+absence of flaws. Everything else (expiry, one use, revocation, the host check) reads the database and depends on no cryptography.
+
+**Not ported or different:**
+
+- **The guest's thread view.** `stream`, `history`, and what a fork shows of its source need a bounded snapshot, wire events
+  and timeline pages. `Threads.opening`, `events`, `history`, `inherited_item` and `inherited_file` fail until the thread view
+  package lands, so today a guest joins, sends messages and files, reads single items and live command output, but the page's
+  stream answers "no longer active". The loop that serves streams is written and tested against a scripted owner. It takes a
+  layer over `Threads` of about 40 lines.
+- **T3 Connect.** `Connect.None` reports no tunnel, so `guestShare.create` answers `connect_unavailable`, as the TypeScript server does
+  without one. The package that runs the tunnel provides `guest.Connect` with the hostname the tunnel itself reports.
+- **Analytics.** `guest_share.join` and `guest_message.submit` are not recorded.
+- **Document text.** Guests' office files are stored, but no `.txt` is made beside them (`DocumentText.ensure`), so agents do not read them
+  as text.
+- **Which images load** is decided by `pkg/md`, not by the clients' Markdown pipeline, and refuses when unsure: images in a reply that
+  also has comments, scripts, SVG or similar raw HTML, `<picture>` variants for dark and light, addresses with character
+  references other than `&amp;`, and `file:` addresses with dot segments. The guest misses a picture the owner sees.
+- **Message bodies** are held in memory (10 MB each) instead of a temporary file, and one without `Content-Length` is refused.
+- **Undecodable `guestShare.create` payloads** are worded differently (see foundation).
+
+## remote_theme
+
+- **Folder changes** reach clients after 0.25 to 0.5 s, by polling while a client listens; the TypeScript server watches the folder.
+- **`t3_theme_read` and `t3_theme_set`** are not answered: `remote_theme.Themes.read` and `apply` are what they call. `t3 theme` is not ported.
