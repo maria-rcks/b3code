@@ -1,0 +1,367 @@
+/// How a policy's `settings` shape the server's settings (`managedSettings.ts`). Policy values are
+/// never written to the user's file: defaults fill keys the file leaves out, and locks are laid over
+/// the result on every read, so removing the policy brings the user's own settings back.
+///
+/// Everything here works on the encoded form of `contracts.ServerSettings`, which is what policies,
+/// files and patches carry. [[ManagedSettings.apply_locks]] encodes and decodes the whole settings,
+/// so the owner of the settings keeps its result instead of asking per read.
+///
+/// Covers [[ManagedSettings]], [[make_settings]], [[SettingsVerdict]].
+namespace policy
+
+priv struct Entry { path: str, segments: Vec<str>, value: Js }
+
+pub struct ManagedSettings {
+    priv defaults: Vec<Entry>,
+    priv locks: Vec<Entry>,
+    priv ceiling: Option<contracts.RuntimeMode>,
+    /// The built-in defaults with the policy's laid over them, encoded.
+    priv base: Js,
+}
+
+pub enum SettingsVerdict { Allowed(contracts.ServerSettings), Locked(str) }
+
+/// Per-project stores; admins lock the top-level key and the lock reaches every project.
+priv fn is_unmanageable(key: str) -> bool {
+    key == "projectSettingsOverrides" || key == "projectAgentBrowserAccessOverrides" || key == "projectAutoPullOverrides" || key == "projectScriptOverrides"
+}
+
+/// Legacy settings the server derives from another on every write.
+priv const LEGACY: str = "compactIdleThreads"
+priv const LEGACY_SOURCE: str = "idleCompaction"
+
+/// `worktreeCleanup`, also per project, wins over the worktree rules in `storageCleanup`.
+priv const OVERRIDDEN: str = "storageCleanup.worktree"
+priv const OVERRIDES: str = "worktreeCleanup"
+
+/// The settings a server has before anyone changed one, encoded.
+pub fn built_in() -> Js { Js.of(contracts.decode<contracts.ServerSettings>("{}") ?? unreachable_settings()) }
+
+priv fn unreachable_settings() -> contracts.ServerSettings {
+    assert false
+    unreachable_settings()
+}
+
+/// `tree` as the schema reads and writes it, or `.None` when it refuses it.
+priv fn settled(tree: Js) -> Option<Js> {
+    let .Ok(s) = try tree.into<contracts.ServerSettings>() else { return .None }
+    let out = Js.of(s)
+    if nulls_kept(tree, tree, out, []) { .Some(out) } else { .None }
+}
+
+/// `contracts` reads a null as an absent key, as the RPC codecs do. A settings file has no such
+/// rule: there a null is a value, and refused where the schema has none.
+priv fn nulls_kept(whole: Js, tree: Js, out: Js, path: Vec<str>) -> bool {
+    if tree is .Null {
+        return match out.at(path) { .Some(v) => v is .Null, .None => !is_known(whole, path) }
+    }
+    for e in tree.entries() {
+        let deeper = path.clone()
+        deeper.push(e.0.clone())
+        if !nulls_kept(whole, e.1, out, deeper) { return false }
+    }
+    true
+}
+
+/// Whether the schema has the key at `path`: an unknown one takes any value, a known one refuses one
+/// of these.
+priv fn is_known(whole: Js, path: Vec<str>) -> bool {
+    let probes: Vec<Js> = [.Bool(true), .Num(-0.5), .Str("\0"), .List([.List([])]), .Obj([])]
+    for p in probes {
+        let tree = whole.clone()
+        tree.put(path, .Some(p.clone()))
+        if (try tree.into<contracts.ServerSettings>()).is_err() { return true }
+    }
+    false
+}
+
+/// Values the policy sets carry the matching legacy switch, which shipped clients still read.
+priv fn sync_idle_compaction(mut tree: Js) {
+    let on: bool = match tree.member(LEGACY_SOURCE) { .Some(mode) => mode is .Str(s) && s == "beforeCacheExpires", .None => return }
+    tree.put([LEGACY], .Some(.Bool(on)))
+}
+
+priv fn fill_missing(target: Js, defaults: Js) -> Js {
+    if !target.is_obj() || !defaults.is_obj() { return target.clone() }
+    let next = target.clone()
+    for e in defaults.entries() {
+        let value: Js = match target.member(e.0) { .Some(own) => fill_missing(own, e.1), .None => e.1.clone() }
+        next.put([e.0.clone()], .Some(value))
+    }
+    next
+}
+
+/// Whether `value` agrees with a lock on every key it holds: patches and project overrides carry
+/// only some of a locked object's keys.
+priv fn matches_lock(value: Js, lock: Option<Js>) -> bool {
+    let .Some(want) = lock else { return false }
+    if value.is_obj() && want.is_obj() {
+        for e in value.entries() { if !matches_lock(e.1, want.at([e.0.clone()])) { return false } }
+        return true
+    }
+    same(value, want)
+}
+
+/// Whether `value` holds a key `existing` does not, at any depth.
+priv fn adds_keys(existing: Js, value: Js) -> bool {
+    if !existing.is_obj() { return false }
+    for e in value.entries() {
+        match existing.member(e.0) { .None => return true, .Some(own) => if adds_keys(own, e.1) { return true } }
+    }
+    false
+}
+
+/// Where an entry sits in `tree`: its own path, and the same one in each project that overrides it.
+priv fn lock_targets(tree: Js, entry: Entry) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = [entry.segments.clone()]
+    if !project_keys().contains(entry.segments[0]) { return out }
+    let .Some(projects) = tree.member("projectSettingsOverrides") else { return out }
+    for p in projects.entries() {
+        if p.1.member(entry.segments[0]).is_some() {
+            let path: Vec<str> = ["projectSettingsOverrides", p.0.clone()]
+            path.append_cloned(entry.segments)
+            out.push(path)
+        }
+    }
+    out
+}
+
+/// Most restrictive first.
+priv fn mode_rank(mode: contracts.RuntimeMode) -> u64 {
+    match mode { .ApprovalRequired => 0, .AutoAcceptEdits => 1, .Auto => 2, .FullAccess => 3 }
+}
+
+/// `isRuntimeModeAbove`: no ceiling allows every mode.
+pub fn is_mode_above(mode: contracts.RuntimeMode, ceiling: Option<contracts.RuntimeMode>) -> bool {
+    match ceiling { .Some(c) => mode_rank(mode) > mode_rank(c), .None => false }
+}
+
+priv fn above(value: Option<Js>, ceiling: contracts.RuntimeMode) -> bool {
+    let .Some(v) = value else { return false }
+    let .Ok(mode) = try v.into<contracts.RuntimeMode>() else { return false }
+    is_mode_above(mode, .Some(ceiling))
+}
+
+/// A stored default mode above the ceiling would have every new thread refused, so the effective
+/// default is the ceiling. The stored value is untouched.
+priv fn clamp_modes(mut tree: Js, ceiling: contracts.RuntimeMode) {
+    if above(tree.at(["defaultRuntimeMode"]), ceiling) { tree.put(["defaultRuntimeMode"], .Some(Js.of(ceiling))) }
+    let .Some(projects) = tree.at(["projectSettingsOverrides"]) else { return }
+    for p in projects.entries() {
+        let path: Vec<str> = ["projectSettingsOverrides", p.0.clone(), "defaultRuntimeMode"]
+        if above(tree.at(path), ceiling) { tree.put(path, .Some(Js.of(ceiling))) }
+    }
+}
+
+pub fn unmanaged_settings() -> ManagedSettings { ManagedSettings { defaults: [], locks: [], ceiling: .None, base: built_in() } }
+
+pub fn ManagedSettings.locked_paths(m: ManagedSettings) -> Vec<str> { [l.path.clone() for l in m.locks] }
+
+/// The built-in defaults with the policy's applied; the settings file omits values equal to these.
+pub fn ManagedSettings.default_settings(m: ManagedSettings) -> contracts.ServerSettings { m.base.into<contracts.ServerSettings>() ?? unreachable_settings() }
+
+/// Fills policy defaults into a parsed settings file before it is decoded.
+pub fn ManagedSettings.with_defaults(m: ManagedSettings, persisted: Js) -> Js {
+    if m.defaults.len() == 0 { return persisted.clone() }
+    let tree: Js = .Obj([])
+    for d in m.defaults { tree.put(d.segments, .Some(d.value.clone())) }
+    // A file from before a setting replaced its legacy key holds the user's choice in that key.
+    if persisted.member(LEGACY).is_some() && persisted.member(LEGACY_SOURCE).is_none() { tree.put([LEGACY_SOURCE], .None) }
+    fill_missing(persisted, tree)
+}
+
+priv fn ManagedSettings.lock_tree(m: ManagedSettings, mut tree: Js) {
+    if m.locks.len() > 0 {
+        for l in m.locks {
+            for target in lock_targets(tree, l) { tree.put(target, .Some(l.value.clone())) }
+        }
+        // Checked against the built-in defaults when the policy loaded, so this does not fail.
+        if settled(tree) is .Some(next) { tree = next.clone() }
+        if m.locked_paths().contains(LEGACY_SOURCE) { sync_idle_compaction(mut tree) }
+    }
+    if m.ceiling is .Some(c) { clamp_modes(mut tree, c) }
+}
+
+/// Lays locked values over settings, inside each project's overrides too, and lowers default
+/// runtime modes above the ceiling to it.
+pub fn ManagedSettings.apply_locks(m: ManagedSettings, settings: contracts.ServerSettings) -> contracts.ServerSettings {
+    if m.locks.len() == 0 && m.ceiling.is_none() { return settings.clone() }
+    let tree = Js.of(settings)
+    m.lock_tree(mut tree)
+    tree.into<contracts.ServerSettings>() ?? settings.clone()
+}
+
+/// Vets a write from stored `current` to `next`. Refused when it tries to move a locked path off its
+/// value, in `patch` or by another route such as a legacy key. An allowed write keeps the user's
+/// stored values at locked paths, so a client re-sending the locked value overwrites nothing.
+/// `patch` is the decoded patch encoded again.
+pub fn ManagedSettings.vet_write(m: ManagedSettings, current: contracts.ServerSettings, next: contracts.ServerSettings, patch: Js) -> SettingsVerdict {
+    if m.locks.len() == 0 { return .Allowed(next.clone()) }
+    let before = Js.of(current)
+    let after = Js.of(next)
+    for l in m.locks {
+        for target in lock_targets(patch, l) {
+            if patch.at(target) is .Some(value) && !matches_lock(value, .Some(l.value.clone())) { return .Locked(l.path.clone()) }
+        }
+        for target in lock_targets(after, l) {
+            // Removing a project's override of a locked key is harmless; the lock applies either way.
+            if after.at(target) is .Some(value) && !same_opt(.Some(value.clone()), before.at(target)) && !matches_lock(value, .Some(l.value.clone())) {
+                return .Locked(l.path.clone())
+            }
+        }
+    }
+    for l in m.locks {
+        for target in lock_targets(after, l) {
+            // A parent the write adds holds the locked value already; removing only the locked key
+            // inside it would leave a partial object.
+            let added = false
+            for i in 1..target.len() { if before.at(target.slice(0, i)).is_none() { added = true } }
+            if !added { after.put(target, before.at(target)) }
+        }
+    }
+    .Allowed(after.into<contracts.ServerSettings>() ?? next.clone())
+}
+
+pub fn ManagedSettings.keeps_stored(m: ManagedSettings) -> bool { m.defaults.len() > 0 }
+
+/// Puts back into a stripped settings file the values `stored`, the file before this write, held at
+/// or under paths the policy defaults: equal to the policy's default, they are still the user's
+/// choice. A key in `atomic` comes back whole or not at all. Call it when [[ManagedSettings.keeps_stored]].
+pub fn ManagedSettings.keep_stored(m: ManagedSettings, stripped: Js, settings: contracts.ServerSettings, stored: Option<Js>, atomic: Vec<str>) -> Js {
+    let .Some(old) = stored else { return stripped.clone() }
+    let out = stripped.clone()
+    let encoded = Js.of(settings)
+    let sourced = false
+    for d in m.defaults {
+        if d.path == LEGACY_SOURCE { sourced = true }
+        let upto: u64 = d.segments.len()
+        for i in 0..d.segments.len() { if i + 1 < upto && atomic.contains(d.segments[i]) { upto = i + 1 } }
+        restore(mut out, d.segments.slice(0, upto), old, encoded, atomic)
+    }
+    if sourced { restore(mut out, [LEGACY], old, encoded, atomic) }
+    out
+}
+
+priv fn restore(mut out: Js, path: Vec<str>, stored: Js, encoded: Js, atomic: Vec<str>) {
+    let .Some(previous) = stored.at(path) else { return }
+    if previous.is_obj() && !atomic.contains(path[path.len() - 1]) {
+        for e in previous.entries() {
+            let deeper = path.clone()
+            deeper.push(e.0.clone())
+            restore(mut out, deeper, stored, encoded, atomic)
+        }
+        return
+    }
+    if out.at(path).is_none() && same_opt(.Some(previous), encoded.at(path)) { out.put(path, encoded.at(path)) }
+}
+
+/// Every string a setting that holds a credential has, in the places settingsSecrets.ts looks.
+priv fn holds_credential(tree: Js) -> bool {
+    let none: Js = .Null
+    if literal_in(tree.at(["cloudSpeechCredentials"]) ?? none, secret_fields("cloudSpeechCredentials")) { return true }
+    for i in (tree.at(["providerInstances"]) ?? none).entries() {
+        let driver = (i.1.at(["driver"]) ?? none).str() ?? ""
+        for d in drivers() { if d.kind == driver && literal_in(i.1.at(["config"]) ?? none, d.secrets) { return true } }
+        if i.1.at(["environment"]) is .Some(.List(variables)) {
+            for v in variables {
+                let shown = !(v.at(["valueRedacted"]) is .Some(.Bool(b)) && b)
+                if v.at(["sensitive"]) is .Some(.Bool(s)) && s && shown && !((v.at(["value"]) ?? none).str() ?? "").is_empty() { return true }
+            }
+        }
+    }
+    for h in (tree.at(["sourceControlHosts"]) ?? none).entries() { if literal_in(h.1, host_secret_fields(h.0)) { return true } }
+    for group in ["usageLimitSources", "textGenerators"] {
+        for e in (tree.at([group.clone()]) ?? none).entries() { if literal_in(e.1, secret_fields(group)) { return true } }
+    }
+    for group in ["easDeviceHosts", "simlockDeviceHosts"] {
+        if tree.at([group.clone()]) is .Some(.List(hosts)) {
+            for h in hosts { if literal_in(h, secret_fields(group)) { return true } }
+        }
+    }
+    false
+}
+
+/// What a client sees in place of a stored secret (`SECRET_REDACTED`).
+priv const REDACTED_SECRET: str = "••••••"
+
+priv fn literal_in(fields: Js, names: Vec<str>) -> bool {
+    for name in names {
+        let .Some(value) = fields.member(name) else { continue }
+        if value is .Str(s) && !s.is_empty() && s != REDACTED_SECRET { return true }
+        // A field per server host; a secret reference is an object too, but names no secret itself.
+        if value.member("provider").is_some() && value.member("reference").is_some() { continue }
+        for e in value.entries() { if e.1 is .Str(s) && !s.is_empty() && s != REDACTED_SECRET { return true } }
+    }
+    false
+}
+
+@derive(Eq, Show)
+priv struct Unusable { reason: str }
+
+priv fn unusable(reason: str) -> Unusable { Unusable { reason: reason.clone() } }
+
+/// The overlay for a policy's settings, or the reason this build cannot apply one of them.
+priv fn make_settings(settings: Map<str, contracts.ManagedPolicySetting>, ceiling: Option<contracts.RuntimeMode>) -> ManagedSettings fails { Unusable } {
+    let defaults: Vec<Entry> = []
+    let locks: Vec<Entry> = []
+    // Map keeps insertion order, which is the document's.
+    for key in settings.keys() {
+        let .Some(setting) = settings.get_view(key) else { continue }
+        let segments = key.split(".")
+        if segments.any({ s => s.is_empty() }) { fail unusable("\"$key\" is not a settings path") }
+        let head = segments[0].clone()
+        if !setting_keys().contains(head) || is_unmanageable(head) { fail unusable("\"$key\" is not a setting this version can manage") }
+        if head == "observability" {
+            fail unusable("\"$key\" is resolved at startup from each user's environment, settings file and desktop bootstrap input, which a policy cannot override")
+        }
+        if head == LEGACY { fail unusable("\"$head\" follows \"$LEGACY_SOURCE\"; manage \"$LEGACY_SOURCE\" instead") }
+        let entry = Entry { path: key.clone(), segments, value: Js.parse(setting.value.text) ?? .Null }
+        if setting.locked { locks.push(entry) } else { defaults.push(entry) }
+    }
+    for l in locks {
+        if (l.path.starts_with(OVERRIDDEN) || OVERRIDDEN.starts_with("${l.path}.")) && !locks.any({ o => o.path == OVERRIDES }) {
+            fail unusable("\"${l.path}\" can be overridden by \"$OVERRIDES\"; lock \"$OVERRIDES\" too")
+        }
+        // An instance's fields override each other: a variable replaces launch arguments, a home path
+        // rewrites a home variable, and a setup mode brings its own runtime.
+        if l.segments[0] == "providerInstances" && l.segments.len() > 2 {
+            fail unusable("\"${l.path}\" is one field of a provider instance whose fields override each other; lock \"providerInstances.${l.segments[1]}\" as a whole, or pin fields with limits.providers.instances")
+        }
+    }
+    let base = built_in()
+    let all: Vec<Entry> = []
+    for d in defaults { all.push(d.clone()) }
+    for l in locks { all.push(l.clone()) }
+    // A user's stored null would leave a nested entry building a partial object.
+    for e in all {
+        for i in 1..e.segments.len() {
+            let probe = base.clone()
+            probe.put(e.segments.slice(0, i), .Some(.Null))
+            if settled(probe).is_some() { fail unusable("\"${e.path}\" is inside a setting that can be empty; manage \"${e.segments[0]}\" as a whole") }
+        }
+    }
+    // Apply every entry at once and read each back: a typo in a nested key or a value of the wrong
+    // type does not survive the round trip.
+    let applied = base.clone()
+    for e in all { applied.put(e.segments, .Some(e.value.clone())) }
+    let .Some(round_trip) = settled(applied) else { fail unusable("a managed setting has a value of the wrong type") }
+    for e in all {
+        if !same_opt(round_trip.at(e.segments), .Some(e.value.clone())) { fail unusable("\"${e.path}\" is not a setting this version can manage, or its value is invalid") }
+    }
+    // The server would move a credential into the user's secret store, where it outlives the policy.
+    if holds_credential(round_trip) { fail unusable("a managed setting holds a credential, which every user can read in the policy; deploy credentials another way") }
+    // An entry a default adds to a record would come back each time the user removed it.
+    for d in defaults {
+        let adds = match base.at(d.segments) { .None => d.segments.len() > 1, .Some(existing) => adds_keys(existing, d.value) }
+        if adds { fail unusable("\"${d.path}\" adds entries users could not remove; lock it instead") }
+    }
+    // A managed default above the ceiling would start every thread in a mode the policy refuses.
+    if all.any({ e => e.path == "defaultRuntimeMode" }) && ceiling is .Some(c) && above(round_trip.at(["defaultRuntimeMode"]), c) {
+        fail unusable("\"defaultRuntimeMode\" is above \"limits.maxRuntimeMode\"")
+    }
+    let with = base.clone()
+    for d in defaults { with.put(d.segments, .Some(d.value.clone())) }
+    let next = settled(with) ?? base
+    sync_idle_compaction(mut next)
+    ManagedSettings { defaults, locks, ceiling, base: next }
+}
