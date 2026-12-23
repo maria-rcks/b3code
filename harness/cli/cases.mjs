@@ -574,15 +574,22 @@ export const groups = {
     return (await Promise.all([session(context, "project-offline", projectSteps())(), against("ts", 4940), against("blood", 4942)])).flat();
   },
 
-  async workflow(context) {
-    const s = server(context, "ts", 4936);
+  async workflow(context, kind = "ts", port = 4936) {
+    const s = server(context, kind, port);
     const seed = ({ base }) => {
       fs.mkdirSync(path.join(base, "workflows"), { recursive: true });
       fs.writeFileSync(path.join(base, "workflows/release.ts"), WORKFLOW);
       fs.mkdirSync(path.join(base, "userdata"), { recursive: true });
       fs.writeFileSync(path.join(base, "userdata/settings.json"), '{ "workflowsEnabled": true }');
     };
-    return session(context, "workflow-ts", [seed, s.start, pause(5_000), ...workflowSteps(), s.stop])();
+    return session(context, `workflow-${kind}`, [seed, s.start, pause(5_000), ...workflowSteps(), s.stop])();
+  },
+
+  /** Both CLIs against the Blood server. */
+  "workflow-blood": (context) => groups.workflow(context, "blood", 4912),
+  "thread-blood"(context) {
+    const s = server(context, "blood", 4910, ["--dev-url", "http://localhost:5733"]);
+    return session(context, "thread-blood", [s.start, pause(8_000), ...threadSteps(context), s.stop])();
   },
 
   async trace(context) {
