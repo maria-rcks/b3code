@@ -163,6 +163,8 @@ const normal = (text: string) =>
   text
     // The Claude adapter writes an empty list of extension statuses on the session, TypeScript none.
     .replaceAll(/,\\?"extensionStatuses\\?":\[\]/g, "")
+    // Blood's codec writes a provider thread's unset optional fields, TypeScript leaves them out.
+    .replaceAll(/,\\?"pendingBackgroundTasks\\?":\[\],\\?"contextUsage\\?":null,\\?"nativeMetadata\\?":null,\\?"goal\\?":null/g, "")
     // orch_run's sessions do not report a startup phase yet; the rewind only opens one.
     .replaceAll(/,\\?"startupPhase\\?":\\?"launch\\?"/g, "")
     .replaceAll(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, "<time>")

@@ -1,0 +1,663 @@
+/// What a starting turn takes in besides its message (`ProviderTurnStartService.ts`): handoffs that
+/// wait for this conversation, the fork it still owes, and the recovery when the native session is
+/// gone. `orch_core` builds and delivers the handoffs.
+///
+/// Covers [[Intake]], [[read_intake]], [[take_thread]], [[hand_over]].
+namespace orch_run
+
+pub bundle Intaking = {
+    Engine, orch_model.Records, orch_model.EventSink, orch_model.DecisionSettings, store.Store,
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log,
+}
+
+/// The rows of a starting run the intake decides on.
+pub struct Starter {
+    pub thread: contracts.OrchestrationV2AppThread,
+    pub runs: Vec<contracts.OrchestrationV2Run>,
+    pub run: contracts.OrchestrationV2Run,
+    pub attempt: contracts.OrchestrationV2RunAttempt,
+    pub attempts: Vec<contracts.OrchestrationV2RunAttempt>,
+    pub turns: Vec<contracts.OrchestrationV2ProviderTurn>,
+    /// Items of this run.
+    pub items: Vec<contracts.OrchestrationV2TurnItem>,
+    pub root_id: str,
+    pub provider_thread: contracts.OrchestrationV2ProviderThread,
+    pub provider_threads: Vec<contracts.OrchestrationV2ProviderThread>,
+    pub handoffs: Vec<contracts.OrchestrationV2ContextHandoff>,
+    pub session_id: str,
+}
+
+/// What waits for this run. Empty for an ordinary turn, which then costs one read.
+pub struct Intake {
+    pub handoffs: Vec<contracts.OrchestrationV2ContextHandoff> = [],
+    pub side_chat: Option<contracts.OrchestrationV2ContextHandoff> = .None,
+    /// A fork the provider still has to make.
+    pub fork: Option<contracts.OrchestrationV2ContextTransfer> = .None,
+}
+
+/// How the native conversation was obtained.
+pub struct Taken {
+    pub thread: contracts.OrchestrationV2ProviderThread,
+    /// Shown once the run is running.
+    pub recovery_item: Option<contracts.OrchestrationV2TurnItem> = .None,
+    /// The fork fell back to a history handoff.
+    pub portable_fork: Option<contracts.ContextHandoffId> = .None,
+}
+
+/// A conversation could not be moved; `message` is what the run says.
+pub enum TakeError {
+    Adapter { error: orch_model.AdapterError }
+    Broken { message: str }
+    /// The run is not this starting attempt any more.
+    Gone
+}
+
+priv fn read_thread_rows(thread_id: str, fields: Vec<orch_model.Field>, filter: orch_model.Filter) -> contracts.OrchestrationV2ThreadProjection needs { orch_model.Records } fails { TakeError } {
+    match (try orch_model.Records.thread(thread_id, fields, filter)) {
+        .Ok(p) => p.clone()
+        .Err(e) => fail TakeError.Broken { message: read_broken(e).message }
+    }
+}
+
+priv fn take_write(events: Vec<contracts.OrchestrationV2DomainEvent>, guard: orch_model.Guard) -> bool needs { orch_model.EventSink } fails { TakeError } {
+    match (try write(orch_model.Write { events: events.clone(), guard: guard.clone() })) { .Ok(done) => done, .Err(b) => fail TakeError.Broken { message: b.message } }
+}
+
+priv fn Starter.envelope(s: Starter, at: contracts.DateTime) -> Envelope {
+    Envelope { thread_id: s.thread.id.value.clone(), run_id: .Some(s.run.id.value.clone()), node_id: .Some(s.root_id.clone()), instance_id: .Some(s.run.provider_instance_id.value.clone()), at }
+}
+
+priv fn Starter.starting(s: Starter) -> orch_model.Guard {
+    .RunCurrent { thread_id: s.thread.id.value.clone(), run_id: s.run.id.value.clone(), attempt_id: s.attempt.id.value.clone(), status: .Starting, unless_interrupt: .None }
+}
+
+priv fn now_time() -> contracts.DateTime needs { std.sys.Clock } { contracts.DateTime { epoch_ms: core.now_ms() } }
+
+priv fn native_thread(t: contracts.OrchestrationV2ProviderThread) -> Option<str> {
+    let .Some(r) = t.native_thread_ref else { return .None }
+    r.native_id.clone()
+}
+
+priv fn delivery_on(h: contracts.OrchestrationV2ContextHandoff, native: Option<str>) -> Option<contracts.OrchestrationV2ContextHandoffDeliveryStatus> {
+    let .Some(id) = native else { return .None }
+    let .Some(d) = h.delivery else { return .None }
+    if d.native_thread_id == id { .Some(d.status) } else { .None }
+}
+
+priv fn slash_run(run: contracts.OrchestrationV2Run, thread_id: str) -> bool needs { orch_model.Records } fails { TakeError } {
+    let got = read_thread_rows(thread_id, [.Messages], orch_model.Filter { message_ids: .Some([run.user_message_id.value.clone()]) })?
+    got.messages.any { m => m.id == run.user_message_id && orch_core.is_slash_command_message(m.role is .User, m.text) }
+}
+
+/// The latest fresh start's ordinal (`contextBoundaryOrdinal`).
+priv fn boundary_of(s: Starter) -> i64 needs { orch_model.Records } fails { TakeError } {
+    if !s.runs.any({ r => r.fresh_context == .Some(true) }) { return 0 }
+    let got = read_thread_rows(s.thread.id.value, [.TurnItems], orch_model.Filter { turn_item_types: .Some(["user_message"]) })?
+    orch_core.context_boundary(s.runs, got.turn_items)
+}
+
+/// Whether `h` waits for this run: aimed at it, or left behind by a run that never delivered it.
+priv fn pending_for(s: Starter, h: contracts.OrchestrationV2ContextHandoff, forks: Set<str>, boundary: i64, any_thread: bool) -> bool needs { orch_model.Records } fails { TakeError } {
+    if !(h.status is .Ready) { return false }
+    if h.target_run_id == s.run.id { return true }
+    if s.run.fresh_context != .Some(true) && h.transfer_id is .Some(.Some(t)) && forks.contains(t.value) {
+        // Rewinding a fork to its start can swap in an empty native session.
+        if s.runs.any({ r => r.id == h.target_run_id && r.status is .RolledBack && r.ordinal >= boundary }) { return true }
+    }
+    if !any_thread && s.run.provider_thread_id != .Some(h.to_provider_thread_id.clone()) { return false }
+    for r in s.runs {
+        if r.id != h.target_run_id { continue }
+        if r.status is .Failed | .Interrupted | .Cancelled {
+            let settled = match h.delivery { .Some(d) => d.status is .Injected | .Inline, .None => false }
+            let from_here = !h.from_provider_thread_ids.is_empty() && h.from_provider_thread_ids.all({ id => s.provider_threads.any({ t => t.id == id }) })
+            if !(settled && from_here) { return true }
+        } else if r.status is .Completed && h.delivery.is_none() {
+            // Slash command turns defer history to the next turn.
+            if slash_run(r, s.thread.id.value)? { return true }
+        }
+    }
+    false
+}
+
+/// The pending handoffs and fork of a run. A fresh run that is not a schedule's retires the side chat
+/// context.
+pub fn read_intake(s: Starter) -> Intake needs { Intaking } fails { TakeError } {
+    let thread_id: str = s.thread.id.value.clone()
+    let transfers = read_thread_rows(thread_id, [.ContextTransfers], orch_model.Filter {})?.context_transfers.clone()
+    let fork: Option<contracts.OrchestrationV2ContextTransfer> = .None
+    let forks: Set<str> = Set.new()
+    let results: Set<str> = Set.new()
+    for t in transfers {
+        if t.type_ is .SubagentResult { let _ = results.insert(t.id.value.clone()) }
+        if !(t.type_ is .Fork) || t.target_thread_id != s.thread.id { continue }
+        let _ = forks.insert(t.id.value.clone())
+        if fork.is_none() && t.target_run_id == .Some(s.run.id.clone()) && t.status is .Pending && t.resolution.is_none() { fork = .Some(t.clone()) }
+    }
+    if s.handoffs.is_empty() { return Intake { fork } }
+    let boundary = boundary_of(s)?
+    let side = s.thread.lineage.side_chat == .Some(true)
+    let out: Vec<contracts.OrchestrationV2ContextHandoff> = []
+    let carried: Vec<contracts.OrchestrationV2ContextHandoff> = []
+    for h in s.handoffs {
+        let side_context = side && h.strategy is .ManualContext && h.transfer_id is .Some(.Some(_))
+        if side_context {
+            if h.delivery.is_none() && pending_for(s, h, forks, boundary, true)? { carried.push(h.clone()) }
+        } else {
+            if h.transfer_id is .Some(.Some(t)) && results.contains(t.value) { continue }
+            if pending_for(s, h, forks, boundary, false)? { out.push(h.clone()) }
+        }
+    }
+    let side_chat: Option<contracts.OrchestrationV2ContextHandoff> = .None
+    if !carried.is_empty() {
+        if s.run.fresh_context != .Some(true) {
+            side_chat = .Some(carried[0].clone())
+        } else if !orch_core.is_scheduled_fresh_run(s.run, s.items) {
+            let env = s.envelope(now_time())
+            let events: Vec<contracts.OrchestrationV2DomainEvent> = [env.handoff(contracts.OrchestrationV2ContextHandoff { status: .Superseded, updated_at: env.at, ..h.clone() }) for h in carried]
+            if !take_write(events, s.starting())? { fail TakeError.Gone }
+        }
+    }
+    Intake { handoffs: out, side_chat, fork }
+}
+
+// ---- the native conversation -------------------------------------------------------------------
+
+const LOAD_WAIT_MS: u64 = 300_000
+
+priv fn ask_thread(s: Starter, driver: str, op: orch_model.SessionOp) -> contracts.OrchestrationV2ProviderThread needs { Engine } fails { TakeError } {
+    match Engine.ask(s.session_id, op, LOAD_WAIT_MS) {
+        .Thread(t) => t.clone()
+        .Failed(e) => fail TakeError.Adapter { error: e.clone() }
+        _ => fail TakeError.Adapter { error: orch_model.AdapterError.of(.Protocol, driver, "the adapter answered with something other than a thread", "") }
+    }
+}
+
+priv fn has_work(s: Starter, t: contracts.OrchestrationV2ProviderThread) -> bool needs { Engine } {
+    Engine.ask(s.session_id, .HasBackgroundWork { provider_thread_id: .Some(t.id.value.clone()), include_subagents: true }, LOAD_WAIT_MS) is .Flag(true)
+}
+
+priv fn ensure(s: Starter, policy: contracts.ProviderAdapterV2RuntimePolicy, driver: str, existing: contracts.OrchestrationV2ProviderThread, force_new: bool) -> contracts.OrchestrationV2ProviderThread needs { Engine } fails { TakeError } {
+    ask_thread(s, driver, .EnsureThread { thread_id: s.thread.id.value.clone(), title: .Some(s.thread.title.clone()), model_selection: s.run.model_selection.clone(), runtime_policy: policy.clone(), existing: .Some(existing.clone()), force_new_native_thread: force_new })?
+}
+
+/// What the adapter and its session can do.
+pub struct Able {
+    pub driver: str,
+    pub capabilities: contracts.OrchestrationV2ProviderCapabilities,
+    pub will_retry: bool,
+    pub policy: contracts.ProviderAdapterV2RuntimePolicy,
+    /// The stored row failed before: its native session is left behind.
+    pub broken: bool,
+    /// The session already holds this conversation.
+    pub loaded: bool,
+}
+
+/// The native conversation of this run: a fork of its source, the resumed one, or a fresh session
+/// with a recovery handoff, which is added to `intake`.
+pub fn take_thread(s: Starter, mut intake: Intake, a: Able) -> Taken needs { Intaking } fails { TakeError } {
+    if intake.fork is .Some(transfer) { return fork_thread(s, mut intake, transfer.clone(), a)? }
+    let stored = s.provider_thread.clone()
+    if stored.native_thread_ref.is_none() {
+        return Taken { thread: ensure(s, a.policy, a.driver, stored, a.broken)? }
+    }
+    if a.broken {
+        // A retry after a fresh session was asked for: the old one is not resumed or prompted again.
+        return replace_session(s, mut intake, a, true)?
+    }
+    let native = native_thread(stored)
+    let uncertain = s.handoffs.any { h => h.to_provider_thread_id == stored.id && delivery_on(h, native) == .Some(.Pending) }
+    let lacks = !a.capabilities.checkpointing.provider_can_rollback_conversation && misses_kept_turns(s)
+    if a.loaded && !uncertain && !lacks { return Taken { thread: stored } }
+    if !uncertain && !lacks {
+        let imported = s.thread.history_origin == .Some(.V1Import)
+            && !s.turns.any({ t => t.provider_thread_id == stored.id && !t.prompt_dropped })
+            && !s.handoffs.any({ h => h.to_provider_thread_id == stored.id && h.strategy is .ManualContext })
+        let resumed = try ask_thread(s, a.driver, .ResumeThread { provider_thread: stored.clone(), thread_id: .Some(s.thread.id.value.clone()), model_selection: .Some(s.run.model_selection.clone()), runtime_policy: .Some(a.policy.clone()), imported_native_session: imported })
+        match resumed {
+            .Ok(t) => {
+                if fits(s, intake, t)? || has_work(s, t) { return Taken { thread: t.clone() } }
+                // The resumed session leaves no room for what waits; a fresh one might.
+                return replace_session(s, mut intake, a, true)?
+            }
+            .Err(e) => {
+                if !still_starting(s)? { fail TakeError.Gone }
+                // Another client writes to the native thread: a fresh session would split the conversation.
+                if e is .Adapter(x) && x.tag is .ThreadInUse { fail move e }
+                std.Log.warn("recovering provider context in a fresh native session", [std.log.Field.Str("run", s.run.id.value), std.log.Field.Str("reason", "resume_failed")])
+                return replace_session(s, mut intake, a, false)?
+            }
+        }
+    }
+    std.Log.warn("recovering provider context in a fresh native session", [std.log.Field.Str("run", s.run.id.value), std.log.Field.Str("reason", if uncertain { "uncertain_history_delivery" } else { "native_session_lacks_kept_turns" })])
+    replace_session(s, mut intake, a, true)?
+}
+
+priv fn still_starting(s: Starter) -> bool needs { orch_model.Records } fails { TakeError } {
+    let got = match (try orch_model.Records.run(s.thread.id.value, s.run.id.value)) { .Ok(r) => r.clone(), .Err(e) => fail TakeError.Broken { message: read_broken(e).message } }
+    let .Some(run) = got else { return false }
+    run.status is .Starting && (match run.active_attempt_id { .Some(x) => x.value == s.attempt.id.value, .None => false })
+}
+
+/// `nativeSessionMissesKeptTurns`: a provider that cannot truncate was rolled back.
+priv fn misses_kept_turns(s: Starter) -> bool {
+    let .Some(native) = native_thread(s.provider_thread) else { return false }
+    let accepted: Set<str> = Set.new()
+    for t in s.turns { if !t.prompt_dropped && t.run_attempt_id is .Some(id) { let _ = accepted.insert(id.value.clone()) } }
+    let ordinals: Map<str, i64> = Map.new()
+    for r in s.runs { ordinals.insert(r.id.value.clone(), r.ordinal) }
+    let newest: Option<contracts.OrchestrationV2RunAttempt> = .None
+    let best: (i64, i64) = (0, 0)
+    for a in s.attempts {
+        if !accepted.contains(a.id.value) || a.provider_thread_id != s.provider_thread.id { continue }
+        let at = (ordinals.lookup(a.run_id.value) ?? 0, a.attempt_ordinal)
+        if newest.is_none() || at.0 > best.0 || (at.0 == best.0 && at.1 >= best.1) {
+            newest = .Some(a.clone())
+            best = at
+        }
+    }
+    let .Some(last) = newest else { return false }
+    // Inherited fork history is kept even when every local run was rolled back.
+    let forked = (s.thread.forked_from is .Some(.Run(_))) && s.thread.lineage.side_chat != .Some(true)
+    let keeps = forked || s.attempts.any({ a => accepted.contains(a.id.value) && s.runs.any({ r => r.id == a.run_id && r.ordinal < s.run.ordinal && !(r.status is .RolledBack) }) })
+    let undone = s.runs.any({ r => r.id == last.run_id && r.status is .RolledBack })
+    let elsewhere = match last.native_thread_id { .Some(n) => n != native, .None => false }
+    keeps && (undone || elsewhere) && !s.handoffs.any({ h => h.to_provider_thread_id == s.provider_thread.id && h.delivery is .Some(d) && d.native_thread_id == native && !(d.status is .Pending) })
+}
+
+/// Moves the conversation to a fresh native session with a summary of what it held.
+priv fn replace_session(s: Starter, mut intake: Intake, a: Able, force_new: bool) -> Taken needs { Intaking } fails { TakeError } {
+    let stored = s.provider_thread.clone()
+    if !(stored.status is .Error) {
+        let env = s.envelope(now_time())
+        let at = Envelope { driver: .Some(a.driver.clone()), ..env.of(.None, .None) }
+        if !take_write([at.provider_thread(contracts.OrchestrationV2ProviderThread { status: .Error, updated_at: env.at, ..stored.clone() })], s.starting())? { fail TakeError.Gone }
+    }
+    Engine.set_loaded(s.session_id, s.thread.id.value, .None)
+    let fresh = ensure(s, a.policy, a.driver, contracts.OrchestrationV2ProviderThread { native_thread_ref: .None, ..stored.clone() }, force_new)?
+    if native_thread(fresh).is_some() && native_thread(fresh) == native_thread(stored) {
+        Engine.set_loaded(s.session_id, s.thread.id.value, .None)
+        fail TakeError.Adapter { error: orch_model.AdapterError.of(.Protocol, a.driver, "the provider returned its existing session when asked for a fresh one, so the conversation context could not be moved to a new session", "") }
+    }
+    let item = recovery_handoff(s, mut intake)?
+    Taken { thread: fresh, recovery_item: .Some(item) }
+}
+
+/// Writes the recovery handoff and its transfer, and reserves the place of the row that shows it.
+priv fn recovery_handoff(s: Starter, mut intake: Intake) -> contracts.OrchestrationV2TurnItem needs { Intaking } fails { TakeError } {
+    let thread_id: str = s.thread.id.value.clone()
+    let transfer_id = contracts.ContextTransferId { value: orch_model.new_context_transfer_id(thread_id, thread_id, "provider_resume_fallback") }
+    let now = now_time()
+    let stored = s.provider_thread.clone()
+    let history = read_thread_rows(thread_id, [.TurnItems], orch_model.Filter {})?.turn_items.clone()
+    let boundary = orch_core.context_boundary(s.runs, history)
+    let from = std.num.max(1, boundary)
+    let kept: Set<str> = Set.new()
+    for r in s.runs { if r.ordinal >= boundary && r.ordinal < s.run.ordinal && !(r.status is .RolledBack) { let _ = kept.insert(r.id.value.clone()) } }
+    let own: Vec<contracts.OrchestrationV2TurnItem> = []
+    for x in history {
+        let keep = match orch_model.item_run_id(x) { .Some(r) => kept.contains(r), .None => boundary == 0 }
+        if keep { own.push(x.clone()) }
+    }
+    let built = try store.read { mut d =>
+        let plan = orch_core.Plan { now }
+        let items: Vec<contracts.OrchestrationV2TurnItem> = if boundary == 0 { inherited(mut d, plan, s.thread)? } else { [] }
+        for x in own { items.push(x.clone()) }
+        orch_core.prepare_provider_handoff(plan, orch_core.HandoffTo { thread_id: s.thread.id.clone(), run_id: s.run.id.clone(), provider_thread_id: stored.id.clone(), instance_id: s.run.provider_instance_id.clone() }, orch_core.HandoffFrom {
+            transfer_id: .Some(transfer_id.clone()), provider_thread_ids: [stored.id.clone()], instance_id: stored.provider_instance_id.value.clone(),
+            covered: contracts.OrchestrationV2ContextHandoffCoveredRunOrdinals { from_: from, to: std.num.max(from, s.run.ordinal - 1) }, items, runs: s.runs.clone(),
+        }, false)
+    }
+    let handoff = match built { .Ok(h) => h.clone(), .Err(_) => fail TakeError.Broken { message: "Failed to prepare the recovery handoff of thread $thread_id." } }
+    let point = contracts.OrchestrationV2ContextSourcePoint { thread_id: s.thread.id.clone() }
+    let transfer = contracts.OrchestrationV2ContextTransfer {
+        id: transfer_id, type_: .ProviderHandoff, source_thread_id: s.thread.id.clone(), target_thread_id: s.thread.id.clone(), source_point: point, base_point: .None,
+        source_provider_instance_id: .Some(stored.provider_instance_id.clone()), target_provider_instance_id: .Some(s.run.provider_instance_id.clone()), target_run_id: .Some(s.run.id.clone()),
+        status: .ResolvedPortable, resolution: .Some(.PortableContext(contracts.OrchestrationV2ContextTransferResolutionPortableContext { context_handoff_id: handoff.id.clone() })),
+        created_by: .System, error: .None, created_at: now, updated_at: now, consumed_at: .None,
+    }
+    let item_id: str = orch_model.run_signal_turn_item_id(s.run.id.value, "resume-fallback-handoff")
+    let ordinal = run_start_place(thread_id, item_id, s.run.ordinal)?
+    let before: Option<contracts.OrchestrationV2Run> = .None
+    for r in s.runs { if r.provider_thread_id == .Some(stored.id.clone()) && r.ordinal < s.run.ordinal && r.started_at.is_some() { before = .Some(r.clone()) } }
+    let row: contracts.OrchestrationV2TurnItem = .Handoff(contracts.OrchestrationV2TurnItemHandoff {
+        id: contracts.TurnItemId { value: item_id }, thread_id: s.thread.id.clone(), run_id: .Some(s.run.id.clone()), node_id: .Some(contracts.NodeId { value: s.root_id.clone() }),
+        provider_thread_id: .Some(stored.id.clone()), provider_turn_id: .None, native_item_ref: .None, parent_item_id: .None, ordinal, status: .Completed, title: .Some("Recovered context"),
+        started_at: .Some(now), completed_at: .Some(now), updated_at: now, context_handoff_id: handoff.id.clone(), from_provider_thread_ids: handoff.from_provider_thread_ids.clone(),
+        to_provider_thread_id: handoff.to_provider_thread_id.clone(), from_provider_instance_ids: [stored.provider_instance_id.clone()], to_provider_instance_id: s.run.provider_instance_id.clone(),
+        from_model_selections: .Some(match before { .Some(r) => [r.model_selection.clone()], .None => [] }), to_model: .Some(s.run.model_selection.model.clone()),
+        strategy: handoff.strategy, summary: .Some(handoff.summary_text.clone()),
+    })
+    let env = s.envelope(now)
+    if !take_write([env.handoff(handoff), env.transfer(transfer)], s.starting())? { fail TakeError.Gone }
+    // Delivery ranks later handoffs as newer history: this run's own stay last.
+    let next: Vec<contracts.OrchestrationV2ContextHandoff> = [h.clone() for h in intake.handoffs if h.target_run_id != s.run.id]
+    next.push(handoff.clone())
+    for h in intake.handoffs { if h.target_run_id == s.run.id { next.push(h.clone()) } }
+    intake.handoffs = next
+    row
+}
+
+/// A thread that is gone has no history to carry.
+priv fn inherited(mut d: db.Db, plan: orch_core.Plan, thread: contracts.OrchestrationV2AppThread) -> Vec<contracts.OrchestrationV2TurnItem> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    orch_core.inherited_items(mut d, plan, thread) catch { orch_core.Refusal { .. } => [], _ => ? }
+}
+
+priv fn history_to_fork(mut d: db.Db, plan: orch_core.Plan, source: contracts.OrchestrationV2ThreadProjection, through: i64, fork: contracts.OrchestrationV2AppThread) -> Vec<contracts.OrchestrationV2TurnItem> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    orch_core.fork_history(mut d, plan, source, through, fork) catch { orch_core.Refusal { .. } => [], _ => ? }
+}
+
+/// The run's unused first slot, ahead of its items.
+priv fn run_start_place(thread_id: str, item_id: str, run_ordinal: i64) -> i64 needs { store.Store, std.sys.Fs, std.sys.Clock } fails { TakeError } {
+    let low: i64 = run_ordinal * 1_000_000
+    let done = try store.write { mut d =>
+        db.query(mut d, "INSERT INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal) SELECT ?1, ?2, CASE WHEN COALESCE(MIN(ordinal), ?4) > ?3 THEN ?3 ELSE MAX(ordinal) + 1 END FROM orchestration_v2_turn_item_positions WHERE thread_id = ?1 AND ordinal >= ?3 AND ordinal <= ?4 ON CONFLICT(thread_id, turn_item_id) DO NOTHING", [db.text(thread_id), db.text(item_id), db.int(low), db.int(low + 999_999)])?
+        db.query(mut d, "SELECT ordinal FROM orchestration_v2_turn_item_positions WHERE thread_id = ?1 AND turn_item_id = ?2", [db.text(thread_id), db.text(item_id)])?.opt_int(0, 0) ?? low
+    }
+    match done { .Ok(n) => n, .Err(e) => fail TakeError.Broken { message: e.message.clone() } }
+}
+
+/// The fork the dispatch left to the provider, or a history handoff when it cannot make one.
+priv fn fork_thread(s: Starter, mut intake: Intake, transfer: contracts.OrchestrationV2ContextTransfer, a: Able) -> Taken needs { Intaking } fails { TakeError } {
+    let source_id: str = transfer.source_thread_id.value.clone()
+    let source = read_thread_rows(source_id, [.Runs, .ProviderThreads, .Attempts, .ProviderTurns], orch_model.Filter {})?
+    let source_run: Option<contracts.OrchestrationV2Run> = .None
+    for r in source.runs { if transfer.source_point.run_id == .Some(r.id.clone()) { source_run = .Some(r.clone()) } }
+    let source_thread: Option<contracts.OrchestrationV2ProviderThread> = .None
+    if source_run is .Some(r) { for t in source.provider_threads { if r.provider_thread_id == .Some(t.id.clone()) { source_thread = .Some(t.clone()) } } }
+    let missing = TakeError.Broken { message: "Native fork transfer ${transfer.id.value} has no source provider execution." }
+    let .Some(run) = source_run else { fail missing }
+    let .Some(from) = source_thread else { fail missing }
+    let attempt_id: str = match run.active_attempt_id { .Some(x) => x.value.clone(), .None => "" }
+    let turn: Option<contracts.OrchestrationV2ProviderTurn> = .None
+    for t in source.provider_turns {
+        if (match t.run_attempt_id { .Some(x) => x.value == attempt_id, .None => false }) && (match turn { .Some(best) => t.ordinal >= best.ordinal, .None => true }) { turn = .Some(t.clone()) }
+    }
+    let stored = s.provider_thread.clone()
+    let busy = source.runs.any { r => r.ordinal > run.ordinal && r.status is .Preparing | .Starting | .Running | .Waiting }
+    let bounded_ = match turn { .Some(t) => t.native_turn_ref.is_some(), .None => false }
+    let can_busy = a.capabilities.threads.can_fork_while_source_running == .Some(true) && (bounded_ || !a.capabilities.turns.exposes_native_turn_id)
+    let failure_message: Option<str> = .None
+    if run.status is .Completed | .Waiting && (!busy || can_busy) {
+        // Rolled-back turns are no longer in the source conversation, so they cannot bound a fork.
+        let undone: Set<str> = Set.new()
+        for x in source.attempts { if source.runs.any({ r => r.id == x.run_id && r.status is .RolledBack }) { let _ = undone.insert(x.id.value.clone()) } }
+        let messages = read_thread_rows(source_id, [.Messages], orch_model.Filter { message_ids: .Some([run.user_message_id.value.clone()]) })?
+        let said: Option<contracts.OrchestrationV2ConversationMessage> = .None
+        for m in messages.messages { if m.id == run.user_message_id { said = .Some(m.clone()) } }
+        let forked = try ask_thread(s, a.driver, .ForkThread(orch_model.ForkInput {
+            source_provider_thread: from.clone(),
+            source_provider_turns: .Some([t.clone() for t in source.provider_turns if !(match t.run_attempt_id { .Some(x) => undone.contains(x.value), .None => false })]),
+            provider_turn_id: match turn { .Some(t) => .Some(t.id.value.clone()), .None => .None },
+            message: said, target_thread_id: s.thread.id.value.clone(), model_selection: .Some(s.run.model_selection.clone()), runtime_policy: .Some(a.policy.clone()),
+        }))
+        match forked {
+            .Ok(t) => return Taken { thread: t.clone() }
+            .Err(e) => {
+                if a.will_retry { fail move e }
+                if !still_starting(s)? { fail TakeError.Gone }
+                failure_message = .Some(match e { .Adapter(x) => adapter_message(x), .Broken(m) => m.clone(), .Gone => "" })
+                source = read_thread_rows(source_id, [.Runs, .Attempts, .ProviderThreads, .ProviderTurns], orch_model.Filter {})?
+            }
+        }
+    }
+    let now = now_time()
+    let built = try store.read { mut d =>
+        let plan = orch_core.Plan { now }
+        let items = history_to_fork(mut d, plan, source, run.ordinal, s.thread)?
+        let covered = orch_core.covered_ordinals(source.runs, items)
+        orch_core.prepare_provider_handoff(plan, orch_core.HandoffTo { thread_id: s.thread.id.clone(), run_id: s.run.id.clone(), provider_thread_id: stored.id.clone(), instance_id: s.run.provider_instance_id.clone() }, orch_core.HandoffFrom {
+            transfer_id: .Some(transfer.id.clone()), provider_thread_ids: [from.id.clone()], instance_id: run.provider_instance_id.value.clone(), covered, items, runs: source.runs.clone(),
+        }, false)
+    }
+    let handoff = match built { .Ok(h) => h.clone(), .Err(_) => fail TakeError.Broken { message: "Failed to prepare the history of the fork source $source_id." } }
+    let failed = failure_message.is_some()
+    let fresh = ensure(s, a.policy, a.driver, contracts.OrchestrationV2ProviderThread { native_thread_ref: if failed { .None } else { stored.native_thread_ref.clone() }, forked_from: .None, ..stored.clone() }, failed)?
+    let env = s.envelope(now)
+    let events: Vec<contracts.OrchestrationV2DomainEvent> = [
+        env.handoff(handoff.clone()),
+        env.transfer(contracts.OrchestrationV2ContextTransfer {
+            target_provider_instance_id: .Some(s.run.provider_instance_id.clone()), status: .ResolvedPortable,
+            resolution: .Some(.PortableContext(contracts.OrchestrationV2ContextTransferResolutionPortableContext { context_handoff_id: handoff.id.clone() })), error: .None, updated_at: now, ..transfer.clone()
+        }),
+    ]
+    if failure_message is .Some(why) {
+        let last: i64 = 0
+        for x in s.items { let h = head(x); if h.ordinal > last { last = h.ordinal } }
+        events.push(env.item(.SystemNotice(contracts.OrchestrationV2TurnItemSystemNotice {
+            id: contracts.TurnItemId { value: orch_model.run_signal_turn_item_id(s.run.id.value, "native-fork-fallback") }, thread_id: s.thread.id.clone(), run_id: .Some(s.run.id.clone()), node_id: .Some(contracts.NodeId { value: s.root_id.clone() }),
+            provider_thread_id: .Some(stored.id.clone()), provider_turn_id: .None, native_item_ref: .None, parent_item_id: .None, ordinal: last + 1, status: .Completed, title: .Some("Native fork failed"),
+            started_at: .Some(now), completed_at: .Some(now), updated_at: now, message: "Could not fork the source conversation natively ($why). Started a fresh session with its history.",
+        })))
+    }
+    let _ = take_write(events, .Always)?
+    let id = handoff.id.clone()
+    let carried: Vec<contracts.OrchestrationV2ContextHandoff> = [handoff]
+    for h in intake.handoffs { carried.push(h.clone()) }
+    intake.handoffs = carried
+    Taken { thread: fresh, portable_fork: .Some(id) }
+}
+
+// ---- delivery ----------------------------------------------------------------------------------
+
+/// What a native thread already holds, the runs it missed and the room left.
+priv struct Room {
+    delivered_items: Vec<str> = [],
+    covered_items: Set<str>,
+    missed: Vec<contracts.OrchestrationV2Run> = [],
+    budget: i64 = 0,
+    usage: Option<contracts.ThreadTokenUsageSnapshot> = .None,
+}
+
+priv fn missed_runs(s: Starter) -> Vec<contracts.OrchestrationV2Run> {
+    let delivered: Set<str> = Set.new()
+    let dropped: Set<str> = Set.new()
+    for t in s.turns {
+        if t.run_attempt_id is .Some(id) { let _ = if t.prompt_dropped { dropped.insert(id.value.clone()) } else { delivered.insert(id.value.clone()) } }
+    }
+    let out: Vec<contracts.OrchestrationV2Run> = []
+    for r in s.runs {
+        if r.ordinal >= s.run.ordinal || r.provider_thread_id != .Some(s.provider_thread.id.clone()) { continue }
+        let active: str = match r.active_attempt_id { .Some(x) => x.value.clone(), .None => "" }
+        let lost = r.status is .Failed | .Interrupted || (r.status is .Cancelled && dropped.contains(active))
+        if lost && !delivered.contains(active) { out.push(r.clone()) }
+    }
+    out
+}
+
+priv fn room_in(s: Starter, loaded: contracts.OrchestrationV2ProviderThread, user_text: str, attachments: Vec<contracts.ChatAttachment>) -> Room needs { Intaking } fails { TakeError } {
+    let native = native_thread(loaded)
+    let delivered: Vec<str> = []
+    let covered: Set<str> = Set.new()
+    let settled_handoffs: Vec<contracts.OrchestrationV2ContextHandoff> = []
+    for h in s.handoffs {
+        if h.to_provider_thread_id != s.provider_thread.id { continue }
+        let .Some(d) = h.delivery else { continue }
+        if d.status is .Pending || native != .Some(d.native_thread_id.clone()) { continue }
+        settled_handoffs.push(h.clone())
+        for id in d.item_ids { delivered.push(id.value.clone()); let _ = covered.insert(id.value.clone()) }
+        if d.omitted_item_ids is .Some(omitted) { for id in omitted { let _ = covered.insert(id.value.clone()) } }
+    }
+    let measured = orch_core.latest_native_usage(s.turns, s.attempts, s.runs, s.provider_thread)
+    let previous: Option<contracts.ModelSelection> = match measured {
+        .Some(m) => .Some(m.selection.clone())
+        .None => {
+            let found: Option<contracts.ModelSelection> = .None
+            for r in s.runs { if r.ordinal < s.run.ordinal && r.started_at.is_some() && r.provider_thread_id == .Some(s.provider_thread.id.clone()) { found = .Some(r.model_selection.clone()) } }
+            found
+        }
+    }
+    let same_selection = match previous { .Some(p) => contracts.encode(p) == contracts.encode(s.run.model_selection), .None => true }
+    let same_native = native == native_thread(s.provider_thread)
+    let stored_usage: Option<contracts.ThreadTokenUsageSnapshot> = match loaded.context_usage {
+        .Some(u) => .Some(u.clone())
+        .None => s.provider_thread.context_usage.clone()
+    }
+    let previous_usage: Option<contracts.ThreadTokenUsageSnapshot> = match measured {
+        .Some(m) => {
+            let base: contracts.ThreadTokenUsageSnapshot = stored_usage.clone() ?? contracts.ThreadTokenUsageSnapshot { used_tokens: m.used_tokens }
+            .Some(contracts.ThreadTokenUsageSnapshot { used_tokens: m.used_tokens, max_tokens: match m.max_tokens { .Some(x) => .Some(x), .None => base.max_tokens }, ..base.clone() })
+        }
+        .None => stored_usage.clone()
+    }
+    let usage = orch_core.usage_for_handoff(same_native, same_selection, same_selection, previous_usage, .None)
+    let cap: i64 = match orch_model.DecisionSettings.setting("T3CODE_CONTEXT_HANDOFF_TOKEN_CAP") { .Some(t) => std.num.parse_i64(t) ?? orch_model.DEFAULT_HANDOFF_TOKENS, .None => orch_model.DEFAULT_HANDOFF_TOKENS }
+    let window: Option<i64> = if usage.is_some() || same_selection { match previous_usage { .Some(u) => u.max_tokens, .None => .None } } else { .None }
+    let estimate: i64 = 0
+    if usage.is_none() && same_native { estimate = native_estimate(s, native, delivered, covered, settled_handoffs)? }
+    let budget = orch_core.handoff_budget(cap, user_text, attachments, usage, estimate, window)
+    Room { delivered_items: delivered, covered_items: covered, missed: missed_runs(s), budget, usage }
+}
+
+/// Tokens the resumed native session holds, when the provider never said.
+priv fn native_estimate(s: Starter, native: Option<str>, delivered: Vec<str>, covered: Set<str>, settled: Vec<contracts.OrchestrationV2ContextHandoff>) -> i64 needs { orch_model.Records } fails { TakeError } {
+    let accepted: Set<str> = Set.new()
+    for t in s.turns { if !t.prompt_dropped && t.run_attempt_id is .Some(id) { let _ = accepted.insert(id.value.clone()) } }
+    let by_native: Set<str> = Set.new()
+    let legacy: Set<str> = Set.new()
+    for a in s.attempts {
+        if a.provider_thread_id != s.provider_thread.id || !accepted.contains(a.id.value) { continue }
+        match a.native_thread_id {
+            .Some(n) => if native == .Some(n.clone()) { let _ = by_native.insert(a.run_id.value.clone()) }
+            .None => { let _ = legacy.insert(a.run_id.value.clone()) }
+        }
+    }
+    let recovered: Set<str> = Set.new()
+    for r in s.runs {
+        if r.provider_thread_id != .Some(s.provider_thread.id.clone()) { continue }
+        if settled.any({ h => h.strategy is .FullThreadSummary && h.from_provider_thread_ids.any({ id => id == s.provider_thread.id }) && r.ordinal >= h.covered_run_ordinals.from_ && r.ordinal <= h.covered_run_ordinals.to }) { let _ = recovered.insert(r.id.value.clone()) }
+    }
+    let had: Set<str> = Set.new()
+    for id in delivered { let _ = had.insert(id.clone()) }
+    let items = read_thread_rows(s.thread.id.value, [.TurnItems], orch_model.Filter {})?.turn_items.clone()
+    let sum: i64 = 0
+    for x in items {
+        let h = head(x)
+        let run: str = h.run_id ?? ""
+        let natively = h.provider_thread_id == .Some(s.provider_thread.id.value.clone()) && !run.is_empty() && (by_native.contains(run) || (legacy.contains(run) && !covered.contains(h.id) && !recovered.contains(run)))
+        if run == s.run.id.value || (!natively && !had.contains(h.id)) { continue }
+        if orch_model.historical_message(x) is .Some(m) { sum += (m.text.len().to_i64() + 3) / 4 }
+        if natively && x is .UserMessage(u) { sum += orch_core.attachment_token_allowance(u.attachments) }
+    }
+    sum
+}
+
+/// Whether what waits fits the resumed session, without storing or injecting anything.
+priv fn fits(s: Starter, intake: Intake, loaded: contracts.OrchestrationV2ProviderThread) -> bool needs { Intaking } fails { TakeError } {
+    if intake.handoffs.is_empty() { return true }
+    let room = room_in(s, loaded, "", [])?
+    let request = orch_core.DeliveryRequest { handoffs: intake.handoffs.clone(), provider_thread: contracts.OrchestrationV2ProviderThread { id: s.provider_thread.id.clone(), ..loaded.clone() }, budget: room.budget, already_delivered: room.delivered_items.clone() }
+    let tried = try orch_core.deliver_handoffs(request, { _messages, _context => .Ok(false) }, { _handoff => .Ok(()) })
+    !(tried is .Err(.Budget))
+}
+
+/// The prompt of a turn and what to record about it.
+pub struct Prompt {
+    pub text: str,
+    /// Images of requests the native thread never got, ahead of the message's own.
+    pub attachments: Vec<contracts.ChatAttachment>,
+    /// Restored if the provider drops the prompt.
+    pub inline_handoffs: Vec<contracts.OrchestrationV2ContextHandoff> = [],
+    /// Stored once the provider took the prompt.
+    pub delivered: Vec<contracts.OrchestrationV2ContextHandoff> = [],
+    /// Stored when it refused before reading it.
+    pub unsent: Vec<contracts.OrchestrationV2ContextHandoff> = [],
+}
+
+/// What a message brings to delivery.
+pub struct Said {
+    pub user_text: str,
+    pub attachments: Vec<contracts.ChatAttachment>,
+    pub slash: bool,
+    pub compact: bool,
+}
+
+/// Puts the pending context in front of the provider: injected natively, or ahead of the message.
+pub fn hand_over(s: Starter, intake: Intake, thread: contracts.OrchestrationV2ProviderThread, can_inject: bool, said: Said) -> Prompt needs { Intaking } fails { TakeError } {
+    let plain = Prompt { text: said.user_text.clone(), attachments: said.attachments.clone() }
+    let missed = missed_runs(s)
+    if intake.handoffs.is_empty() && intake.side_chat.is_none() && missed.is_empty() { return plain }
+    let room = room_in(s, thread, said.user_text, said.attachments)?
+    let retry: Vec<contracts.OrchestrationV2ContextHandoff> = []
+    let images: Vec<contracts.ChatAttachment> = []
+    if !room.missed.is_empty() { retry_handoff(s, room, mut retry, mut images)? }
+    let handoffs: Vec<contracts.OrchestrationV2ContextHandoff> = intake.handoffs.clone()
+    for h in retry { handoffs.push(h.clone()) }
+    let session: str = s.session_id.clone()
+    let persist_env = s.envelope(now_time())
+    let request = orch_core.DeliveryRequest { handoffs, provider_thread: thread.clone(), budget: room.budget, defer_inline: said.compact || said.slash, can_inject, already_delivered: room.delivered_items.clone() }
+    let delivery = match (try orch_core.deliver_handoffs(request, { messages, context => inject(session, thread, messages, context) }, { handoff => persist_handoff(persist_env, handoff) })) {
+        .Ok(d) => d.clone()
+        .Err(e) => fail TakeError.Broken { message: e.message() }
+    }
+    let side: str = match intake.side_chat { .Some(h) => if said.compact || said.slash { "" } else { h.summary_text.clone() }, .None => "" }
+    let context: str = if delivery.context.is_empty() { side.clone() } else if side.is_empty() { delivery.context.clone() } else { "${delivery.context}\n\n$side" }
+    let inline_handoffs: Vec<contracts.OrchestrationV2ContextHandoff> = []
+    for h in delivery.inline_handoffs {
+        let retried = retry.any({ r => r.id == h.id })
+        inline_handoffs.push(if retried { contracts.OrchestrationV2ContextHandoff { status: .Superseded, ..h.clone() } } else { h.clone() })
+    }
+    let delivered = delivery.delivered.clone()
+    if !side.is_empty() && intake.side_chat is .Some(h) {
+        inline_handoffs.push(h.clone())
+        if native_thread(thread) is .Some(native) {
+            delivered.push(contracts.OrchestrationV2ContextHandoff {
+                to_provider_thread_id: thread.id.clone(), delivery: .Some(contracts.OrchestrationV2ContextHandoffDelivery { native_thread_id: native, status: .Inline, item_ids: [] }), ..h.clone()
+            })
+        }
+    }
+    let attachments: Vec<contracts.ChatAttachment> = []
+    if !said.compact && !said.slash {
+        for m in images { if !said.attachments.any({ c => image_id(c) == image_id(m) }) { attachments.push(m.clone()) } }
+    }
+    for c in said.attachments { attachments.push(c.clone()) }
+    let text: str = if said.slash { said.user_text.clone() } else { orch_core.with_inline_context(context, said.user_text) }
+    Prompt { text, attachments, inline_handoffs, delivered, unsent: delivery.unsent.clone() }
+}
+
+priv fn image_id(a: contracts.ChatAttachment) -> str {
+    match a { .Image(x) => x.id.clone(), _ => contracts.encode(a) }
+}
+
+priv fn inject(session: str, thread: contracts.OrchestrationV2ProviderThread, messages: Vec<contracts.OrchestrationV2HistoricalMessage>, context: str) -> Result<bool, str> needs { Engine } {
+    match Engine.ask(session, .InjectHistory { provider_thread: thread.clone(), messages: messages.clone(), context: context.clone() }, LOAD_WAIT_MS) {
+        .Flag(took) => .Ok(took)
+        .Failed(e) => .Err(adapter_message(e))
+        _ => .Err("The provider did not answer the history injection.")
+    }
+}
+
+/// Stores a handoff's state. The event carries the run it was delivered in.
+pub fn persist_handoff(env: Envelope, handoff: contracts.OrchestrationV2ContextHandoff) -> Result<(), str> needs { orch_model.EventSink, std.sys.Clock, std.sys.Random } {
+    let at = now_time()
+    let e = Envelope { node_id: .None, at, ..env.clone() }
+    match (try write(orch_model.Write { events: [e.handoff(contracts.OrchestrationV2ContextHandoff { updated_at: at, ..handoff.clone() })] })) { .Ok(_) => .Ok(()), .Err(b) => .Err(b.message.clone()) }
+}
+
+/// A summary of the requests of runs that never reached the provider, and their images.
+priv fn retry_handoff(s: Starter, room: Room, mut out: Vec<contracts.OrchestrationV2ContextHandoff>, mut images: Vec<contracts.ChatAttachment>) needs { Intaking } fails { TakeError } {
+    let ids: Set<str> = Set.new()
+    for r in room.missed { let _ = ids.insert(r.id.value.clone()) }
+    let history = read_thread_rows(s.thread.id.value, [.TurnItems], orch_model.Filter { turn_item_run_ids: .Some([.Some(r.id.value.clone()) for r in room.missed]) })?.turn_items.clone()
+    let items: Vec<contracts.OrchestrationV2TurnItem> = []
+    for x in history { if !room.covered_items.contains(head(x).id) && orch_model.historical_message(x).is_some() { items.push(x.clone()) } }
+    if !items.is_empty() {
+        let first: i64 = room.missed[0].ordinal
+        let last: i64 = room.missed[room.missed.len() - 1].ordinal
+        let now = now_time()
+        let plan = orch_core.Plan { now }
+        out.push(orch_core.prepare_provider_handoff(plan, orch_core.HandoffTo { thread_id: s.thread.id.clone(), run_id: s.run.id.clone(), provider_thread_id: s.provider_thread.id.clone(), instance_id: s.run.provider_instance_id.clone() }, orch_core.HandoffFrom {
+                provider_thread_ids: [s.provider_thread.id.clone()], instance_id: s.run.provider_instance_id.value.clone(), covered: contracts.OrchestrationV2ContextHandoffCoveredRunOrdinals { from_: first, to: last }, items: items.clone(), runs: s.runs.clone(),
+            }, true))
+    }
+    // Images ride on prompts until a later run's is accepted.
+    let last_prompt: i64 = 0
+    for a in s.attempts {
+        if a.provider_thread_id != s.provider_thread.id || ids.contains(a.run_id.value) { continue }
+        if !s.turns.any({ t => !t.prompt_dropped && t.run_attempt_id == .Some(a.id.clone()) }) { continue }
+        for r in s.runs { if r.id == a.run_id && r.ordinal > last_prompt && !slash_run(r, s.thread.id.value)? { last_prompt = r.ordinal } }
+    }
+    for x in history {
+        let .UserMessage(u) = x else { continue }
+        if s.runs.any({ r => u.run_id == .Some(r.id.clone()) && r.ordinal > last_prompt && ids.contains(r.id.value) }) { for a in u.attachments { images.push(a.clone()) } }
+    }
+}
