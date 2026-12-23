@@ -1,0 +1,177 @@
+/// Starting and stopping a thread's watch on a pull request, for agents and scheduled work
+/// (`PullRequestWatchService`). What wakes a watching thread is the watch reactor's.
+///
+/// Calls are ordered as they arrive: a start that asked the host for a while must not register its watch
+/// after a later stop that already answered.
+///
+/// Covers [[Watches]], [[Watches.Live]], [[WatchInput]], [[Watched]], [[WatchFault]].
+namespace pull_requests
+
+pub struct WatchInput { pub thread_id: str, pub target: TargetInput, pub watching: bool, pub until: Option<contracts.PullRequestWatchUntil> = .None }
+
+pub struct Watched {
+    pub target: ResolvedTarget,
+    pub watching: bool,
+    pub was_watching: bool,
+    /// Set when the pull request already ended, so no watch was registered.
+    pub ended: Option<contracts.PullRequestState> = .None,
+    /// Checks as the start saw them. Ones that already passed never wake the watch.
+    pub checks_state: Option<contracts.PullRequestChecksState> = .None,
+}
+
+pub enum WatchFault {
+    /// `PullRequestWatchFailedError`; the cause is for the log.
+    Failed { cause: str },
+    FromSubagent,
+    ThreadNotFound { thread_id: str },
+    Target(TargetError),
+    /// `PullRequestUnavailableError`
+    Unavailable(Fault),
+}
+
+pub fn WatchFault.tag(e: WatchFault) -> str {
+    match e {
+        .Failed { .. } => "PullRequestWatchFailedError",
+        .FromSubagent => "PullRequestWatchFromSubagentError",
+        .ThreadNotFound { .. } => "PullRequestWatchThreadNotFoundError",
+        .Target(t) => t.tag(),
+        .Unavailable(_) => "PullRequestUnavailableError",
+    }
+}
+
+pub fn WatchFault.message(e: WatchFault) -> str {
+    match e {
+        .Failed { .. } => "Could not change whether the pull request is watched.",
+        .FromSubagent => "This thread is a subagent, so it cannot watch pull requests. Its parent thread owns the pull request: finish your task and report back instead.",
+        .ThreadNotFound { thread_id } => "Thread $thread_id was not found.",
+        .Target(t) => t.message(),
+        .Unavailable(f) => f.detail(),
+    }
+}
+
+pub shareable service Watches {
+    fn set(input: WatchInput) -> Watched fails { WatchFault }
+}
+
+/// A stop and the last call that had arrived when it finished; `.None` while it runs.
+@derive(Copy)
+priv struct Stop { call: u64, through: Option<u64> = .None }
+
+priv struct WatchCalls { last: u64 = 0, running: Set<u64>, stopped_by: Map<str, u64>, stops: Map<str, Stop> }
+
+priv fn new_calls() -> std.sync.Shared<std.sync.Mutex<WatchCalls>> { std.sync.Shared.new_mutex<WatchCalls>(WatchCalls { running: Set.new(), stopped_by: Map.new(), stops: Map.new() }) }
+
+priv fn arrived(mut c: WatchCalls) -> u64 {
+    c.last += 1
+    c.running.insert(c.last)
+    c.last
+}
+
+/// Forgets a call, and the stops no running call can still be behind.
+priv fn left(mut c: WatchCalls, call: u64) {
+    let _ = c.running.remove(call)
+    let last = c.last
+    let oldest = last + 1
+    for r in c.running.items_view() { if r < oldest { oldest = r } }
+    let stops: Map<str, Stop> = Map.new()
+    for key in c.stops.keys() {
+        let s = c.stops.lookup(key) ?? Stop { call: 0, through: .Some(0) }
+        if s.call == call { s.through = .Some(last) }
+        if s.through.is_none() || (s.through ?? 0) >= oldest { stops.insert(key.clone(), s) }
+    }
+    c.stops = stops
+    c.stopped_by.retain({ _k, by => by >= oldest })
+}
+
+pub layer Watches.Live: Watches needs { Pulls, orch_model.Orchestrator, orch_model.Records, std.sys.Random } {
+    let calls: std.sync.Shared<std.sync.Mutex<WatchCalls>> = new_calls()
+
+    fn set(input: WatchInput) -> Watched fails { WatchFault } {
+        let call = std.sync.Shared.with_mutex(calls, { mut c => arrived(mut c) })
+        let outcome = try set_watching(calls, call, input)
+        std.sync.Shared.with_mutex(calls, { mut c => left(mut c, call) })
+        match outcome { .Ok(w) => w.clone(), .Err(e) => fail e.clone() }
+    }
+}
+
+priv fn live_thread(id: str) -> contracts.OrchestrationV2AppThread needs { orch_model.Records } fails { WatchFault } {
+    match (try orch_model.Records.find_thread(id)) {
+        .Ok(.Some(t)) => if t.deleted_at.is_none() { t.clone() } else { fail .ThreadNotFound { thread_id: id.clone() } }
+        .Ok(.None) => fail .ThreadNotFound { thread_id: id.clone() }
+        .Err(_) => fail .Failed { cause: "The thread could not be read." }
+    }
+}
+
+/// The thread's visible link to the pull request.
+priv fn link_to(t: contracts.OrchestrationV2AppThread, target: ResolvedTarget) -> Option<contracts.ThreadPullRequestLink> {
+    let wanted = forge.thread_key_text(target.host, target.repository, target.number)
+    for l in forge.thread_pull_requests_of(t.pull_requests, t.linked_pull_request.clone() ?? .None) {
+        if !(l.source is .StackDismissed) && forge.thread_link_key(l) == wanted { return .Some(l.clone()) }
+    }
+    .None
+}
+
+priv fn is_watched(link: Option<contracts.ThreadPullRequestLink>) -> bool { match link { .Some(l) => l.watch.is_some(), .None => false } }
+
+/// The ended watch the engine should expect. Clients stop watches without this service, so a start is
+/// refused when the link was stopped since this call looked, unless by an earlier stop from here.
+priv fn expected_ended(before: Option<contracts.ThreadPullRequestLink>, stop: Option<Stop>, call: u64) -> Option<str> {
+    let link = before?
+    if link.watch is .Some(w) && stop is .Some(s) && s.call < call && (s.through ?? std.u64.MAX) >= call { return .Some(w.started_at.clone()) }
+    match link.ended_watch { .Some(w) => .Some(w.started_at.clone()), .None => .None }
+}
+
+priv fn mark_stop(mut c: WatchCalls, key: str, call: u64) {
+    let known = c.stopped_by.lookup(key) ?? 0
+    c.stopped_by.insert(key.clone(), if known > call { known } else { call })
+}
+
+priv fn set_watching(calls: std.sync.Shared<std.sync.Mutex<WatchCalls>>, call: u64, input: WatchInput) -> Watched needs { Pulls, orch_model.Orchestrator, orch_model.Records, std.sys.Random } fails { WatchFault } {
+    let thread = live_thread(input.thread_id)?
+    let project_id: str = thread.project_id.value.clone()
+    let project: Option<contracts.OrchestrationProjectShell> = match (try Pulls.addressed_project(project_id)) { .Ok(p) => p.clone(), .Err(f) => fail .Failed { cause: f.detail() } }
+    let target = match (try resolve_target(input.target, project)) { .Ok(t) => t.clone(), .Err(e) => fail .Target(e) }
+    let key = "${thread.id.value}\n${forge.thread_key_text(target.host, target.repository, target.number)}"
+    if !input.watching { std.sync.Shared.with_mutex(calls, { mut c => mark_stop(mut c, key, call) }) }
+    if input.watching && thread.lineage.relationship_to_parent is .Some(.Subagent) { fail .FromSubagent }
+    let before = link_to(thread, target)
+    let was_watching = is_watched(before)
+    // A watch on a pull request that ended could only report that, so it is reported now. A closed snapshot
+    // still gets a read, since it may have been reopened.
+    if input.watching && before is .Some(l) && l.snapshot is .Some(s) && s.state is .Merged { return Watched { target, watching: false, was_watching, ended: .Some(.Merged) } }
+    let checks_pending: Option<bool> = .None
+    let checks_state: Option<contracts.PullRequestChecksState> = .None
+    if input.watching && !was_watching {
+        let r = Ref { project_id: project_id.clone(), host: .Some(target.host.clone()), repository: target.repository.clone(), number: target.number, allow_stale: .Some(false) }
+        match (try summary_value(r, SummaryOptions { recover: false, bypass_cache: true })) {
+            .Ok(s) => {
+                if s.state is .Merged | .Closed { return Watched { target, watching: false, was_watching, ended: .Some(s.state) } }
+                checks_state = s.checks_state ?? .None
+                // Nothing failed yet, so any failure the first read finds is news.
+                checks_pending = .Some(checks_state is .Some(.Pending))
+            }
+            // A host that failed can recover while the watch is on; the link's last sync seeds it then.
+            .Err(f) => if f.error is .PullRequestUnavailableError(_) { fail .Unavailable(f.clone()) }
+        }
+    }
+    if input.watching && std.sync.Shared.with_mutex(calls, { mut c => c.stopped_by.lookup(key) ?? 0 }) > call {
+        return Watched { target, watching: is_watched(link_to(live_thread(input.thread_id)?, target)), was_watching }
+    }
+    let earlier = std.sync.Shared.with_mutex(calls, { mut c => c.stops.lookup(key) })
+    let ended = expected_ended(before, earlier, call)
+    if !input.watching { std.sync.Shared.with_mutex(calls, { mut c => c.stops.insert(key.clone(), Stop { call }) }) }
+    let command = contracts.OrchestrationV2CommandThreadPullRequestWatch {
+        command_id: contracts.CommandId { value: "server:mcp-pr-watch:${thread.id.value}:${core.uuid()}" },
+        thread_id: thread.id.clone(),
+        host: target.host.clone(),
+        repository: target.repository.clone(),
+        number: target.number,
+        watching: input.watching,
+        until: if input.watching { input.until } else { .None },
+        checks_pending: if input.watching { checks_pending } else { .None },
+        expected_ended_watch: if input.watching { .Some(ended) } else { .None },
+        link: if input.watching { .Some(contracts.OrchestrationV2CommandThreadPullRequestWatchLink { url: target.url.clone(), source: .Agent }) } else { .None },
+    }
+    if (try orch_model.Orchestrator.dispatch(.ThreadPullRequestWatch(command))) is .Err(e) { fail .Failed { cause: e.message.clone() } }
+    Watched { target, watching: is_watched(link_to(live_thread(input.thread_id)?, target)), was_watching, checks_state }
+}
