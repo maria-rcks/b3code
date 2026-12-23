@@ -94,6 +94,10 @@ const observe = async (name: string) => {
       tab = /tab_[\w-]+(?:[0-9a-f-]{36})?/.exec(JSON.stringify(item?.output ?? ""))?.[0] ?? tab;
       seen[`${i + 1} ${tool}`] = settle(JSON.stringify({ n: items.length, status: item?.status, output: item?.output ?? null, told: last?.toolResult === true ? undefined : last?.toolResult }));
     }
+    // What the handoff left on the thread.
+    await sleep(3000);
+    const moved = rows("SELECT payload_json p FROM orchestration_v2_projection_threads WHERE thread_id = ?", threadId)[0];
+    seen["thread after the handoff"] = JSON.stringify({ branch: moved?.branch, worktree: Boolean(moved?.worktreePath) });
     rpc.close();
   } catch (error) {
     seen.failed = String(error);
