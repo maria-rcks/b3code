@@ -45,7 +45,11 @@ Rules:
   `forge.SignInFailed` for sign-in. `detail` is the TypeScript text.
 - **Changed from TypeScript:** `withVerifiedCredential` is `verified_credential`, which returns the
   identity; put its `credential_fingerprint` in `repo.ctx.credential_scope` for the calls made under
-  it. `Interactive` is `repo.ctx.interactive`. `changeRequestEvents` is not in the interface yet.
+  it. `Interactive` is `repo.ctx.interactive`. `changeRequestEvents` is `follow_events`, which blocks and
+  pushes to a feed. `optional` also names `repositoryKey` and `servesHost` when the host has them.
+- **Null or absent.** A row, summary or detail lists in `nulls` the `.None` fields the host reported as
+  null (`reviewDecision`, `checksState`, `author`, `stack`, `closedAt`, `mergedAt`), because clients and
+  row filters treat "there is none" and "this host does not say" differently.
 
 ## What the server gives a host
 
