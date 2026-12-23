@@ -272,3 +272,17 @@ method is registered for any of it, so clients get the "not available" defect:
 - **Not ported around a call:** analytics, spans, tool result capture for adapters, elicitation
   (`input_required`), managed-policy runtime ceilings, `T3-Sender-Thread`, `T3-Link-Expires-At`.
 - **Credential endpoint** uses the configured port, so `--port 0` gives agents the wrong address.
+
+## workspace (files, listings, search)
+
+- **Content search** is `git grep` on every call (what the TypeScript server does only until fff's content index is warm),
+  so hits come in path order, not fff's. A folder outside git is scanned file by file within 250 ms, with `pkg/regex` for
+  regex mode. No content index is built.
+- **Name ranking** reproduces fff 0.11.0 scores (checked against `@ff-labs/fff-node`, `match_tests.blood`). Order among
+  equal scores differs; fff's own is arbitrary there. Gap spread uses fff's AVX-512 lane widths; TypeScript's own scores
+  vary by CPU.
+- **The index is rebuilt** after a change, not patched: at most once per four times the last build, on the watcher's thread.
+- **Case folding is ASCII** in queries, constraints and browse prefixes; `localeCompare` order is reproduced for ASCII only.
+- **Windows and macOS** path rules (drive letters beyond WSL's `wslpath`, UNC, `/dev/fd`) are untested here.
+- **Writes** refuse anything that is not a regular file; the TypeScript server would block on a FIFO.
+- **Passive refresh** after a turn: `workspace.refresh(cwd, true)` is exported; orch-run has to call it.
