@@ -1,0 +1,340 @@
+/// One Replay (dev) session behind `orch_model.Adapters`: the replay agent script as a child,
+/// spoken to over ACP. Only the `devReplay` instance is claimed; a general ACP adapter serves the
+/// rest of `acpRegistry`.
+///
+/// Covers [[Replay.Adapters]], [[CAPABILITIES]].
+namespace provider_replay
+
+
+pub const CAPABILITIES: str = r#"{"sessions":{"supportsMultipleProviderThreadsPerSession":false,"supportsModelSwitchInSession":true,"supportsProviderSwitchingViaHandoff":true,"supportsRuntimeModeSwitchInSession":false,"pendingRequestsSurviveRestart":false},"threads":{"canCreateEmptyThread":true,"canReadThreadSnapshot":true,"canRollbackThread":true,"canForkThread":false,"canForkFromTurn":false,"canForkFromSubagentThread":false,"exposesNativeThreadId":true},"turns":{"exposesNativeTurnId":false,"emitsTurnStarted":true,"emitsTurnCompleted":true,"supportsInterrupt":true,"supportsNativeResume":false,"supportsActiveSteering":false,"supportsSteeringByInterruptRestart":true,"supportsQueuedMessages":true,"terminalStatusQuality":"strong"},"streaming":{"streamsAssistantText":true,"streamsReasoning":true,"streamsToolOutput":true,"streamsPlanText":false,"emitsMessageCompleted":true},"tools":{"exposesToolItemIds":true,"emitsToolStarted":true,"emitsToolCompleted":true,"emitsToolOutput":true,"supportsMcpTools":true,"supportsDynamicToolCallbacks":false},"approvals":{"supportsCommandApproval":true,"supportsFileReadApproval":true,"supportsFileChangeApproval":true,"supportsApplyPatchApproval":false,"approvalsHaveNativeRequestIds":false,"approvalCallbacksAreLiveOnly":true,"approvalsCanOriginateFromSubagents":false},"planning":{"emitsPlanUpdated":true,"emitsTodoList":true,"emitsProposedPlan":false,"supportsStructuredQuestions":true,"planDeltasHaveItemIds":false},"subagents":{"supportsSubagents":false,"exposesSubagentThreadIds":false,"emitsSubagentLifecycle":false,"canWaitForSubagents":false,"canCloseSubagents":false,"canForkSubagentThread":false},"context":{"acceptsSystemContext":false,"acceptsDeveloperContext":false,"acceptsSyntheticUserContext":true,"canGenerateSummaries":true,"canConsumeHandoffSummaries":true,"supportsDeltaHandoff":true,"supportsFullThreadHandoff":true,"maxRecommendedHandoffChars":null},"checkpointing":{"appCanCheckpointFilesystem":true,"supportsNestedCheckpointScopes":true,"providerCanRollbackConversation":false,"providerRollbackReturnsSnapshot":true,"providerCanReadConversationSnapshot":true},"identity":{"nativeThreadIds":"strong","nativeTurnIds":"weak","nativeItemIds":"weak","nativeRequestIds":"weak"},"runtimePolicy":{"enforcement":"client-boundary"}}"#
+
+priv fn failure(message: str) -> orch_model.AdapterError { orch_model.AdapterError { tag: .Protocol, driver: DRIVER.clone(), message: message.clone() } }
+
+priv fn decoded<T: contracts.Codec>(json: str, what: str) -> T fails { orch_model.AdapterError } {
+    try { contracts.decode<T>(json)? } catch { contracts.DecodeError { at, expected } => fail failure("$what: expected $expected at byte $at of $json") }
+}
+
+priv struct Session {
+    id: str,
+    instance_id: str,
+    cwd: str,
+    proc: agentproc.Proc,
+    rpc: agentproc.Rpc = agentproc.Rpc {},
+    native: str = "",
+    model: str = "showcase",
+    turn: Option<Turn> = .None,
+    /// Turns this provider thread has had.
+    turns: u64 = 0,
+    closing: bool = false,
+}
+
+priv fn Session.send(mut s: Session, line: str) needs { agentproc.Os } fails { orch_model.AdapterError } {
+    if (try s.proc.send(line)) is .Err(_) { fail failure("The replay agent closed its input.") }
+}
+
+priv fn Session.request(mut s: Session, method: str, params: str) needs { agentproc.Os } fails { orch_model.AdapterError } {
+    let line = try s.rpc.request(method, params)
+    let .Ok(text) = move line else { fail failure("Too many requests to the replay agent.") }
+    s.send(text)?
+}
+
+priv fn Session.exited(s: Session) -> bool { s.proc.finished().is_some() }
+
+/// The handshake: sends `method` and waits for its reply.
+priv fn Session.call(mut s: Session, method: str, params: str) -> std.json.Value needs { agentproc.Os, std.sys.Clock } fails { orch_model.AdapterError } {
+    s.request(method, params)?
+    let deadline = core.now_ms() + 30_000
+    while core.now_ms() < deadline {
+        s.proc.wait(200)
+        let lines: Vec<str> = []
+        s.proc.pump(mut lines)
+        for line in lines {
+            if s.rpc.receive(line) is .Reply { id: _, method: answered, result, error } && answered == method {
+                if error is .Some(e) { fail failure("$method failed: ${settings.str_at(e, "message")}") }
+                return result.clone()
+            }
+        }
+        if s.exited() { fail failure("The replay agent exited: ${s.proc.stderr_tail()}") }
+    }
+    fail failure("The replay agent did not answer $method.")
+}
+
+priv fn Session.flush(mut s: Session) -> bool needs { orch_model.SessionHost } fails { orch_model.AdapterError } {
+    let .Some(turn) = std.mem.take(mut s.turn) else { return true }
+    let t = turn
+    let events: Vec<contracts.ProviderAdapterV2Event> = []
+    for json in std.mem.take(mut t.out) { events.push(decoded<contracts.ProviderAdapterV2Event>(json, "event")?) }
+    s.turn = .Some(t)
+    if events.is_empty() { return true }
+    orch_model.SessionHost.emit(s.id, events)
+}
+
+priv fn Session.with_turn(mut s: Session, f: (mut Turn) -> ()) {
+    if std.mem.take(mut s.turn) is .Some(turn) {
+        let t = turn
+        f(mut t)
+        s.turn = .Some(t)
+    }
+}
+
+/// Handles one line from the agent. A reply to `session/prompt` ends the turn.
+priv fn Session.receive(mut s: Session, line: str) needs { agentproc.Os, std.sys.Clock, std.sys.Random } fails { orch_model.AdapterError } {
+    let message = s.rpc.receive(line)
+    let now = core.now_iso()
+    match message {
+        .Notification { method, params } => {
+            if method != "session/update" { return }
+            if std.mem.take(mut s.turn) is .Some(turn) {
+                let t = turn
+                t.update(settings.get(params, "update"), now)
+                s.turn = .Some(t)
+            }
+        }
+        .Request { id, method, params } => {
+            let known = method == "session/request_permission" || method == "elicitation/create"
+            if known && s.turn.is_some() {
+                let .Some(turn) = std.mem.take(mut s.turn) else { return }
+                let t = turn
+                if method == "session/request_permission" && t.allows(params) is .Some(answer) {
+                    t.update(settings.with(settings.get(params, "toolCall"), "sessionUpdate", settings.text("tool_call_update")), now)
+                    s.turn = .Some(t)
+                    s.send(s.rpc.respond(id, answer))?
+                } else {
+                    t.ask(method, id, params, now)
+                    s.turn = .Some(t)
+                }
+            } else {
+                s.send(s.rpc.respond_error(id, -32601, "Method not found"))?
+            }
+        }
+        .Reply { id: _, method, result, error } => {
+            if method != "session/prompt" { return }
+            let stop = settings.str_at(result, "stopReason")
+            let status: str = if error.is_some() { "failed" } else if stop == "cancelled" { "interrupted" } else { "completed" }
+            s.with_turn({ mut t => t.finish(status, now) })
+        }
+        .Unknown { line: _ } => {}
+    }
+}
+
+priv fn Session.thread_record(s: Session, thread_id: str, existing: Option<contracts.OrchestrationV2ProviderThread>, now: str) -> std.json.Value {
+    let out = match existing {
+        .Some(t) => settings.parse(contracts.encode(t)) ?? settings.obj(),
+        .None => {
+            let v = settings.parse("{\"nativeConversationHeadRef\":null,\"ownerNodeId\":null,\"firstRunOrdinal\":null,\"lastRunOrdinal\":null,\"handoffIds\":[],\"forkedFrom\":null,\"pendingBackgroundTasks\":[],\"contextUsage\":null,\"goal\":null}") ?? settings.obj()
+            v = settings.with(v, "id", settings.text(orch_model.provider_thread_id(DRIVER, .Some(s.instance_id.clone()), s.native)))
+            v = settings.with(v, "appThreadId", settings.text(thread_id))
+            settings.with(v, "createdAt", settings.text(now))
+        }
+    }
+    out = settings.with(out, "driver", settings.text(DRIVER))
+    out = settings.with(out, "providerInstanceId", settings.text(s.instance_id))
+    out = settings.with(out, "providerSessionId", settings.text(s.id))
+    out = settings.with(out, "nativeThreadRef", settings.with(settings.with(settings.with(settings.obj(), "driver", settings.text(DRIVER)), "nativeId", settings.text(s.native)), "strength", settings.text("strong")))
+    out = settings.with(out, "status", settings.text("idle"))
+    out = settings.with(out, "nativeMetadata", settings.parse("{\"itemIdentityVersion\":2}") ?? settings.obj())
+    settings.with(out, "updatedAt", settings.text(now))
+}
+
+priv fn Session.set_model(mut s: Session, model: str) needs { agentproc.Os } fails { orch_model.AdapterError } {
+    if model.is_empty() || model == s.model { return }
+    s.request("session/set_model", "{\"sessionId\":${std.json.encode<str>(s.native)},\"modelId\":${std.json.encode<str>(model)}}")?
+    s.model = model.clone()
+}
+
+priv fn Session.start_turn(mut s: Session, input: orch_model.TurnInput) needs { agentproc.Os, std.sys.Clock } fails { orch_model.AdapterError } {
+    if s.turn is .Some(t) && !t.provider_turn_id.is_empty() && s.rpc_busy() { fail failure("A turn is already running.") }
+    s.set_model(input.model_selection.model)?
+    let now = core.now_iso()
+    s.turns += 1
+    let turn_ordinal = input.provider_turn_ordinal
+    let native = "${s.native}:turn:$turn_ordinal"
+    let turn = Turn {
+        session: s.native.clone(),
+        instance_id: s.instance_id.clone(),
+        provider_session_id: s.id.clone(),
+        thread_id: input.thread_id.clone(),
+        run_id: input.run_id.clone(),
+        root_node_id: input.root_node_id.clone(),
+        attempt_id: input.attempt_id.clone(),
+        run_ordinal: input.run_ordinal,
+        turn_ordinal,
+        provider_thread: settings.parse(contracts.encode(input.provider_thread)) ?? settings.obj(),
+        provider_turn_id: orch_model.provider_turn_id(DRIVER, "provider-instance:${s.instance_id}:$native"),
+        started_at: now.clone(),
+    }
+    let policy = settings.parse(contracts.encode(input.runtime_policy)) ?? settings.obj()
+    turn.runtime_mode = settings.str_at(policy, "runtimeMode")
+    let message = settings.parse(contracts.encode(input.message)) ?? settings.obj()
+    let prompt = settings.with(settings.with(settings.obj(), "type", settings.text("text")), "text", settings.get(message, "text"))
+    turn.begin(now)
+    s.turn = .Some(turn)
+    s.request("session/prompt", "{\"sessionId\":${std.json.encode<str>(s.native)},\"prompt\":[${settings.enc(prompt)}]}")?
+}
+
+priv fn Session.rpc_busy(s: Session) -> bool { !s.rpc.pending.is_empty() }
+
+priv fn Session.handle(mut s: Session, op: orch_model.SessionOp) -> orch_model.SessionReply needs { agentproc.Os, std.sys.Clock, orch_model.SessionHost } fails { orch_model.AdapterError } {
+    match op {
+        .EnsureThread { thread_id, title: _, model_selection: _, runtime_policy: _, existing, force_new_native_thread: _ } => {
+            let thread = decoded<contracts.OrchestrationV2ProviderThread>(settings.enc(s.thread_record(thread_id, existing, core.now_iso())), "thread")?
+            .Thread(thread)
+        }
+        .ResumeThread { provider_thread, thread_id: _, model_selection: _, runtime_policy: _, imported_native_session: _ } => {
+            let thread = decoded<contracts.OrchestrationV2ProviderThread>(settings.enc(s.thread_record("", .Some(provider_thread.clone()), core.now_iso())), "thread")?
+            .Thread(thread)
+        }
+        .StartTurn(input) => {
+            s.start_turn(input)?
+            .Done
+        }
+        .InterruptTurn { provider_thread: _, provider_turn_id: _, request_runtime_restart: _ } => {
+            let now = core.now_iso()
+            s.send(s.rpc.notification("session/cancel", "{\"sessionId\":${std.json.encode<str>(s.native)}}"))?
+            if std.mem.take(mut s.turn) is .Some(turn) {
+                let t = turn
+                let waiting = [p.request_id.clone() for p in t.pending]
+                for id in waiting {
+                    if t.respond(id, "cancel", .Null, now) is .Some(answer) { s.send(s.rpc.respond(answer.0, answer.1))? }
+                }
+                s.turn = .Some(t)
+            }
+            .Done
+        }
+        .RespondToRuntimeRequest { request_id, decision, feedback: _, answers_json } => {
+            let choice: str = match decision { .Some(d) => (try std.json.decode<str>(contracts.encode(d))).ok() ?? "", .None => "" }
+            let answers = match answers_json { .Some(a) => settings.parse(a) ?? std.json.Value.Null, .None => std.json.Value.Null }
+            let found = false
+            if std.mem.take(mut s.turn) is .Some(turn) {
+                let t = turn
+                if t.respond(request_id, choice, answers, core.now_iso()) is .Some(answer) {
+                    s.send(s.rpc.respond(answer.0, answer.1))?
+                    found = true
+                }
+                s.turn = .Some(t)
+            }
+            if found { .Done } else { .Failed(failure("No pending request $request_id.")) }
+        }
+        .ApplyModelSelection { provider_thread: _, model_selection } => {
+            s.set_model(model_selection.model)?
+            .Done
+        }
+        .HasBackgroundWork { provider_thread_id: _, include_subagents: _ } => .Flag(false)
+        .Close => {
+            s.closing = true
+            .Done
+        }
+        _ => .Failed(orch_model.AdapterError { tag: .Unsupported, driver: DRIVER.clone(), message: "The replay provider does not support this operation." })
+    }
+}
+
+priv fn command_of_instance(instance: orch_model.Instance) -> (str, Vec<str>) {
+    let config = settings.parse(instance.config_json) ?? settings.obj()
+    (settings.str_at(config, "commandPath"), [settings.str_of(a) for a in settings.items(settings.get(config, "commandArgs"))])
+}
+
+priv fn start_session(input: orch_model.OpenSession) -> Session needs { agentproc.Os, std.sys.ProcSys, std.sys.Fs, std.sys.Clock, core.Config } fails { orch_model.AdapterError } {
+    let (program, args) = command_of_instance(input.instance)
+    if program.is_empty() { fail failure("The replay instance has no command.") }
+    let spec = agentproc.Spec.new(program)
+    spec.args = args
+    let policy = settings.parse(contracts.encode(input.runtime_policy)) ?? settings.obj()
+    let cwd = settings.str_at(policy, "cwd")
+    spec.cwd = if cwd.is_empty() { core.Config.info().cwd.clone() } else { cwd }
+    let env = agentproc.Env.inherited()
+    for pair in input.instance.environment { env.set(pair.0, pair.1) }
+    spec.env = env.into_entries()
+    // `agentproc.claim` makes this folder at server start; nothing calls it yet.
+    let records = std.path.join(core.Config.paths().state_dir, "provider-processes")
+    if (try std.sys.Fs.make_dir_all(records)) is .Ok(_) { spec.state_dir = core.Config.paths().state_dir }
+    let cwd_used = spec.cwd.clone()
+    let started = try agentproc.spawn(spec)
+    let proc = match move started {
+        .Ok(p) => p,
+        .Err(e) => fail failure("Could not start the replay agent ${e.program} (${e.code})."),
+    }
+    let s = Session { id: input.provider_session_id.clone(), instance_id: input.instance.instance_id.clone(), cwd: cwd_used, proc: move proc }
+    let _ = s.call("initialize", "{\"protocolVersion\":1,\"clientCapabilities\":{\"elicitation\":{\"form\":{}}},\"clientInfo\":{\"name\":\"t3-code\",\"version\":\"${core.SERVER_VERSION}\"}}")?
+    let made = s.call("session/new", "{\"cwd\":${std.json.encode<str>(s.cwd)},\"mcpServers\":[]}")?
+    s.native = settings.str_at(made, "sessionId")
+    s.model = settings.str_at(settings.get(made, "models"), "currentModelId")
+    s.set_model(input.model_selection.model)?
+    s
+}
+
+priv fn report_opened(s: Session) needs { orch_model.SessionHost, std.sys.Clock } fails { orch_model.AdapterError } {
+    let now = core.now_iso()
+    let session = "{\"id\":${std.json.encode<str>(s.id)},\"driver\":\"$DRIVER\",\"providerInstanceId\":${std.json.encode<str>(s.instance_id)},\"status\":\"ready\",\"cwd\":${std.json.encode<str>(s.cwd)},\"model\":${std.json.encode<str>(s.model)},\"capabilities\":$CAPABILITIES,\"extensionStatuses\":[],\"createdAt\":\"$now\",\"updatedAt\":\"$now\",\"lastError\":null}"
+    let record = decoded<contracts.OrchestrationV2ProviderSession>(session, "session")?
+    let traits = orch_model.SessionTraits { can_resume_after_restart: false, apply_model_selection: true }
+    orch_model.SessionHost.opened(s.id, orch_model.OpenedSession { session: record, traits })
+}
+
+/// The loop of one session: operations from the host, lines from the agent, events back.
+priv fn serve(mut s: Session) needs { agentproc.Os, orch_model.SessionHost, std.sys.Clock, std.sys.Random } fails { orch_model.AdapterError } {
+    let wake = orch_model.SessionHost.wake_fd(s.id)
+    while !s.closing {
+        while orch_model.SessionHost.next(s.id) is .Some(ticket) {
+            let reply = try s.handle(ticket.op)
+            match reply {
+                .Ok(r) => orch_model.SessionHost.reply(ticket.id, r.clone()),
+                .Err(e) => orch_model.SessionHost.reply(ticket.id, .Failed(e.clone())),
+            }
+            if !s.flush()? { s.closing = true }
+        }
+        if s.closing { break }
+        let lines: Vec<str> = []
+        s.proc.pump(mut lines)
+        for line in lines { s.receive(line)? }
+        if !s.flush()? { break }
+        if s.exited() { fail failure("The replay agent exited.") }
+        if lines.is_empty() { wait_for(s, wake) }
+    }
+}
+
+/// Sleeps until the agent or the host has something.
+priv fn wait_for(s: Session, wake: i32) needs { agentproc.Os } {
+    let fds = std.os.poll_batch(wake, std.os.POLLIN)
+    let n: u64 = 1
+    for w in s.proc.watches() {
+        if n >= 16 { break }
+        fds.items[n] = std.os.PollFd { fd: w.fd, events: if w.write { std.os.POLLOUT } else { std.os.POLLIN }, revents: 0i16 }
+        n += 1
+    }
+    let _ = try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(n), 50)
+}
+
+priv fn run_session(input: orch_model.OpenSession) needs { agentproc.Os, orch_model.SessionHost, core.Config, std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { orch_model.AdapterError } {
+    let s = start_session(input)?
+    let ran: Result<(), orch_model.AdapterError> = try {
+        report_opened(s)?
+        serve(mut s)?
+    }
+    s.proc.kill()
+    s.proc.wait(1000)
+    let rest: Vec<str> = []
+    s.proc.pump(mut rest)
+    if ran is .Err(e) { fail e.clone() }
+}
+
+pub layer Replay.Adapters: orch_model.Adapters needs { orch_model.Adapters, orch_model.SessionHost, agentproc.Os, core.Config, std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn list(mut out: Vec<orch_model.DriverInfo>) { orch_model.Adapters.list(mut out) }
+    fn capabilities(at: orch_model.Instance) -> contracts.OrchestrationV2ProviderCapabilities fails { orch_model.AdapterError } {
+        if at.instance_id != INSTANCE_ID { return orch_model.Adapters.capabilities(at)? }
+        decoded<contracts.OrchestrationV2ProviderCapabilities>(CAPABILITIES, "capabilities")?
+    }
+    fn plan_selection(at: orch_model.Instance, current: contracts.ModelSelection, target: contracts.ModelSelection, caps: contracts.OrchestrationV2ProviderCapabilities) -> orch_model.SelectionPlan fails { orch_model.AdapterError } {
+        if at.instance_id != INSTANCE_ID { return orch_model.Adapters.plan_selection(at, current, target, caps)? }
+        .ApplyOnNextTurn
+    }
+    fn needs_own_turn(at: orch_model.Instance, words: str, provider_thread_id: str) -> bool {
+        if at.instance_id == INSTANCE_ID { false } else { orch_model.Adapters.needs_own_turn(at, words, provider_thread_id) }
+    }
+    fn context_window(at: orch_model.Instance, selection: contracts.ModelSelection, cwd: Option<str>) -> Option<i64> {
+        if at.instance_id == INSTANCE_ID { .None } else { orch_model.Adapters.context_window(at, selection, cwd) }
+    }
+    fn run(input: orch_model.OpenSession) fails { orch_model.AdapterError } {
+        if input.instance.instance_id != INSTANCE_ID { return orch_model.Adapters.run(input)? }
+        run_session(input)?
+    }
+}
