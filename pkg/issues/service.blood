@@ -1,0 +1,774 @@
+/// `IssueService.ts`. A project bound to a standalone tracker in Settings lists it beside its git
+/// host's. References outside the project's own repositories may be read on the host, but every write
+/// passes through [[writable]].
+namespace issues
+
+const DEFAULT_LIST_LIMIT: i64 = 50
+const SCOPE_CONCURRENCY: u64 = 4
+
+/// Which project, tracker and container an issue reference is served by.
+pub struct Resolved {
+    pub project_id: str,
+    pub tracker: str,
+    pub host: str,
+    pub scope: str,
+    pub key: str = "",
+    pub writable: bool = true,
+    /// Set when resolving had to read the issue anyway.
+    pub issue: Option<contracts.IssueDetail> = .None,
+}
+
+/// `projectScope`'s `select`.
+pub struct ScopeChoice { pub key: Option<str> = .None, pub scope: Option<str> = .None }
+
+pub shareable service Issues {
+    fn list(input: contracts.IssueListInput, cancel: Option<core.Feed>) -> contracts.IssueListResult fails { contracts.IssuesListError }
+    fn detail(input: contracts.IssueDetailInput) -> contracts.IssueDetail fails { contracts.IssuesListError }
+    fn link_metadata(input: contracts.IssueRef) -> forge.IssueLinkSummary fails { contracts.IssuesListError }
+    fn comments(input: contracts.IssueCommentsPageInput) -> contracts.IssueCommentsPage fails { contracts.IssuesListError }
+    fn templates(input: contracts.IssueScopeRef) -> contracts.IssueTemplateList fails { contracts.IssuesListError }
+    fn candidates(input: contracts.IssueCandidatesInput) -> contracts.IssueCandidates fails { contracts.IssuesListError }
+    fn create(input: contracts.IssueCreateInput) -> contracts.IssueCreateResult fails { contracts.IssuesListError }
+    fn comment(input: contracts.IssueCommentInput) fails { contracts.IssuesListError }
+    fn update(input: contracts.IssueUpdateInput) fails { contracts.IssuesListError }
+    fn set_state(input: contracts.IssueSetStateInput) fails { contracts.IssuesListError }
+    fn react(input: contracts.IssueReactionInput) fails { contracts.IssuesListError }
+    /// The tracker and container a project's own issues live in: the bound scope when named, else the
+    /// one the key's prefix names, else the project's default.
+    fn project_scope(project_id: str, select: ScopeChoice) -> Resolved fails { contracts.IssuesListError }
+    /// Resolves through a matching project, preferring `preferred`; other scopes are read-only. A
+    /// standalone link with no project bound to its tracker resolves through `preferred`, and must
+    /// match the workspace in the issue's own URL; that read comes back as `issue`.
+    fn resolve_url(url: str, preferred: Option<str>) -> Resolved fails { contracts.IssuesListError }
+}
+
+// ---- errors ---------------------------------------------------------------------------------------
+
+priv fn op_error(operation: str, detail: str, reason: Option<contracts.IssueOperationErrorReason> = .None) -> contracts.IssuesListError {
+    .IssueOperationError(contracts.IssueOperationError { operation: operation.clone(), detail: detail.clone(), reason: reason })
+}
+
+priv fn unavailable(reason: contracts.IssueUnavailableReason, tracker: Option<str> = .None) -> contracts.IssuesListError {
+    let kind: Option<contracts.IssueTrackerKind> = match tracker { .Some(t) => .Some(contracts.IssueTrackerKind { value: t.clone() }), .None => .None }
+    .IssueUnavailableError(contracts.IssueUnavailableError { reason: reason, tracker: kind })
+}
+
+/// A tracker may fail with no detail; the wire errors carry a non-empty one.
+pub fn tracker_detail(e: forge.HostError) -> str {
+    let detail: str = e.detail.trim()
+    if detail.is_empty() { "The issue tracker request failed." } else { detail }
+}
+
+priv fn is_unusable(e: forge.HostError) -> bool { e.reason is .MissingTool | .Unauthenticated }
+
+priv fn issue_error(operation: str, e: forge.HostError) -> contracts.IssuesListError {
+    if e.reason is .MissingTool { return unavailable(.ToolMissing, .Some(e.provider.clone())) }
+    if e.reason is .Unauthenticated { return unavailable(.Unauthenticated, .Some(e.provider.clone())) }
+    let reason: Option<contracts.IssueOperationErrorReason> = match e.reason { .NotFound => .Some(.NotFound), .RateLimited => .Some(.RateLimited), _ => .None }
+    let retry_at: Option<f64> = match e.retry_at { .Some(at) => .Some(at.to_f64()), .None => .None }
+    .IssueOperationError(contracts.IssueOperationError { operation: operation.clone(), detail: tracker_detail(e), reason, retry_at })
+}
+
+priv fn is_not_found(e: contracts.IssuesListError) -> bool {
+    if e is .IssueOperationError(o) { o.reason is .Some(.NotFound) } else { false }
+}
+
+priv fn lacks(operation: str, what: str) -> contracts.IssuesListError { op_error(operation, "This tracker does not support $what.") }
+
+/// The value, or the tracker's failure as the operation's own error.
+priv fn told<T: std.Clone>(operation: str, r: Result<T, forge.HostError>) -> T fails { contracts.IssuesListError } {
+    match r { .Ok(v) => v.clone(), .Err(e) => fail issue_error(operation, e) }
+}
+
+// ---- projects and their trackers --------------------------------------------------------------------
+
+/// One project's place in one tracker, ready to serve reads and writes.
+priv struct Served {
+    priv project: Project,
+    priv tracker: forge.Tracker,
+    priv host: str,
+    priv scope: str,
+    /// The standalone tracker account the scope is read with; `.None` for git hosts and first accounts.
+    priv account: Option<str> = .None,
+    priv writable: bool = true,
+}
+
+priv fn Served.at(s: Served, interactive: bool = false, cancel: Option<core.Feed> = .None) -> forge.IssueScope {
+    forge.IssueScope {
+        kind: s.tracker.kind.clone(),
+        cwd: s.project.root.clone(),
+        host: s.host.clone(),
+        scope: s.scope.clone(),
+        account: s.account.clone(),
+        ctx: forge.Ctx { interactive, cancel: cancel },
+    }
+}
+
+/// A host the registry has no tracker for.
+priv struct Unimplemented { priv tracker: str, priv host: str, priv project_ids: Vec<str> }
+
+priv struct Listed { priv supported: Vec<Served>, priv unimplemented: Vec<Unimplemented> }
+
+/// `Linear` and `Jira` in registration order, the git hosts in between whatever order they were added.
+priv fn tracker_rank(kind: str) -> u64 { if kind == "linear" { 0 } else if kind == "jira" { 1 } else { 2 } }
+
+/// Every registered tracker, standalone ones in the order Settings shows them.
+pub fn all_trackers() -> Vec<forge.Tracker> needs { forge.Trackers } {
+    let out: Vec<forge.Tracker> = []
+    forge.Trackers.trackers(mut out)
+    out.sort_by { a, b => tracker_rank(a.kind).cmp(tracker_rank(b.kind)) }
+    out
+}
+
+priv fn tracker_named(all: Vec<forge.Tracker>, kind: str) -> Option<forge.Tracker> {
+    for t in all { if t.kind == kind { return .Some(t.clone()) } }
+    .None
+}
+
+priv struct Candidate { priv project: Project, priv tracker: str, priv host: str, priv scope: str, priv account: Option<str> }
+
+priv struct Filter {
+    priv project_id: Option<str> = .None,
+    priv exclude: Vec<str> = [],
+    priv host: Option<str> = .None,
+    /// The link's `host:port`, for a host whose binding keeps its port.
+    priv authority: Option<str> = .None,
+}
+
+/// The tracker bound in Settings leads, as the one the user chose for the project.
+priv fn candidates_of(all: Vec<forge.Tracker>, project: Project, bound: Vec<Bound>) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    for b in bound {
+        if b.project_id != project.id { continue }
+        let known = tracker_named(all, b.binding.tracker.value)
+        if known is .Some(t) && t.standalone is .Some(s) {
+            let account: Option<str> = match b.binding.account_id { .Some(a) => .Some(a.value.clone()), .None => .None }
+            let scopes: Vec<str> = [b.binding.scope_.clone()]
+            for more in b.binding.additional_scopes ?? [] { scopes.push(more.clone()) }
+            for scope in scopes { out.push(Candidate { project: project.clone(), tracker: t.kind.clone(), host: s.host.clone(), scope: scope.clone(), account: account.clone() }) }
+        }
+    }
+    if project.identity is .Some(identity) {
+        for g in forge.issue_bindings(identity) {
+            out.push(Candidate { project: project.clone(), tracker: g.tracker.clone(), host: g.host.clone(), scope: g.scope.clone(), account: .None })
+        }
+    }
+    out
+}
+
+priv fn list_projects(all: Vec<forge.Tracker>, filter: Filter) -> Listed needs { Projects, Bindings } fails { contracts.IssuesListError } {
+    let shells = match (try Projects.list(filter.project_id)) {
+        .Ok(found) => [p.clone() for p in found if !filter.exclude.contains(p.id)]
+        .Err(_) => fail op_error("listProjects", "The project list could not be read.")
+    }
+    let out = Listed { supported: [], unimplemented: [] }
+    if shells.is_empty() { return out }
+    // One read per listing, not per project, and never cached so Settings changes apply. A failed read
+    // is not an unbound project: that would list the git host's issues alone.
+    let bound = match (try Bindings.list(filter.project_id)) {
+        .Ok(rows) => rows.clone()
+        .Err(_) => fail op_error("listProjects", "The project's issue tracker binding could not be read.")
+    }
+    let wanted: Option<str> = match filter.host { .Some(h) => .Some(std.text.lower(h.trim())), .None => .None }
+    for project in shells {
+        for c in candidates_of(all, project, bound) {
+            if wanted.is_some() && wanted != .Some(c.host.clone()) && filter.authority != .Some(c.host.clone()) { continue }
+            match tracker_named(all, c.tracker) {
+                .Some(t) => out.supported.push(Served { project: c.project.clone(), tracker: t, host: c.host.clone(), scope: c.scope.clone(), account: c.account.clone() })
+                .None => count_unimplemented(mut out.unimplemented, c)
+            }
+        }
+    }
+    out
+}
+
+priv fn count_unimplemented(mut into: Vec<Unimplemented>, c: Candidate) {
+    for i in 0..into.len() {
+        if into[i].host == c.host {
+            if !into[i].project_ids.contains(c.project.id) { into[i].project_ids.push(c.project.id.clone()) }
+            return
+        }
+    }
+    into.push(Unimplemented { tracker: c.tracker.clone(), host: c.host.clone(), project_ids: [c.project.id.clone()] })
+}
+
+/// A project with no binding for a standalone tracker, the No project included, serves its references
+/// with the environment's credential. The tracker decides what the account may change.
+priv fn standalone_project(ref: contracts.IssueScopeRef, t: forge.Tracker, host: str) -> Served needs { Projects } fails { contracts.IssuesListError } {
+    if ref.host is .Some(h) && std.text.lower(h.trim()) != host { fail unavailable(.TrackerUnsupported) }
+    match (try Projects.list(.Some(ref.project_id.value.clone()))) {
+        .Err(_) => fail op_error("listProjects", "The project list could not be read.")
+        .Ok(found) => {
+            if found.is_empty() { fail unavailable(.TrackerUnsupported) }
+            Served { project: found[0].clone(), tracker: t.clone(), host: host.clone(), scope: ref.scope_.trim() }
+        }
+    }
+}
+
+/// The project whose checkout and credentials serve a reference, and whether the reference is one of
+/// its own scopes. Another scope on the same tracker and host is served read-only.
+priv fn serving(all: Vec<forge.Tracker>, ref: contracts.IssueScopeRef) -> Served needs { Projects, Bindings } fails { contracts.IssuesListError } {
+    let listed = list_projects(all, Filter { project_id: .Some(ref.project_id.value.clone()) })?
+    let on_tracker = [s.clone() for s in listed.supported if s.tracker.kind == ref.tracker.value]
+    if on_tracker.is_empty() {
+        let known = tracker_named(all, ref.tracker.value)
+        if known is .Some(t) && t.standalone is .Some(s) { return standalone_project(ref, t, s.host)? }
+    }
+    let scope: str = ref.scope_.trim()
+    let first: Option<Served> = .None
+    for s in on_tracker {
+        if ref.host is .Some(h) && s.host != std.text.lower(h.trim()) { continue }
+        if std.text.lower(s.scope) == std.text.lower(scope) { return Served { scope, writable: true, ..s.clone() } }
+        if first.is_none() { first = .Some(s.clone()) }
+    }
+    let lender: Served = first ?? fail unavailable(.TrackerUnsupported)
+    Served { scope, writable: false, ..lender }
+}
+
+priv fn scope_ref(project_id: contracts.ProjectId, tracker: contracts.IssueTrackerKind, host: Option<str>, scope_: str) -> contracts.IssueScopeRef {
+    contracts.IssueScopeRef { project_id: project_id.clone(), tracker: tracker.clone(), host: host.clone(), scope_: scope_.clone() }
+}
+
+priv fn writable(all: Vec<forge.Tracker>, ref: contracts.IssueScopeRef, operation: str) -> Served needs { Projects, Bindings } fails { contracts.IssuesListError } {
+    let s = serving(all, ref)?
+    if !s.writable { fail op_error(operation, "This issue belongs to a repository outside the selected project and cannot be changed from here.", .Some(.ReadOnly)) }
+    s
+}
+
+// ---- reads -----------------------------------------------------------------------------------------
+
+/// One issue as one tracker account sees it; the host's credential is the server's own.
+priv fn detail_key(s: Served, key: str) -> str {
+    let account: str = s.account.clone() ?? ""
+    std.text.lower("${s.tracker.kind} ${s.host} $account ${s.scope} $key")
+}
+
+priv fn to_detail(s: Served, issue: forge.IssueDetail) -> contracts.IssueDetail {
+    let i = issue.summary.clone()
+    contracts.IssueDetail {
+        tracker: contracts.IssueTrackerKind { value: s.tracker.kind.clone() },
+        host: s.host.clone(),
+        scope_: s.scope.clone(),
+        key: i.key,
+        display_key: i.display_key,
+        title: i.title,
+        url: i.url,
+        author: i.author,
+        state: i.state,
+        created_at: i.created_at,
+        updated_at: i.updated_at,
+        closed_at: i.closed_at,
+        assignees: i.assignees,
+        labels: i.labels,
+        comment_count: i.comment_count,
+        project_id: contracts.ProjectId { value: s.project.id.clone() },
+        project_title: s.project.title.clone(),
+        writable: s.writable,
+        capabilities: s.tracker.capabilities,
+        viewer_permissions: issue.viewer_permissions,
+        states: issue.states.clone(),
+        viewer: issue.viewer.clone(),
+        body: issue.body.clone(),
+        reactions: issue.reactions.clone(),
+        comments: issue.comments.clone(),
+        comment_audiences: issue.comment_audiences,
+        comments_cursor: issue.comments_cursor.clone(),
+        comments_unavailable: issue.comments_unavailable,
+        events: issue.events.clone(),
+        linked_pull_requests: issue.linked_pull_requests.clone(),
+    }
+}
+
+priv fn cached_detail(cache: std.sync.Shared<std.sync.Mutex<Details>>, s: Served, key: str) -> forge.IssueDetail needs { forge.Trackers, std.sys.Clock } fails { contracts.IssuesListError } {
+    let place = detail_key(s, key)
+    let since = core.now_ms()
+    while true {
+        let now = core.now_ms()
+        match std.sync.Shared.with_mutex(cache, { mut c => turn(mut c, place, since, now) }) {
+            .Have { detail } => return detail
+            .Failed { error } => fail error
+            .Wait => std.sys.Clock.sleep(std.time.millis(5))
+            .Load { token } => {
+                let read: Result<forge.IssueDetail, contracts.IssuesListError> = match (try forge.Trackers.get_issue(s.at(), key)) {
+                    .Ok(d) => .Ok(d.clone())
+                    .Err(e) => .Err(issue_error("detail", e))
+                }
+                let at = core.now_ms()
+                std.sync.Shared.with_mutex(cache, { mut c => landed(mut c, place, token, read, at) })
+                return match read { .Ok(d) => d.clone(), .Err(e) => fail e.clone() }
+            }
+        }
+    }
+    fail op_error("detail", "The issue tracker request failed.")
+}
+
+// ---- the listing -----------------------------------------------------------------------------------
+
+/// Lower case, so a scope keeps its cursor whichever project's spelling is read. Clients group by the
+/// leading host.
+priv fn cursor_key(s: Served) -> str {
+    let scope = std.text.lower(s.scope)
+    match s.account { .Some(a) => "${s.host} $a/$scope", .None => "${s.host} $scope" }
+}
+
+priv fn viewer_key(s: Served) -> str { match s.account { .Some(a) => "${s.host} $a", .None => s.host.clone() } }
+
+
+priv struct Read { priv served: Served, priv viewer: Option<Result<str, forge.HostError>>, priv cursor: Option<str> }
+
+priv fn read_viewer(s: Served, cancel: Option<core.Feed>) -> Result<str, forge.HostError> needs { forge.Trackers } { try forge.Trackers.viewer(s.at(false, cancel)) }
+
+priv fn read_scope(r: Read, input: contracts.IssueListInput, cancel: Option<core.Feed>) -> Result<forge.IssuePage, forge.HostError> needs { forge.Trackers } {
+    let viewer: str = ""
+    if r.viewer is .Some(known) {
+        match known { .Ok(v) => { viewer = v.clone() }, .Err(e) => return .Err(e.clone()) }
+    }
+    try forge.Trackers.list_issues(r.served.at(false, cancel), forge.IssueQuery {
+        involvement: input.involvement ?? .All,
+        viewer,
+        state: input.state,
+        limit: input.limit ?? DEFAULT_LIST_LIMIT,
+        query: input.query.clone(),
+        labels: input.labels.clone() ?? [],
+        assignee: input.assignee.clone(),
+        sort: input.sort ?? .Updated,
+        cursor: r.cursor.clone(),
+        refresh: input.refresh ?? false,
+    })
+}
+
+priv fn batches<T: std.Clone + std.Storable>(items: Vec<T>) -> Vec<Vec<T>> {
+    let out: Vec<Vec<T>> = []
+    let batch: Vec<T> = []
+    for item in items {
+        batch.push(item.clone())
+        if batch.len() == SCOPE_CONCURRENCY { out.push(std.mem.take(mut batch)) }
+    }
+    if !batch.is_empty() { out.push(batch) }
+    out
+}
+
+priv struct Sortable { priv entry: contracts.IssueListEntry, priv time: i64, priv text: str }
+
+priv fn newest_first(entries: Vec<contracts.IssueListEntry>, by_creation: bool) -> Vec<contracts.IssueListEntry> {
+    let keyed: Vec<Sortable> = []
+    for e in entries {
+        let text = if by_creation { e.created_at.clone() } else { e.updated_at.clone() }
+        keyed.push(Sortable { entry: e.clone(), time: forge.parse_date_ms(text) ?? std.i64.MIN, text })
+    }
+    keyed.sort_by { a, b => if a.time == b.time { b.text.cmp(a.text) } else { b.time.cmp(a.time) } }
+    [k.entry.clone() for k in keyed]
+}
+
+priv fn list_entry(s: Served, i: contracts.IssueSummary) -> contracts.IssueListEntry {
+    contracts.IssueListEntry {
+        tracker: contracts.IssueTrackerKind { value: s.tracker.kind.clone() },
+        host: s.host.clone(),
+        scope_: s.scope.clone(),
+        key: i.key.clone(),
+        display_key: i.display_key.clone(),
+        title: i.title.clone(),
+        url: i.url.clone(),
+        author: i.author.clone(),
+        state: i.state.clone(),
+        created_at: i.created_at.clone(),
+        updated_at: i.updated_at.clone(),
+        closed_at: i.closed_at.clone(),
+        assignees: i.assignees.clone(),
+        labels: i.labels.clone(),
+        comment_count: i.comment_count,
+        project_id: contracts.ProjectId { value: s.project.id.clone() },
+        project_title: s.project.title.clone(),
+    }
+}
+
+priv fn list_issues(all: Vec<forge.Tracker>, input: contracts.IssueListInput, cancel: Option<core.Feed>) -> contracts.IssueListResult needs { Projects, Bindings, forge.Trackers, std.tasks.Tasks } fails { contracts.IssuesListError } {
+    // Trackers name every host so a client narrowed to one can switch to another; only the narrowed
+    // host's scopes are read.
+    let project_id: Option<str> = match input.project_id { .Some(p) => .Some(p.value.clone()), .None => .None }
+    let listed = list_projects(all, Filter { project_id, exclude: [p.value.clone() for p in input.exclude_project_ids ?? []] })?
+    let host: Option<str> = match input.host { .Some(h) => .Some(std.text.lower(h.trim())), .None => .None }
+    // Worktrees of one repository are separate projects, and every repository of an Azure DevOps
+    // project shares its work items; read each scope once.
+    let scopes: Vec<Served> = []
+    let scope_keys: Set<str> = Set.new()
+    for s in listed.supported {
+        if host.is_some() && host != .Some(s.host.clone()) { continue }
+        if scope_keys.insert(cursor_key(s)) { scopes.push(s.clone()) }
+    }
+
+    // Every project counts once, including worktrees of a scope read once below and forks.
+    let trackers: Vec<contracts.IssueTrackerSummary> = []
+    let counted: Set<str> = Set.new()
+    for s in listed.supported {
+        if counted.insert("${s.host} ${s.project.id}") { count_tracker(mut trackers, s) }
+    }
+
+    // Only a narrowed listing compares against the signed-in account; "all" never reads it. A
+    // continuation names the scopes it wants; one not named has nothing to add.
+    let reads: Vec<Read> = []
+    let asked: Vec<Served> = []
+    let asked_keys: Vec<str> = []
+    let narrowed = !((input.involvement ?? .All) is .All)
+    for s in scopes {
+        let cursor: Option<str> = .None
+        if input.cursors is .Some(cursors) {
+            cursor = cursors.lookup(cursor_key(s))
+            if cursor.is_none() { continue }
+        }
+        if narrowed && !asked_keys.contains(viewer_key(s)) {
+            asked_keys.push(viewer_key(s))
+            asked.push(s.clone())
+        }
+        reads.push(Read { served: s.clone(), viewer: .None, cursor })
+    }
+    let viewer_reads: Map<str, Result<str, forge.HostError>> = Map.new()
+    for batch in batches(asked) {
+        let answers = std.tasks.par_map<Served, Result<str, forge.HostError>>(batch, { s => read_viewer(s, cancel) })
+        for i in 0..batch.len() { viewer_reads.insert(viewer_key(batch[i]), answers[i].clone()) }
+    }
+    let viewers: Map<str, str> = Map.new()
+    for key in asked_keys { if viewer_reads.lookup(key.clone()) is .Some(.Ok(v)) { viewers.insert(key.clone(), v) } }
+    if narrowed { for r in mut reads { r.viewer = viewer_reads.lookup(viewer_key(r.served)) } }
+
+    let entries: Vec<contracts.IssueListEntry> = []
+    let errors: Vec<contracts.IssueListProjectError> = []
+    let next_cursors: Map<str, str> = Map.new()
+    // Accounts of one tracker share its host: the host is unusable only when every account read failed
+    // for want of a tool or credential. Otherwise a failure stays its projects' error.
+    let unusable: Map<str, str> = Map.new()
+    let usable: Set<str> = Set.new()
+    for batch in batches(reads) {
+        let pages = std.tasks.par_map<Read, Result<forge.IssuePage, forge.HostError>>(batch, { r => read_scope(r, input, cancel) })
+        for i in 0..batch.len() {
+            let s = batch[i].served.clone()
+            let key = cursor_key(s)
+            match pages[i] {
+                .Err(e) => {
+                    if batch[i].cursor is .Some(c) { next_cursors.insert(key, c.clone()) }
+                    if is_unusable(e) { unusable.insert(viewer_key(s), tracker_detail(e)) } else { let _ = usable.insert(s.host.clone()) }
+                    // A fork or a multi-team binding reads several scopes; the failure names its own.
+                    let forked = false
+                    for other in listed.supported { if other.project.id == s.project.id && other.scope != s.scope { forked = true } }
+                    errors.push(contracts.IssueListProjectError {
+                        project_id: contracts.ProjectId { value: s.project.id.clone() },
+                        project_title: if forked { "${s.project.title} (${s.scope})" } else { s.project.title.clone() },
+                        message: tracker_detail(e),
+                    })
+                }
+                .Ok(page) => {
+                    let _ = usable.insert(s.host.clone())
+                    for item in page.items { entries.push(list_entry(s, item)) }
+                    if page.next_cursor is .Some(c) { next_cursors.insert(key, c.clone()) }
+                }
+            }
+        }
+    }
+    for t in mut trackers {
+        if usable.contains(t.host) { continue }
+        let refusal: Option<str> = .None
+        let every = false
+        for s in scopes {
+            if s.host != t.host { continue }
+            let why = unusable.lookup(viewer_key(s))
+            if why.is_none() {
+                every = false
+                break
+            }
+            every = true
+            if refusal.is_none() { refusal = why }
+        }
+        if every {
+            t.configured = false
+            t.detail = refusal
+        }
+    }
+    for u in listed.unimplemented {
+        let summary = contracts.IssueTrackerSummary {
+            tracker: contracts.IssueTrackerKind { value: u.tracker.clone() },
+            host: u.host.clone(),
+            project_count: u.project_ids.len().to_i64(),
+            capabilities: .None,
+            configured: false,
+            detail: .Some("Issues cannot be browsed for this host yet."),
+        }
+        put_tracker(mut trackers, summary)
+    }
+    contracts.IssueListResult {
+        viewers,
+        trackers,
+        entries: newest_first(entries, (input.sort ?? .Updated) is .Created),
+        errors,
+        next_cursors,
+        scopes: .Some([contracts.IssueScopeRef {
+            project_id: contracts.ProjectId { value: s.project.id.clone() },
+            tracker: contracts.IssueTrackerKind { value: s.tracker.kind.clone() },
+            host: .Some(s.host.clone()),
+            scope_: s.scope.clone(),
+        } for s in scopes]),
+    }
+}
+
+priv fn put_tracker(mut into: Vec<contracts.IssueTrackerSummary>, summary: contracts.IssueTrackerSummary) {
+    for i in 0..into.len() {
+        if into[i].host == summary.host {
+            into[i] = summary.clone()
+            return
+        }
+    }
+    into.push(summary.clone())
+}
+
+priv fn count_tracker(mut into: Vec<contracts.IssueTrackerSummary>, s: Served) {
+    for i in 0..into.len() {
+        if into[i].host == s.host {
+            into[i].project_count += 1
+            return
+        }
+    }
+    into.push(contracts.IssueTrackerSummary {
+        tracker: contracts.IssueTrackerKind { value: s.tracker.kind.clone() },
+        host: s.host.clone(),
+        project_count: 1,
+        capabilities: .Some(s.tracker.capabilities),
+        configured: true,
+        detail: .None,
+    })
+}
+
+// ---- links ----------------------------------------------------------------------------------------
+
+priv struct Standalone { priv tracker: forge.Tracker, priv link: forge.ParsedIssueUrl }
+
+priv fn standalone_url(all: Vec<forge.Tracker>, url: str) -> Option<Standalone> needs { forge.Trackers } {
+    for t in all {
+        if t.standalone.is_none() { continue }
+        if forge.Trackers.parse_issue_url(t.kind, url) is .Some(link) { return .Some(Standalone { tracker: t.clone(), link: link.clone() }) }
+    }
+    .None
+}
+
+/// A host whose hostname does not name it, such as GitHub Enterprise Server, is vouched for by a
+/// project on it.
+priv fn on_project_host(all: Vec<forge.Tracker>, value: str) -> Option<forge.IssueLink> needs { Projects, Bindings } fails { contracts.IssuesListError } {
+    let url = forge.web_url(value) ?? return .None
+    let listed = list_projects(all, Filter { host: .Some(url.host.clone()), authority: .Some(std.text.lower(forge.url_host(url))) })?
+    for s in listed.supported {
+        if forge.parse_issue_url(value, .Some(s.tracker.kind.clone())) is .Some(link) { return .Some(link.clone()) }
+    }
+    .None
+}
+
+priv fn prefer_first(from: Vec<Served>, preferred: Option<str>) -> Option<Served> {
+    for s in from { if preferred == .Some(s.project.id.clone()) { return .Some(s.clone()) } }
+    from.get_cloned(0)
+}
+
+/// The project that lends its checkout to a link, and the link as that project serves it.
+priv fn serve_link(from: Vec<Served>, scope: str, alias: Option<str>, preferred: Option<str>) -> Option<Served> {
+    let own = prefer_first([s.clone() for s in from if std.text.lower(s.scope) == std.text.lower(scope)], preferred)
+    if own.is_none() && alias.is_some() { own = prefer_first([s.clone() for s in from if alias == .Some(std.text.lower(s.scope))], preferred) }
+    if own is .Some(s) { return .Some(Served { writable: true, ..s.clone() }) }
+    match prefer_first(from, preferred) { .Some(s) => .Some(Served { scope: scope.clone(), writable: false, ..s }), .None => .None }
+}
+
+priv fn resolved_as(s: Served, key: str, issue: Option<forge.IssueDetail> = .None) -> Resolved {
+    Resolved {
+        project_id: s.project.id.clone(),
+        tracker: s.tracker.kind.clone(),
+        host: s.host.clone(),
+        scope: s.scope.clone(),
+        key: key.clone(),
+        writable: s.writable,
+        issue: match issue { .Some(i) => .Some(to_detail(s, i)), .None => .None },
+    }
+}
+
+/// Whether the tracker's own URL for the issue names the link's workspace.
+priv fn same_workspace(st: Standalone, url: str) -> bool needs { forge.Trackers } {
+    match forge.Trackers.parse_issue_url(st.tracker.kind, url) { .Some(c) => c.workspace == st.link.workspace, .None => false }
+}
+
+priv fn foreign_workspace() -> contracts.IssuesListError { op_error("resolveUrl", "This issue URL does not belong to the connected workspace.", .Some(.NotFound)) }
+
+priv fn resolve_link(all: Vec<forge.Tracker>, url: str, preferred: Option<str>) -> Resolved needs { Projects, Bindings, forge.Trackers } fails { contracts.IssuesListError } {
+    let git = forge.parse_issue_url(url)
+    let standalone: Option<Standalone> = if git.is_some() { .None } else { standalone_url(all, url) }
+    if git.is_none() && standalone.is_none() { git = on_project_host(all, url)? }
+    let tracker: str = ""
+    let link_host: str = ""
+    let scope: str = ""
+    let key: str = ""
+    let alias: Option<str> = .None
+    if git is .Some(g) {
+        tracker = g.kind.clone()
+        link_host = g.host.clone()
+        scope = g.scope.clone()
+        key = g.key.clone()
+        alias = g.scope_alias.clone()
+    } else if standalone is .Some(s) {
+        tracker = s.tracker.kind.clone()
+        link_host = s.link.host.clone()
+        scope = s.link.scope.clone()
+        key = s.link.key.clone()
+    } else {
+        fail op_error("resolveUrl", "This is not a recognised issue URL.", .Some(.NotFound))
+    }
+    // A link names its server's port; a binding does only when its remote or web URL did.
+    let authority: str = match forge.web_url(url) { .Some(u) => std.text.lower(forge.url_host(u)), .None => "" }
+    let listed = list_projects(all, Filter { host: .Some(link_host.clone()), authority: .Some(authority.clone()) })?
+    let on_host = [s.clone() for s in listed.supported if s.tracker.kind == tracker]
+    let on_authority = [s.clone() for s in on_host if s.host == authority]
+    let on_tracker = if on_authority.is_empty() { on_host } else { on_authority }
+    let .Some(st) = standalone else {
+        if serve_link(on_tracker, scope, alias, preferred) is .Some(s) { return resolved_as(s, key) }
+        fail op_error("resolveUrl", "No project in T3 Code is on $link_host. Add any $link_host project to read its issues.")
+    }
+    // Team keys repeat across workspaces, and each account reaches one: try the accounts in preference
+    // order, and keep the one whose own issue URL names the link's workspace. The exact team comes
+    // before a fallback.
+    let accounts: Vec<Option<str>> = []
+    for exact in [true, false] {
+        for chosen in [true, false] {
+            for s in on_tracker {
+                if exact && std.text.lower(s.scope) != std.text.lower(scope) { continue }
+                if chosen && preferred != .Some(s.project.id.clone()) { continue }
+                if !accounts.contains(s.account) { accounts.push(s.account.clone()) }
+            }
+        }
+    }
+    if accounts.is_empty() {
+        // No project is bound to the tracker: the caller's project, the No project included, reads the
+        // link with the environment's credential.
+        let project: str = preferred.clone() ?? fail unavailable(.TrackerUnsupported)
+        let ref = scope_ref(contracts.ProjectId { value: project }, contracts.IssueTrackerKind { value: tracker }, .None, scope)
+        let described = st.tracker.standalone ?? fail unavailable(.TrackerUnsupported)
+        let s = standalone_project(ref, st.tracker, described.host)?
+        let issue = told("resolveUrl", try forge.Trackers.get_issue(s.at(), key))?
+        if !same_workspace(st, issue.summary.url) { fail foreign_workspace() }
+        return resolved_as(s, key, .Some(issue))
+    }
+    let failure: Option<contracts.IssuesListError> = .None
+    for account in accounts {
+        let found = serve_link([s.clone() for s in on_tracker if s.account == account], scope, .None, preferred)
+        if found is .Some(s) {
+            match (try forge.Trackers.get_issue(forge.IssueScope { scope: scope.clone(), ..s.at() }, key)) {
+                .Err(e) => {
+                    // Another workspace's account not having the key is a miss, not why the link failed.
+                    let replace = match failure { .Some(f) => is_not_found(f), .None => true }
+                    if replace { failure = .Some(issue_error("resolveUrl", e)) }
+                }
+                .Ok(issue) => if same_workspace(st, issue.summary.url) { return resolved_as(s, key, .Some(issue.clone())) }
+            }
+        }
+    }
+    fail failure ?? foreign_workspace()
+}
+
+priv fn own_scope(all: Vec<forge.Tracker>, project_id: str, select: ScopeChoice) -> Resolved needs { Projects, Bindings } fails { contracts.IssuesListError } {
+    let supported = list_projects(all, Filter { project_id: .Some(project_id.clone()) })?.supported
+    if supported.is_empty() { fail unavailable(.TrackerUnsupported) }
+    if select.scope is .Some(named) {
+        let names: Vec<str> = []
+        for s in supported {
+            if std.text.lower(s.scope) == std.text.lower(named.trim()) { return resolved_as(s, "") }
+            if !names.contains(s.scope) { names.push(s.scope.clone()) }
+        }
+        fail op_error("scope", "This project does not track ${named.trim()}. Use one of: ${std.text.join(names, ", ")}.", .Some(.NotFound))
+    }
+    if select.key is .Some(key) {
+        for s in supported { if std.text.lower(key).starts_with("${std.text.lower(s.scope)}-") { return resolved_as(s, "") } }
+    }
+    resolved_as(supported[0], "")
+}
+
+// ---- the layer -------------------------------------------------------------------------------------
+
+priv fn fresh_details() -> std.sync.Shared<std.sync.Mutex<Details>> { std.sync.Shared.new_mutex<Details>(Details.new()) }
+
+/// After a write, the next read must see it.
+priv fn forget_detail(cache: std.sync.Shared<std.sync.Mutex<Details>>, s: Served, key: str) {
+    let place = detail_key(s, key)
+    std.sync.Shared.with_mutex(cache, { mut c => forgotten(mut c, place) })
+}
+
+priv fn check_update(c: contracts.IssueCapabilities, t: forge.Tracker, input: contracts.IssueUpdateInput) fails { contracts.IssuesListError } {
+    let words = input.title.is_some() || input.body.is_some()
+    if !words && input.labels.is_none() && input.assignees.is_none() { fail op_error("update", "Nothing to change.") }
+    if !t.has("update") { fail lacks("update", "edits") }
+    if words && !c.edit { fail lacks("update", "editing the title or body") }
+    if input.labels.is_some() && !c.labels { fail lacks("update", "labels") }
+    if input.assignees.is_some() && !c.assignees { fail lacks("update", "assignees") }
+}
+
+pub layer Issues.Live: Issues needs { Projects, Bindings, forge.Trackers, std.tasks.Tasks, std.sys.Clock } {
+    let all: Vec<forge.Tracker> = all_trackers()
+    let cache: std.sync.Shared<std.sync.Mutex<Details>> = fresh_details()
+
+    fn list(input: contracts.IssueListInput, cancel: Option<core.Feed>) -> contracts.IssueListResult fails { contracts.IssuesListError } { list_issues(all, input, cancel)? }
+    fn detail(input: contracts.IssueDetailInput) -> contracts.IssueDetail fails { contracts.IssuesListError } {
+        let s = serving(all, scope_ref(input.project_id, input.tracker, input.host, input.scope_))?
+        if input.refresh ?? false { forget_detail(cache, s, input.key) }
+        to_detail(s, cached_detail(cache, s, input.key)?)
+    }
+    fn link_metadata(input: contracts.IssueRef) -> forge.IssueLinkSummary fails { contracts.IssuesListError } {
+        let s = serving(all, scope_ref(input.project_id, input.tracker, input.host, input.scope_))?
+        if s.tracker.has("getIssueLink") { return told("detail", try forge.Trackers.issue_link(s.at(), input.key))? }
+        let i = told("detail", try forge.Trackers.get_issue(s.at(), input.key))?.summary
+        forge.IssueLinkSummary { title: i.title, url: i.url, display_key: i.display_key }
+    }
+    fn comments(input: contracts.IssueCommentsPageInput) -> contracts.IssueCommentsPage fails { contracts.IssuesListError } {
+        let s = serving(all, scope_ref(input.project_id, input.tracker, input.host, input.scope_))?
+        told("comments", try forge.Trackers.comments(s.at(), input.key, input.cursor))?
+    }
+    fn templates(input: contracts.IssueScopeRef) -> contracts.IssueTemplateList fails { contracts.IssuesListError } {
+        let s = serving(all, input)?
+        if !s.tracker.has("listTemplates") || !s.tracker.capabilities.templates { fail lacks("templates", "issue templates") }
+        told("templates", try forge.Trackers.templates(s.at()))?
+    }
+    fn candidates(input: contracts.IssueCandidatesInput) -> contracts.IssueCandidates fails { contracts.IssuesListError } {
+        let s = serving(all, scope_ref(input.project_id, input.tracker, input.host, input.scope_))?
+        let c = s.tracker.capabilities
+        if !s.tracker.has("listCandidates") || !(c.labels || c.assignees) { fail lacks("candidates", "labels or assignees") }
+        let words: str = (input.query ?? "").trim()
+        told("candidates", try forge.Trackers.candidates(s.at(true), if words.is_empty() { .None } else { .Some(words) }))?
+    }
+    fn create(input: contracts.IssueCreateInput) -> contracts.IssueCreateResult fails { contracts.IssuesListError } {
+        let s = writable(all, scope_ref(input.project_id, input.tracker, input.host, input.scope_), "create")?
+        if !s.tracker.has("create") || !s.tracker.capabilities.create { fail lacks("create", "filing issues") }
+        told("create", try forge.Trackers.create(s.at(true), forge.NewIssue { title: input.title.clone(), body: input.body.clone(), labels: input.labels.clone(), assignees: input.assignees.clone() }))?
+    }
+    fn comment(input: contracts.IssueCommentInput) fails { contracts.IssuesListError } {
+        let s = writable(all, scope_ref(input.project_id, input.tracker, input.host, input.scope_), "comment")?
+        if input.body.trim().is_empty() { fail op_error("comment", "A comment needs some text.") }
+        let internal = match input.audience { .Some(a) => a is .Internal, .None => false }
+        if internal && !(s.tracker.capabilities.internal_comments ?? false) { fail lacks("comment", "internal notes") }
+        if !s.tracker.has("comment") || !s.tracker.capabilities.comment { fail lacks("comment", "comments") }
+        let wrote = try forge.Trackers.comment(s.at(true), input.key, input.body, input.audience)
+        forget_detail(cache, s, input.key)
+        told("comment", wrote)?
+    }
+    fn update(input: contracts.IssueUpdateInput) fails { contracts.IssuesListError } {
+        let s = writable(all, scope_ref(input.project_id, input.tracker, input.host, input.scope_), "update")?
+        check_update(s.tracker.capabilities, s.tracker, input)?
+        let wrote = try forge.Trackers.update(s.at(true), input.key, forge.IssueChange { title: input.title.clone(), body: input.body.clone(), labels: input.labels.clone(), assignees: input.assignees.clone() })
+        forget_detail(cache, s, input.key)
+        told("update", wrote)?
+    }
+    fn set_state(input: contracts.IssueSetStateInput) fails { contracts.IssuesListError } {
+        let s = writable(all, scope_ref(input.project_id, input.tracker, input.host, input.scope_), "setState")?
+        if !s.tracker.has("setState") { fail lacks("setState", "changing an issue's state") }
+        let wrote = try forge.Trackers.set_state(s.at(true), input.key, input.state)
+        forget_detail(cache, s, input.key)
+        told("setState", wrote)?
+    }
+    fn react(input: contracts.IssueReactionInput) fails { contracts.IssuesListError } {
+        let s = writable(all, scope_ref(input.project_id, input.tracker, input.host, input.scope_), "react")?
+        if !s.tracker.has("setReaction") || !s.tracker.capabilities.reactions { fail lacks("react", "reactions") }
+        let wrote = try forge.Trackers.set_reaction(s.at(true), input.key, input.subject_id, input.content, input.reacted)
+        forget_detail(cache, s, input.key)
+        told("react", wrote)?
+    }
+    fn project_scope(project_id: str, select: ScopeChoice) -> Resolved fails { contracts.IssuesListError } { own_scope(all, project_id, select)? }
+    fn resolve_url(url: str, preferred: Option<str>) -> Resolved fails { contracts.IssuesListError } { resolve_link(all, url, preferred)? }
+}
