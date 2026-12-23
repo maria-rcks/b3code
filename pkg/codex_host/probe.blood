@@ -1,0 +1,358 @@
+/// Asks an installed Codex what it is: version, account, models, skills, config and usage, over one
+/// short-lived app-server. Ports `probeCodexAppServerProvider` and `probeCodexCliVersion`.
+///
+/// Covers [[Host]], [[ProbeInput]], [[Snapshot]], [[RateLimits]], [[run_probe]], [[cli_version]],
+/// [[app_server_launch]], [[read_skills]].
+namespace codex_host
+
+/// The machine as the server found it at startup.
+pub struct Host { pub home: str, pub cwd: str, pub env: agentproc.Env }
+
+pub fn Host.here() -> Host needs { std.sys.Fs, std.sys.ProcSys } {
+    let env = agentproc.Env.inherited()
+    Host { home: env.get("HOME") ?? "/", cwd: std.sys.Fs.resolve(".") ?? "/", env }
+}
+
+/// One way to run Codex. `home` is an expanded `CODEX_HOME`, or "" for Codex's own default.
+pub struct ProbeInput {
+    pub binary: str,
+    pub home: str = "",
+    /// Resolved with [[resolve_launch_args]].
+    pub launch_args: str = "",
+    pub cwd: str,
+    pub env: agentproc.Env,
+    /// Leaves out the login's usage, for accounts T3 Code manages itself.
+    pub skip_usage: bool = false,
+}
+
+const CONFIG_TIMEOUT_MS: u64 = 3_000
+const CATALOG_REFRESH_TIMEOUT_MS: u64 = 3_000
+const CATALOG_POLL_MS: u64 = 100
+/// Optional answers must be in before the deadline can discard the account.
+const DISCOVERY_MARGIN_MS: u64 = 250
+pub const PROBE_TIMEOUT_MS: i64 = 20_000
+const VERSION_TIMEOUT_MS: i64 = 4_000
+
+/// The command line and environment of `codex app-server`. Strict config first asks for the version.
+pub fn app_server_launch(i: ProbeInput) -> Launch needs { core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let version: Option<str> = if uses_strict_config(i.launch_args) { cli_version(i) } else { .None }
+    Launch { program: i.binary.clone(), args: app_server_args(i.launch_args, version), cwd: i.cwd.clone(), env: app_server_environment(i.env, i.home) }
+}
+
+/// `codex --version`, or `.None` when it fails, times out or prints something else.
+pub fn cli_version(i: ProbeInput) -> Option<str> needs { core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let env = app_server_environment(i.env, i.home)
+    let .Some(program) = find_executable(i.binary, i.cwd, env) else { return .None }
+    let ran = try core.run(core.Cmd {
+        program, args: ["--version"], cwd: i.cwd.clone(), env: .Some(env.entries.clone()),
+        timeout_ms: probe_timeout_ms(VERSION_TIMEOUT_MS, i.env).to_u64(), max_bytes: 8_388_608,
+    })
+    let .Ok(r) = ran else { return .None }
+    if r.code != 0 || r.truncated { return .None }
+    parse_cli_version(r.stdout.to_str() ?? "")
+}
+
+/// `codex-cli 0.159.0`, `codex-cli 0.160.0-alpha.1` or the npm CLI's bare `0.1.4161006`.
+pub fn parse_cli_version(output: str) -> Option<str> {
+    for line in output.split("\n") {
+        for word in line.replace("\t", " ").replace("\r", " ").split(" ") {
+            let text: str = if word.starts_with("v") { word[1..word.len()].clone() } else { word.clone() }
+            if is_version(text) { return .Some(text) }
+        }
+    }
+    .None
+}
+
+priv fn is_version(text: str) -> bool {
+    let cut: u64 = text.find("-") ?? text.len()
+    let core = text[0..cut].to_owned().split(".")
+    if core.len() != 3 { return false }
+    for part in core { if !all_digits(part) { return false } }
+    if cut == text.len() { return true }
+    for i in cut + 1..text.len() {
+        let c = text.byte(i)
+        if !contracts.is_alnum(c) && c != '.' && c != '-' { return false }
+    }
+    cut + 1 < text.len()
+}
+
+/// What `account/rateLimits/read` gave: its result, or why there is none.
+pub enum RateLimits { Read(std.json.Value), Failed(str) }
+
+/// Everything one probe learned.
+pub struct Snapshot {
+    pub account: AccountState,
+    pub endpoint: Option<str> = .None,
+    /// Only a confirmed native route may probe or publish the login's quota.
+    pub native_usage: bool = false,
+    pub rate_limits: Option<RateLimits> = .None,
+    pub version: Option<str> = .None,
+    /// `.None` when Codex did not list its models in time.
+    pub models: Option<Vec<contracts.ServerProviderModel>> = .None,
+    pub service_tier: str = "",
+    /// `.None` when `config/read` failed, so Codex's default program is unknown.
+    pub daybreak: Option<bool> = .None,
+    pub cyber_unavailable: bool = false,
+    pub skills: Vec<contracts.ServerProviderSkill> = [],
+}
+
+/// The optional questions, asked at once. Each field moves on its own as replies arrive.
+priv struct Discovery {
+    skills: Option<u64> = .None,
+    models: ModelStage,
+    config: ConfigStage,
+    deadline: u64,
+}
+
+priv enum ModelStage {
+    /// Reading pages. `again` is the second pass, whose timeout keeps the first list.
+    Listing { id: u64, until: u64, found: Vec<contracts.ServerProviderModel>, first: Option<Vec<contracts.ServerProviderModel>> }
+    /// Waiting for this Codex to refresh the shared cache for T3 Code's originator.
+    Refreshing { until: u64, next: u64, first: Vec<contracts.ServerProviderModel> }
+    Done
+}
+
+priv enum ConfigStage { Reading { id: u64, until: u64 }, Limits { id: u64 }, Done }
+
+/// Runs the whole conversation on a started server. `.None` when `deadline_ms` passed before the
+/// account was known. `started_ms` is the wall clock at spawn.
+pub fn run_probe(mut s: AppServer, i: ProbeInput, started_ms: i64, deadline_ms: u64) -> Option<Snapshot> needs { agentproc.Os, std.sys.Fs, std.sys.Clock, std.Log } fails { AppServerError } {
+    let .Some(hello) = s.initialize(deadline_ms)? else { return .None }
+    let .Some(reply) = s.call("account/read", "{}", deadline_ms)? else { return .None }
+    let out = Snapshot { account: read_account(reply)?, version: user_agent_version(hello.user_agent) }
+    if out.account.signed_out() {
+        out.models = .Some([])
+        return .Some(out)
+    }
+    let deadline = deadline_ms - DISCOVERY_MARGIN_MS
+    let d = Discovery {
+        deadline,
+        skills: .Some(s.send("skills/list", "{\"cwds\":[${std.json.encode(i.cwd.clone())}]}")?),
+        models: .Listing { id: s.send("model/list", "{}")?, until: deadline, found: [], first: .None },
+        config: .Reading { id: s.send("config/read", "{\"includeLayers\":false}")?, until: std.num.min(deadline, mono_ms() + CONFIG_TIMEOUT_MS) },
+    }
+    loop {
+        s.pump()
+        let now = mono_ms()
+        step_skills(mut s, mut d, mut out, i.cwd, now)?
+        step_models(mut s, mut d, mut out, hello.codex_home, started_ms, now)?
+        step_config(mut s, mut d, mut out, i.skip_usage, now)
+        if d.skills.is_none() && d.models is .Done && d.config is .Done { return .Some(out) }
+        let wait: u64 = if d.models is .Refreshing { .. } { CATALOG_POLL_MS } else { 1_000 }
+        s.wait(std.num.min(wait, std.num.max(1, next_deadline(d, now) - now)))
+    }
+}
+
+priv fn next_deadline(d: Discovery, now: u64) -> u64 {
+    let at: u64 = d.deadline
+    if d.config is .Reading { until, .. } { at = std.num.min(at, until) }
+    std.num.max(at, now)
+}
+
+/// The version in `T3 Code/0.180.0 (...)`.
+pub fn user_agent_version(agent: str) -> Option<str> {
+    for i in 0..agent.len() {
+        if agent.byte(i) != '/' { continue }
+        let end = i + 1
+        while end < agent.len() && agent.byte(end) != ' ' && !(agent.byte(end) >= 9 && agent.byte(end) <= 13) { end += 1 }
+        if end > i + 1 { return .Some(agent[i + 1..end].clone()) }
+    }
+    .None
+}
+
+priv fn step_skills(mut s: AppServer, mut d: Discovery, mut out: Snapshot, cwd: str, now: u64) fails { AppServerError } {
+    let .Some(id) = d.skills else { return }
+    match s.take(id) {
+        .Some(.Ok(v)) => {
+            out.skills = read_skills(v, cwd)?
+            d.skills = .None
+        }
+        .Some(.Err(e)) => fail e.clone()
+        .None => if now >= d.deadline { d.skills = .None }
+    }
+}
+
+priv fn step_models(mut s: AppServer, mut d: Discovery, mut out: Snapshot, codex_home: str, started_ms: i64, now: u64) needs { agentproc.Os, std.sys.Fs, std.sys.Clock, std.Log } fails { AppServerError } {
+    match d.models.clone() {
+        .Done => {}
+        .Listing { id, until, found, first } => match s.take(id) {
+            .Some(.Err(e)) => fail e.clone()
+            .Some(.Ok(v)) => {
+                let page = read_models(v)?
+                let all: Vec<contracts.ServerProviderModel> = found.clone()
+                for m in page.models { all.push(to_server_model(m)) }
+                if page.next is .Some(cursor) {
+                    d.models = .Listing { id: s.send("model/list", "{\"cursor\":${std.json.encode(cursor.clone())}}")?, until, found: all, first: first.clone() }
+                } else if first.is_none() && out.account.is_chatgpt() {
+                    // Every Codex client shares the cache file and the backend tailors the catalog to
+                    // the client, so list again once a write newer than this child lands.
+                    d.models = .Refreshing { until: std.num.min(d.deadline, now + CATALOG_REFRESH_TIMEOUT_MS), next: now, first: all }
+                } else {
+                    out.models = .Some(all)
+                    d.models = .Done
+                }
+            }
+            .None => if now >= until {
+                out.models = first.clone()
+                d.models = .Done
+            }
+        }
+        .Refreshing { until, next, first } => if now >= until {
+            std.Log.warn("Codex did not refresh its model catalog in time; using the cached catalog.")
+            out.models = .Some(first.clone())
+            d.models = .Done
+        } else if now >= next {
+            if (cache_fetched_at(codex_home) ?? started_ms - 1) >= started_ms {
+                d.models = .Listing { id: s.send("model/list", "{}")?, until: d.deadline, found: [], first: .Some(first.clone()) }
+            } else {
+                d.models = .Refreshing { until, next: now + CATALOG_POLL_MS, first: first.clone() }
+            }
+        }
+    }
+}
+
+priv fn cache_fetched_at(codex_home: str) -> Option<i64> needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(path_join(codex_home, "models_cache.json")) ?? ""
+    let parsed = try std.json.Value.parse(text)
+    let .Ok(v) = parsed else { return .None }
+    let .Some(at) = member(v, "fetched_at").as_str() else { return .None }
+    (try contracts.DateTime.parse(at)).ok().map { t => t.epoch_ms }
+}
+
+priv fn step_config(mut s: AppServer, mut d: Discovery, mut out: Snapshot, skip_usage: bool, now: u64) needs { agentproc.Os, std.Log } {
+    match d.config {
+        .Done => {}
+        .Reading { id, until } => match s.take(id) {
+            .Some(.Ok(v)) => read_config(mut s, mut d, mut out, member(v, "config"), skip_usage)
+            // A failed or slow config read leaves the route unknown, never the probe.
+            .Some(.Err(_)) => {
+                std.Log.debug("Codex config read failed.")
+                no_config(mut d, mut out)
+            }
+            .None => if now >= until { no_config(mut d, mut out) }
+        }
+        .Limits { id } => match s.take(id) {
+            .Some(.Ok(v)) => settle_limits(mut d, mut out, .Read(v.clone()))
+            .Some(.Err(e)) => settle_limits(mut d, mut out, .Failed(limits_failure(e)))
+            .None => if now >= d.deadline { settle_limits(mut d, mut out, .Failed(NO_USAGE_ANSWER)) }
+        }
+    }
+}
+
+pub const NO_USAGE_ANSWER: str = "Codex did not answer the usage request."
+
+priv fn settle_limits(mut d: Discovery, mut out: Snapshot, r: RateLimits) {
+    out.rate_limits = .Some(r.clone())
+    d.config = .Done
+}
+
+/// Without a config nothing rules out an API key with the cyber programs turned off.
+priv fn no_config(mut d: Discovery, mut out: Snapshot) {
+    out.cyber_unavailable = out.account.account is .Some(.ApiKey)
+    d.config = .Done
+}
+
+priv fn read_config(mut s: AppServer, mut d: Discovery, mut out: Snapshot, config: std.json.Value, skip_usage: bool) needs { agentproc.Os } {
+    if !config.is_object() { return no_config(mut d, mut out) }
+    out.endpoint = custom_endpoint(config)
+    out.service_tier = member(config, "service_tier").as_str() ?? ""
+    let cyber = cyber_config(config)
+    out.daybreak = .Some(cyber.0)
+    out.cyber_unavailable = out.account.account is .Some(.ApiKey) && cyber.1
+    out.native_usage = !skip_usage && spends_native_quota(out.account, config)
+    d.config = .Done
+    if !out.native_usage { return }
+    match (try s.send("account/rateLimits/read", "null")) {
+        .Ok(id) => d.config = .Limits { id }
+        .Err(e) => settle_limits(mut d, mut out, .Failed(limits_failure(e)))
+    }
+}
+
+/// `(daybreak, programs turned off for API keys)`. A part of the wrong type voids both.
+priv fn cyber_config(config: std.json.Value) -> (bool, bool) {
+    let daybreak = member(config, "daybreak")
+    let features = member(config, "features")
+    let programs = member(features, "api_key_cyber_access_programs")
+    let readable = (daybreak.is_null() || daybreak.is_bool()) && (features.is_null() || features.is_object()) && (programs.is_null() || programs.is_bool())
+    if !readable { return (false, false) }
+    (daybreak.as_bool() ?? false, !(programs.as_bool() ?? true))
+}
+
+priv struct ModelPage { models: Vec<CodexModel>, next: Option<str> }
+
+priv fn read_models(v: std.json.Value) -> ModelPage fails { AppServerError } {
+    try {
+        let cursor = maybe_str(v, "nextCursor")? ?? ""
+        ModelPage { models: [read_model(m)? for m in need_list(v, "data")?], next: if cursor.is_empty() { .None } else { .Some(cursor) } }
+    } catch { Shape => fail invalid_payload("model/list") }
+}
+
+priv fn read_model(m: std.json.Value) -> CodexModel fails { Shape } {
+    let _ = need_str(m, "id")?
+    let _ = need_str(m, "description")?
+    let _ = need_bool(m, "hidden")?
+    let effort = need_str(m, "defaultReasoningEffort")?
+    if effort.is_empty() { fail Shape {} }
+    let access = member(m, "availableAccessPrograms")
+    let cyber: Vec<str> = []
+    if !access.is_null() {
+        for p in need_list(access, "cyber")? {
+            let name = p.as_str() ?? ""
+            if name != "standard" && name != "daybreakBlue" && name != "daybreakRed" { fail Shape {} }
+            cyber.push(name)
+        }
+    }
+    CodexModel {
+        model: need_str(m, "model")?,
+        display_name: need_str(m, "displayName")?,
+        is_default: need_bool(m, "isDefault")?,
+        default_effort: effort,
+        efforts: [need_str(e, "reasoningEffort")? for e in need_list(m, "supportedReasoningEfforts")?],
+        speed_tiers: [text_of(t)? for t in need_list(m, "additionalSpeedTiers", true)?],
+        service_tiers: [ServiceTier { id: need_str(t, "id")?, name: need_str(t, "name")?, description: need_str(t, "description")? } for t in need_list(m, "serviceTiers", true)?],
+        default_tier: maybe_str(m, "defaultServiceTier")?,
+        cyber_programs: cyber,
+    }
+}
+
+priv fn text_of(v: std.json.Value) -> str fails { Shape } {
+    let .Some(s) = v.as_str() else { fail Shape {} }
+    s
+}
+
+/// The skills Codex lists for `cwd`, or every entry's when none names it.
+pub fn read_skills(v: std.json.Value, cwd: str) -> Vec<contracts.ServerProviderSkill> fails { AppServerError } {
+    try { parse_skills(v, cwd)? } catch { Shape => fail invalid_payload("skills/list") }
+}
+
+priv fn parse_skills(v: std.json.Value, cwd: str) -> Vec<contracts.ServerProviderSkill> fails { Shape } {
+    let all: Vec<contracts.ServerProviderSkill> = []
+    let mine: Option<Vec<contracts.ServerProviderSkill>> = .None
+    for entry in need_list(v, "data")? {
+        let _ = need_list(entry, "errors")?
+        let skills = [read_skill(k)? for k in need_list(entry, "skills")?]
+        if need_str(entry, "cwd")? == cwd && mine.is_none() { mine = .Some(skills.clone()) }
+        for k in skills { all.push(k.clone()) }
+    }
+    mine ?? all
+}
+
+priv fn filled(s: Option<str>) -> Option<str> { if (s ?? "").is_empty() { .None } else { s.clone() } }
+
+priv fn read_skill(k: std.json.Value) -> contracts.ServerProviderSkill fails { Shape } {
+    let scope_ = need_str(k, "scope")?
+    if !has_text(["user", "repo", "system", "admin"], scope_) { fail Shape {} }
+    let face = member(k, "interface")
+    if !face.is_null() && !face.is_object() { fail Shape {} }
+    let own = maybe_str(k, "shortDescription")?
+    let shown = maybe_str(face, "shortDescription")?
+    contracts.ServerProviderSkill {
+        name: need_str(k, "name")?,
+        path: need_str(k, "path")?,
+        enabled: need_bool(k, "enabled")?,
+        description: filled(.Some(need_str(k, "description")?)),
+        scope_: .Some(scope_),
+        display_name: filled(maybe_str(face, "displayName")?),
+        short_description: filled(if own.is_some() { own } else { shown }),
+    }
+}

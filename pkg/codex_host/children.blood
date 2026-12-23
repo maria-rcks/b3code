@@ -1,0 +1,290 @@
+/// The app-server children that outlive one call: a warm helper per provider instance, which answers
+/// skills and usage without starting Codex again, and children on their way out.
+///
+/// Callers share a helper. Each pumps it under the lock and waits for its descriptors outside it, so
+/// requests overlap and no thread belongs to a helper. `codex_host.sweep` runs only while there are
+/// children: it retires helpers idle for 30 seconds (they hold the user's binary open) and stops the
+/// retired ones. Ports `makeCodexAppServerHelper` and `stopCodexAfterStartupWork`.
+///
+/// Covers [[Children]], [[Children.Live]], [[Children.Loops]], [[Lease]], [[lease]], [[close_lease]].
+namespace codex_host
+
+const HELPER_IDLE_MS: u64 = 30_000
+/// Codex runs git, and ssh for ssh URLs, at launch. Stopping it mid-fetch strands ssh in an agent request.
+const STARTUP_WORK_MS: u64 = 60_000
+const BUSY_CHECK_MS: u64 = 500
+const SWEEP_MS: i64 = 100
+const SWEEP: str = "codex_host.sweep"
+
+pub shareable service Children {
+    /// Stops a child without making the caller wait. `finish_work` first lets what it started end.
+    fn retire(move s: AppServer, finish_work: bool)
+    /// The owner's running helper, if it was launched as `identity`. One that was not is retired.
+    fn find(owner: str, identity: str) -> Option<u64>
+    /// Makes `s`, whose `initialize` is request `hello`, the owner's helper. A helper that got there
+    /// first wins.
+    fn adopt(owner: str, identity: str, move s: AppServer, hello: u64) -> u64
+    /// Reads what the helper sent. `true` once it is initialized.
+    fn step(id: u64) -> bool fails { AppServerError }
+    fn send(id: u64, method: str, params: str) -> u64 fails { AppServerError }
+    fn take(id: u64, request: u64) -> Option<Result<std.json.Value, AppServerError>>
+    fn watches(id: u64) -> Vec<agentproc.Watch>
+    fn release(id: u64)
+    /// Retires the owner's helper once nobody uses it: its login or binary may have changed.
+    fn discard(owner: str)
+    /// One round of upkeep. `false` once no child is left.
+    fn sweep() -> bool
+    fn close_all()
+}
+
+priv struct Helper {
+    id: u64, owner: str, identity: str, server: AppServer, hello: u64, ready: bool = false,
+    users: u64 = 1, idle_since: u64 = 0,
+    /// Nobody new may use it.
+    discarded: bool = false,
+}
+
+priv struct Leaving { server: AppServer, work_until: u64, next_check: u64 }
+
+priv struct Nursery { next: u64 = 1, helpers: Vec<Helper> = [], leaving: Vec<Leaving> = [], sweeping: bool = false }
+
+pub layer Children.Live: Children needs { agentproc.Os, core.Spawner, std.sys.Fs, std.sys.Clock } {
+    let st: std.sync.Shared<std.sync.Mutex<Nursery>> = nursery()
+
+    fn retire(move s: AppServer, finish_work: bool) {
+        let child = leaving(move s, finish_work)
+        let wake = std.sync.Shared.with_mutex(st, { mut n => add_leaving(mut n, child.clone()) })
+        if wake { core.Spawner.start(SWEEP, "") }
+    }
+    fn find(owner: str, identity: str) -> Option<u64> { std.sync.Shared.with_mutex(st, { mut n => find_helper(mut n, owner, identity) }) }
+    fn adopt(owner: str, identity: str, move s: AppServer, hello: u64) -> u64 {
+        let helper = Helper { id: 0, owner: owner.clone(), identity: identity.clone(), server: move s, hello }
+        let (id, wake): (u64, bool) = std.sync.Shared.with_mutex(st, { mut n => adopt_helper(mut n, helper.clone()) })
+        if wake { core.Spawner.start(SWEEP, "") }
+        id
+    }
+    fn step(id: u64) -> bool fails { AppServerError } {
+        let r = std.sync.Shared.with_mutex(st, { mut n => step_helper(mut n, id) })
+        match r { .Ok(ready) => ready, .Err(e) => fail e.clone() }
+    }
+    fn send(id: u64, method: str, params: str) -> u64 fails { AppServerError } {
+        let r = std.sync.Shared.with_mutex(st, { mut n => send_helper(mut n, id, method, params) })
+        match r { .Ok(request) => request, .Err(e) => fail e.clone() }
+    }
+    fn take(id: u64, request: u64) -> Option<Result<std.json.Value, AppServerError>> {
+        std.sync.Shared.with_mutex(st, { mut n => take_helper(mut n, id, request) })
+    }
+    fn watches(id: u64) -> Vec<agentproc.Watch> { std.sync.Shared.with_mutex(st, { mut n => watch_helper(n, id) }) }
+    fn release(id: u64) { std.sync.Shared.with_mutex(st, { mut n => release_helper(mut n, id) }) }
+    fn discard(owner: str) { std.sync.Shared.with_mutex(st, { mut n => discard_helpers(mut n, owner) }) }
+    fn sweep() -> bool { std.sync.Shared.with_mutex(st, { mut n => sweep_nursery(mut n) }) }
+    fn close_all() { std.sync.Shared.with_mutex(st, { mut n => close_nursery(mut n) }) }
+}
+
+priv fn nursery() -> std.sync.Shared<std.sync.Mutex<Nursery>> { std.sync.Shared.new_mutex<Nursery>(Nursery {}) }
+
+priv fn leaving(move s: AppServer, finish_work: bool) -> Leaving needs { std.sys.Clock } {
+    let now = mono_ms()
+    Leaving { server: move s, work_until: if finish_work { now + STARTUP_WORK_MS } else { 0 }, next_check: now }
+}
+
+/// Whether the sweeper has to be started.
+priv fn wake_sweeper(mut n: Nursery) -> bool {
+    let start = !n.sweeping
+    n.sweeping = true
+    start
+}
+
+priv fn add_leaving(mut n: Nursery, move child: Leaving) -> bool {
+    n.leaving.push(move child)
+    wake_sweeper(mut n)
+}
+
+priv fn at(n: Nursery, id: u64) -> Option<u64> {
+    for i in 0..n.helpers.len() { if n.helpers[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn find_helper(mut n: Nursery, owner: str, identity: str) -> Option<u64> needs { std.sys.Clock } {
+    for h in mut n.helpers {
+        if h.owner != owner || h.discarded { continue }
+        if h.identity == identity && h.server.ended().is_none() {
+            h.users += 1
+            return .Some(h.id)
+        }
+        h.discarded = true
+    }
+    .None
+}
+
+priv fn adopt_helper(mut n: Nursery, move h: Helper) -> (u64, bool) needs { std.sys.Clock } {
+    if find_helper(mut n, h.owner, h.identity) is .Some(id) {
+        let wake = add_leaving(mut n, leaving(h.server.clone(), false))
+        return (id, wake)
+    }
+    let id = n.next
+    n.next += 1
+    h.id = id
+    n.helpers.push(move h)
+    (id, wake_sweeper(mut n))
+}
+
+const GONE: AppServerError = .Transport { operation: "read-input-stream" }
+
+priv fn step_helper(mut n: Nursery, id: u64) -> Result<bool, AppServerError> needs { agentproc.Os, std.sys.Clock } {
+    let .Some(i) = at(n, id) else { return .Err(GONE.clone()) }
+    n.helpers[i].server.pump()
+    if n.helpers[i].ready { return .Ok(true) }
+    let request = n.helpers[i].hello
+    match n.helpers[i].server.take(request) {
+        .None => .Ok(false)
+        .Some(.Err(e)) => .Err(e.clone())
+        .Some(.Ok(v)) => {
+            let read = try read_initialized(v)
+            if read is .Err(e) { return .Err(e.clone()) }
+            n.helpers[i].server.notify("initialized")
+            n.helpers[i].ready = true
+            .Ok(true)
+        }
+    }
+}
+
+priv fn send_helper(mut n: Nursery, id: u64, method: str, params: str) -> Result<u64, AppServerError> needs { agentproc.Os } {
+    let .Some(i) = at(n, id) else { return .Err(GONE.clone()) }
+    try { n.helpers[i].server.send(method, params)? }
+}
+
+priv fn take_helper(mut n: Nursery, id: u64, request: u64) -> Option<Result<std.json.Value, AppServerError>> {
+    let .Some(i) = at(n, id) else { return .Some(.Err(GONE.clone())) }
+    n.helpers[i].server.take(request)
+}
+
+priv fn watch_helper(n: Nursery, id: u64) -> Vec<agentproc.Watch> {
+    let .Some(i) = at(n, id) else { return [] }
+    n.helpers[i].server.watches()
+}
+
+priv fn release_helper(mut n: Nursery, id: u64) needs { std.sys.Clock } {
+    let .Some(i) = at(n, id) else { return }
+    n.helpers[i].users -= 1
+    n.helpers[i].idle_since = mono_ms()
+}
+
+priv fn discard_helpers(mut n: Nursery, owner: str) { for h in mut n.helpers { if h.owner == owner { h.discarded = true } } }
+
+priv fn sweep_nursery(mut n: Nursery) -> bool needs { agentproc.Os, std.sys.Fs, std.sys.Clock } {
+    let now = mono_ms()
+    let i: u64 = 0
+    while i < n.helpers.len() {
+        let unused = n.helpers[i].users == 0
+        // What nobody reads must not fill the pipe, and an exit has to be noticed.
+        if unused { n.helpers[i].server.pump() }
+        let over = n.helpers[i].discarded || n.helpers[i].server.ended().is_some() || now - n.helpers[i].idle_since >= HELPER_IDLE_MS
+        if !(unused && over) { i += 1; continue }
+        let h = (try n.helpers.swap_remove(i))
+        if move h is .Ok(gone) { n.leaving.push(leaving(gone.server, false)) }
+    }
+    i = 0
+    while i < n.leaving.len() {
+        if leave(mut n.leaving[i], now) { let _ = try n.leaving.swap_remove(i) } else { i += 1 }
+    }
+    n.sweeping = !n.helpers.is_empty() || !n.leaving.is_empty()
+    n.sweeping
+}
+
+/// Moves one retired child on. `true` once it is gone.
+priv fn leave(mut l: Leaving, now: u64) -> bool needs { agentproc.Os, std.sys.Fs, std.sys.Clock } {
+    if now < l.work_until {
+        l.server.pump()
+        if now < l.next_check { return false }
+        l.next_check = now + BUSY_CHECK_MS
+        if l.server.is_busy() { return false }
+        l.work_until = 0
+    }
+    l.server.stopping()
+}
+
+priv fn close_nursery(mut n: Nursery) needs { agentproc.Os } {
+    for h in mut n.helpers { h.server.kill() }
+    for l in mut n.leaving { l.server.kill() }
+    n.helpers.clear()
+    n.leaving.clear()
+}
+
+pub layer Children.Loops: core.Loops needs { core.Loops, Children, std.tasks.Tasks } {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: SWEEP, on_demand: true })
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) {
+        if name != SWEEP { return core.Loops.run(name, arg) }
+        while Children.sweep() {
+            if (try std.tasks.sleep(std.time.millis(SWEEP_MS))) is .Err(_) {
+                Children.close_all()
+                return
+            }
+        }
+    }
+}
+
+/// The right to use a helper until [[close_lease]].
+@derive(Copy)
+pub struct Lease { pub id: u64 }
+
+/// The owner's helper for this way of running Codex, started when there is none. `.None` once the
+/// deadline passed before it was ready.
+pub fn lease(owner: str, i: ProbeInput, deadline_ms: u64) -> Option<Lease> needs { Children, agentproc.Os, core.Bus, std.sys.Fs, std.sys.Clock } fails { AppServerError } {
+    let parts: Vec<str> = [i.binary.clone(), i.home.clone(), i.launch_args.clone()]
+    for e in i.env.entries { parts.push(e.clone()) }
+    let identity = std.json.encode(move parts)
+    let found = Children.find(owner, identity)
+    let id: u64 = 0
+    if found is .Some(running) { id = running } else {
+        let s = AppServer.start(app_server_launch(i))?
+        let hello = s.send("initialize", initialize_params())?
+        id = Children.adopt(owner, identity, move s, hello)
+    }
+    let l = Lease { id }
+    loop {
+        match (try Children.step(id)) {
+            .Ok(true) => return .Some(l)
+            .Ok(false) => {}
+            .Err(e) => {
+                abandon(owner, l)
+                fail e.clone()
+            }
+        }
+        let now = mono_ms()
+        if now >= deadline_ms {
+            close_lease(l)
+            return .None
+        }
+        wait_for(Children.watches(id), std.num.min(deadline_ms - now, 250))
+    }
+}
+
+pub fn close_lease(l: Lease) needs { Children } { Children.release(l.id) }
+
+/// A failed helper keeps failing, so the next caller gets a new one.
+pub fn abandon(owner: str, l: Lease) needs { Children } {
+    Children.discard(owner)
+    Children.release(l.id)
+}
+
+/// The reply, or `.None` once `deadline_ms` passed.
+pub fn Lease.reply(l: Lease, request: u64, deadline_ms: u64) -> Option<std.json.Value> needs { Children, std.os.Libc, std.sys.Clock } fails { AppServerError } {
+    loop {
+        let _ = Children.step(l.id)?
+        if Children.take(l.id, request) is .Some(r) {
+            match r { .Ok(v) => return .Some(v.clone()), .Err(e) => fail e.clone() }
+        }
+        let now = mono_ms()
+        if now >= deadline_ms { return .None }
+        // Another caller may read this reply off the pipe, which wakes nobody here.
+        wait_for(Children.watches(l.id), std.num.min(deadline_ms - now, 100))
+    }
+}
+
+pub fn Lease.call(l: Lease, method: str, params: str, deadline_ms: u64) -> Option<std.json.Value> needs { Children, std.os.Libc, std.sys.Clock } fails { AppServerError } {
+    l.reply(Children.send(l.id, method, params)?, deadline_ms)?
+}
