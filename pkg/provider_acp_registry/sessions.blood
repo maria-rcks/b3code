@@ -1,0 +1,302 @@
+/// An agent's own sessions and model providers, seen from a project: which T3 thread holds which
+/// session, bringing a session in, and the checks before each operation (`AcpRegistrySessions.ts` and
+/// the handlers in `ws.ts`).
+///
+/// Covers [[session_method]] and what it calls.
+namespace provider_acp_registry
+
+const HISTORY_MS: u64 = 120_000
+
+priv fn refused(reason: contracts.AcpRegistryOperationErrorReason, message: str) -> contracts.AcpRegistryOperationError { operation_error(reason, message) }
+
+pub bundle SessionHost = {
+    ProbeHost, SignInHost, SessionPages, policy.Policy, providers.Registry, projects.Projects, projects.Threads, projects.Managed,
+    orch_model.EventSink, store.Store, vcs.Lines, core.Spawner, std.sys.Process,
+}
+
+priv fn project_root(id: str) -> str needs { SessionHost } fails { contracts.AcpRegistryOperationError } {
+    match (try projects.Projects.get(id, false)) {
+        .Ok(.Some(p)) => p.workspace_root.clone()
+        .Ok(.None) => fail refused(.ProjectNotFound, "Project $id was not found.")
+        .Err(_) => fail refused(.ProjectNotFound, "Project $id is unavailable.")
+    }
+}
+
+/// The instance to open in `cwd`, and its last status.
+priv struct Managing { t: Target, seen: contracts.ServerProvider }
+
+priv fn managing(id: str, cwd: str) -> Managing needs { SessionHost } fails { contracts.AcpRegistryOperationError } {
+    let ask: providers.Ask = providers.Registry.ask(id) ?? fail refused(.InstanceNotFound, "Provider instance $id was not found.")
+    // An instance the policy leaves out does not exist for this.
+    if !policy.Policy.is_driver_allowed(ask.instance.driver) { fail refused(.InstanceNotFound, "Provider instance $id was not found.") }
+    if ask.instance.driver != DRIVER { fail refused(.SessionListUnsupported, "Provider instance $id does not expose ACP session management.") }
+    let t = match (try target_of(ask.instance)) { .Ok(x) => x.clone(), .Err(_) => fail refused(.InstanceNotFound, "Provider instance $id was not found.") }
+    t.cwd = cwd.clone()
+    for json in providers.Registry.snapshots() {
+        if !json.contains(id) { continue }
+        let p = try contracts.decode<contracts.ServerProvider>(json)
+        if p is .Ok(seen) && seen.instance_id.value == id { return Managing { t, seen: seen.clone() } }
+    }
+    fail refused(.InstanceNotFound, "Provider instance $id was not found.")
+}
+
+// ---- threads
+
+const OWNER_SQL: str = "SELECT provider.thread_id FROM orchestration_v2_projection_provider_threads AS provider JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = provider.thread_id WHERE provider.driver = 'acpRegistry' AND provider.provider_instance_id = ?1 AND json_extract(provider.payload_json, '$$.nativeThreadRef.nativeId') = ?2 AND thread.deleted_at IS NULL ORDER BY thread.updated_at DESC LIMIT 1"
+const SHELL_SQL: str = "SELECT t.project_id, json_extract(t.payload_json, '$$.historyOrigin'), EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id) FROM orchestration_v2_projection_threads t WHERE t.thread_id = ? AND t.deleted_at IS NULL"
+
+/// The thread that holds a native session.
+struct Holder { thread_id: str, project_id: str, pending: bool, recorded: bool }
+
+/// A thread made for the session by its id alone may lack the record that ties it to the session.
+fn find_holder(mut d: db.Db, instance: str, session: str) -> Option<Holder> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let owner = db.query(mut d, OWNER_SQL, [db.text(instance), db.text(session)])?
+    let recorded = !owner.is_empty()
+    let id: str = if recorded { owner.text(0, 0) } else { orch_model.thread_from_provider_thread_id(DRIVER, .Some(instance.clone()), session) }
+    let found = db.query(mut d, SHELL_SQL, [db.text(id)])?
+    if found.is_empty() { return .None }
+    // Once a turn ran, the native session also holds that turn's messages.
+    .Some(Holder { thread_id: id, project_id: found.text(0, 0), pending: found.text(0, 1) != "v1_import" && found.int(0, 2) == 0, recorded })
+}
+
+priv fn holder(instance: str, session: str, reason: contracts.AcpRegistryOperationErrorReason, otherwise: str) -> Option<Holder> needs { store.Store, std.sys.Fs, std.sys.Clock } fails { contracts.AcpRegistryOperationError } {
+    match (try store.read { mut d => find_holder(mut d, instance, session)? }) { .Ok(h) => h.clone(), .Err(_) => fail refused(reason, otherwise) }
+}
+
+priv fn holders(mut d: db.Db, instance: str, sessions: Vec<contracts.AcpRegistrySession>) -> Vec<Option<Holder>> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let out: Vec<Option<Holder>> = []
+    for s in sessions { out.push(find_holder(mut d, instance, s.session_id)?) }
+    out
+}
+
+// ---- the operations
+
+/// A read never installs or first-starts an agent: only one that was probed says it can list.
+fn list_sessions(input: contracts.AcpRegistryListSessionsInput) -> contracts.AcpRegistryListSessionsResult needs { SessionHost } fails { contracts.AcpRegistryOperationError } {
+    let root = project_root(input.project_id.value)?
+    let m = managing(input.instance_id.value, root)?
+    if !(m.seen.native_sessions is .Some(n) && n.can_list) { fail refused(.SessionListUnsupported, "The ACP agent does not advertise session listing.") }
+    let id = input.instance_id.value.clone()
+    let page = match SessionPages.start(id, root, input.cursor) {
+        .Rest(rest) => SessionPages.page(id, root, rest)
+        .Expired => fail refused(.ProbeFailed, "The ACP session list expired. List sessions again.")
+        .Ask => SessionPages.page(id, root, list_native_sessions(m.t, input.cursor)?)
+    }
+    let found = match (try store.read { mut d => holders(mut d, id, page.sessions)? }) { .Ok(l) => l.clone(), .Err(_) => fail refused(.SessionImportFailed, "Could not inspect existing imported ACP sessions.") }
+    for i in 0..page.sessions.len() {
+        if found[i] is .Some(h) {
+            page.sessions[i].imported_thread_id = .Some(contracts.ThreadId { value: h.thread_id.clone() })
+            if h.pending { page.sessions[i].native_history_pending = .Some(true) }
+        }
+    }
+    page
+}
+
+/// Brings a session in as a thread with its history. A thread that still lacks its history gets it.
+fn import_session(input: contracts.AcpRegistryImportSessionInput) -> contracts.AcpRegistryImportSessionResult needs { SessionHost } fails { contracts.AcpRegistryOperationError } {
+    let root = project_root(input.project_id.value)?
+    let m = managing(input.instance_id.value, root)?
+    if !(m.seen.native_sessions is .Some(n) && (n.can_load || n.can_resume)) { fail refused(.SessionResumeUnsupported, "The ACP agent cannot load or resume native sessions.") }
+    let id = input.instance_id.value.clone()
+    if holder(id, input.session_id, .SessionImportFailed, "Could not inspect the imported ACP session mapping.")? is .Some(h) {
+        // An id alone does not prove that a thread of another project holds this session.
+        if (!h.recorded && h.project_id != input.project_id.value) || !h.pending { return contracts.AcpRegistryImportSessionResult { thread_id: contracts.ThreadId { value: h.thread_id.clone() }, imported: false } }
+        bring_history(m.t, h.thread_id, input.session_id)?
+        return contracts.AcpRegistryImportSessionResult { thread_id: contracts.ThreadId { value: h.thread_id.clone() }, imported: true }
+    }
+    let made = try create_thread(m, input, root)
+    let thread: str = match made {
+        .Ok(t) => t.clone()
+        .Err(_) => {
+            if holder(id, input.session_id, .SessionImportFailed, "Could not inspect the imported ACP session after launch failed.")? is .Some(h) && h.recorded { return contracts.AcpRegistryImportSessionResult { thread_id: contracts.ThreadId { value: h.thread_id.clone() }, imported: false } }
+            fail refused(.SessionImportFailed, "Could not create a T3 thread for the ACP session.")
+        }
+    }
+    // The thread stays without its history when this fails, so importing again repairs it.
+    bring_history(m.t, thread, input.session_id)?
+    contracts.AcpRegistryImportSessionResult { thread_id: contracts.ThreadId { value: thread }, imported: true }
+}
+
+priv fn create_thread(m: Managing, input: contracts.AcpRegistryImportSessionInput, root: str) -> str needs { SessionHost } fails { projects.ThreadsError } {
+    let thread = orch_model.new_thread_id(.Some(input.project_id.value.clone()))
+    let title: str = if input.title is .Some(.Some(t)) { t.clone() } else { "Imported ACP session" }
+    let model: str = if m.seen.models.is_empty() { "default" } else { m.seen.models[0].slug.clone() }
+    for x in m.seen.models {
+        if x.is_default ?? false {
+            model = x.slug.clone()
+            break
+        }
+    }
+    let folder: Option<str> = match (try projects.Managed.folder_for_thread(input.project_id.value, thread, title)) { .Ok(f) => f.clone(), .Err(e) => fail projects.ThreadsError { why: e.message.clone() } }
+    let branch: Option<str> = if folder.is_some() { .None } else { vcs.current_branch(root) }
+    if branch == .Some("") { branch = .None }
+    projects.Threads.dispatch(.ThreadCreate(contracts.OrchestrationV2CommandThreadCreate {
+        created_by: .User, creation_source: .Web,
+        command_id: contracts.CommandId { value: core.uuid() }, thread_id: contracts.ThreadId { value: thread.clone() }, project_id: input.project_id.clone(), title,
+        model_selection: contracts.ModelSelection { instance_id: input.instance_id.clone(), model },
+        runtime_mode: .ApprovalRequired, interaction_mode: .Default, branch, worktree_path: folder,
+        imported_native_thread: .Some(contracts.OrchestrationV2CommandThreadCreateImportedNativeThread {
+            ref: contracts.OrchestrationV2CommandThreadCreateImportedNativeThreadRef { driver: contracts.ProviderDriverKind { value: DRIVER }, native_id: input.session_id.clone() },
+            metadata: .Some(contracts.OrchestrationV2ProviderThreadNativeMetadata { item_identity_version: true, title: input.title.clone(), updated_at: input.updated_at.clone() }),
+        }),
+    }))?
+    thread
+}
+
+/// Reads the session's history from the agent and writes it into the thread, unless a turn ran meanwhile.
+priv fn bring_history(t: Target, thread: str, session: str) needs { SessionHost } fails { contracts.AcpRegistryOperationError } {
+    let failed = refused(.SessionImportFailed, "Could not import the ACP session history.")
+    failed.thread_id = .Some(contracts.ThreadId { value: thread.clone() })
+    let here = t.clone()
+    match (try projects.Threads.shell(thread)) {
+        .Ok(.Some(s)) => if s.worktree_path is .Some(folder) { here.cwd = folder.clone() }
+        .Ok(.None) => {}
+        .Err(_) => fail failed
+    }
+    let key = t.settings.agent_key(t.instance_id)
+    Coordinator.begin_foreground(key)
+    let got: Option<Vec<Said>> = try history_of(here, session)
+    Coordinator.end_foreground(key)
+    let said: Vec<Said> = got ?? fail failed
+    let written: Option<bool> = try write_history(t.instance_id, thread, session, said)
+    if written.is_none() { fail failed }
+}
+
+priv fn history_of(t: Target, session: str) -> Vec<Said> needs { ProbeHost } fails { AgentError, contracts.AcpRegistryOperationError } {
+    let launch = resolve_target(t, t.env)?
+    defer launch.close()
+    let a = AgentLink.start(launch, t.instance_id, "t3-code-session-manager")?
+    let said = try a.read_history(session, within(HISTORY_MS))
+    a.stop()
+    match said { .Ok(l) => l.clone(), .Err(e) => fail e.clone() }
+}
+
+priv fn stored_thread(mut d: db.Db, id: str) -> Option<contracts.OrchestrationV2AppThread> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } { orch_core.find_thread(mut d, id)? }
+
+priv fn write_history(instance: str, thread: str, session: str, said: Vec<Said>) -> bool needs { SessionHost } fails { orch_threads.ImportStep, orch_model.SinkError, db.SqlError } {
+    let events: Vec<contracts.OrchestrationV2DomainEvent> = []
+    for i in 0..said.len() { for e in orch_threads.message_events(thread, i, said[i].role, said[i].text, said[i].at)? { events.push(e.clone()) } }
+    // Loading can take a while and the thread is usable meanwhile, so it is read again just before.
+    let still = store.read { mut d => find_holder(mut d, instance, session)? }?
+    let .Some(h) = still else { return false }
+    if !h.pending || h.thread_id != thread { return false }
+    let row = store.read { mut d => stored_thread(mut d, thread)? }?
+    let .Some(now) = row else { return false }
+    let marked = now.clone()
+    marked.history_origin = .Some(.V1Import)
+    events.push(.ThreadArchived(contracts.OrchestrationV2DomainEventThreadArchived {
+        type_: .ThreadMetadataUpdated,
+        id: contracts.EventId { value: "agent-session-import:v2:thread:$thread:native-history" }, thread_id: now.id.clone(), provider_instance_id: .Some(now.provider_instance_id.clone()), occurred_at: contracts.DateTime { epoch_ms: core.now_ms() }, payload: marked,
+    }))
+    orch_model.EventSink.write(orch_model.Write { events })?.committed
+}
+
+fn delete_session(input: contracts.AcpRegistryDeleteSessionInput) needs { SessionHost } fails { contracts.AcpRegistryOperationError } {
+    let root = project_root(input.project_id.value)?
+    let m = managing(input.instance_id.value, root)?
+    if !(m.seen.native_sessions is .Some(n) && n.can_delete == .Some(true)) { fail refused(.SessionDeleteUnsupported, "The ACP agent does not advertise session deletion.") }
+    if holder(input.instance_id.value, input.session_id, .SessionDeleteFailed, "Could not inspect the imported ACP session mapping.")?.is_some() { fail refused(.SessionDeleteFailed, "Delete the imported T3 thread before deleting its native ACP session.") }
+    let _ = manage(m.t, .DeleteSession { id: input.session_id.clone() })?
+    SessionPages.forget(input.instance_id.value, input.session_id)
+}
+
+fn list_providers(input: contracts.AcpRegistryListProvidersInput) -> contracts.AcpRegistryListProvidersResult needs { SessionHost } fails { contracts.AcpRegistryOperationError } {
+    let root = project_root(input.project_id.value)?
+    let m = managing(input.instance_id.value, root)?
+    if m.seen.configurable_providers != .Some(true) { fail refused(.ProvidersUnsupported, "The ACP agent does not advertise provider configuration.") }
+    list_native_providers(m.t)?
+}
+
+fn set_provider(input: contracts.AcpRegistrySetProviderInput) needs { SessionHost } fails { contracts.AcpRegistryOperationError } {
+    let root = project_root(input.project_id.value)?
+    let m = managing(input.instance_id.value, root)?
+    if input.headers is .Some(h) && h.len() > 32 { fail refused(.ProviderConfigurationFailed, "ACP provider configuration accepts at most 32 headers.") }
+    if !list_native_providers(m.t)?.providers.any({ p => p.provider_id == input.provider_id && p.supported.contains(input.api_type) }) {
+        fail refused(.ProviderConfigurationFailed, "Provider ${input.provider_id} does not support ${input.api_type}.")
+    }
+    LiveAgents.close(input.instance_id.value)
+    let o = std.json.object()
+    o.push("providerId", .Str(input.provider_id.clone()))
+    o.push("apiType", .Str(input.api_type.clone()))
+    o.push("baseUrl", .Str(input.base_url.clone()))
+    if input.headers is .Some(all) {
+        let h = std.json.object()
+        for name in all.keys() { h.push(name.clone(), .Str(all.get_cloned(name) ?? "")) }
+        o.push("headers", h.finish())
+    }
+    let _ = manage(m.t, .SetProvider { params: o.finish() })?
+    forget_catalog(input.instance_id.value)
+}
+
+fn disable_provider(input: contracts.AcpRegistryDisableProviderInput) needs { SessionHost } fails { contracts.AcpRegistryOperationError } {
+    let root = project_root(input.project_id.value)?
+    let m = managing(input.instance_id.value, root)?
+    let listed: Vec<contracts.AcpRegistryConfigurableProvider> = [p.clone() for p in list_native_providers(m.t)?.providers if p.provider_id == input.provider_id]
+    if listed.is_empty() { fail refused(.ProviderConfigurationFailed, "Provider ${input.provider_id} was not advertised by the ACP agent.") }
+    if listed[0].required { fail refused(.ProviderConfigurationFailed, "Provider ${input.provider_id} is required and cannot be disabled.") }
+    LiveAgents.close(input.instance_id.value)
+    let _ = manage(m.t, .DisableProvider { id: input.provider_id.clone() })?
+    forget_catalog(input.instance_id.value)
+}
+
+/// The agent's models depend on its providers.
+priv fn forget_catalog(instance: str) needs { SessionHost } {
+    Coordinator.clear_configuration(instance)
+    Memory.forget_probe(instance)
+    providers.Registry.refresh(instance)
+}
+
+fn log_out(instance: str) needs { SessionHost } fails { contracts.AcpRegistryOperationError } {
+    let m = managing(instance, core.Config.info().cwd)?
+    if m.seen.auth.can_logout != .Some(true) { fail refused(.LogoutUnsupported, "The ACP agent does not advertise logout.") }
+    open_account_for(m.t)
+    if (try sign_out(m.t)).is_err() { fail refused(.LogoutFailed, "Could not sign out of the ACP agent.") }
+    providers.Registry.refresh(instance)
+}
+
+// ---- RPC
+
+fn session_method(c: rpc.Call) -> rpc.Exit needs { SessionHost } {
+    match c.method {
+        .ServerListAcpRegistrySessions => {
+            let input = match (try c.input<contracts.AcpRegistryListSessionsInput>()) { .Ok(i) => i.clone(), .Err(bad) => return bad.exit() }
+            answered(try list_sessions(input))
+        }
+        .ServerImportAcpRegistrySession => {
+            let input = match (try c.input<contracts.AcpRegistryImportSessionInput>()) { .Ok(i) => i.clone(), .Err(bad) => return bad.exit() }
+            if !Coordinator.enter_mutation() { return rpc.Exit.Die { message: "The server is stopping." } }
+            let r = try import_session(input)
+            Coordinator.leave_mutation()
+            answered(r)
+        }
+        .ServerDeleteAcpRegistrySession => {
+            let input = match (try c.input<contracts.AcpRegistryDeleteSessionInput>()) { .Ok(i) => i.clone(), .Err(bad) => return bad.exit() }
+            if !Coordinator.enter_mutation() { return rpc.Exit.Die { message: "The server is stopping." } }
+            let r = try delete_session(input)
+            Coordinator.leave_mutation()
+            match r { .Ok(_) => rpc.Exit.ok(contracts.AcpRegistryDeleteSessionResult {}), .Err(e) => refusal(e) }
+        }
+        .ServerListAcpRegistryProviders => {
+            let input = match (try c.input<contracts.AcpRegistryListProvidersInput>()) { .Ok(i) => i.clone(), .Err(bad) => return bad.exit() }
+            answered(try list_providers(input))
+        }
+        .ServerSetAcpRegistryProvider => {
+            let input = match (try c.input<contracts.AcpRegistrySetProviderInput>()) { .Ok(i) => i.clone(), .Err(bad) => return bad.exit() }
+            match (try set_provider(input)) { .Ok(_) => rpc.Exit.ok(contracts.AcpRegistrySetProviderResult {}), .Err(e) => refusal(e) }
+        }
+        .ServerDisableAcpRegistryProvider => {
+            let input = match (try c.input<contracts.AcpRegistryDisableProviderInput>()) { .Ok(i) => i.clone(), .Err(bad) => return bad.exit() }
+            match (try disable_provider(input)) { .Ok(_) => rpc.Exit.ok(contracts.AcpRegistryDisableProviderResult {}), .Err(e) => refusal(e) }
+        }
+        .ServerLogoutAcpRegistry => {
+            let input = match (try c.input<contracts.AcpRegistryLogoutInput>()) { .Ok(i) => i.clone(), .Err(bad) => return bad.exit() }
+            match (try log_out(input.instance_id.value)) { .Ok(_) => rpc.Exit.ok(contracts.AcpRegistryLogoutResult {}), .Err(e) => refusal(e) }
+        }
+        _ => .Unknown
+    }
+}
+
+/// Every method here fails with the same one error.
+priv fn refusal(e: contracts.AcpRegistryOperationError) -> rpc.Exit { rpc.Exit.fail(contracts.ServerListAcpRegistrySessionsError.AcpRegistryOperationError(e.clone())) }
+
+priv fn answered<T: contracts.Codec>(r: Result<T, contracts.AcpRegistryOperationError>) -> rpc.Exit { match r { .Ok(v) => rpc.Exit.ok(v), .Err(e) => refusal(e) } }
