@@ -169,6 +169,35 @@ outcome is not compared: `SessionHost` cannot cancel an operation. Not ported or
 - **Windows**: process trees, `PATH` lookup and home variables follow Linux only.
 - Text that JavaScript would cut inside a surrogate pair loses that character instead: strings here are UTF-8.
 
+## provider_opencode
+
+The OpenCode 1.x adapter reproduces the TypeScript events, call answers, outbound requests and clock values of all 7 recorded
+transcripts (only random ids are mapped, one to one), and ran live against OpenCode 1.19.5 (`pkg/provider_opencode/live/run.sh`).
+OpenCode 2 instances are passed down the chain; `provider_opencode2` answers for them. Missing:
+
+- **`https://` servers.** `Link` speaks plain HTTP on a nonblocking socket; a configured `https` address fails with a message that
+  says so. It takes TLS under `pkg/provider_opencode/link.blood` (`vendor/http/tls` has the streaming side).
+- **Continuation runs.** When OpenCode starts a turn by itself to report background work, the adapter offers it through
+  `Host.offer_continuation`, which answers false: `orch_run` has no request for one. The adapter then stops that work, as the
+  TypeScript adapter does when nobody takes the offer. The offer carries what a `provider-runtime.continue` effect needs.
+- **The user's own MCP servers and skill switches.** `Host.disabled_skills` is empty, and only T3's MCP server is added to a session.
+  No package publishes either for a thread yet.
+- **Version policy.** `Host.broken_version` answers null and the health check does not ask either: a release the compatibility
+  policy rates broken is not refused. `providers` has no lookup for it.
+- **Subagent threads from before ids were hashed** get a new child thread instead of the stored one: the lookup by native session is
+  not in `orch_model.Records`.
+- **Native protocol log.** TypeScript can write every OpenCode event to a log for debugging; nothing here does.
+- **`opencode-servers/*.json`** (`OpenCodeServerLedger.ts`) is neither read nor written. `agentproc` records replace it, so a server
+  that a crashed TypeScript T3 left behind is not cleaned up by this one, nor the reverse.
+- **Models of a project's own `opencode.json`.** The health check reads the catalog of T3's own folder. `driver.ts` also publishes
+  per-project snapshots, republishes a catalog that OpenCode fills after startup, and keeps the last good one when a check fails.
+- **Updates.** The card has no update advice or command (`openCodeUpdateFor`: native installer, npm, bun, Homebrew paths), so
+  `server.updateProvider` cannot update OpenCode.
+- **Text generation has no caller.** `generate_for` runs a prompt on a real server; the package that builds prompts and decodes the
+  JSON reply (`git_actions.TextGen`) still answers "not available". Only 1.x is covered.
+- **Error text.** The cause of a failed resume inside `ensureThread` is one flat string instead of nested causes.
+- **Whitespace.** Trims cover the characters of JavaScript's `trim` that OpenCode output was seen to hold, not all of Unicode's.
+
 ## provider_muse
 
 The adapter reproduces the TypeScript events, call answers and outbound frames of all 8 recorded Muse transcripts, with ids and
