@@ -603,8 +603,6 @@ through both servers and compares stored rows and what the agent was sent. No re
 was run. `pkg/provider_acp/testdata/adapter_cases.tsv` lists every case of the TypeScript adapter tests with its
 proof or why there is none. Missing:
 
-- **A refused `/compact`** is stored with failure class `unknown`; TypeScript stores `provider_error`. The class is set
-  in `orch_run/start.blood`.
 - **Background task ids, monitors and process-group teardown** (`extractBackgroundTaskId` and friends,
   `terminateRuntimeProcessGroupOnInterrupt`): no TypeScript flavor sets these hooks, so they are not ported.
 - **Recovered tool results** cover `send_to_user` and `html_render`, the two the MCP server keeps.

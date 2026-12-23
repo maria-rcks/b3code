@@ -74,7 +74,15 @@ const play = async () => {
       if (used.has(i)) continue;
       used.add(i);
       save();
-      emit(renamed(entry.frame), entry);
+      // `run.ts --fuzz` breaks frames: some no longer have what this player looks at.
+      if (entry.raw !== undefined) process.stdout.write(`${entry.raw}\n`);
+      else
+        try {
+          emit(renamed(entry.frame), entry);
+        } catch (error) {
+          log("cannot play", String(error));
+          write(entry.frame);
+        }
     }
   } while (again);
   playing = false;

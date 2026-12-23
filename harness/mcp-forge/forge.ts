@@ -5,7 +5,9 @@ import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
+import * as path from "node:path";
 import * as readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
@@ -74,6 +76,32 @@ const changed: Record<string, Record<string, any>> = {};
   }
   return out;
 };
+// Smart HTTP, so a stack rebase can fetch the layers and push them.
+text = swap(text, `      response = yield* serveGit(url.pathname.slice(gitPrefix.length));`, `      const sent = request.method === "POST" ? new Uint8Array(yield* request.arrayBuffer.pipe(Effect.orDie)) : undefined;
+      const spoke = yield* Effect.promise(() => (globalThis as any).t3Git(bare, url, request.method, request.headers, sent)) as any;
+      response = HttpServerResponse.uint8Array(spoke.body, { status: spoke.status, headers: spoke.headers });`);
+(globalThis as any).t3Git = (bare: string, url: URL, method: string, headers: Record<string, string>, sent?: Uint8Array) =>
+  new Promise((resolve) => {
+    const backend = spawn("git", ["http-backend"], {
+      env: {
+        PATH: process.env.PATH, GIT_PROJECT_ROOT: path.dirname(bare), GIT_HTTP_EXPORT_ALL: "1", REMOTE_USER: "bench",
+        PATH_INFO: `/${path.basename(bare)}${url.pathname.slice(url.pathname.indexOf(".git/") + 4)}`,
+        QUERY_STRING: url.search.slice(1), REQUEST_METHOD: method, CONTENT_TYPE: headers["content-type"] ?? "",
+        CONTENT_LENGTH: String(sent?.length ?? 0), HTTP_CONTENT_ENCODING: headers["content-encoding"] ?? "",
+        GIT_PROTOCOL: headers["git-protocol"] ?? "",
+      },
+    });
+    const out: Buffer[] = [];
+    backend.stdout.on("data", (chunk) => out.push(chunk));
+    backend.stdin.end(sent);
+    backend.on("close", () => {
+      const all = Buffer.concat(out);
+      const end = all.indexOf("\r\n\r\n");
+      const given = Object.fromEntries(all.subarray(0, end).toString().split("\r\n").map((line) => [line.slice(0, line.indexOf(":")).toLowerCase(), line.slice(line.indexOf(":") + 2)]));
+      const { status, ...rest } = given;
+      resolve({ status: Number(status?.split(" ")[0] ?? 200), headers: rest, body: new Uint8Array(all.subarray(end + 4)) });
+    });
+  });
 const file = fileURLToPath(new URL("./patched.ts", import.meta.url));
 fs.writeFileSync(file, text);
 const { serveFakeGitHub } = (await import(file)) as typeof import("../../metrics/core/forge.ts");
@@ -91,6 +119,12 @@ Effect.gen(function* () {
       const all = (forge as any).requests as Array<{ method: string; path: string; operation?: string; status: number }>;
       process.stdout.write(`${JSON.stringify(all.slice(seen).map((r) => `${r.operation ?? `${r.method} ${r.path}`} ${r.status}`))}\n`);
       seen = all.length;
+      continue;
+    }
+    if (next.value.startsWith("oid ")) {
+      const [, number, oid] = next.value.split(" ");
+      (globalThis as any).t3Oids = { ...(globalThis as any).t3Oids, [number!]: oid };
+      process.stdout.write("done\n");
       continue;
     }
     if (next.value.startsWith("set ")) {
