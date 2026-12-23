@@ -1,0 +1,229 @@
+/// Commands about where a thread works and what it is called: `thread.metadata.update`,
+/// `thread.workspace.move`, `thread.project.adopt-folder`, title regeneration and moves between machines.
+///
+/// Covers [[update_metadata]], [[with_metadata]], [[move_workspace]], [[adopt_folder]], [[update_handoff]].
+namespace orch_core
+
+priv fn iso_or_none(text: str) -> Option<contracts.DateTime> { (try contracts.DateTime.parse(text)).ok() }
+
+/// `metadataUpdateContinuation`. A workspace change closes the session, which can settle the calling run
+/// at once; a follow-up queued by a later command would let a delegated task report before it exists.
+priv fn continuation_message(c: contracts.OrchestrationV2CommandThreadMetadataUpdate) -> Option<contracts.OrchestrationV2CommandMessageDispatch> {
+    let .Some(x) = c.continuation else { return .None }
+    .Some(contracts.OrchestrationV2CommandMessageDispatch {
+        command_id: c.command_id.clone(), thread_id: c.thread_id.clone(), message_id: x.message_id.clone(), text: x.text.clone(), attachments: [],
+        dispatch_mode: .QueueAfterActive(contracts.OrchestrationV2CommandMessageDispatchDispatchModeQueueAfterActive {}), created_by: .Agent, creation_source: .Mcp,
+    })
+}
+
+priv fn update_metadata(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandThreadMetadataUpdate) needs { Decides } fails { Refusal, db.SqlError } {
+    let id = c.thread_id.value.clone()
+    let next_message = continuation_message(c)
+    if next_message.is_some() {
+        let row = thread_row(mut d, p, id)?
+        refuse_native_subagent(p, row)?
+        refuse_moved(p, row)?
+    }
+    let t = live_thread(mut d, p, id)?
+    if c.expected_worktree_path is .Some(path) && path != t.worktree_path { fail p.refuse("Thread $id worktree changed before the metadata update could be applied.") }
+    if c.expected_branch is .Some(branch) && branch != t.branch { fail p.refuse("Thread $id branch changed before the metadata update could be applied.") }
+    if c.expected_empty == .Some(true) && has_history(mut d, id)? { fail p.refuse("Thread $id is no longer empty.") }
+
+    let closing: Vec<contracts.OrchestrationV2ProviderSession> = []
+    if c.worktree_path is .Some(path) && path != t.worktree_path { closing = [s.clone() for s in read_provider_sessions(mut d, id)? if is_open_session(s)] }
+    if !closing.is_empty() {
+        // Closing ends a started turn, which may never report completion. Only a workspace handoff
+        // (compare-and-set or continuation) ends its own caller's turn on purpose.
+        if c.expected_worktree_path.is_none() && c.continuation.is_none() && has_run_in(mut d, id, ["starting", "running"])? { fail p.refuse("Thread $id has an active turn. Stop the current turn to switch worktrees.") }
+        refuse_busy(p, closing)?
+    }
+    if c.limit_recovery is .Some(.Some(r)) { check_limit_recovery(mut d, p, t, r)? }
+
+    let next = with_metadata(t, c, p.now)
+    p.thread_event(.ThreadMetadataUpdated, next)
+    apply_title(mut p, t, next)
+    if c.regenerate_title == .Some(true) {
+        p.own_effect("thread-title.generate", id, .ThreadTitleGenerate(contracts.OrchestrationEffectRequestV2ThreadTitleGenerate { kind: .Regenerate(contracts.OrchestrationEffectRequestV2ThreadTitleGenerateKindRegenerate {}) }))
+    }
+    detach_all(mut p, t.id, closing, "Workspace changed.", false)
+    if next_message is .Some(m) {
+        dispatch_message(mut d, mut p, m)?
+        record_subagent_followup(mut d, mut p, m)?
+    }
+}
+
+priv fn has_history(mut d: db.Db, thread_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    db.query(mut d, "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages WHERE thread_id = ?1) OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ?1)", [db.text(thread_id)])?.int(0, 0) == 1
+}
+
+/// Sent even while no session is live: it runs after any turn start in flight publishes one.
+priv fn apply_title(mut p: Plan, before: contracts.OrchestrationV2AppThread, after: contracts.OrchestrationV2AppThread) {
+    if after.title != before.title { p.own_effect("provider-session.apply-thread-title", after.id.value, .ProviderSessionApplyThreadTitle(contracts.OrchestrationEffectRequestV2ProviderSessionApplyThreadTitle { title: after.title.clone() })) }
+}
+
+/// The limit a client offers to wait for must still be the one that stopped the thread.
+priv fn check_limit_recovery(mut d: db.Db, p: Plan, t: contracts.OrchestrationV2AppThread, r: contracts.OrchestrationV2LimitRecoveryUpdate) needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    let rows = thread_records(mut d, p, t.id.value, [.Runs, .RuntimeRequests, .TurnItems], orch_model.Filter { turn_item_types: .Some(["error"]) })?
+    let reset = iso_or_none(r.reset_at)
+    if r.snooze == .Some(true) && reset is .Some(at) && at.epoch_ms <= p.now.epoch_ms { fail p.refuse("The reset time has passed. Retry the thread manually.") }
+    if is_settled(t) { fail p.refuse("The thread is settled. Un-settle it to resume at the reset.") }
+    let holds = false
+    if reset is .Some(at) && t.archived_at.is_none() && !has_pending_request(rows.runtime_requests) && limit_blocked_run(rows.runs, rows.turn_items, .None) is .Some(run) && run.id == r.run_id {
+        let ended: contracts.DateTime = run.completed_at ?? run.requested_at
+        holds = at.epoch_ms > ended.epoch_ms && root_failure(run, rows.turn_items) is .Some(f) && f.reset_at == .Some(.Some(r.reset_at.clone()))
+    }
+    if !holds { fail p.refuse("The provider limit changed before recovery could be configured.") }
+}
+
+priv fn with_metadata(t: contracts.OrchestrationV2AppThread, c: contracts.OrchestrationV2CommandThreadMetadataUpdate, now: contracts.DateTime) -> contracts.OrchestrationV2AppThread {
+    let out = t.clone()
+    if c.linked_pull_request is .Some(linked) { out = replace_linked(t, linked, now) }
+    if c.title is .Some(title) {
+        out.title = title.clone()
+        out.title_renamed = .Some(true)
+    }
+    if c.limit_recovery is .Some(asked) { set_limit_recovery(mut out, t, asked, c.command_id, now) }
+    if c.branch is .Some(branch) { out.branch = branch.clone() }
+    if c.worktree_path is .Some(path) { out.worktree_path = path.clone() }
+    if c.regenerate_title == .Some(true) {
+        out.title_regeneration = .Some(.Some(contracts.OrchestrationV2AppThreadTitleRegeneration { request_id: c.command_id.clone(), started_at: now }))
+    } else if c.regenerate_title.is_some() || c.title.is_some() {
+        out.title_regeneration = .Some(.None)
+    }
+    out.updated_at = now
+    out
+}
+
+/// Configuring recovery acknowledges the stopped run, so `snoozed_at` moves with it and its failure
+/// wakes nobody again.
+priv fn set_limit_recovery(mut out: contracts.OrchestrationV2AppThread, t: contracts.OrchestrationV2AppThread, asked: Option<contracts.OrchestrationV2LimitRecoveryUpdate>, request: contracts.CommandId, now: contracts.DateTime) {
+    let old: Option<contracts.OrchestrationV2LimitRecovery> = t.limit_recovery.clone() ?? .None
+    let next: Option<contracts.OrchestrationV2LimitRecovery> = .None
+    if asked is .Some(a) {
+        let resume = false
+        let snooze = false
+        if old is .Some(o) && o.run_id == a.run_id && o.reset_at == a.reset_at {
+            resume = o.auto_resume
+            snooze = o.snooze ?? false
+        }
+        next = .Some(contracts.OrchestrationV2LimitRecovery { request_id: .Some(request.clone()), run_id: a.run_id.clone(), reset_at: a.reset_at.clone(), auto_resume: a.auto_resume ?? resume, snooze: .Some(a.snooze ?? snooze) })
+    }
+    out.limit_recovery = .Some(next.clone())
+    if next is .Some(n) && n.snooze == .Some(true) && iso_or_none(n.reset_at) is .Some(at) && at.epoch_ms > now.epoch_ms {
+        out.snoozed_until = .Some(.Some(at))
+        out.snoozed_at = .Some(.Some(now))
+        return
+    }
+    let until: Option<contracts.DateTime> = t.snoozed_until ?? .None
+    if old is .Some(o) && o.snooze == .Some(true) && until.is_some() && until == iso_or_none(o.reset_at) {
+        out.snoozed_until = .Some(.None)
+        out.snoozed_at = .Some(.None)
+        out.last_snooze_wake_at = .Some(.Some(now))
+    }
+}
+
+/// A result for another request than the one waiting changes nothing.
+priv fn complete_title(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandThreadTitleRegenerationComplete) needs { Decides } fails { Refusal, db.SqlError } {
+    let t = live_thread(mut d, p, c.thread_id.value)?
+    let next = t.clone()
+    if (t.title_regeneration ?? .None) is .Some(waiting) && waiting.request_id == c.request_id {
+        if c.title is .Some(title) {
+            next.title = title.clone()
+            next.title_renamed = .Some(false)
+        }
+        if c.outcome is .Some(o) { next.last_title_regeneration = .Some(.Some(contracts.OrchestrationV2AppThreadLastTitleRegeneration { status: o.status, message: o.message.clone(), request_id: c.request_id.clone(), completed_at: p.now })) }
+        next.title_regeneration = .Some(.None)
+        next.updated_at = p.now
+    }
+    p.thread_event(.ThreadMetadataUpdated, next)
+    apply_title(mut p, t, next)
+}
+
+// ---- workspaces --------------------------------------------------------------------------------
+
+priv fn move_workspace(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2InternalCommandThreadWorkspaceMove) needs { Decides } fails { Refusal, db.SqlError } {
+    let t = live_thread(mut d, p, c.thread_id.value)?
+    refuse_moved(p, t)?
+    if t.project_id != c.expected_project_id || t.worktree_path != c.expected_worktree_path { fail p.refuse("The thread's workspace changed. Try again.") }
+    if t.archived_at.is_some() || t.lineage.relationship_to_parent is .Some(.Subagent) { fail p.refuse("Only active threads outside a subagent session can change workspace.") }
+    if t.handoff is .Some(.Pending(_)) { fail p.refuse("Cancel the current machine move before changing workspace.") }
+    if has_unfinished_work(thread_records(mut d, p, t.id.value, [.Runs, .RuntimeRequests], orch_model.Filter {})?) { fail p.refuse("Finish or stop the thread's current work before moving it.") }
+    if has_unsettled_capture(mut d, t.id.value)? { fail p.refuse("This thread is still saving a checkpoint. Try again after it finishes.") }
+    let .Some(target) = project_row(mut d, c.project_id.value, false)? else { fail p.refuse("The destination project is unavailable.") }
+    if (target.shell.archived_at ?? .None).is_some() { fail p.refuse("The destination project is unavailable.") }
+    let cwd: str = c.worktree_path.clone() ?? target.shell.workspace_root.clone()
+    if !is_directory(cwd) { fail p.refuse("The destination directory is unavailable: $cwd") }
+    // A repaired project folder keeps the thread's path fields, but live sessions still run in the old
+    // folder, so they close either way.
+    let closing: Vec<contracts.OrchestrationV2ProviderSession> = [s.clone() for s in read_provider_sessions(mut d, t.id.value)? if is_open_session(s)]
+    refuse_busy(p, closing)?
+    let next = contracts.OrchestrationV2AppThread { project_id: c.project_id.clone(), worktree_path: c.worktree_path.clone(), ..t.clone() }
+    if c.project_id != t.project_id || c.worktree_path != t.worktree_path {
+        next.branch = .None
+        next.branch_pull_request = .Some(.None)
+        next.updated_at = p.now
+    }
+    p.thread_event(.ThreadMetadataUpdated, next)
+    detach_all(mut p, t.id, closing, "Workspace changed.", false)
+}
+
+priv fn adopt_folder(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2InternalCommandThreadProjectAdoptFolder) needs { Decides } fails { Refusal, db.SqlError } {
+    let id = c.thread_id.value.clone()
+    let t = live_thread(mut d, p, id)?
+    if has_unfinished_work(thread_records(mut d, p, id, [.Runs, .RuntimeRequests], orch_model.Filter {})?) { fail p.refuse("Thread $id still has work in progress. Finish or stop it first.") }
+    let .Some(target) = project_row(mut d, c.project_id.value, false)? else { fail p.refuse("Thread $id cannot move to missing project ${c.project_id.value}.") }
+    // The thread always lands in the project root, so the move must not change its cwd.
+    let cwd: Option<str> = t.worktree_path.clone()
+    if cwd.is_none() && project_row(mut d, t.project_id.value, true)? is .Some(now_in) { cwd = .Some(now_in.shell.workspace_root.clone()) }
+    if cwd != .Some(target.shell.workspace_root.clone()) { fail p.refuse("Thread $id does not work in ${target.shell.workspace_root}.") }
+    p.thread_event(.ThreadMetadataUpdated, contracts.OrchestrationV2AppThread { project_id: c.project_id.clone(), worktree_path: .None, updated_at: p.now, ..t.clone() })
+}
+
+// ---- moves between machines --------------------------------------------------------------------
+
+/// Lifts the fence from a thread that was moved here.
+priv fn adopt_link_origin(mut d: db.Db, mut p: Plan, thread_id: str) needs { Decides } fails { Refusal, db.SqlError } {
+    let t = live_thread(mut d, p, thread_id)?
+    let .Some(origin) = t.link_origin else { return }
+    if origin.adopted { return }
+    p.thread_event(.ThreadMetadataUpdated, contracts.OrchestrationV2AppThread { link_origin: .Some(contracts.OrchestrationV2LinkOrigin { adopted: true, ..origin.clone() }), updated_at: p.now, ..t.clone() })
+}
+
+priv fn handoff_state(h: Option<contracts.OrchestrationV2ThreadHandoff>) -> str {
+    match h { .None => "absent", .Some(.Pending(_)) => "pending", .Some(.Departing(_)) => "departing", .Some(.Departed(_)) => "departed", .Some(.Failed(_)) => "failed" }
+}
+
+/// Moves a thread through a handoff to a linked machine, one compare-and-set per state.
+priv fn update_handoff(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2InternalCommandThreadHandoffUpdate) needs { Decides } fails { Refusal, db.SqlError } {
+    let id = c.thread_id.value.clone()
+    let t = live_thread(mut d, p, id)?
+    let current = handoff_state(t.handoff)
+    let expected: str = match c.expected { .None => "absent", .Some(.Pending) => "pending", .Some(.Departing) => "departing", .Some(.Departed) => "departed", .Some(.Failed) => "failed" }
+    if current != expected { fail p.refuse(if t.handoff.is_none() { "This thread is not being moved." } else { "This thread's move is $current, not $expected." }) }
+    if c.handoff is .Some(.Departing(_)) && has_run_in(mut d, id, ["preparing", "queued", "starting", "running", "waiting"])? { fail p.refuse("A thread moves only while no turn runs or waits on it.") }
+    if c.accept_request_id is .Some(request) { accept_handoff_request(mut d, mut p, id, request.value, c.handoff)? }
+    p.thread_event(.ThreadMetadataUpdated, contracts.OrchestrationV2AppThread { handoff: c.handoff.clone(), updated_at: p.now, ..t.clone() })
+}
+
+/// The agent's request card shows where the user sent the thread.
+priv fn accept_handoff_request(mut d: db.Db, mut p: Plan, thread_id: str, item_id: str, h: Option<contracts.OrchestrationV2ThreadHandoff>) needs { Decides } fails { Refusal, db.SqlError } {
+    let (environment, label): (contracts.EnvironmentId, str) = match h {
+        .Some(.Pending(x)) => (x.environment_id.clone(), x.label.clone())
+        .Some(.Departing(x)) => (x.environment_id.clone(), x.label.clone())
+        _ => fail p.refuse("A move request can only be accepted when starting a move.")
+    }
+    let rows = db.query(mut d, "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ? AND thread_id = ? LIMIT 1", [db.text(item_id), db.text(thread_id)])?
+    let items: Vec<contracts.OrchestrationV2TurnItem> = decode_all(rows, "turn item")?
+    for item in items {
+        if item is .HandoffRequest(card) && card.handoff_status is .Pending {
+            let run: Option<contracts.OrchestrationV2Run> = match card.run_id { .Some(r) => stored_run(mut d, thread_id, r.value)?, .None => .None }
+            let .Some(owner) = run else { fail p.refuse("The move request's run no longer exists.") }
+            let at = p.now
+            p.turn_item_updated(Scope { node_id: card.node_id.clone(), ..run_scope(owner, at) }, .HandoffRequest(contracts.OrchestrationV2TurnItemHandoffRequest {
+                handoff_status: .Accepted, status: .Completed, completed_at: .Some(at), updated_at: at, accepted_environment_id: .Some(environment.clone()), accepted_label: .Some(label.clone()), ..card.clone()
+            }))
+            return
+        }
+    }
+    fail p.refuse("This request to move the thread was already answered.")
+}

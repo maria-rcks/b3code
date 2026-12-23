@@ -1,0 +1,278 @@
+/// Putting a thread away: settle, automatic settle, snooze, archive, and marking it unread.
+///
+/// Covers [[settle_thread]], [[auto_settle_thread]], [[snooze_thread]], [[archive_family]],
+/// [[held_by_background_work]], [[mark_unread]].
+namespace orch_core
+
+/// How long automatic settlement waits for a queued turn to start.
+const QUEUE_GRACE_MS: i64 = 120_000
+
+/// The completion reaction starts or holds the queue just after a run ends; settling first would cancel
+/// an automatic wake it was about to start. The sweep that sent this read the thread a while ago.
+priv fn auto_settle_thread(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandThreadAutoSettle) needs { Decides } fails { Refusal, db.SqlError } {
+    let id = c.thread_id.value.clone()
+    let t = thread_row(mut d, p, id)?
+    if t.settled_override.is_some() || t.updated_at.epoch_ms > c.snapshot_at.epoch_ms { fail p.refuse("Thread $id changed before automatic settlement.") }
+    let runs = thread_records(mut d, p, id, [.Runs], orch_model.Filter {})?.runs
+    if runs.any({ r => r.status is .Queued }) && latest_executed_run(runs) is .Some(last) && last.completed_at is .Some(ended) {
+        let gap = p.now.epoch_ms - ended.epoch_ms
+        if gap < QUEUE_GRACE_MS && gap > 0 - QUEUE_GRACE_MS { fail p.refuse("Thread $id has a queued run that may still start.") }
+    }
+    let name = p.command_type.clone()
+    p.command_type = "thread.settle"
+    settle_thread(mut d, mut p, contracts.OrchestrationV2CommandThreadSettle { command_id: c.command_id.clone(), thread_id: c.thread_id.clone(), settled_at: c.settled_at })?
+    p.command_type = name
+}
+
+/// A queued message nobody typed: a scheduled prompt, a wake or a delegated result.
+priv fn is_automatic(m: contracts.OrchestrationV2ConversationMessage) -> bool { m.scheduled_task_id.is_some() || m.notification.is_some() || m.delegated_completion.is_some() }
+
+priv fn messages_of(mut d: db.Db, p: Plan, thread_id: str, runs: Vec<contracts.OrchestrationV2Run>) -> Vec<contracts.OrchestrationV2ConversationMessage> needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    if runs.is_empty() { return [] }
+    thread_records(mut d, p, thread_id, [.Messages], orch_model.Filter { message_ids: .Some([r.user_message_id.value.clone() for r in runs]) })?.messages
+}
+
+priv fn settle_thread(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandThreadSettle) needs { Decides } fails { Refusal, db.SqlError } {
+    let id = c.thread_id.value.clone()
+    let t = unarchived(mut d, p, id)?
+    let rows = thread_records(mut d, p, id, [.Runs, .RuntimeRequests, .ProviderThreads, .TurnItems], orch_model.Filter {
+        turn_item_types: .Some(["command_execution", "dynamic_tool", "subagent"]), turn_item_statuses: .Some(["pending", "running", "waiting"]),
+    })?
+    if c.expected_latest_run_id is .Some(expected) {
+        let last: Option<contracts.OrchestrationV2Run> = .None
+        for r in rows.runs { if last is .Some(l) && r.ordinal <= l.ordinal {} else { last = .Some(r.clone()) } }
+        let same = last is .Some(l) && l.id == expected
+        if !same { fail p.refuse("The thread received another run before settlement.") }
+    }
+    let queued: Vec<contracts.OrchestrationV2Run> = [r.clone() for r in rows.runs if r.status is .Queued]
+    let automatic: Set<str> = Set.new<str>()
+    for m in messages_of(mut d, p, id, queued)? { if m.role is .User && (!(m.created_by is .User) || is_automatic(m)) { let _ = automatic.insert(m.id.value.clone()) } }
+    let running = rows.runs.any({ r => is_active_run(r) })
+    let pending: Vec<contracts.OrchestrationV2RuntimeRequest> = [r.clone() for r in rows.runtime_requests if r.status is .Pending]
+    let blocker: str = if pending.any({ r => !(r.kind is .UserInput) || !(r.response_capability is .Message(_)) }) {
+        "is waiting on an approval or question. Answer it before settling."
+    } else if running {
+        "is still running. Stop it before settling."
+    } else if queued.any({ r => !automatic.contains(r.user_message_id.value) }) {
+        "has a queued message. Send it or remove it from the queue before settling."
+    } else if held_by_background_work(rows) {
+        "is still running background agents or commands, and settling would end them. Wait for them to finish, or press Stop, then settle."
+    } else {
+        ""
+    }
+    if !blocker.is_empty() { fail p.refuse("Thread $id $blocker") }
+
+    for r in pending { respond_to_request(mut d, mut p, contracts.OrchestrationV2CommandRuntimeRequestRespond { command_id: c.command_id.clone(), thread_id: c.thread_id.clone(), request_id: r.id.clone(), decision: .Some(.Cancel) })? }
+    for r in queued { if automatic.contains(r.user_message_id.value) { cancel_queued_run(mut d, mut p, id, r.id.value, true)? } }
+    let closing: Vec<contracts.OrchestrationV2ProviderSession> = [s.clone() for s in read_provider_sessions(mut d, id)? if is_open_session(s)]
+    p.thread_event(.ThreadSettled, settled(t, c.settled_at, p.now))
+    close_pending_links(mut d, mut p, id)?
+    detach_all(mut p, t.id, closing, "Thread settled.", false)
+}
+
+/// Settling closes the session, which ends the work inside it, so it holds for the work automatic
+/// settlement waits on (`backgroundWorkHoldsCompletion` of `derivePendingBackgroundWork`). Delegated
+/// tasks run in threads of their own and survive.
+priv fn held_by_background_work(rows: contracts.OrchestrationV2ThreadProjection) -> bool {
+    let last: Option<contracts.OrchestrationV2Run> = .None
+    let rolled_back: Set<str> = Set.new<str>()
+    for r in rows.runs {
+        if !(r.status is .Queued) { last = .Some(r.clone()) }
+        if r.status is .RolledBack { let _ = rolled_back.insert(r.id.value.clone()) }
+    }
+    let .Some(run) = last else { return false }
+    if run.status is .RolledBack { return false }
+    // The first report of a task decides for every other one with its id.
+    let known: Set<str> = Set.new<str>()
+    for t in rows.provider_threads {
+        if rows.thread.active_provider_thread_id is .Some(active) && t.id != active { continue }
+        for task in t.pending_background_tasks {
+            let id = orch_model.task_task_id(task)
+            if id.is_empty() || !known.insert(id) { continue }
+            if background_task_holds(task) { return true }
+        }
+    }
+    for item in rows.turn_items {
+        if !is_work_active(orch_model.item_status(item)) { continue }
+        if orch_model.item_run_id(item) is .Some(r) && rolled_back.contains(r) { continue }
+        let holds = match item {
+            .Subagent(x) => !(x.origin is .AppOwned)
+            .DynamicTool(x) => !is_persistent_tool(x.input)
+            _ => false
+        }
+        if !holds { continue }
+        let id = orch_model.item_id(item)
+        if orch_model.item_native_item_ref(item) is .Some(ref) && ref.native_id is .Some(native) && !native.is_empty() { id = native.clone() }
+        if !known.contains(id) { return true }
+    }
+    false
+}
+
+/// A tool started to stay, such as a monitor, holds nothing.
+priv fn is_persistent_tool(input: contracts.Json) -> bool {
+    let c = std.json.Cursor.new(input.text)
+    if !((try c.kind()) is .Ok(.Object)) { return false }
+    (try c.get_field("persistent")) is .Ok(.Some(v)) && (try v.as_bool()) is .Ok(b) && b
+}
+
+priv fn settled(t: contracts.OrchestrationV2AppThread, at: Option<contracts.DateTime>, now: contracts.DateTime) -> contracts.OrchestrationV2AppThread {
+    let already = is_settled(t) && t.settled_at.is_some() && !is_pinned(t)
+    let asleep = (t.snoozed_until ?? .None).is_some() || (t.snoozed_at ?? .None).is_some()
+    let out = contracts.OrchestrationV2AppThread {
+        settled_override: .Some(.Settled), settled_at: if already { t.settled_at } else { .Some(at ?? now) }, pull_requests: without_watches(t.pull_requests),
+        unsettled_at: .Some(.None), pinned_at: .Some(.None), pin_order_key: .Some(.None), active_order_key: .Some(.None), snoozed_until: .Some(.None), snoozed_at: .Some(.None),
+        updated_at: if already && !asleep { t.updated_at } else { now }, ..t.clone()
+    }
+    // Settled threads refuse recovery, so an armed resume would stay hidden until un-settled.
+    if (t.limit_recovery ?? .None) is .Some(r) { out.limit_recovery = .Some(.Some(contracts.OrchestrationV2LimitRecovery { auto_resume: false, snooze: .Some(false), ..r.clone() })) }
+    out
+}
+
+// ---- snooze and unread -------------------------------------------------------------------------
+
+priv fn snooze_thread(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandThreadSnooze) needs { Decides } fails { Refusal, db.SqlError } {
+    let id = c.thread_id.value.clone()
+    let t = unarchived(mut d, p, id)?
+    let rows = thread_records(mut d, p, id, [.Runs, .RuntimeRequests], orch_model.Filter {})?
+    let until: contracts.DateTime = iso_or_none(c.snoozed_until) ?? p.now
+    if until.epoch_ms <= p.now.epoch_ms { fail p.refuse("Thread $id snooze wake time ${c.snoozed_until} is not in the future.") }
+    if rows.runtime_requests.any({ r => r.status is .Pending && !(r.kind is .UserInput) }) { fail p.refuse("Thread $id has a pending approval and cannot be snoozed.") }
+    let queued: Vec<contracts.OrchestrationV2Run> = [r.clone() for r in rows.runs if r.status is .Queued]
+    let automatic: Set<str> = Set.new<str>()
+    for m in messages_of(mut d, p, id, queued)? { if is_automatic(m) { let _ = automatic.insert(m.id.value.clone()) } }
+    let typed: Vec<contracts.OrchestrationV2Run> = [r.clone() for r in queued if !automatic.contains(r.user_message_id.value)]
+    if !typed.is_empty() && !held_behind_limit(mut d, p, rows, typed)? { fail p.refuse("Thread $id has a queued run and cannot be snoozed.") }
+    // Snoozing again acknowledges the latest wake even at the same time.
+    let recovery: Option<contracts.OrchestrationV2LimitRecovery> = match t.limit_recovery ?? .None { .Some(r) => .Some(contracts.OrchestrationV2LimitRecovery { snooze: .Some(false), ..r.clone() }), .None => .None }
+    p.thread_event(.ThreadSnoozed, contracts.OrchestrationV2AppThread { snoozed_until: .Some(.Some(until)), limit_recovery: .Some(recovery), snoozed_at: .Some(.Some(p.now)), updated_at: p.now, ..t.clone() })
+}
+
+/// User work waiting behind a usage limit cannot start until the reset or the user acts.
+priv fn held_behind_limit(mut d: db.Db, p: Plan, rows: contracts.OrchestrationV2ThreadProjection, typed: Vec<contracts.OrchestrationV2Run>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    let .Some(last) = latest_executed_run(rows.runs) else { return false }
+    if !(last.status is .Failed) { return false }
+    let more = thread_records(mut d, p, rows.thread.id.value, [.TurnItems, .ProviderSessions], orch_model.Filter { turn_item_types: .Some(["error"]), turn_item_run_ids: .Some([.Some(last.id.value.clone())]) })?
+    more.runs = rows.runs.clone()
+    for r in typed { if !usage_limit_holds_queue(more, r.provider_instance_id.value, .None) { return false } }
+    true
+}
+
+/// The run the lists show ends unread again. A due snooze wake retires first, so the thread's
+/// settlement timer keeps its start.
+priv fn mark_unread(mut d: db.Db, mut p: Plan, thread_id: str) needs { Decides } fails { Refusal, db.SqlError } {
+    let t = live_thread(mut d, p, thread_id)?
+    let .Some(ended) = shown_run_ended_at(mut d, p, thread_id)? else { fail p.refuse("Thread $thread_id has no completed run to mark unread.") }
+    let next = contracts.OrchestrationV2AppThread { last_visited_at: .Some(contracts.DateTime { epoch_ms: ended.epoch_ms - 1 }), ..t.clone() }
+    if (t.snoozed_until ?? .None) is .Some(until) && until.epoch_ms <= p.now.epoch_ms {
+        next.snoozed_until = .Some(.None)
+        next.snoozed_at = .Some(.None)
+        next.last_snooze_wake_at = .Some(.Some(until))
+    }
+    p.thread_event(.ThreadMarkedUnread, next)
+}
+
+/// `latestRunCompletedAt` of a thread's shell: a run its provider's limit stopped is shown before runs
+/// queued after it.
+priv fn shown_run_ended_at(mut d: db.Db, p: Plan, thread_id: str) -> Option<contracts.DateTime> needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    let rows = thread_records(mut d, p, thread_id, [.Runs, .TurnItems, .ProviderSessions], orch_model.Filter { turn_item_types: .Some(["error"]), turn_item_statuses: .Some(["failed"]) })?
+    // The newest session of the thread's own provider speaks for it.
+    let error: Option<str> = .None
+    for s in rows.provider_sessions { if s.provider_instance_id == rows.thread.provider_instance_id { error = s.last_error.clone() } }
+    if limit_blocked_run(rows.runs, rows.turn_items, error) is .Some(r) { return r.completed_at }
+    let at = db.query(mut d, "SELECT candidate.completed_at FROM orchestration_v2_projection_runs candidate WHERE candidate.thread_id = ? AND NOT (candidate.status = 'queued' AND json_extract(candidate.payload_json, '$$.queueHeld') IS 1) AND NOT (candidate.status = 'cancelled' AND json_extract(candidate.payload_json, '$$.startedAt') IS NULL AND candidate.completed_at IS NOT NULL AND EXISTS (SELECT 1 FROM orchestration_v2_projection_runs earlier WHERE earlier.thread_id = candidate.thread_id AND earlier.ordinal < candidate.ordinal AND earlier.status <> 'queued' AND NOT ${silent_run("earlier")} AND (earlier.completed_at IS NULL OR julianday(earlier.completed_at) >= julianday(candidate.completed_at)))) AND NOT ${silent_run("candidate")} ORDER BY candidate.ordinal DESC, candidate.run_id DESC LIMIT 1", [db.text(thread_id)])?
+    match at.opt_text(0, 0) { .Some(text) => iso_or_none(text), .None => .None }
+}
+
+/// `isSilentShellRun`: T3 Code's own idle compactions stay out of the lists unless they fail.
+priv fn silent_run(r: str) -> str {
+    "($r.status <> 'failed' AND EXISTS (SELECT 1 FROM orchestration_v2_projection_messages prompt WHERE prompt.message_id = json_extract($r.payload_json, '$$.userMessageId') AND prompt.role = 'user' AND lower(trim(json_extract(prompt.payload_json, '$$.text'), char(9, 10, 11, 12, 13, 32, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288, 65279))) = '/compact' AND coalesce(json_array_length(prompt.payload_json, '$$.attachments'), 0) = 0 AND (json_extract(prompt.payload_json, '$$.idleCompaction') IS NOT NULL OR (json_extract(prompt.payload_json, '$$.createdBy') = 'agent' AND json_extract(prompt.payload_json, '$$.creationSource') = 'server'))) AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items compaction WHERE compaction.thread_id = $r.thread_id AND compaction.run_id = $r.run_id AND compaction.type = 'compaction' AND compaction.status = 'failed'))"
+}
+
+// ---- archive -----------------------------------------------------------------------------------
+
+/// Side chats live inside their parent: archiving the parent takes them along, and unarchiving brings
+/// back the ones that archive took, not ones put away before it.
+priv fn archive_family(mut d: db.Db, mut p: Plan, thread_id: str, away: bool) needs { Decides } fails { Refusal, db.SqlError } {
+    let chats = live_side_chats(mut d, thread_id)?
+    let parent_at: Option<contracts.DateTime> = match find_thread(mut d, thread_id)? { .Some(t) => t.archived_at, .None => .None }
+    if away { archive_thread(mut d, mut p, thread_id)? } else { unarchive_thread(mut d, mut p, thread_id)? }
+    let command = p.command_id.clone()
+    for id in chats {
+        let .Some(chat) = find_thread(mut d, id)? else { continue }
+        if away {
+            // One still waiting on delegated tasks stays active.
+            if chat.archived_at.is_some() || has_running_tasks(open_tasks(mut d, p, id)?) { continue }
+        } else {
+            let follows = chat.archived_at is .Some(a) && parent_at is .Some(b) && a.epoch_ms >= b.epoch_ms
+            if !follows { continue }
+        }
+        p.command_id = "$command:side-chat:$id"
+        if away { archive_thread(mut d, mut p, id)? } else { unarchive_thread(mut d, mut p, id)? }
+    }
+    p.command_id = command
+}
+
+priv fn open_tasks(mut d: db.Db, p: Plan, thread_id: str) -> Vec<contracts.OrchestrationV2Subagent> needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    thread_records(mut d, p, thread_id, [.Subagents], orch_model.Filter { omit_settled_subagents: true })?.subagents
+}
+
+priv fn unarchive_thread(mut d: db.Db, mut p: Plan, thread_id: str) needs { Decides } fails { Refusal, db.SqlError } {
+    let t = live_thread(mut d, p, thread_id)?
+    if t.archived_at.is_none() { fail p.refuse("Thread $thread_id is not archived.") }
+    p.thread_event(.ThreadUnarchived, contracts.OrchestrationV2AppThread { archived_at: .None, updated_at: p.now, ..t.clone() })
+}
+
+priv fn archive_thread(mut d: db.Db, mut p: Plan, thread_id: str) needs { Decides } fails { Refusal, db.SqlError } {
+    let t = live_thread(mut d, p, thread_id)?
+    if t.archived_at.is_some() { fail p.refuse("Thread $thread_id is already archived.") }
+    if has_running_tasks(open_tasks(mut d, p, thread_id)?) { fail p.refuse("Thread $thread_id has running delegated tasks. Wait for them or cancel them before archiving.") }
+    let closing: Vec<contracts.OrchestrationV2ProviderSession> = [s.clone() for s in read_provider_sessions(mut d, thread_id)? if is_open_session(s)]
+    let next = contracts.OrchestrationV2AppThread { archived_at: .Some(p.now), title_regeneration: .Some(.None), guest_share: .Some(.None), pull_requests: without_watches(t.pull_requests), updated_at: p.now, ..t.clone() }
+    p.thread_event(.ThreadArchived, next)
+    p.release_guest_files(t, next)
+    cancel_waiting_runs(mut d, mut p, thread_id)?
+    let all = command_projection(mut d, p, thread_id, .None)?
+    dispose_all_cohorts(mut p, all, false)
+    close_pending_links(mut d, mut p, thread_id)?
+    detach_all(mut p, t.id, closing, "Thread archived.", true)
+    p.own_effect("terminal.cleanup", thread_id, .TerminalCleanup(contracts.OrchestrationEffectRequestV2TerminalCleanup {}))
+}
+
+/// Runs that never reached the provider end with the archive; one that did ends with its session.
+priv fn cancel_waiting_runs(mut d: db.Db, mut p: Plan, thread_id: str) needs { Decides } fails { Refusal, db.SqlError } {
+    let at = p.now
+    let runs = thread_records(mut d, p, thread_id, [.Runs], orch_model.Filter { run_statuses: .Some(["queued", "preparing"]) })?.runs
+    if runs.is_empty() { return }
+    for r in runs { p.run_updated(Scope { node_id: .None, ..run_scope(r, at) }, contracts.OrchestrationV2Run { status: .Cancelled, queue_position: .Some(.None), completed_at: .Some(at), ..r.clone() }) }
+
+    let preparing: Vec<Option<str>> = [.Some(r.id.value.clone()) for r in runs if r.status is .Preparing]
+    if !preparing.is_empty() {
+        let items = thread_records(mut d, p, thread_id, [.TurnItems], orch_model.Filter { turn_item_types: .Some(["command_execution"]), turn_item_run_ids: .Some(preparing) })?.turn_items
+        for r in runs { if r.status is .Preparing && preparation_item(items, r.id) is .Some(item) { cancel_preparation(mut p, r, item) } }
+    }
+    let rows = thread_records(mut d, p, thread_id, [.Attempts, .Nodes], orch_model.Filter {})?
+    end_work_of(mut p, runs, rows)
+}
+
+priv fn preparation_item(items: Vec<contracts.OrchestrationV2TurnItem>, run: contracts.RunId) -> Option<contracts.OrchestrationV2TurnItemCommandExecution> {
+    for item in items { if item is .CommandExecution(x) && x.run_id == .Some(run.clone()) && x.input == "Preparing workspace" && x.status is .Running { return .Some(x.clone()) } }
+    .None
+}
+
+priv fn cancel_preparation(mut p: Plan, r: contracts.OrchestrationV2Run, item: contracts.OrchestrationV2TurnItemCommandExecution) needs { std.sys.Random } {
+    let at = p.now
+    p.turn_item_updated(Scope { node_id: item.node_id.clone(), ..run_scope(r, at) }, .CommandExecution(contracts.OrchestrationV2TurnItemCommandExecution { status: .Cancelled, title: .Some("Workspace preparation cancelled"), completed_at: .Some(at), updated_at: at, ..item.clone() }))
+}
+
+/// Cancels the unfinished attempts, then the unfinished nodes, of these runs.
+priv fn end_work_of(mut p: Plan, runs: Vec<contracts.OrchestrationV2Run>, rows: contracts.OrchestrationV2ThreadProjection) needs { std.sys.Random } {
+    let at = p.now
+    for a in rows.attempts {
+        if !(a.status is .Pending | .Running) { continue }
+        if find_run(runs, a.run_id.value) is .Some(r) { p.run_attempt_updated(Scope { node_id: .Some(a.root_node_id.clone()), ..run_scope(r, at) }, contracts.OrchestrationV2RunAttempt { status: .Cancelled, completed_at: .Some(at), ..a.clone() }) }
+    }
+    for n in rows.nodes {
+        if !node_active(n.status) { continue }
+        if n.run_id is .Some(id) && find_run(runs, id.value) is .Some(r) { p.node_updated(Scope { node_id: .Some(n.id.clone()), ..run_scope(r, at) }, contracts.OrchestrationV2ExecutionNode { status: .Cancelled, completed_at: .Some(at), ..n.clone() }) }
+    }
+}

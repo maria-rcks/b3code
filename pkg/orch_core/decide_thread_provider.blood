@@ -1,0 +1,198 @@
+/// What decides which provider sessions a thread keeps: model and provider changes, the runtime mode,
+/// tool overrides, and closing a session (`ProviderSwitchService.plan`, `ProviderSessionTransitionPolicy`).
+///
+/// Covers [[plan_switch]], [[select_model]], [[detach_all]], [[refuse_busy]].
+namespace orch_core
+
+priv fn is_open_session(s: contracts.OrchestrationV2ProviderSession) -> bool { !(s.status is .Stopped | .Error) }
+
+/// Closing a session ends what still runs inside it. The frame asked the live ones before the transaction.
+priv fn refuse_busy(p: Plan, closing: Vec<contracts.OrchestrationV2ProviderSession>) fails { Refusal } {
+    for s in closing {
+        if p.probes.busy_sessions.contains(s.id.value) { fail p.refuse("The current session is still running background agents or commands, and this change would end them. Wait for them to finish, or press Stop, then try again.") }
+    }
+}
+
+/// `revoke` takes the session's MCP credential with it: only for a thread that will not open another.
+priv fn detach_all(mut p: Plan, thread_id: contracts.ThreadId, closing: Vec<contracts.OrchestrationV2ProviderSession>, reason: str, revoke: bool) needs { std.sys.Random } {
+    for s in closing {
+        session_detached(mut p, thread_id, s, .Some(reason.clone()))
+        p.own_effect("provider-session.detach:${s.id.value}", thread_id.value, .ProviderSessionDetach(contracts.OrchestrationEffectRequestV2ProviderSessionDetach {
+            provider_session_id: s.id.clone(), detail: .Some(reason.clone()), revoke_mcp_credential: if revoke { .Some(true) } else { .None },
+        }))
+    }
+}
+
+priv fn session_detached(mut p: Plan, thread_id: contracts.ThreadId, s: contracts.OrchestrationV2ProviderSession, reason: Option<str>) needs { std.sys.Random } {
+    let at = p.now
+    let id = p.event_id(thread_id.value)
+    p.emit(.ProviderSessionDetached(contracts.OrchestrationV2DomainEventProviderSessionDetached {
+        id, thread_id: thread_id.clone(), driver: .Some(s.driver.clone()), provider_instance_id: .Some(s.provider_instance_id.clone()), occurred_at: at,
+        payload: contracts.OrchestrationV2ProviderSessionDetached { provider_session_id: s.id.clone(), detached_at: at, reason: reason.clone() },
+    }))
+}
+
+priv fn detach_session(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandProviderSessionDetach) needs { Decides } fails { Refusal, db.SqlError } {
+    let id = c.thread_id.value.clone()
+    let _ = thread_row(mut d, p, id)?
+    for s in read_provider_sessions(mut d, id)? {
+        if s.id != c.provider_session_id { continue }
+        session_detached(mut p, c.thread_id, s, c.reason)
+        p.own_effect("provider-session.detach:${s.id.value}", id, .ProviderSessionDetach(contracts.OrchestrationEffectRequestV2ProviderSessionDetach { provider_session_id: s.id.clone(), detail: c.reason.clone() }))
+        return
+    }
+    fail p.refuse("Provider session ${c.provider_session_id.value} does not belong to thread $id.")
+}
+
+priv fn set_runtime_mode(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandThreadRuntimeModeSet) needs { Decides } fails { Refusal, db.SqlError } {
+    let t = live_thread(mut d, p, c.thread_id.value)?
+    let closing: Vec<contracts.OrchestrationV2ProviderSession> = [s.clone() for s in read_provider_sessions(mut d, t.id.value)? if is_open_session(s) && !s.capabilities.sessions.supports_runtime_mode_switch_in_session]
+    refuse_busy(p, closing)?
+    p.thread_event(.ThreadRuntimeModeUpdated, contracts.OrchestrationV2AppThread { runtime_mode: c.runtime_mode, updated_at: p.now, ..t.clone() })
+    detach_all(mut p, t.id, closing, "Runtime mode changed.", false)
+}
+
+/// Equal whatever their order; absent and empty read alike.
+priv fn same_switches(a: Option<Map<str, bool>>, b: Option<Map<str, bool>>) -> bool {
+    let x: Map<str, bool> = a.clone() ?? Map.new()
+    let y: Map<str, bool> = b.clone() ?? Map.new()
+    if x.len() != y.len() { return false }
+    for k in x.keys_view() { if x.lookup(k) != y.lookup(k) { return false } }
+    true
+}
+
+priv fn set_tool_overrides(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandThreadToolOverridesSet) needs { Decides } fails { Refusal, db.SqlError } {
+    let t = live_thread(mut d, p, c.thread_id.value)?
+    let old: contracts.ThreadToolOverrides = t.tool_overrides.clone() ?? contracts.ThreadToolOverrides {}
+    let closing: Vec<contracts.OrchestrationV2ProviderSession> = []
+    if !(same_switches(c.tool_overrides.mcp_servers, old.mcp_servers) && same_switches(c.tool_overrides.skills, old.skills)) {
+        closing = [s.clone() for s in read_provider_sessions(mut d, t.id.value)? if is_open_session(s)]
+        refuse_busy(p, closing)?
+        // A session's tools are fixed when it opens, and replacing it would end the run.
+        if has_unfinished_work(thread_records(mut d, p, t.id.value, [.Runs, .RuntimeRequests], orch_model.Filter {})?) { fail p.refuse("Tools can change once the thread's current work finishes.") }
+    }
+    p.thread_event(.ThreadToolOverridesUpdated, contracts.OrchestrationV2AppThread { tool_overrides: .Some(c.tool_overrides.clone()), ..t.clone() })
+    detach_all(mut p, t.id, closing, "Tools changed.", false)
+}
+
+// ---- model and provider ------------------------------------------------------------------------
+
+priv struct SwitchPlan { instance_changed: bool, release: Vec<contracts.OrchestrationV2ProviderSession> = [] }
+
+/// What a change does to the session that serves the thread now.
+@derive(Copy, Eq, Show)
+priv enum Transition {
+    /// It keeps serving; a new model applies from the next turn.
+    Keep,
+    RestartAndResume,
+    CreateWithHandoff,
+}
+
+const UNAVAILABLE: str = "The target provider instance is unavailable."
+
+priv fn no_adapter(p: Plan, instance_id: str) -> Refusal {
+    let text: str = if instance_id == "grok" { "The legacy Grok Build ACP integration was retired. Choose another provider to continue." } else { "No orchestration provider adapter is registered for $instance_id." }
+    let r = p.refusal(.ProviderAdapter, text)
+    r.error.message = "Provider adapter failed while dispatching orchestration command ${p.command_id}."
+    r.error.cause_tag = "ProviderAdapterRegistryLookupError"
+    r
+}
+
+priv fn has_adapter(driver: str) -> bool needs { orch_model.Adapters } {
+    let all: Vec<orch_model.DriverInfo> = []
+    orch_model.Adapters.list(mut all)
+    all.any({ x => x.driver == driver })
+}
+
+/// The instance when its adapter can say what it does.
+priv fn described(instance_id: str) -> Option<orch_model.Instance> needs { orch_model.Adapters, orch_model.Instances } {
+    let .Some(i) = orch_model.Instances.get(instance_id) else { return .None }
+    if (try orch_model.Adapters.capabilities(i)) is .Ok(_) { .Some(i) } else { .None }
+}
+
+priv fn continuation(i: orch_model.Instance) -> str { if i.continuation_key.is_empty() { "${i.driver}:instance:${i.instance_id}" } else { i.continuation_key.clone() } }
+
+/// `ProviderSwitchService.plan`. `sessions` are the ones bound to the thread; `serving` is its active
+/// provider thread.
+priv fn plan_switch(p: Plan, t: contracts.OrchestrationV2AppThread, sessions: Vec<contracts.OrchestrationV2ProviderSession>, serving: Option<contracts.OrchestrationV2ProviderThread>, target: contracts.ModelSelection) -> SwitchPlan needs { orch_model.Adapters, orch_model.Instances } fails { Refusal } {
+    let from = t.model_selection.clone()
+    let changed = from.instance_id != target.instance_id
+    let own: Vec<contracts.OrchestrationV2ProviderSession> = [s.clone() for s in sessions if s.provider_instance_id == from.instance_id]
+    own.sort_by { a, b => b.updated_at.epoch_ms.cmp(a.updated_at.epoch_ms) }
+    let current: Option<contracts.OrchestrationV2ProviderSession> = .None
+    for s in own { if current.is_none() && is_open_session(s) { current = .Some(s.clone()) } }
+    let has_native = serving is .Some(s) && s.provider_instance_id == from.instance_id && s.native_thread_ref.is_some()
+    let .Some(to) = described(target.instance_id.value) else { fail p.refuse(UNAVAILABLE) }
+    if !to.enabled { fail p.refuse(UNAVAILABLE) }
+
+    let step: Transition = .CreateWithHandoff
+    if described(from.instance_id.value) is .Some(at) && (current.is_some() || has_native) && at.driver == to.driver && continuation(at) == continuation(to) {
+        step = if changed { .RestartAndResume } else if same_selection(from, target) { .Keep } else { selection_step(p, to, from, target, current, own)? }
+    }
+    let release: Vec<contracts.OrchestrationV2ProviderSession> = match step {
+        .Keep => []
+        // Only the replaced session; peers can serve pooled or delegated bindings.
+        .RestartAndResume => match current { .Some(s) => [s.clone()], .None => [] }
+        .CreateWithHandoff => [s.clone() for s in sessions if is_open_session(s) && s.provider_instance_id != target.instance_id]
+    }
+    SwitchPlan { instance_changed: changed, release }
+}
+
+/// Another model or option on the same instance: the adapter knows whether a running session can take it.
+priv fn selection_step(p: Plan, at: orch_model.Instance, from: contracts.ModelSelection, target: contracts.ModelSelection, current: Option<contracts.OrchestrationV2ProviderSession>, own: Vec<contracts.OrchestrationV2ProviderSession>) -> Transition needs { orch_model.Adapters } fails { Refusal } {
+    // No session record left to switch in place; the next session starts with it.
+    if own.is_empty() { return .Keep }
+    let caps = match current { .Some(s) => s.capabilities.clone(), .None => own[0].capabilities.clone() }
+    let answer = orch_model.Adapters.plan_selection(at, from, target, caps) catch { e => fail p.refuse(e.message) }
+    match answer {
+        .ApplyOnNextTurn => .Keep
+        .RestartSession => .RestartAndResume
+        .CreateWithHandoff => .CreateWithHandoff
+        .Reject { reason } => fail p.refuse(reason)
+    }
+}
+
+priv fn stored_provider_thread(mut d: db.Db, id: str) -> Option<contracts.OrchestrationV2ProviderThread> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let .Some(json) = stored_payload(mut d, "provider_threads", "provider_thread_id", id)? else { return .None }
+    .Some(contracts.decode(json) catch { contracts.DecodeError { .. } => fail unreadable("provider thread") })
+}
+
+/// Whether the thread has a run in one of these states (wire names).
+priv fn has_run_in(mut d: db.Db, thread_id: str, statuses: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let q = Sql.of("SELECT 1 FROM orchestration_v2_projection_runs")
+    q.bind(" WHERE thread_id = ?", [db.text(thread_id)])
+    q.among("status", statuses)
+    q.add(" LIMIT 1")
+    !q.rows(mut d)?.is_empty()
+}
+
+const ACTIVE_RUNS: Vec<str> = ["preparing", "starting", "running", "waiting"]
+
+/// `thread.model-selection.set`, and `provider.switch` with `switching`.
+priv fn select_model(mut d: db.Db, mut p: Plan, thread_id: str, target: contracts.ModelSelection, switching: bool) needs { Decides } fails { Refusal, db.SqlError } {
+    let t = live_thread(mut d, p, thread_id)?
+    let sessions = read_provider_sessions(mut d, thread_id)?
+    if orch_model.Instances.get(target.instance_id.value) is .Some(i) && has_adapter(i.driver) {} else { fail no_adapter(p, target.instance_id.value) }
+    let serving: Option<contracts.OrchestrationV2ProviderThread> = match t.active_provider_thread_id { .Some(id) => stored_provider_thread(mut d, id.value)?, .None => .None }
+    let plan = plan_switch(p, t, sessions, serving, target)?
+    if (plan.instance_changed || !plan.release.is_empty()) && has_run_in(mut d, thread_id, ACTIVE_RUNS)? {
+        fail p.refusal(.ProviderSelectionBusy, "Thread $thread_id has an active turn. Wait for it to finish, then retry the provider selection change.")
+    }
+    refuse_busy(p, plan.release)?
+    let same_instance = t.provider_instance_id == target.instance_id
+    p.thread_event(if switching || !same_instance { .ThreadProviderSwitched } else { .ThreadModelSelectionUpdated }, contracts.OrchestrationV2AppThread {
+        provider_instance_id: target.instance_id.clone(), model_selection: target.clone(), updated_at: p.now, ..t.clone()
+    })
+    if !switching && !plan.instance_changed && plan.release.is_empty() { apply_to_running_turn(mut d, mut p, thread_id, target)? }
+    detach_all(mut p, t.id, plan.release, "Provider or model selection changed.", false)
+}
+
+/// A session that can change its model while a turn runs does so now (`getRunningTurnContext`).
+priv fn apply_to_running_turn(mut d: db.Db, mut p: Plan, thread_id: str, target: contracts.ModelSelection) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let r = db.query(mut d, "SELECT t.provider_session_id, t.provider_thread_id FROM (SELECT provider_thread_id, json_extract(payload_json, '$$.activeAttemptId') AS attempt_id, json_extract(payload_json, '$$.rootNodeId') AS root_node_id FROM orchestration_v2_projection_runs WHERE thread_id = ? AND status = 'running' ORDER BY ordinal ASC LIMIT 1) AS r JOIN orchestration_v2_projection_provider_threads AS t ON t.provider_thread_id = r.provider_thread_id WHERE EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_turns AS turn WHERE turn.provider_thread_id = r.provider_thread_id AND turn.run_attempt_id = r.attempt_id AND turn.node_id = r.root_node_id AND turn.status = 'running')", [db.text(thread_id)])?
+    let .Some(session) = r.opt_text(0, 0) else { return }
+    if !p.probes.selection_sessions.contains(session) { return }
+    p.own_effect("provider-session.apply-model-selection", thread_id, .ProviderSessionApplyModelSelection(contracts.OrchestrationEffectRequestV2ProviderSessionApplyModelSelection {
+        provider_session_id: contracts.ProviderSessionId { value: session }, provider_thread_id: contracts.ProviderThreadId { value: r.text(0, 1) }, model_selection: target.clone(),
+    }))
+}
