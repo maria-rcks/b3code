@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import { now, sleep } from "../lib/clock.ts";
 import { exchange, Rpc } from "../lib/rpc.ts";
-import { makeRepo, removeRoot, type Server, start, target } from "../lib/server.ts";
+import { git, makeRepo, removeRoot, type Server, start, target } from "../lib/server.ts";
 import { median, percentile, round } from "../lib/stats.ts";
 
 const [file, ...flags] = process.argv.slice(2);
@@ -74,7 +74,7 @@ const first_difference = (a: any, b: any, at = ""): string | null => {
     }
   return `${at}: ts ${JSON.stringify(a)?.slice(0, 200)} blood ${JSON.stringify(b)?.slice(0, 200)}`;
 };
-// Identities resolve in the background on TypeScript and are not wired in Blood yet.
+// Identities resolve in the background, so when they show up is not compared. `live` compares one.
 const plain = (v: any) => {
   const text = JSON.stringify(v);
   const value = JSON.parse(text);
@@ -89,7 +89,10 @@ const stream = async (client: Client, payload: object) => {
   const items: any[] = [];
   let bytes = 0;
   let counted = "";
+  // Identities resolve at each server's own pace, and frames that carry them have no size to compare.
+  let identities = false;
   const request = client.rpc.request("orchestration.subscribeShell", payload, (value, frame) => {
+    if (value.resolvedRepositoryIdentityRoots) identities = true;
     if (value.resolvedRepositoryIdentityRoots) return;
     items.push(plain(value));
     // One frame can carry several values.
@@ -100,7 +103,7 @@ const stream = async (client: Client, payload: object) => {
   void request.done.then((exit) => (ended = exit));
   for (let i = 0; i < 6000 && !ended && items.at(-1)?.kind !== "synchronized"; i++) await sleep(5);
   request.interrupt();
-  return { value: { items, ended: ended ?? "open" }, bytes };
+  return { value: { items, ended: ended ?? "open" }, bytes, identities };
 };
 const call = (method: string, payload: object) => async (client: Client) => {
   const exit = await client.rpc.request(method, payload).done;
@@ -120,7 +123,7 @@ const get = (query: string, extra: Record<string, string> = spoken, signed = tru
 };
 
 const trims = { omitIdleSubagents: true, omitOlderSettled: true };
-const cases: Array<[string, (client: Client) => Promise<{ value: any; bytes: number }>]> = [
+const cases: Array<[string, (client: Client) => Promise<{ value: any; bytes: number; identities?: boolean }>]> = [
   ["subscribeShell", (c) => stream(c, { requestCompletionMarker: true })],
   ["subscribeShell omit subagents", (c) => stream(c, { requestCompletionMarker: true, omitIdleSubagents: true })],
   ["subscribeShell omit settled", (c) => stream(c, { requestCompletionMarker: true, omitOlderSettled: true })],
@@ -153,6 +156,39 @@ const cases: Array<[string, (client: Client) => Promise<{ value: any; bytes: num
   ]),
 ];
 
+/** What a stream says about projects made, renamed and deleted while it is open. */
+const live = async (client: Client) => {
+  const items: any[] = [];
+  const told: any[] = [];
+  const request = client.rpc.request("orchestration.subscribeShell", { requestCompletionMarker: true }, (value) => {
+    if (value.resolvedRepositoryIdentityRoots) told.push(value);
+    else items.push(plain(value));
+  });
+  const settle = async () => {
+    for (let last = -1; last !== items.length; await sleep(400)) last = items.length;
+  };
+  while (items.at(-1)?.kind !== "synchronized") await sleep(5);
+  items.length = 0;
+  const root = path.join(client.server.root, "repo");
+  makeRepo(root);
+  git(root, "remote", "add", "origin", "https://github.com/acme/app.git");
+  const answers = [];
+  for (const mutation of [
+    { type: "project.create", projectId: "live", title: "Live", workspaceRoot: root },
+    { type: "project.meta.update", projectId: "live", title: "Renamed" },
+    { type: "project.delete", projectId: "live" },
+  ]) {
+    const exit = await client.rpc.request("projects.mutate", { commandId: `live-${mutation.type}`, ...mutation }).done;
+    answers.push(exit._tag);
+    await settle();
+  }
+  request.interrupt();
+  const text = JSON.stringify(items).replaceAll(client.server.root, "<root>").replace(/"\d{4}-\d\d-\d\dT[^"]+"/g, '"time"').replace(/"sequence":\d+/g, '"sequence":0');
+  const found = told.flatMap((frame) => frame.snapshot.projects).find((project) => project.id === "live")?.repositoryIdentity;
+  return { value: { answers, items: JSON.parse(text), key: found?.canonicalKey }, bytes: text.length };
+};
+cases.push(["projects changing live", live]);
+
 let failures = 0;
 if (!flags.includes("--time")) {
   let same = 0;
@@ -163,7 +199,7 @@ if (!flags.includes("--time")) {
     if (found) {
       failures++;
       console.log(`DIFFER ${name} ${found}`);
-    } else if (b!.bytes > a!.bytes) {
+    } else if (b!.bytes > a!.bytes && !a!.identities && !b!.identities) {
       failures++;
       console.log(`BIGGER ${name}: ts ${a!.bytes} blood ${b!.bytes} bytes`);
     } else {

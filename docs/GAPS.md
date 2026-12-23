@@ -406,11 +406,6 @@ Everything `packages/source-control-bitbucket` does is ported. What differs:
   recognizes, is not wired to `forge.Drivers.refine_unknown_remote`.
 ## orch_shell
 
-- **Repository identities.** `Identities.Pending` answers "not resolved yet", so projects carry `repositoryIdentity: null` and no
-  marked frame goes out. The projects owner's enrichment service replaces it: implement `orch_shell.Identities` (`available`,
-  `position`, `since`), publish `orch_shell.IDENTITIES_TOPIC` after a folder resolves, and swap the layer in `orch_shell.Live`.
-  The frames, their dedupe and the resume digest are written and tested against a fake.
-- **Live updates** wait for whoever commits events to call `orch_read.committed`. Until then they are proved only by tests.
 - A client that stops reading is not failed with "The live event buffer is full": its next pull coalesces what it missed.
 - A thread from before pull request lists, whose one link is on a forge with a port in its URL, gets that URL's plain host.
   TypeScript asks the forge registry. Provider threads created in the same millisecond order by id bytes, not by ICU.
