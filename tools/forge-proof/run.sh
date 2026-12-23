@@ -9,4 +9,10 @@ cp "$here/ts/serve.ts" "$checkout/packages/$pkg/forge-proof-serve.ts"
 cp "$here/ts/git.ts" "$checkout/packages/$pkg/forge-proof-git.ts"
 cp "$here/hosts/$host/driver.ts" "$checkout/packages/$pkg/forge-proof.ts"
 (cd "$here/../.." && blood build "proof_$host.main" -o "/tmp/forge-proof-$host") >&2
-node "$here/run.mjs" "$host" "$here/hosts/$host/cases.json" "$checkout" "/tmp/forge-proof-$host" "$@"
+cases="$here/hosts/$host/cases.json"
+# Cases may be written by a script instead: cases.mjs prints them.
+if [ -f "$here/hosts/$host/cases.mjs" ]; then
+  cases="/tmp/forge-proof-$host.cases.json"
+  node "$here/hosts/$host/cases.mjs" > "$cases"
+fi
+node "$here/run.mjs" "$host" "$cases" "$checkout" "/tmp/forge-proof-$host" "$@"

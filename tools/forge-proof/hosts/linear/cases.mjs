@@ -1,4 +1,4 @@
-// Writes cases.json: node cases.mjs > cases.json
+// The cases, printed for run.sh.
 const user = (id, displayName, more = {}) => ({ id, name: displayName, displayName, email: `${displayName}@acme.test`, avatarUrl: null, ...more });
 const JULIUS = user("usr_julius", "julius");
 const THEO = user("usr_theo", "theo", { avatarUrl: "https://avatars.test/theo", name: "Theo Browne", email: "Theo@Acme.test" });
