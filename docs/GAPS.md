@@ -434,16 +434,24 @@ Gaps in what is ported:
 
 ## device
 
-- **No simulators or emulators.** The whole host layer (`LocalDeviceHost`, `SshDeviceHost`, `EasDeviceHost`,
-  `DeviceService`, `DeviceHubOperations`, `DeviceActions`, the agent-device shim and toolchain,
-  about 9,000 lines) is not ported. The state says support is off with no available platform, turning it on answers
-  `DeviceHostUnavailableError`, and `testHost`, `easAccount` and `simlockIdentity` fail saying so.
-- **Simlock hosts** (`pkg/device/simlock_host.blood`) are ported but not wired in: `Devices` does not call them and
-  `SimlockTools`, which installs agent-device, has only its `None` layer. Errors carry the reason and no nested `cause`.
-- **Device hub proxy** (`/api/device-hub/*`, HTTP and WebSocket) is not registered: there is no hub to proxy to.
+`pkg/device` is ported and registered: local, SSH, Expo and Simlock hosts, the device RPCs and state stream, the hub proxy and
+the thread cleanup. `harness/parity/steps/device.ts` compares both servers over stand-in tools (`harness/parity/device/`), a
+loopback sshd, `harness/lib/fakeExpo.mjs` and `harness/lib/fakeSimlock.mjs`. Nothing has met a real simulator, emulator, Mac,
+Expo account or Simlock gateway.
+
+- **iOS on this machine or an SSH host** could not be compared: the machines used for it run Linux. Blood tests pin the
+  `simctl` and helper commands.
+- **TLS hub upstreams** (Expo preview hosts) take a thread per open stream or socket, because a TLS connection cannot be
+  polled. Plain upstreams share one loop.
+- **Request bodies** to the hub are read whole (up to 64 MB) and sent with `content-length`; TypeScript streams them chunked.
+  `accept-encoding` is not sent to the hub, so it never compresses.
+- **A `settings.json` edited by hand** is taken up by the next device call, `server.updateSettings` or state subscription.
+  TypeScript reacts to the file itself, which matters only for a removed Expo host with a running session.
+- **Windows** device hosts are not ported; the server has no Windows build.
 - **SSH hosts that are this machine by IPv6** are recognized by binding a socket to the address, because Blood 0.0.19's
   `std.sys.Net.local_addrs` lists IPv4 only. An address that cannot be bound (a tentative or link-local one without its
   scope) counts as another machine. It would take an IPv6 interface list in `std`.
+- **Simlock errors** carry the reason and no nested `cause`.
 
 ## html_render
 
