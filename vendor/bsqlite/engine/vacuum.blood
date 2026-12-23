@@ -1,0 +1,183 @@
+namespace bsqlite
+
+// VACUUM. Every tree is copied entry by entry into a fresh file, so rowids
+// stay (a contentless search index keeps pointing at the right rows) and no
+// SQL has to be understood. In place, the finished file is then written back
+// over the old pages in one ordinary transaction.
+
+/// Fill the empty tree `to` of `out` with everything in `from`.
+priv fn vac_tree(mut src: Pager, from: TreeSpec, mut out: Pager, to: u32) needs { std.sys.Fs } fails { Error } {
+    let spec = from.clone()
+    spec.root = PageId { raw: to }
+    let kind = bk_payload_kind(spec)
+    let c = open_cursor(src, from, .Current, .Asc)
+    let d = decode_new()
+    let (row, pay, full, n) = (std.bytes.Bytes.new(), Payload { page: PageId { raw: 0 }, off: 0, total: 0, local: 0, first: .None }, true, 0u32)
+    let at = first(mut src, from, mut c)?
+    let b = builder(spec.root, kind, out.pool.geometry)
+    let input: Feed = .Finish
+    loop {
+        if input is .Finish && at is .Some(pos) {
+            let id = cur_load(mut src, from, pos, true, mut row, mut pay, mut full, mut n)?
+            input = .Cell(id, row.view_of())
+            at = advance(mut src, from, mut c, mut d)?
+        }
+        match feed(mut b, input)? {
+            .More => input = .Finish,
+            .Allocate(h) => input = .Address(bk_grant(mut out, spec, h)?),
+            .Emit(id) => { overwrite_usable(mut out, id, pending_page(b))?; input = .Written }
+            .Done => return
+        }
+    }
+}
+
+/// Copy the open snapshot of `g` into the empty database `out`.
+priv fn vac_copy(mut g: Eng, mut out: Eng) needs { std.sys.Fs } fails { Error } {
+    ss_format_schema(mut out.pager)?
+    let trees: Vec<TreeSpec> = []
+    for t in g.cat.tables { if t.fts || t.name == "sqlite_schema" { continue }; trees.push(t.spec.clone()); for ix in t.indexes { trees.push(ix.spec.clone()) } }
+    // Tables, then indexes, then what has no tree. All roots exist before any is filled.
+    let roots: Vec<(TreeSpec, u32)> = []
+    for pass in 0u64..3u64 {
+        for o in g.cat.objects {
+            if pass != (if o.root == 0 { 2 } else if o.kind == "table" { 0 } else { 1 }) { continue }
+            let root: u32 = 0
+            if o.root != 0 {
+                let found: Option<TreeSpec> = .None
+                for t in trees { if t.root.raw == o.root { found = .Some(t.clone()) } }
+                let .Some(spec) = found else { fail Error.Corrupt }
+                root = new_root(mut out, !node_table_tree(spec.kind))?
+                roots.push((spec, root))
+            }
+            let _ = schema_add(mut out, o.kind, o.name, o.table, root, if o.has_sql { .Some(o.sql.clone()) } else { .None })?
+        }
+    }
+    for r in roots { vac_tree(mut g.pager, r.0, mut out.pager, r.1)? }
+    let was = header(g.pager)
+    let h = header(out.pager)
+    h.user_version = was.user_version
+    h.application_id = was.application_id
+    h.schema_cookie = was.schema_cookie.wrapping_add(1)
+    edit_header(mut out.pager, h)?
+}
+
+/// Write a compact copy of the database to a new file.
+priv fn vac_into(mut c: Conn, path: str, incremental: bool) needs { std.sys.Fs } fails { Error } {
+    if in_transaction(c.eng.pager) { fail x_fail(mut c.eng, 1, "cannot VACUUM from within a transaction") }
+    let there: Option<bool> = try std.sys.Fs.exists(path)
+    if there == .Some(true) { fail x_fail(mut c.eng, 1, "output file already exists") }
+    let opened = try Conn.open(path, ConnOptions { auto_vacuum: incremental })
+    match move opened {
+        .Err(e) => { let f = move e; fail x_fail(mut c.eng, f.code, f.message) }
+        .Ok(to) => {
+            let out = move to
+            let done = try {
+                conn_begin(mut c, false)?
+                conn_begin(mut out, true)?
+                vac_copy(mut c.eng, mut out.eng)?
+                conn_commit(mut out)?
+                conn_catalog(mut out)?
+                let _ = checkpoint(mut out.eng.pager, .Truncate)?
+            }
+            if in_transaction(out.eng.pager) && !(out.eng.pager.phase is .Poisoned) { let _ = try conn_rollback(mut out) }
+            release_tx_locks(mut out.eng.pager)
+            Conn.close(move out)
+            if in_transaction(c.eng.pager) { conn_rollback(mut c)? }
+            if done is .Err(e) {
+                for tail in ["", "-wal", "-shm"] { let _ = try std.sys.Fs.remove("$path$tail") }
+                fail e
+            }
+        }
+    }
+}
+
+/// Replace every page of the open transaction's database with the pages of `from`.
+priv fn vac_install(mut p: Pager, mut from: Pager) needs { std.sys.Fs } fails { Error } {
+    let geo = p.pool.geometry
+    if from.pool.geometry.size != geo.size || from.pool.geometry.usable != geo.usable { fail Error.Unsupported }
+    let n = page_count(from)
+    if page_count(p) > n { set_extent(mut p, n)? }
+    let image = std.bytes.Bytes.new()
+    for k in 1..n + 1 {
+        if k == lock_page(geo) { continue }
+        let id = page_id(geo, k, MAX_DB_PAGES)?
+        if k > page_count(p) { sp_write(mut p, id, .Extend, .Fill(0, 0, 0))? }
+        image.clear()
+        { let t = fetch(mut from, id, .Current, .Seek)?; image.push_bytes(page_view(from, t)?[0..geo.usable]) }
+        overwrite_usable(mut p, id, image)?
+    }
+    let was = header(from)
+    let h = header(p)
+    h.freelist_trunk = was.freelist_trunk
+    h.freelist_pages = was.freelist_pages
+    h.schema_cookie = was.schema_cookie
+    let rest = current_head(from).rest
+    edit_header(mut p, h)?
+    let .Some(live) = p.edits.live else { fail Error.Corrupt }
+    let next = live
+    next.rest.largest_root = rest.largest_root
+    next.rest.incremental = rest.incremental
+    p.edits.live = .Some(next)
+}
+
+priv fn vac_here(mut c: Conn, path: str) needs { std.sys.Fs } fails { Error } {
+    if !c.writer { fail x_fail(mut c.eng, 8, "attempt to write a readonly database") }
+    if in_transaction(c.eng.pager) { fail x_fail(mut c.eng, 1, "cannot VACUUM from within a transaction") }
+    conn_fresh(mut c)?
+    let on = c.next_av ?? av_on(c.eng.pager)
+    release_tx_locks(mut c.eng.pager)
+    let copy = "$path-vacuum"
+    for tail in ["", "-wal", "-shm"] { let _ = try std.sys.Fs.remove("$copy$tail") }
+    // The write lock is held throughout, so nothing commits between reading and replacing.
+    let done = try {
+        conn_begin(mut c, true)?
+        let opened = try Conn.open(copy, ConnOptions { auto_vacuum: on })
+        match move opened {
+            .Err(e) => { let f = move e; fail x_fail(mut c.eng, f.code, f.message) }
+            .Ok(to) => {
+                let out = move to
+                let made = try {
+                    conn_begin(mut out, true)?
+                    vac_copy(mut c.eng, mut out.eng)?
+                    conn_commit(mut out)?
+                    conn_begin(mut out, false)?
+                    vac_install(mut c.eng.pager, mut out.eng.pager)?
+                }
+                if in_transaction(out.eng.pager) && !(out.eng.pager.phase is .Poisoned) { let _ = try conn_rollback(mut out) }
+                Conn.close(move out)
+                made?
+            }
+        }
+        conn_commit(mut c)?
+    }
+    for tail in ["", "-wal", "-shm"] { let _ = try std.sys.Fs.remove("$copy$tail") }
+    if done is .Err(e) {
+        let (m, k) = (c.eng.msg.clone(), c.eng.code)
+        if in_transaction(c.eng.pager) && !(c.eng.pager.phase is .Poisoned) { conn_rollback(mut c)? }
+        c.eng.msg = m
+        c.eng.code = k
+        fail e
+    }
+    c.next_av = .None
+    c.eng.cat.epoch = Epoch { raw: 0 }
+}
+
+priv fn conn_vacuum(mut c: Conn, mut x: Cx, params: [Value]) -> StmtResult needs { std.sys.Fs } fails { Error } {
+    cx_need(mut x, "VACUUM")?
+    let _ = cx_eat(mut x, "main")
+    if cx_eat(mut x, "INTO") {
+        let e = cx_expr(mut x)?
+        cx_end(mut x)?
+        let to: Value = match x.nodes[e] { .Lit(v) => v.clone(), .Param(k) => if k.to_u64() < params.len { params[k].clone() } else { .Null }, _ => .Null }
+        let .Text(path) = to else { fail x_fail(mut c.eng, 1, "non-text filename") }
+        conn_fresh(mut c)?
+        let on = c.next_av ?? av_on(c.eng.pager)
+        release_tx_locks(mut c.eng.pager)
+        vac_into(mut c, path, on)?
+        return result_empty()
+    }
+    cx_end(mut x)?
+    let path = c.path.clone()
+    vac_here(mut c, path)?
+    result_empty()
+}
