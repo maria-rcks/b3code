@@ -263,8 +263,13 @@ Gaps in what is ported:
 
 ## orch_core
 
-- **Pull request identity.** Links are compared by lowercased host, repository and number. TypeScript also maps a forge's
-  aliases (a repository served under two hosts) to one key, which needs the forge packages' URL parsers.
+- **Palette picks of a thread open** (`pickedQuery`) are folded exactly for Latin letters, case and quotes. Other
+  scripts lose their case only: Greek or Vietnamese accents stay, where TypeScript strips them by Unicode
+  decomposition, so such a pick does not match its query again. Needs decomposition tables.
+- **Files freed by a deletion** are read from a tool's output by scanning for the thread's own attachment ids, not by
+  parsing each provider's result envelope. It can free a file named by a failed `html_render`, which TypeScript leaves behind.
+- **An imported thread's provider thread** is stored with `"pendingBackgroundTasks":[]`, which TypeScript leaves out. Both
+  decode to the same row; the contract types cannot tell the two apart.
 - **Run outcome metrics** (`RunMetrics`) are not recorded when a run ends.
 
 ## preview
