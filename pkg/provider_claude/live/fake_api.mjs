@@ -66,6 +66,8 @@ http
       else if (words.includes("RUN_LONG")) call("toolu_long_" + n, "Bash", { command: "for i in 1 2 3; do echo line$i; sleep 1; done", description: "Print lines" });
       else if (words.includes("RUN_BACKGROUND")) call("toolu_bg_" + n, "Bash", { command: "sleep 4; echo background-done", description: "Sleep in the background", run_in_background: true });
       else if (words.includes("background-done") || words.includes("<task-notification>")) await text(["The background command finished."], 5);
+      else if (words.includes("CALL_WEATHER")) call("toolu_weather_" + n, "mcp__probe_server__show_weather", { city: "Oslo" });
+      else if (words.includes("ASK_PROBE")) call("toolu_probe_" + n, "mcp__probe_server__ask_first", {});
       else if (words.includes("RUN_TOOL")) call("toolu_run_" + n, "Bash", { command: "touch approved.txt && echo approved-run", description: "Write a marker" });
       else if (words.includes("ASK_ME"))
         call("toolu_ask_" + n, "AskUserQuestion", {
