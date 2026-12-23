@@ -1,0 +1,243 @@
+/// Asking Claude Code about itself (`probeClaudeCapabilities`): starts the CLI without a prompt, so
+/// nothing reaches Anthropic's API, and reads its account, commands, models, usage and effort caps.
+///
+/// Covers [[Capabilities]], [[ProbeScope]], [[ProbeError]], [[probe]].
+namespace provider_claude;
+
+/// Text fields are "" when the CLI does not report them.
+pub struct Capabilities {
+    pub email: str = ""
+    pub workspace_id: str = ""
+    pub subscription_type: str = ""
+    pub token_source: str = ""
+    pub api_key_source: str = ""
+    /// OAuth applies only to `firstParty`; Bedrock uses AWS credentials and has no subscription.
+    pub api_provider: str = ""
+    pub slash_commands: Vec<contracts.ServerProviderSlashCommand> = []
+    pub models: Vec<ReportedModel> = []
+    /// The `get_usage` answer; null when it failed. An answer without windows means the account has
+    /// none, as with API keys.
+    pub usage: std.json.Value = .Null
+    pub usage_checked_at: str = ""
+    pub effort_caps: Vec<EffortCap> = []
+}
+
+/// What to ask for beyond the account and commands.
+@derive(Copy, Eq)
+pub enum ProbeScope {
+    /// Usage and effort caps, and Claude's shared model cache is given time to refresh.
+    Machine
+    /// Nothing more.
+    Workspace
+    Usage
+}
+
+@derive(Eq, Show)
+pub enum ProbeError { TimedOut, Failed }
+
+// Bedrock initialization includes backend startup and awsAuthRefresh.
+const PROBE_TIMEOUT_MS: u64 = 25_000
+const OPTIONAL_TIMEOUT_MS: u64 = 4_000
+
+const INITIALIZE_ID: str = "t3-1"
+const USAGE_ID: str = "t3-2"
+const SETTINGS_ID: str = "t3-3"
+
+/// What @anthropic-ai/claude-agent-sdk passes for this probe's options.
+fn probe_arguments(managed_mcp: bool) -> Vec<str> {
+    let args: Vec<str> = ["--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--setting-sources=user,project,local"]
+    // Exclude filesystem MCP servers; managed-mcp.json already excludes them and forbids the flag.
+    if !managed_mcp { args.push("--strict-mcp-config") }
+    args.push("--no-session-persistence")
+    args.push("--settings")
+    // Settings stay on for slash commands, but health checks must not run SessionStart hooks.
+    args.push(r#"{"disableAllHooks":true}"#)
+    args
+}
+
+fn probe_child_environment(env: agentproc.Env) -> agentproc.Env {
+    let out = probe_environment(env)
+    out.set("ENABLE_CLAUDEAI_MCP_SERVERS", "false")
+    out.remove_all(["FORCE_CODE_TERMINAL", "NODE_OPTIONS", "DEBUG"])
+    out.set("CLAUDE_CODE_AUTO_CONNECT_IDE", "0")
+    out.set("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL", "1")
+    if env_set(out, "CLAUDE_CODE_ENTRYPOINT").is_none() { out.set("CLAUDE_CODE_ENTRYPOINT", "sdk-ts") }
+    out.set("CLAUDE_AGENT_SDK_VERSION", SDK_VERSION)
+    out.set("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1")
+    out
+}
+
+/// With gateway model discovery on, Claude Code refreshes its model cache after initialization, so
+/// the probe outlives it by Claude Code's own discovery timeout.
+fn discovery_grace_ms(env: agentproc.Env, from_settings: SettingsEnv) -> u64 {
+    let enabled = lower_text(trimmed(from_settings.gateway_discovery ?? env.get("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY") ?? ""))
+    if enabled.is_empty() || enabled == "0" || enabled == "false" { return 0 }
+    if trimmed(from_settings.base_url ?? env.get("ANTHROPIC_BASE_URL") ?? "").is_empty() { return 0 }
+    let configured = std.num.parse_f64(trimmed(from_settings.gateway_timeout_ms ?? env.get("CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY_TIMEOUT_MS") ?? "")) ?? 0.0
+    if contracts.is_finite(configured) && configured > 0.0 { configured.to_u64() } else { 3_000 }
+}
+
+fn clock_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// The CLI's answers so far, by request id.
+struct Conversation {
+    proc: agentproc.Proc
+    answers: Map<str, std.json.Value> = Map.new()
+}
+
+/// Reads until every id is answered (`true`), the CLI ends, or `deadline_ms` passes.
+fn Conversation.wait_for(mut c: Conversation, ids: Vec<str>, deadline_ms: u64) -> bool needs { agentproc.Os, std.sys.Clock } {
+    loop {
+        let lines: Vec<str> = []
+        c.proc.pump(mut lines)
+        for line in lines {
+            let message = parse_json(line) ?? .Null
+            if text(message, "type") == "control_response" {
+                let response = get(message, "response")
+                c.answers.insert(text(response, "request_id"), response)
+            } else if text(message, "type") == "control_request" {
+                // Nothing is running that could answer; a refusal keeps the CLI from waiting.
+                let _ = try c.proc.send(control_error(text(message, "request_id"), "Not available during a status check."))
+            }
+        }
+        let done = true
+        for id in ids { if !c.answers.contains(id) { done = false } }
+        if done { return true }
+        let now = clock_ms()
+        if c.proc.finished().is_some() || now >= deadline_ms || std.tasks.scope_cancelled() { return false }
+        c.proc.wait(std.num.min<u64>(deadline_ms - now, 250).to_i32())
+    }
+}
+
+/// The successful answer to `id`; null for a refusal and for none.
+fn Conversation.answer(c: Conversation, id: str) -> std.json.Value {
+    let response = c.answers.lookup(id) ?? return .Null
+    if text(response, "subtype") == "success" { get(response, "response") } else { .Null }
+}
+
+/// Closes stdin and gives the CLI a moment before it is killed; it holds no session to save.
+fn Conversation.close(mut c: Conversation) needs { agentproc.Os, std.sys.Clock } {
+    let until = clock_ms() + 300
+    c.proc.stop(clock_ms())
+    while c.proc.finished().is_none() {
+        let now = clock_ms()
+        if now >= until {
+            c.proc.kill()
+            until = now + 1_000
+        }
+        c.proc.wait(50)
+        let rest: Vec<str> = []
+        c.proc.pump(mut rest)
+    }
+}
+
+/// Runs the probe in `cwd`. `env` is [[process_environment]]'s.
+pub fn probe(m: Machine, settings: contracts.ClaudeSettings, env: agentproc.Env, cwd: str, what: ProbeScope) -> Capabilities needs { agentproc.Os, std.sys.Fs, std.sys.Clock } fails { ProbeError } {
+    let deadline = clock_ms() + probe_timeout_ms(env, PROBE_TIMEOUT_MS)
+    let child_env = home_environment(m, settings.home_path, env)
+    let grace = if what == .Machine { discovery_grace_ms(child_env, settings_env(m, settings.home_path, cwd, child_env)) } else { 0 }
+    let spec = agentproc.Spec.new(settings.binary_path)
+    spec.args = probe_arguments(has_managed_mcp(m))
+    spec.cwd = cwd.clone()
+    spec.env = probe_child_environment(child_env).into_entries()
+    let started = try agentproc.spawn(spec)
+    let c = match move started { .Ok(proc) => Conversation { proc }, .Err(_) => fail .Failed }
+    let got = try converse(mut c, what, deadline)
+    if got is .Ok(_) && grace > 0 { let _ = c.wait_for(["-"], clock_ms() + grace) }
+    c.close()
+    match move got { .Ok(found) => found, .Err(e) => fail e }
+}
+
+fn converse(mut c: Conversation, what: ProbeScope, deadline: u64) -> Capabilities needs { agentproc.Os, std.sys.Clock } fails { ProbeError } {
+    let fields = obj()
+    // The SDK replaces the system prompt when a caller sets none.
+    fields.v("systemPrompt", list([jstr("")]))
+    let sent = try c.proc.send(control_request(INITIALIZE_ID, "initialize", fields.done()))
+    if sent is .Err(_) { fail .Failed }
+    if !c.wait_for([INITIALIZE_ID], deadline) {
+        if c.proc.finished().is_some() || clock_ms() < deadline { fail .Failed }
+        fail .TimedOut
+    }
+    let init = c.answer(INITIALIZE_ID)
+    if init.is_null() { fail .Failed }
+    let out = read_initialization(init)
+    // Usage has its own deadline, so a slow optional request cannot discard initialization.
+    let ids: Vec<str> = []
+    if what != .Workspace {
+        out.usage_checked_at = core.now_iso()
+        let skip = obj()
+        // Only the limits are read: with a few GB of transcripts the scan behind the rest outlasts
+        // the deadline.
+        skip.b("skip_behaviors", true)
+        if (try c.proc.send(control_request(USAGE_ID, "get_usage", skip.done()))) is .Ok(_) { ids.push(USAGE_ID) }
+    }
+    if what == .Machine && (try c.proc.send(control_request(SETTINGS_ID, "get_settings", obj().done()))) is .Ok(_) { ids.push(SETTINGS_ID) }
+    if !ids.is_empty() { let _ = c.wait_for(ids, clock_ms() + OPTIONAL_TIMEOUT_MS) }
+    out.usage = c.answer(USAGE_ID)
+    out.effort_caps = read_effort_caps(c.answer(SETTINGS_ID))
+    out
+}
+
+fn read_initialization(init: std.json.Value) -> Capabilities {
+    let account = get(init, "account")
+    let commands: Vec<contracts.ServerProviderSlashCommand> = []
+    for command in items(get(init, "commands")) {
+        let description = trimmed(text(command, "description"))
+        let hint = trimmed(text(command, "argumentHint"))
+        commands.push(contracts.ServerProviderSlashCommand {
+            name: trimmed(text(command, "name"))
+            description: if description.is_empty() { .None } else { .Some(description) }
+            input: if hint.is_empty() { .None } else { .Some(contracts.ServerProviderSlashCommandInput { hint }) }
+        })
+    }
+    Capabilities {
+        email: text(account, "email")
+        subscription_type: text(account, "subscriptionType")
+        token_source: text(account, "tokenSource")
+        api_key_source: text(account, "apiKeySource")
+        api_provider: text(account, "apiProvider")
+        slash_commands: unique_commands(commands)
+        models: read_reported_models(get(init, "models"))
+    }
+}
+
+/// One entry per name in any case: the first, completed from later ones.
+fn unique_commands(commands: Vec<contracts.ServerProviderSlashCommand>) -> Vec<contracts.ServerProviderSlashCommand> {
+    let out: Vec<contracts.ServerProviderSlashCommand> = []
+    let places: Map<str, u64> = Map.new()
+    for command in commands {
+        let key = lower_text(trimmed(command.name))
+        if key.is_empty() { continue }
+        let .Some(at) = places.lookup(key) else {
+            places.insert(key, out.len())
+            out.push(command.clone())
+            continue
+        }
+        if out[at].description.is_none() { out[at].description = command.description.clone() }
+        if out[at].input.is_none() { out[at].input = command.input.clone() }
+    }
+    out
+}
+
+/// `get_settings`: each settings file as written, or the merged settings from CLIs that report only
+/// those.
+fn read_effort_caps(settings: std.json.Value) -> Vec<EffortCap> {
+    let out: Vec<EffortCap> = []
+    if get(settings, "sources").is_array() {
+        for source in items(get(settings, "sources")) { if read_effort_cap(get(source, "settings")) is .Some(cap) { out.push(cap.clone()) } }
+    } else if read_effort_cap(get(settings, "effective")) is .Some(cap) {
+        out.push(cap.clone())
+    }
+    out
+}
+
+fn read_effort_cap(settings: std.json.Value) -> Option<EffortCap> {
+    let out = EffortCap {}
+    let level = text(settings, "maxEffortLevel")
+    if effort_rank(level) >= 0 { out.max = level }
+    for m in members(get(settings, "modelSettings")) {
+        let own = text(m.1, "maxEffortLevel")
+        if effort_rank(own) >= 0 { out.by_model.push((m.0.clone(), own)) }
+    }
+    if out.max.is_empty() && out.by_model.is_empty() { .None } else { .Some(out) }
+}
