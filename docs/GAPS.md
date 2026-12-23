@@ -15,7 +15,7 @@
 - **Defect texts** for undecodable payloads and invalid JSON are worded differently from Effect's.
 - **`serve` output.** `serve` prints the pairing URL but no QR code or app link. The flags are parsed into
   `core.ServerInfo`; what each one does is the server's part.
-- **Startup.** No older-service check, legacy-owner check, managed policy, expired-upload sweep, no-copy-on-write
+- **Startup.** No older-service check, legacy-owner check, expired-upload sweep, no-copy-on-write
   mark, tracing, OTLP export, analytics or `anonymous-id`. The lock file is not watched for being replaced.
 - **Server config** has empty `providers`, `keybindings` and `availableEditors` and default settings until the
   packages that own them add a `Contrib` layer.
@@ -314,3 +314,12 @@ method is registered for any of it, so clients get the "not available" defect:
 - **Editors.** `availableEditors` is the Linux `PATH` check; the file manager needs `xdg-open` and a display, without
   TypeScript's directory-handler probe.
 - **Schema messages.** Invalid keybinding entries and undecodable patches report shorter texts than Effect's.
+## policy
+- **Windows registry.** Group Policy values are read by ported code, but `Machine.Live` has no Win32 reader, so a Windows
+  server refuses to start with "cannot load its registry reader". Needs `RegOpenKeyExW`, `RegEnumValueW` and
+  `RegEnumKeyExW` behind `policy.Machine.registry`.
+- **macOS profile.** The `plutil` path is written and its answers are tested, never run on a Mac.
+- **IPv6.** A policy that approves `::1` returns it, and the server then refuses it as `pkg/http` binds IPv4 only.
+- **Enforcement points in packages that had not landed** are listed with their call in docs/POLICY.md. Until an owner makes
+  its call, that limit is not enforced: runtime mode ceiling on threads, webhook tasks, preview tunnel, T3 Connect,
+  updates, worktree layout commands, unavailable provider instances.
