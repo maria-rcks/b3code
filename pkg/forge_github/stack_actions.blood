@@ -1,0 +1,126 @@
+/// `githubStackActions.ts`: merging, rebasing and arming a stack of pull requests.
+namespace forge_github
+
+const STACK_OPERATION: str = "runGitHubStackAction"
+const STACK_CHANGED: str = "The stack changed. Refresh it before trying again."
+const STACK_UNSUPPORTED: str = "This operation is not supported for this stack."
+const STACK_UNREADABLE: str = "GitHub returned an unreadable stack operation response."
+const MERGE_WAIT_MS: i64 = 300_000
+
+/// The open layers an action reaches, pinned to the heads the caller saw.
+priv struct Pinned { priv stack: forge.Stack, priv open: Vec<forge.StackLayer>, priv target: forge.StackLayer }
+
+priv fn is_pinned(open: Vec<forge.StackLayer>, expected: Vec<contracts.PullRequestStackHead>) -> bool {
+    if expected.is_empty() || expected.len() != open.len() { return false }
+    let numbers: Set<i64> = Set.new()
+    for e in expected { let _ = numbers.insert(e.number) }
+    if numbers.len() != open.len() { return false }
+    for layer in open {
+        let head: str = layer.head_sha ?? ""
+        let seen = false
+        for e in expected { if e.number == layer.number && e.head_sha == head { seen = true } }
+        if head.is_empty() || !seen { return false }
+    }
+    true
+}
+
+priv fn pinned_stack(repo: forge.Repo, request: forge.ActionRequest, action: contracts.PullRequestAction) -> Pinned needs { GitHubApi } fails { ApiError } {
+    let at = read_target(repo, STACK_OPERATION)
+    let read = rest_call(at, "GET", "repos/${repo.repository}/stacks?pull_request=${request.number}")?
+    let decoded: Option<forge.Stack> = read_stack(read) ?? fail refusal(at, STACK_UNREADABLE)
+    let stack: forge.Stack = decoded ?? fail refusal(at, STACK_CHANGED)
+    let index: Option<u64> = .None
+    for i in 0..stack.layers.len() { if index.is_none() && stack.layers[i].number == request.number { index = .Some(i) } }
+    let target_at: u64 = index ?? fail refusal(at, STACK_CHANGED)
+    let updating = action is .UpdateBranch
+    if request.stack_number != .Some(stack.number) || (updating && target_at != stack.layers.len() - 1) { fail refusal(at, STACK_CHANGED) }
+    let target = stack.layers[target_at].clone()
+    let reached: u64 = if updating { stack.layers.len() } else { target_at + 1 }
+    let open = [stack.layers[i].clone() for i in 0..reached if !(stack.layers[i].state is .Merged)]
+    if !updating && !(target.state is .Open) { fail refusal(at, STACK_UNSUPPORTED) }
+    if !is_pinned(open, request.expected_stack_heads) { fail refusal(at, STACK_CHANGED) }
+    for layer in open { if !(layer.state is .Open) { fail refusal(at, STACK_UNSUPPORTED) } }
+    Pinned { stack, open, target }
+}
+
+/// `toCanWrite`: a permission GitHub withheld is not a refusal.
+priv fn can_push(v: std.json.Value) -> bool {
+    if forge.jget(v, "viewerPermission").is_null() { return true }
+    let role = forge.ascii_lower(forge.jtext(v, "viewerPermission").trim())
+    role == "admin" || role == "maintain" || role == "write"
+}
+
+priv fn rebase_layers(repo: forge.Repo, p: Pinned) needs { GitHubApi, AppAccess, core.Config, core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { ApiError } {
+    let at = read_target(repo, STACK_OPERATION)
+    let runs = [numbered_variables(repo, layer.number).done() for layer in p.open]
+    let answers = match (try gql_sliced(at, op_pull_request_branch_access(), runs, true)) {
+        .Ok(found) => found.clone()
+        .Err(e) => if e.kind is .Unreadable { fail refusal(at, STACK_UNREADABLE) } else { fail e.clone() }
+    }
+    for data in answers {
+        let pull = forge.jpath(data, "repository.pullRequest")
+        let head = forge.jget(pull, "headRepository")
+        // Current layers report viewerCanUpdateBranch=false even if restacking could make them stale.
+        if head.is_null() || (!forge.jflag(pull, "maintainerCanModify") && !can_push(head)) {
+            fail refusal(at, "You cannot update every branch in this stack. Check write access and fork maintainer permissions before retrying.")
+        }
+    }
+    let merged: Option<str> = .None
+    for i in 1..p.stack.layers.len() { if p.stack.layers[i].number == p.open[0].number { merged = p.stack.layers[i - 1].head_sha.clone() } }
+    // GitHub has no stack-rebase API; per-PR updates replay lower layers' old commits.
+    let _ = cascade_rebase(repo, p.stack.base, [CascadeLayer { number: l.number, head_branch: l.head_branch.clone(), head_sha: l.head_sha.clone() ?? "" } for l in p.open], merged)?
+}
+
+priv struct MergeAnswer { priv status: str, priv uuid: str }
+
+priv fn merge_answer(at: Target, text: str) -> MergeAnswer fails { ApiError } {
+    let read = try {
+        let v = forge.shape_object(text)?
+        let details = forge.shape_at(v, "details")?
+        let _ = forge.shape_opt_str(details, "message", false)?
+        MergeAnswer { status: forge.shape_str(v, "status")?, uuid: forge.shape_opt_str(details, "uuid", false)? ?? "" }
+    }
+    match read {
+        .Ok(m) if m.status == "pending" || m.status == "merged" || m.status == "enqueued" || m.status == "failed" => m.clone()
+        _ => fail refusal(at, STACK_UNREADABLE)
+    }
+}
+
+pub fn merge_method_name(method: Option<contracts.PullRequestMergeMethod>) -> str {
+    match method { .Some(m) => match m { .Merge => "merge", .Squash => "squash", .Rebase => "rebase", .FastForward => "fast-forward" }, .None => "merge" }
+}
+
+priv fn merge_stack(repo: forge.Repo, request: forge.ActionRequest, target: forge.StackLayer) needs { GitHubApi, std.sys.Clock } fails { ApiError } {
+    let at = read_target(repo, STACK_OPERATION)
+    let path = "repos/${repo.repository}/pulls/${request.number}/merge-async"
+    let body = forge.jobj()
+    body.s("merge_method", merge_method_name(request.merge_method))
+    body.s("merge_action", "default")
+    body.s("sha", target.head_sha ?? "")
+    let answer = merge_answer(at, rest_call(at, "PUT", path, .Some(body.done()))?)?
+    let deadline = core.now_ms() + MERGE_WAIT_MS
+    let wait: i64 = 1_000
+    while answer.status == "pending" && core.now_ms() < deadline {
+        if answer.uuid.is_empty() { fail refusal(at, STACK_UNREADABLE) }
+        std.sys.Clock.sleep(std.time.millis(wait))
+        wait = std.num.min<i64>(wait * 2, 10_000)
+        answer = merge_answer(at, rest_call(at, "GET", "$path/${forge.encode_component(answer.uuid)}")?)?
+    }
+    if answer.status == "pending" { fail refusal(at, "The merge is still running on GitHub. Check its status there before submitting another request.") }
+    if answer.status == "failed" { fail refusal(at, "GitHub refused the stack merge. Check the stack's branch rules and merge requirements.") }
+}
+
+/// `runGitHubStackAction`. Auto-merge is armed by the caller once the layers are pinned here.
+priv fn stack_action(repo: forge.Repo, request: forge.ActionRequest, action: contracts.PullRequestAction) needs { GitHubApi, AppAccess, core.Config, core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { ApiError } {
+    let at = read_target(repo, STACK_OPERATION)
+    if !(action is .Merge | .UpdateBranch | .EnableAutoMerge) { fail refusal(at, STACK_UNSUPPORTED) }
+    let p = pinned_stack(repo, request, action)?
+    if p.open.is_empty() { fail refusal(at, STACK_UNSUPPORTED) }
+    if action is .UpdateBranch {
+        rebase_layers(repo, p)?
+        return
+    }
+    for layer in p.open { if layer.is_draft ?? false { fail refusal(at, STACK_UNSUPPORTED) } }
+    if action is .EnableAutoMerge { return }
+    merge_stack(repo, request, p.target)?
+}
