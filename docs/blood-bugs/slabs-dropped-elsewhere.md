@@ -19,7 +19,7 @@ priv fn drain(ch: std.sync.Channel<Vec<str>>, back: std.sync.Channel<u64>) {
 // fork drain, then 400 times: ch.send(batch(10_000)), back.recv(), and compare /proc/self/statm at 100 and 400.
 ```
 
-What it costs the server: 454 MB at 2,500 turns and 491 MB at 5,000 with 20 threads at work. At 4,900 turns
+What it costs the server: 453 MB at 2,500 turns and 497 MB at 5,000 with 20 threads at work. At 4,900 turns
 `slabs.py` counted 2,735 slabs (43 MB) in the live server, a third of them full or given up with ten live blocks or
 fewer, so these slabs are part of the growth and not shown to be all of it. `malloc_trim`
 (`agentproc.release_heaps`) does not reach them; they are Blood's own.
