@@ -1,0 +1,160 @@
+/// Migration 66: threads that a buggy client settled in bulk get their real last activity back,
+/// replayed from the retained first-version events.
+namespace db
+
+priv enum TurnState { Running, Completed, Interrupted, Error }
+priv struct Turn { priv id: str, priv state: TurnState, priv checkpoint: Option<i64> }
+priv struct Repair { priv at: str, priv cutoff: i64, priv activity: Option<str>, priv time: i64 }
+
+const SWEEPS: str = """
+    WITH
+    legacy_settlements AS (
+      SELECT stream_id AS thread_id, occurred_at, unixepoch(occurred_at, 'subsec') AS occurred_seconds
+      FROM orchestration_events
+      WHERE aggregate_kind = 'thread' AND event_type = 'thread.settled' AND actor_kind = 'client'
+        AND application_event_version = 1
+        AND json_type(payload_json, '$$.settledAt') = 'text'
+        AND json_extract(payload_json, '$$.settledAt') = occurred_at
+        AND json_extract(metadata_json, '$$.origin.appVersion') IN ('0.0.35', '0.0.36', '0.0.37', '0.0.38')
+        AND julianday(occurred_at) < julianday('2026-09-05T00:00:00.000Z')
+    ),
+    ordered AS (
+      SELECT thread_id, occurred_at, occurred_seconds,
+        occurred_seconds - LAG(occurred_seconds) OVER (ORDER BY occurred_seconds, thread_id) AS gap_seconds
+      FROM legacy_settlements
+    ),
+    clustered AS (
+      SELECT thread_id, occurred_at, occurred_seconds,
+        SUM(CASE WHEN gap_seconds IS NULL OR gap_seconds > 30 THEN 1 ELSE 0 END) OVER (ORDER BY occurred_seconds, thread_id) AS cluster_id
+      FROM ordered
+    ),
+    burst_clusters AS (
+      SELECT cluster_id, COUNT(DISTINCT thread_id) AS threads, MAX(occurred_seconds) - MIN(occurred_seconds) AS span_seconds
+      FROM clustered GROUP BY cluster_id
+    )
+    SELECT DISTINCT clustered.thread_id, clustered.occurred_at FROM clustered
+    JOIN burst_clusters ON burst_clusters.cluster_id = clustered.cluster_id
+    WHERE burst_clusters.threads >= 10 AND burst_clusters.span_seconds <= 120
+    ORDER BY clustered.thread_id, clustered.occurred_at
+    """
+
+const EVENTS: str = """
+    SELECT sequence, event_type, occurred_at,
+      json_extract(payload_json, '$$.turnId'), json_extract(payload_json, '$$.createdAt'), json_extract(payload_json, '$$.updatedAt'),
+      json_extract(payload_json, '$$.completedAt'), json_extract(payload_json, '$$.role'), json_extract(payload_json, '$$.streaming'),
+      json_extract(payload_json, '$$.session.status'), json_extract(payload_json, '$$.session.activeTurnId'),
+      json_extract(payload_json, '$$.session.updatedAt'), json_extract(payload_json, '$$.checkpointTurnCount'), json_extract(payload_json, '$$.turnCount')
+    FROM orchestration_events INDEXED BY idx_orch_events_stream_sequence
+    WHERE aggregate_kind = 'thread' AND stream_id = ? AND application_event_version = 1 AND sequence > ?
+      AND event_type IN ('thread.created', 'thread.turn-start-requested', 'thread.session-set', 'thread.message-sent',
+        'thread.turn-interrupt-requested', 'thread.turn-diff-completed', 'thread.reverted')
+    ORDER BY sequence LIMIT 500
+    """
+
+priv fn epoch_ms(mut d: Db, s: Option<str>) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } fails { SqlError } {
+    let .Some(v) = s else { return .None }
+    let r = query(mut d, "SELECT CAST(round(unixepoch(?, 'subsec') * 1000) AS INTEGER)", [text(v)])?
+    r.opt_int(0, 0)
+}
+
+priv fn active(mut d: Db, mut repairs: Vec<Repair>, at: Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { SqlError } {
+    let .Some(ms) = epoch_ms(mut d, at)? else { return }
+    for r in mut repairs { if ms <= r.cutoff && ms > r.time { r.activity = at.clone(); r.time = ms } }
+}
+
+priv fn turn_at(turns: [Turn], id: str) -> Option<u64> { for i in 0..turns.len { if turns[i].id == id { return .Some(i) } }; .None }
+priv fn turn_set(mut turns: Vec<Turn>, id: str, move state: TurnState, checkpoint: Option<i64>) {
+    if turn_at(turns, id) is .Some(i) { turns[i] = Turn { id: id.clone(), state, checkpoint } } else { turns.push(Turn { id: id.clone(), state, checkpoint }) }
+}
+
+priv fn settle66(mut d: Db) needs { std.sys.Fs, std.sys.Clock } fails { SqlError } {
+    let sweeps = query(mut d, SWEEPS, [])?
+    let i: u64 = 0
+    while i < sweeps.len() {
+        let thread = sweeps.text(i, 0)
+        let repairs: Vec<Repair> = []
+        while i < sweeps.len() && sweeps.text(i, 0) == thread {
+            let at = sweeps.text(i, 1)
+            repairs.push(Repair { at: at.clone(), cutoff: epoch_ms(mut d, .Some(at))? ?? 0, activity: .None, time: std.i64.MIN })
+            i += 1
+        }
+        repair_thread(mut d, thread, mut repairs)?
+    }
+}
+
+priv fn repair_thread(mut d: Db, thread: str, mut repairs: Vec<Repair>) needs { std.sys.Fs, std.sys.Clock } fails { SqlError } {
+    for k in 0..repairs.len() {
+        let r = query(mut d, "SELECT created_at FROM projection_thread_messages WHERE thread_id = ? AND role = 'user' AND julianday(created_at) <= julianday(?) ORDER BY julianday(created_at) DESC LIMIT 1", [text(thread), text(repairs[k].at)])?
+        active(mut d, mut repairs, r.opt_text(0, 0))?
+    }
+    // Open turns, so an idle session stopping does not look like a turn finishing.
+    let turns: Vec<Turn> = []
+    let current: Option<str> = .None
+    let after: i64 = 0
+    loop {
+        let e = query(mut d, EVENTS, [text(thread), int(after)])?
+        for x in 0..e.len() {
+            after = e.int(x, 0)
+            let id = e.opt_text(x, 3)
+            let known: Option<u64> = match id { .Some(t) => turn_at(turns, t), .None => .None }
+            match e.text(x, 1) {
+                "thread.created" => { turns.clear(); current = .None }
+                "thread.turn-start-requested" => active(mut d, mut repairs, e.opt_text(x, 4))?,
+                "thread.session-set" => {
+                    let status = e.text(x, 9)
+                    current = if status == "running" { e.opt_text(x, 10) } else { .None }
+                    let ended = if epoch_ms(mut d, e.opt_text(x, 11))? is .Some(_) { e.opt_text(x, 11) } else { e.opt_text(x, 2) }
+                    if current is .Some(now) {
+                        for t in 0..turns.len() { if turns[t].id != now && turns[t].state is .Running { turns[t].state = .Completed; active(mut d, mut repairs, ended)? } }
+                        match turn_at(turns, now) {
+                            .None => { turn_set(mut turns, now, .Running, .None); active(mut d, mut repairs, e.opt_text(x, 2))? }
+                            .Some(t) => if turns[t].state is .Interrupted { turns[t].state = .Running },
+                        }
+                    } else if status == "idle" || status == "ready" || status == "error" || status == "interrupted" || status == "stopped" {
+                        for t in 0..turns.len() {
+                            if !(turns[t].state is .Running) { continue }
+                            turns[t].state = if status == "error" { .Error } else if status == "interrupted" || status == "stopped" { .Interrupted } else { .Completed }
+                            active(mut d, mut repairs, ended)?
+                        }
+                    }
+                }
+                "thread.message-sent" => {
+                    if e.text(x, 7) != "assistant" { continue }
+                    let .Some(t) = id else { continue }
+                    active(mut d, mut repairs, e.opt_text(x, 4))?
+                    let running = known is .Some(k) && turns[k].state is .Running
+                    if e.opt_int(x, 8) == .Some(0) && current != id {
+                        if known is .None || running { active(mut d, mut repairs, e.opt_text(x, 5))? }
+                        if known is .Some(k) { if running { turns[k].state = .Completed } } else { turn_set(mut turns, t, .Completed, .None) }
+                    } else if known is .None { turn_set(mut turns, t, .Running, .None) }
+                }
+                "thread.turn-interrupt-requested" => {
+                    let .Some(t) = id else { continue }
+                    active(mut d, mut repairs, e.opt_text(x, 4))?
+                    let c: Option<i64> = if known is .Some(k) { turns[k].checkpoint } else { .None }
+                    turn_set(mut turns, t, .Interrupted, c)
+                }
+                "thread.turn-diff-completed" => {
+                    let .Some(t) = id else { continue }
+                    active(mut d, mut repairs, e.opt_text(x, 6))?
+                    let state: TurnState = if current == id { if known is .Some(k) { turns[k].state.clone() } else { .Running } } else if known is .Some(k) && turns[k].state is .Interrupted { .Interrupted } else { .Completed }
+                    turn_set(mut turns, t, state, e.opt_int(x, 12))
+                }
+                "thread.reverted" => {
+                    let keep = e.opt_int(x, 13) ?? 0
+                    let left: Vec<Turn> = []
+                    for t in turns { if t.checkpoint is .Some(c) && c <= keep { left.push(t.clone()) } }
+                    turns = move left
+                }
+                _ => (),
+            }
+        }
+        if e.len() < 500 { break }
+    }
+    for r in repairs {
+        let at = opt_text(r.activity)
+        run(mut d, "UPDATE projection_threads SET settled_at = COALESCE(?, created_at) WHERE thread_id = ? AND settled_override = 'settled' AND settled_at = ?", [at.clone(), text(thread), text(r.at)])?
+        run(mut d, "UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$$.settledAt', COALESCE(?, json_extract(payload_json, '$$.createdAt'))) WHERE thread_id = ? AND json_extract(payload_json, '$$.settledOverride') = 'settled' AND json_extract(payload_json, '$$.settledAt') = ?", [at.clone(), text(thread), text(r.at)])?
+        run(mut d, "UPDATE orchestration_events SET payload_json = json_set(payload_json, '$$.settledAt', COALESCE(?, json_extract(payload_json, '$$.createdAt'), json_extract(payload_json, '$$.settledAt'))) WHERE aggregate_kind = 'thread' AND stream_id = ? AND application_event_version = 2 AND json_extract(payload_json, '$$.settledOverride') = 'settled' AND json_extract(payload_json, '$$.settledAt') = ?", [at.clone(), text(thread), text(r.at)])?
+    }
+}
