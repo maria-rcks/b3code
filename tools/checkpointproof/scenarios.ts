@@ -651,6 +651,27 @@ process.stdout.write("oid sha256:" + oid + "\\n");
     },
   },
   {
+    name: "a folder whose path has a newline, below the root and at it",
+    run: async (side, root, scratch) => {
+      const odd = NodePath.join(scratch, "two\nlines");
+      base(odd);
+      write(odd, "sub/inside.txt", "inside\n");
+      const log: string[] = [];
+      for (const cwd of [odd, NodePath.join(odd, "sub")]) {
+        const scope = cwd === odd ? "top" : "sub";
+        log.push(await side.capture(cwd, ref(0, scope)));
+        write(odd, "sub/inside.txt", `edited for ${scope}\n`);
+        log.push(await side.capture(cwd, ref(1, scope), ref(0, scope)));
+        log.push(await side.copyUnchanged(cwd, ref(1, scope), ref(2, scope)));
+        write(odd, "sub/stray.txt", "stray\n");
+        log.push(await side.restore(cwd, ref(0, scope)), allRefs(odd), folder(odd));
+      }
+      log.push(tree(NodePath.join(odd, ".git/t3-checkpoint-indexes")));
+      void root;
+      return log;
+    },
+  },
+  {
     name: "a linked worktree under a path with a list separator and quotes",
     run: async (side, root, scratch) => {
       const main = NodePath.join(scratch, 'main:space"\u0001é');

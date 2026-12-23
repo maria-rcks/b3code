@@ -27,7 +27,9 @@ const build = (root: string) => {
   for (let i = 0; i < FILES / 5; i++) write(root, name(i), text(i, 0));
   git(root, "add", "-A");
   git(root, "commit", "-qm", "tracked");
-  for (let i = 0; i < FILES; i++) write(root, name(i), text(i, 1));
+  return (version: number) => {
+    for (let i = 0; i < FILES; i++) write(root, name(i), text(i, version));
+  };
 };
 
 const spread = (times: number[]) => {
@@ -38,10 +40,8 @@ const spread = (times: number[]) => {
 
 const program = Effect.gen(function* () {
   const store = yield* CheckpointStore.CheckpointStore;
-  const ours = (...args: string[]) => {
-    execFileSync(bin, args, { stdio: ["ignore", "ignore", "ignore"] });
-    return Effect.void;
-  };
+  const ours = (...args: string[]) =>
+    Effect.try({ try: () => void execFileSync(bin, args, { stdio: "ignore" }), catch: String });
   const sides = [
     {
       name: "TypeScript",
@@ -63,7 +63,7 @@ const program = Effect.gen(function* () {
     },
   ];
   const root = NodePath.join(NodeOs.tmpdir(), "speed");
-  build(root);
+  const edit = build(root);
   console.log(`${FILES} files, ${FILES / 5} tracked and modified, the rest untracked; ${NodeOs.cpus().length} cores`);
   const times = new Map<string, number[]>();
   const timed = <A>(what: string, effect: Effect.Effect<A, unknown>) =>
@@ -75,8 +75,17 @@ const program = Effect.gen(function* () {
   const forget = () => {
     NodeFs.rmSync(NodePath.join(root, ".git/t3-checkpoint-indexes"), { recursive: true, force: true });
   };
-  // One capture first, so no side pays for writing the objects or for cold files.
-  yield* Effect.asVoid(sides[0]!.capture(root, ref(0, "warm"))) as Effect.Effect<void, unknown>;
+  // The very first capture also writes and flushes an object per file, which git may take up to 30
+  // seconds for before either server gives up. Each side gets contents no one has stored yet.
+  for (const [i, side] of sides.entries()) {
+    edit(2 + i);
+    const started = performance.now();
+    const exit = yield* Effect.exit(Effect.suspend(() => side.capture(root, ref(0, `cold-${i}`)) as Effect.Effect<unknown, unknown>));
+    console.log(`0 nothing stored yet, ${side.name}: ${exit._tag === "Success" ? "captured" : "gave up"} after ${((performance.now() - started) / 1000).toFixed(1)} s`);
+  }
+  edit(1);
+  // Stored beforehand and unflushed, so the times below are the servers' and git's work, not the disk's.
+  execFileSync("git", ["-c", "core.fsync=none", "add", "-A"], { cwd: root, env: { ...process.env, GIT_INDEX_FILE: NodePath.join(root, ".git/warm") } });
   for (let round = 0; round < ROUNDS; round++) {
     for (const side of round % 2 === 0 ? sides : sides.toReversed()) {
       forget();
