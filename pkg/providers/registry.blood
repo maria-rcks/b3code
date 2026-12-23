@@ -1,0 +1,285 @@
+/// The instance registry: which instances the settings describe, their status snapshots, the cache
+/// on disk and the events that carry them (`ProviderInstanceRegistry`, `ProviderRegistry`,
+/// `providerStatusCache`).
+///
+/// Covers [[Entry]], [[entries]], [[Registry]], [[Registry.Live]], [[Registry.Instances]], [[PROVIDERS_TOPIC]].
+namespace providers
+
+pub const PROVIDERS_TOPIC: str = "server.config.providers"
+
+/// One configured instance as the settings describe it.
+pub struct Entry {
+    pub instance: orch_model.Instance,
+    pub display_name: Option<str> = .None,
+    pub accent_color: Option<str> = .None,
+}
+
+priv fn entry(id: str, config: std.json.Value, revision: u64) -> Entry {
+    let environment: Vec<(str, str)> = []
+    for v in settings.items(settings.get(config, "environment")) {
+        environment.push((settings.str_at(v, "name"), settings.str_at(v, "value")))
+    }
+    let driver = settings.str_at(config, "driver")
+    let own = settings.get(config, "config")
+    let name = settings.str_at(config, "displayName").trim()
+    let accent = settings.str_at(config, "accentColor").trim()
+    Entry {
+        instance: orch_model.Instance {
+            instance_id: id.clone(),
+            driver: driver.clone(),
+            enabled: settings.instance_enabled(config),
+            continuation_key: "$driver:instance:$id",
+            config_json: if settings.is_obj(own) { settings.enc(own) } else { "{}" },
+            environment,
+            revision,
+        },
+        display_name: if name.is_empty() { .None } else { .Some(name) },
+        accent_color: if accent.is_empty() { .None } else { .Some(accent) },
+    }
+}
+
+/// `deriveProviderInstanceConfigMap`: configured instances, a default for every built-in driver
+/// without one, and instances a project switches on.
+pub fn entries(current: std.json.Value, revision: u64) -> Vec<Entry> {
+    let configured = settings.get(current, "providerInstances")
+    let map = if settings.is_obj(configured) { configured.clone() } else { settings.obj() }
+    for driver in DEFAULT_DRIVERS {
+        if !settings.has(map, driver) { map = settings.with(map, driver.clone(), settings.with(settings.obj(), "driver", settings.text(driver))) }
+    }
+    let projects = settings.get(current, "projectSettingsOverrides")
+    for project in settings.keys(projects) {
+        let overrides = settings.get(settings.get(projects, project), "providerInstances")
+        for id in settings.keys(overrides) {
+            if settings.get(settings.get(overrides, id), "enabled").as_bool() != .Some(true) { continue }
+            let .Some(existing) = settings.find(map, id) else { continue }
+            if settings.instance_enabled(existing) { continue }
+            let on = settings.with(existing, "enabled", settings.flag(true))
+            if settings.get(settings.get(existing, "config"), "enabled").as_bool() == .Some(false) {
+                on = settings.with(on, "config", settings.with(settings.get(existing, "config"), "enabled", settings.flag(true)))
+            }
+            map = settings.with(map, id, on)
+        }
+    }
+    [entry(id, settings.get(map, id), revision) for id in settings.keys(map)]
+}
+
+/// The order clients list providers in.
+priv fn rank(driver: str) -> u64 {
+    let order: [str; 7] = ["codex", "claudeAgent", "cursor", "opencode", "antigravity", "fx", "kiro"]
+    for i in 0..order.len() { if order[i] == driver { return i } }
+    order.len()
+}
+
+priv fn sort_key(p: contracts.ServerProvider) -> str {
+    "${rank(p.driver.value)}\u{0}${p.driver.value}\u{0}${p.display_name ?? ""}\u{0}${p.instance_id.value}"
+}
+
+priv struct Slot {
+    id: str,
+    /// Changes when anything a probe depends on changed.
+    stamp: str,
+    key: str = "",
+    json: str = "",
+    probing: bool = false,
+}
+
+priv struct State {
+    seen: u64 = 0,
+    reconciled: bool = false,
+    slots: Vec<Slot> = [],
+    checked_ms: i64 = 0,
+    every_ms: i64 = 0,
+}
+
+pub shareable service Registry {
+    /// Every instance's snapshot, encoded, in list order.
+    fn snapshots() -> Vec<str>
+    fn ask(instance_id: str) -> Option<Ask>
+    /// Probes now, on this thread: one instance, or all for `""`.
+    fn refresh(instance_id: str)
+    /// Applies settings changes and starts the health checks that are due.
+    fn tick()
+}
+
+pub layer Registry.Live: Registry needs { Drivers, settings.Settings, core.Config, core.Bus, core.Spawner, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let st: std.sync.Shared<std.sync.Mutex<State>> = fresh_state()
+    let cache: str = cache_dir()
+
+    fn snapshots() -> Vec<str> {
+        reconcile(st, cache)
+        std.sync.Shared.with_mutex(st, { mut s => listed(s) })
+    }
+    fn ask(instance_id: str) -> Option<Ask> { ask_for(instance_id) }
+    fn refresh(instance_id: str) {
+        reconcile(st, cache)
+        let ids = std.sync.Shared.with_mutex(st, { mut s => [slot.id.clone() for slot in s.slots if instance_id.is_empty() || slot.id == instance_id] })
+        for id in ids { probe_one(st, cache, id) }
+    }
+    fn tick() {
+        reconcile(st, cache)
+        let due = std.sync.Shared.with_mutex(st, { mut s => take_due(mut s, core.now_ms()) })
+        for id in due { core.Spawner.start("providers.probe", id) }
+    }
+}
+
+priv fn fresh_state() -> std.sync.Shared<std.sync.Mutex<State>> { std.sync.Shared.new_mutex<State>(State {}) }
+priv fn cache_dir() -> str needs { core.Config } { core.Config.paths().caches_dir }
+
+priv fn listed(s: State) -> Vec<str> {
+    let order: Vec<str> = ["${slot.key}\u{1}${slot.json}" for slot in s.slots]
+    order.sort()
+    let out: Vec<str> = []
+    for row in order { out.push(row[(row.find("\u{1}") ?? 0) + 1..row.len()].clone()) }
+    out
+}
+
+priv fn take_due(mut s: State, now: i64) -> Vec<str> {
+    if s.every_ms <= 0 || now - s.checked_ms < s.every_ms { return [] }
+    s.checked_ms = now
+    [slot.id.clone() for slot in s.slots if !slot.probing]
+}
+
+priv fn current_settings() -> std.json.Value needs { settings.Settings } {
+    match (try settings.Settings.current()) { .Ok(v) => v.clone(), .Err(_) => settings.defaults() }
+}
+
+priv fn ask_of(e: Entry, current: std.json.Value) -> Ask needs { Drivers, std.sys.Clock } {
+    let instance = e.instance.clone()
+    if Drivers.continuation_key(instance) is .Some(key) { instance.continuation_key = key.clone() }
+    Ask { instance, display_name: e.display_name.clone(), accent_color: e.accent_color.clone(), checked_at: core.now_iso(), settings: current.clone() }
+}
+
+priv fn ask_for(instance_id: str) -> Option<Ask> needs { Drivers, settings.Settings, std.sys.Clock } {
+    let current = current_settings()
+    for e in entries(current, settings.Settings.version()) {
+        if e.instance.instance_id == instance_id { return .Some(ask_of(e, current)) }
+    }
+    .None
+}
+
+/// The parts of an entry a probe's answer depends on.
+priv fn stamp_of(e: Entry) -> str {
+    let env = ["${pair.0}=${pair.1}" for pair in e.instance.environment]
+    "${e.instance.driver}|${e.instance.enabled}|${e.instance.config_json}|${e.display_name ?? ""}|${e.accent_color ?? ""}|${std.text.join(env, "|")}"
+}
+
+priv fn cache_file(dir: str, id: str) -> str { std.path.join(dir, "$id.json") }
+
+/// What shows before the first probe: the cached answer of the same instance and driver, or a
+/// "not checked yet" placeholder.
+priv fn pending(a: Ask, dir: str) -> contracts.ServerProvider needs { std.sys.Fs } {
+    let out = snapshot(a, Status { message: .Some("${display_name(a.instance.driver)} provider status has not been checked in this session yet.") })
+    if !a.instance.enabled { return out }
+    let text: Option<str> = try std.sys.Fs.read_text(cache_file(dir, a.instance.instance_id))
+    let .Some(raw) = move text else { return out }
+    let decoded = try contracts.decode<contracts.ServerProvider>(raw.trim())
+    if decoded is .Ok(cached) && cached.instance_id.value == a.instance.instance_id && cached.driver.value == a.instance.driver && cached.enabled {
+        out.installed = cached.installed
+        out.version = cached.version.clone()
+        out.status = cached.status
+        out.auth = cached.auth.clone()
+        out.checked_at = cached.checked_at.clone()
+        out.message = cached.message.clone()
+        out.models = cached.models.clone()
+        out.slash_commands = cached.slash_commands.clone()
+        out.skills = cached.skills.clone()
+    }
+    out
+}
+
+priv fn put(mut s: State, snap: contracts.ServerProvider) {
+    let json = contracts.encode(snap)
+    for slot in mut s.slots {
+        if slot.id == snap.instance_id.value {
+            slot.json = json.clone()
+            slot.key = sort_key(snap)
+        }
+    }
+}
+
+priv fn publish(st: std.sync.Shared<std.sync.Mutex<State>>) needs { core.Bus } {
+    if core.Bus.listeners(PROVIDERS_TOPIC) == 0 { return }
+    let all = std.sync.Shared.with_mutex(st, { mut s => listed(s) })
+    core.Bus.publish(core.Event { topic: PROVIDERS_TOPIC, json: "{\"version\":1,\"type\":\"providerStatuses\",\"payload\":{\"providers\":[${std.text.join(all, ",")}]}}" })
+}
+
+/// Rebuilds the slots when the settings changed, and probes what is new or different.
+priv fn reconcile(st: std.sync.Shared<std.sync.Mutex<State>>, dir: str) needs { Drivers, settings.Settings, core.Bus, core.Spawner, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let current = current_settings()
+    let version = settings.Settings.version()
+    let stale = std.sync.Shared.with_mutex(st, { mut s => !s.reconciled || s.seen != version })
+    if !stale { return }
+    let found = entries(current, version)
+    let drafts: Vec<(str, str, contracts.ServerProvider)> = []
+    let old = std.sync.Shared.with_mutex(st, { mut s => [(slot.id.clone(), slot.stamp.clone()) for slot in s.slots] })
+    let kept: Vec<str> = []
+    for e in found {
+        let stamp = stamp_of(e)
+        if old.contains((e.instance.instance_id.clone(), stamp.clone())) {
+            kept.push(e.instance.instance_id.clone())
+            continue
+        }
+        drafts.push((e.instance.instance_id.clone(), stamp, pending(ask_of(e, current), dir)))
+    }
+    let started = std.sync.Shared.with_mutex(st, { mut s => adopt(mut s, version, current, kept, drafts, core.now_ms()) })
+    publish(st)
+    for id in started { core.Spawner.start("providers.probe", id) }
+}
+
+priv fn adopt(mut s: State, version: u64, current: std.json.Value, kept: Vec<str>, drafts: Vec<(str, str, contracts.ServerProvider)>, now: i64) -> Vec<str> {
+    if s.reconciled && s.seen >= version { return [] }
+    s.seen = version
+    s.reconciled = true
+    s.every_ms = (settings.get(current, "providerHealthRefreshInterval").as_f64() ?? 0.0).to_i64()
+    s.checked_ms = now
+    s.slots.retain { slot => kept.contains(slot.id) }
+    let started: Vec<str> = []
+    for d in drafts {
+        s.slots.push(Slot { id: d.0.clone(), stamp: d.1.clone() })
+        put(mut s, d.2)
+        started.push(d.0.clone())
+    }
+    started
+}
+
+priv fn begin(mut s: State, id: str) -> bool {
+    for slot in mut s.slots {
+        if slot.id == id && !slot.probing {
+            slot.probing = true
+            return true
+        }
+    }
+    false
+}
+
+priv fn finish(mut s: State, snap: contracts.ServerProvider) {
+    put(mut s, snap)
+    for slot in mut s.slots { if slot.id == snap.instance_id.value { slot.probing = false } }
+}
+
+priv fn probe_one(st: std.sync.Shared<std.sync.Mutex<State>>, dir: str, id: str) needs { Drivers, settings.Settings, core.Bus, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    if !std.sync.Shared.with_mutex(st, { mut s => begin(mut s, id) }) { return }
+    let .Some(a) = ask_for(id) else { return }
+    let snap = match Drivers.probe(a) {
+        .Some(found) => found.clone(),
+        .None => unavailable(a, "Driver '${a.instance.driver}' is not registered in this build."),
+    }
+    std.sync.Shared.with_mutex(st, { mut s => finish(mut s, snap) })
+    if snap.availability != .Some(.Unavailable) {
+        let body = contracts.encode(snap)
+        let pretty = (try std.json.format_pretty(body)).ok() ?? body
+        if (try settings.write_atomically(cache_file(dir, id), "$pretty\n")) is .Err(e) { std.Log.debug("provider status cache not written", [std.log.Field.Str("path", e.path)]) }
+    }
+    publish(st)
+}
+
+/// What the orchestrator asks: the instances, with secrets filled in. Answers from memory.
+pub layer Registry.Instances: orch_model.Instances needs { Drivers, settings.Settings, std.sys.Clock } {
+    fn get(instance_id: str) -> Option<orch_model.Instance> {
+        match ask_for(instance_id) { .Some(a) => .Some(a.instance.clone()), .None => .None }
+    }
+    fn list() -> Vec<orch_model.Instance> {
+        let current = current_settings()
+        [ask_of(e, current).instance.clone() for e in entries(current, settings.Settings.version())]
+    }
+}
