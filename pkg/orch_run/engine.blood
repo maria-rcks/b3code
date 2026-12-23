@@ -1,0 +1,462 @@
+/// The live sessions: what each one is, what it was asked, and the runs that listen to it. Every
+/// operation is short and safe from any thread; the work itself happens on the session's own thread
+/// ([[SessionHost.Live]]) and on whoever asked.
+///
+/// Covers [[Engine]], [[Engine.Live]], [[Info]].
+namespace orch_run
+
+const IDLE_MS: i64 = 120_000
+/// The conversation dies with a process that cannot resume, so it is kept longer.
+const IDLE_NO_RESUME_MS: i64 = 1_800_000
+/// Background work that says nothing for this long no longer keeps its session alive.
+const MAX_PIN_MS: i64 = 14_400_000
+/// A provider's start is bounded by its adapter; this is the last resort.
+const OPEN_TIMEOUT_MS: u64 = 600_000
+const FOREVER: i64 = std.i64.MAX
+
+/// What others may know about a live session.
+pub struct Info {
+    pub session_id: str,
+    pub driver: str,
+    pub instance_id: str,
+    pub session: contracts.OrchestrationV2ProviderSession,
+    pub traits: orch_model.SessionTraits,
+    pub threads: Vec<str>,
+    pub generation: u64,
+}
+
+/// One session serves several threads (`supportsMultipleProviderThreadsPerSession`).
+pub fn Info.shared(i: Info) -> bool { i.session.capabilities.sessions.supports_multiple_provider_threads_per_session }
+
+/// Why a session ends.
+@derive(Copy, Eq, Show)
+pub enum Release { IdleTimeout, RuntimeError, ManualShutdown, ServerShutdown }
+
+pub struct Closing { pub why: Release, pub detail: str = "", pub detached_thread: Option<str> = .None }
+
+priv struct Entry {
+    generation: u64,
+    open: Option<orch_model.OpenSession>,
+    driver: str,
+    instance_id: str,
+    opened: Option<orch_model.OpenedSession> = .None,
+    openers: Vec<u64> = [],
+    threads: Vec<str> = [],
+    /// Thread -> what was loaded for it, so an unchanged thread is not resumed again.
+    loaded: Map<str, str>,
+    busy: Vec<(str, i64)> = [],
+    idle_due: i64 = FOREVER,
+    idle_since_pin: Option<i64> = .None,
+    inbox: Vec<orch_model.Ticket> = [],
+    fd: i32,
+    closing: Option<Closing> = .None,
+    runs: Vec<Run> = [],
+    fresh: Vec<Run> = [],
+    taken: bool = false,
+    flush_due: i64 = FOREVER,
+}
+
+/// Threads that can wait for a reply at once. Every waiter is a parked worker, so this is far above need.
+const SLOTS: u64 = 256
+
+/// Someone waiting for a reply on wait slot `slot`.
+priv struct Waiter { session_id: str, slot: u64, reply: Option<orch_model.SessionReply> = .None }
+
+priv struct Slots { priv all: Vec<std.sync.Semaphore> }
+priv fn make_slots() -> std.sync.Shared<Slots> { std.sync.Shared.new<Slots>(Slots { all: [std.sync.Semaphore.new(0) for _i in 0..SLOTS] }) }
+priv fn release_slots(move s: std.sync.Shared<Slots>) { std.sync.Shared.release(move s) }
+
+priv struct State {
+    entries: Map<str, Entry>,
+    waiters: Map<u64, Waiter>,
+    next: u64 = 1,
+    free: Vec<u64> = [i for i in 0..SLOTS],
+    stopping: bool = false,
+}
+
+/// What the timer must do now.
+@derive(Eq, Show)
+pub enum Due { Flush { session_id: str }, Idle { session_id: str, generation: u64 } }
+
+pub shareable service Engine {
+    /// Creates the entry and returns its generation; `.None` when the session already exists.
+    fn begin(input: orch_model.OpenSession) -> Option<u64>
+    /// Waits until the session accepts operations. `.Failed` when it could not open.
+    fn await_open(session_id: str) -> orch_model.SessionReply
+    fn take_open(session_id: str) -> Option<orch_model.OpenSession>
+    fn opened(session_id: str, o: orch_model.OpenedSession)
+    fn info(session_id: str) -> Option<Info>
+    fn ids() -> Vec<str>
+    /// Asks the session's thread and waits for the reply.
+    fn ask(session_id: str, op: orch_model.SessionOp, timeout_ms: u64) -> orch_model.SessionReply
+    /// Asks without waiting.
+    fn tell(session_id: str, op: orch_model.SessionOp)
+    fn next(session_id: str) -> Option<orch_model.Ticket>
+    fn wake_fd(session_id: str) -> i32
+    fn answer(ticket: u64, reply: orch_model.SessionReply)
+    fn attach(session_id: str, thread_id: str) -> bool
+    fn detach(session_id: str, thread_id: str) -> bool
+    fn loaded(session_id: str, thread_id: str) -> Option<str>
+    fn set_loaded(session_id: str, thread_id: str, key: Option<str>)
+    fn mark_busy(session_id: str, provider_thread_id: str, ordinal: i64) -> bool
+    fn mark_idle(session_id: str, provider_thread_id: str, ordinal: i64, now: i64)
+    fn touch(session_id: str, now: i64)
+    fn is_busy(session_id: str) -> bool
+    fn set_session(session_id: str, s: contracts.OrchestrationV2ProviderSession)
+    /// Makes `run` listen. `false` when the session is gone.
+    fn listen(session_id: str, move run: Run) -> bool
+    fn unlisten(session_id: str, attempt_id: str)
+    /// Lends every listening run to the caller, alone. Give them back with [[Engine]]`.put_runs`.
+    fn take_runs(session_id: str) -> Option<Vec<Run>>
+    fn put_runs(session_id: str, move runs: Vec<Run>)
+    /// Starts the end of a session; the first reason wins. `false` when it was ending already or is gone.
+    fn close(session_id: str, how: Closing) -> bool
+    fn closing(session_id: str) -> Option<Closing>
+    /// Forgets the session and fails whoever still waits for it.
+    fn remove(session_id: str, error: orch_model.AdapterError)
+    fn gone(session_id: str, generation: u64) -> bool
+    /// Work due by `now`, and when to look again.
+    fn due(now: i64) -> (Vec<Due>, i64)
+    fn pin(session_id: str, now: i64) -> bool
+    /// Parks the timer until `timeout_ms` passed or something earlier became due.
+    fn wait_timer(timeout_ms: u64)
+}
+
+priv fn release_state(move st: std.sync.Shared<std.sync.Mutex<State>>) { std.sync.Shared.release_mutex(move st) }
+priv fn release_bell(move ch: std.sync.Channel<bool>) { std.sync.Channel.release(move ch) }
+
+pub layer Engine.Live: Engine needs { agentproc.WakeSys, std.sys.Clock } {
+    let st: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State { entries: Map.new(), waiters: Map.new() })
+    defer release_state(move st)
+    let bell: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    defer release_bell(move bell)
+    let slots: std.sync.Shared<Slots> = make_slots()
+    defer release_slots(move slots)
+
+    fn begin(input: orch_model.OpenSession) -> Option<u64> {
+        let fd = agentproc.wake_open()
+        let made = std.sync.Shared.with_mutex(st, { mut s => begin_entry(mut s, input, fd) })
+        if made.is_none() { agentproc.wake_close(fd) }
+        made
+    }
+    fn await_open(session_id: str) -> orch_model.SessionReply {
+        let (early, ticket): (Option<orch_model.SessionReply>, u64) = std.sync.Shared.with_mutex(st, { mut s => add_opener(mut s, session_id) })
+        if early is .Some(r) { return r }
+        await_reply(st, slots, ticket, OPEN_TIMEOUT_MS)
+    }
+    fn take_open(session_id: str) -> Option<orch_model.OpenSession> { std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut e => std.mem.replace(mut e.open, .None) }) ?? .None }) }
+    fn opened(session_id: str, o: orch_model.OpenedSession) {
+        let to = std.sync.Shared.with_mutex(st, { mut s => set_opened(mut s, session_id, o) })
+        for w in to { ring_slot(slots, w) }
+    }
+    fn info(session_id: str) -> Option<Info> { std.sync.Shared.with_mutex(st, { mut s => entry_info(s, session_id) }) }
+    fn ids() -> Vec<str> { std.sync.Shared.with_mutex(st, { mut s => s.entries.keys() }) }
+    fn ask(session_id: str, op: orch_model.SessionOp, timeout_ms: u64) -> orch_model.SessionReply {
+        let (id, fd): (u64, i32) = std.sync.Shared.with_mutex(st, { mut s => push_op(mut s, session_id, op, true) })
+        if id == 0 { return session_gone(session_id) }
+        agentproc.wake_ring(fd)
+        await_reply(st, slots, id, timeout_ms)
+    }
+    fn tell(session_id: str, op: orch_model.SessionOp) {
+        let (id, fd): (u64, i32) = std.sync.Shared.with_mutex(st, { mut s => push_op(mut s, session_id, op, false) })
+        if id != 0 { agentproc.wake_ring(fd) }
+    }
+    fn next(session_id: str) -> Option<orch_model.Ticket> {
+        let (got, clear): (Option<orch_model.Ticket>, i32) = std.sync.Shared.with_mutex(st, { mut s => pop_op(mut s, session_id) })
+        if clear >= 0 { agentproc.wake_clear(clear) }
+        got
+    }
+    fn wake_fd(session_id: str) -> i32 { std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut e => e.fd }) ?? -1 }) }
+    fn answer(ticket: u64, reply: orch_model.SessionReply) {
+        let to = std.sync.Shared.with_mutex(st, { mut s => put_reply(mut s, ticket, reply) })
+        if to is .Some(slot) { ring_slot(slots, slot) }
+    }
+    fn attach(session_id: str, thread_id: str) -> bool {
+        std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut e => add_thread(mut e, thread_id) }) ?? false })
+    }
+    fn detach(session_id: str, thread_id: str) -> bool {
+        std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut e => drop_thread(mut e, thread_id) }) ?? false })
+    }
+    fn loaded(session_id: str, thread_id: str) -> Option<str> { std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut e => e.loaded.lookup(thread_id) }) ?? .None }) }
+    fn set_loaded(session_id: str, thread_id: str, key: Option<str>) {
+        std.sync.Shared.with_mutex(st, { mut s => let _ = with_entry(mut s, session_id, { mut e => put_loaded(mut e, thread_id, key) }) })
+    }
+    fn mark_busy(session_id: str, provider_thread_id: str, ordinal: i64) -> bool {
+        std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut e => set_busy(mut e, provider_thread_id, ordinal) }) ?? false })
+    }
+    fn mark_idle(session_id: str, provider_thread_id: str, ordinal: i64, now: i64) {
+        std.sync.Shared.with_mutex(st, { mut s => let _ = with_entry(mut s, session_id, { mut e => clear_busy(mut e, provider_thread_id, ordinal, now) }) })
+        let _ = bell.try_send(true)
+    }
+    fn touch(session_id: str, now: i64) {
+        std.sync.Shared.with_mutex(st, { mut s => let _ = with_entry(mut s, session_id, { mut e => postpone(mut e, now) }) })
+    }
+    fn is_busy(session_id: str) -> bool { std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut e => !e.busy.is_empty() }) ?? false }) }
+    fn set_session(session_id: str, x: contracts.OrchestrationV2ProviderSession) {
+        std.sync.Shared.with_mutex(st, { mut s => let _ = with_entry(mut s, session_id, { mut e => if e.opened is .Some(o) { e.opened = .Some(orch_model.OpenedSession { session: x.clone(), traits: o.traits }) } }) })
+    }
+    fn listen(session_id: str, move run: Run) -> bool {
+        std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut e => add_run(mut e, run) }) ?? false })
+    }
+    fn unlisten(session_id: str, attempt_id: str) {
+        loop {
+            let done = std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut e => drop_run(mut e, attempt_id) }) ?? true })
+            if done { return }
+            pause()
+        }
+    }
+    fn take_runs(session_id: str) -> Option<Vec<Run>> {
+        loop {
+            let got = std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut e => lend_runs(mut e) }) })
+            // The other user is the timer or the session's thread, for one commit at most.
+            match got { .None => return .None, .Some(.Some(runs)) => return .Some(runs.clone()), .Some(.None) => pause() }
+        }
+    }
+    fn put_runs(session_id: str, move runs: Vec<Run>) {
+        let sooner = std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut e => return_runs(mut e, runs) }) ?? false })
+        if sooner { let _ = bell.try_send(true) }
+    }
+    fn close(session_id: str, how: Closing) -> bool {
+        let (first, fd): (bool, i32) = std.sync.Shared.with_mutex(st, { mut s => start_close(mut s, session_id, how) })
+        if first { agentproc.wake_ring(fd) }
+        first
+    }
+    fn closing(session_id: str) -> Option<Closing> { std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut e => e.closing.clone() }) ?? .None }) }
+    fn remove(session_id: str, error: orch_model.AdapterError) {
+        let (fd, to): (i32, Vec<u64>) = std.sync.Shared.with_mutex(st, { mut s => forget(mut s, session_id, error) })
+        agentproc.wake_close(fd)
+        for w in to { ring_slot(slots, w) }
+    }
+    fn gone(session_id: str, generation: u64) -> bool { std.sync.Shared.with_mutex(st, { mut s => (with_entry(mut s, session_id, { mut e => e.generation }) ?? 0) != generation }) }
+    fn due(now: i64) -> (Vec<Due>, i64) { std.sync.Shared.with_mutex(st, { mut s => collect_due(mut s, now) }) }
+    fn pin(session_id: str, now: i64) -> bool { std.sync.Shared.with_mutex(st, { mut s => with_entry(mut s, session_id, { mut e => keep_pinned(mut e, now) }) ?? false }) }
+    fn wait_timer(timeout_ms: u64) { let _ = bell.recv_timeout(timeout_ms * 1_000_000) }
+}
+
+// ---- state, under the lock ---------------------------------------------------------------------
+
+priv fn with_entry<R>(mut s: State, id: str, f: (mut Entry) -> R) -> Option<R> {
+    let .Some(at) = s.entries.index_of_opt(id) else { return .None }
+    let all: [Entry] = s.entries.values_view_mut()
+    .Some(f(mut all[at]))
+}
+
+priv fn begin_entry(mut s: State, input: orch_model.OpenSession, fd: i32) -> Option<u64> {
+    if s.stopping || s.entries.contains(input.provider_session_id) { return .None }
+    let generation = s.next
+    s.next += 1
+    s.entries.insert(input.provider_session_id.clone(), Entry {
+        generation, open: .Some(input.clone()), driver: input.instance.driver.clone(), instance_id: input.instance.instance_id.clone(), threads: [input.thread_id.clone()], loaded: Map.new(), fd,
+    })
+    .Some(generation)
+}
+
+/// Gives a waiter a slot; `.None` when all are taken.
+priv fn add_waiter(mut s: State, ticket: u64, id: str) -> bool {
+    let .Ok(slot) = try s.free.pop() else { return false }
+    s.waiters.insert(ticket, Waiter { session_id: id.clone(), slot })
+    true
+}
+
+/// `(answer, 0)` when there is nothing to wait for, else `(.None, ticket)`.
+priv fn add_opener(mut s: State, id: str) -> (Option<orch_model.SessionReply>, u64) {
+    let ticket = s.next
+    let open: Option<bool> = with_entry(mut s, id, { mut e =>
+        if e.opened.is_none() { e.openers.push(ticket) }
+        e.opened.is_some()
+    })
+    match open { .None => return (.Some(session_gone(id)), 0), .Some(true) => return (.Some(.Done), 0), .Some(false) => {} }
+    s.next += 1
+    if add_waiter(mut s, ticket, id) { (.None, ticket) } else { (.Some(session_gone(id)), 0) }
+}
+
+/// Stores the reply; the slot to ring.
+priv fn put_reply(mut s: State, ticket: u64, r: orch_model.SessionReply) -> Option<u64> {
+    let .Some(w) = s.waiters.remove(ticket) else { return .None }
+    if w.reply.is_some() {
+        s.waiters.insert(ticket, w)
+        return .None
+    }
+    let slot = w.slot
+    s.waiters.insert(ticket, Waiter { session_id: w.session_id.clone(), slot, reply: .Some(r.clone()) })
+    .Some(slot)
+}
+
+priv fn set_opened(mut s: State, id: str, o: orch_model.OpenedSession) -> Vec<u64> {
+    let openers: Vec<u64> = with_entry(mut s, id, { mut e =>
+        e.opened = .Some(o.clone())
+        std.mem.take(mut e.openers)
+    }) ?? []
+    let out: Vec<u64> = []
+    for t in openers { if put_reply(mut s, t, .Done) is .Some(slot) { out.push(slot) } }
+    out
+}
+
+priv fn entry_info(s: State, id: str) -> Option<Info> {
+    let .Some(e) = s.entries.get_view(id) else { return .None }
+    let .Some(o) = e.opened else { return .None }
+    if e.closing.is_some() { return .None }
+    .Some(Info { session_id: id.clone(), driver: e.driver.clone(), instance_id: e.instance_id.clone(), session: o.session.clone(), traits: o.traits, threads: e.threads.clone(), generation: e.generation })
+}
+
+/// `(ticket, descriptor)`; ticket 0 when the session is gone or ending.
+priv fn push_op(mut s: State, id: str, op: orch_model.SessionOp, wait: bool) -> (u64, i32) {
+    let ticket = s.next
+    let live = with_entry(mut s, id, { mut e => e.closing.is_none() }) ?? false
+    if !live || (wait && !add_waiter(mut s, ticket, id)) { return (0, -1) }
+    s.next += 1
+    let fd = with_entry(mut s, id, { mut e =>
+        e.inbox.push(orch_model.Ticket { id: ticket, op: op.clone() })
+        e.fd
+    }) ?? -1
+    (ticket, fd)
+}
+
+/// The oldest operation, and the descriptor to clear when it was the last.
+priv fn pop_op(mut s: State, id: str) -> (Option<orch_model.Ticket>, i32) {
+    with_entry(mut s, id, { mut e =>
+        let first: Option<orch_model.Ticket> = if e.inbox.is_empty() { .None } else { (try e.inbox.remove(0)).ok() }
+        (first, if e.inbox.is_empty() { e.fd } else { -1 })
+    }) ?? (.None, -1)
+}
+
+priv fn add_thread(mut e: Entry, thread: str) -> bool {
+    if e.threads.contains(thread) { return false }
+    e.threads.push(thread.clone())
+    true
+}
+priv fn drop_thread(mut e: Entry, thread: str) -> bool {
+    let before = e.threads.len()
+    e.threads.retain { t => t != thread }
+    let _ = e.loaded.remove(thread)
+    e.threads.len() != before
+}
+priv fn put_loaded(mut e: Entry, thread: str, key: Option<str>) {
+    match key { .Some(k) => e.loaded.insert(thread.clone(), k.clone()), .None => { let _ = e.loaded.remove(thread) } }
+}
+priv fn set_busy(mut e: Entry, thread: str, ordinal: i64) -> bool {
+    if e.closing.is_some() { return false }
+    if !e.busy.contains((thread.clone(), ordinal)) { e.busy.push((thread.clone(), ordinal)) }
+    e.idle_due = FOREVER
+    e.idle_since_pin = .None
+    true
+}
+priv fn clear_busy(mut e: Entry, thread: str, ordinal: i64, now: i64) {
+    e.busy.retain { b => !(b.0 == thread && b.1 == ordinal) }
+    postpone(mut e, now)
+}
+/// Any activity restarts the idle time and the pin budget.
+priv fn postpone(mut e: Entry, now: i64) {
+    let resumes = match e.opened { .Some(o) => o.traits.can_resume_after_restart, .None => true }
+    e.idle_due = if e.busy.is_empty() && e.opened.is_some() { now + (if resumes { IDLE_MS } else { IDLE_NO_RESUME_MS }) } else { FOREVER }
+    e.idle_since_pin = .None
+}
+/// Whether background work may keep an idle session a while longer.
+priv fn keep_pinned(mut e: Entry, now: i64) -> bool {
+    let since = e.idle_since_pin ?? now
+    if now - since >= MAX_PIN_MS { return false }
+    postpone(mut e, now)
+    e.idle_since_pin = .Some(since)
+    true
+}
+
+priv fn add_run(mut e: Entry, run: Run) -> bool {
+    if e.closing.is_some() { return false }
+    e.fresh.push(run.clone())
+    true
+}
+/// `false` while the runs are lent.
+priv fn drop_run(mut e: Entry, attempt: str) -> bool {
+    e.fresh.retain { r => r.attempt_id() != attempt }
+    if e.taken { return false }
+    e.runs.retain { r => r.attempt_id() != attempt }
+    true
+}
+priv fn lend_runs(mut e: Entry) -> Option<Vec<Run>> {
+    if e.taken { return .None }
+    e.taken = true
+    let all: Vec<Run> = std.mem.take(mut e.runs)
+    all.append_move(std.mem.take(mut e.fresh))
+    .Some(all)
+}
+/// Whether a held text is now due earlier than the timer knows.
+priv fn return_runs(mut e: Entry, runs: Vec<Run>) -> bool {
+    e.taken = false
+    e.runs = runs.clone()
+    let before = e.flush_due
+    e.flush_due = FOREVER
+    for r in e.runs { if r.next_flush_at() is .Some(at) { if at < e.flush_due { e.flush_due = at } } }
+    e.flush_due < before
+}
+
+/// Only `Close` is left to do; what was asked before is answered when the session is removed.
+priv fn start_close(mut s: State, id: str, how: Closing) -> (bool, i32) {
+    let ticket = s.next
+    s.next += 1
+    with_entry(mut s, id, { mut e =>
+        if e.closing.is_some() { return_pair(false, -1) } else {
+            e.closing = .Some(how.clone())
+            e.inbox.push(orch_model.Ticket { id: ticket, op: .Close })
+            return_pair(true, e.fd)
+        }
+    }) ?? (false, -1)
+}
+priv fn return_pair(a: bool, b: i32) -> (bool, i32) { (a, b) }
+
+/// `(descriptor to close, slots to ring)`.
+priv fn forget(mut s: State, id: str, error: orch_model.AdapterError) -> (i32, Vec<u64>) {
+    let .Some(e) = s.entries.remove(id) else { return (-1, []) }
+    let mine: Vec<u64> = []
+    s.waiters.for_each { t, w => if w.session_id == id { mine.push(t) } }
+    let to: Vec<u64> = []
+    for t in mine { if put_reply(mut s, t, .Failed(error.clone())) is .Some(slot) { to.push(slot) } }
+    (e.fd, to)
+}
+
+priv fn collect_due(mut s: State, now: i64) -> (Vec<Due>, i64) {
+    let out: Vec<Due> = []
+    let next: i64 = FOREVER
+    let ids = s.entries.keys()
+    let all: [Entry] = s.entries.values_view_mut()
+    for i in 0..ids.len() {
+        if all[i].flush_due <= now {
+            all[i].flush_due = FOREVER
+            out.push(.Flush { session_id: ids[i].clone() })
+        }
+        if all[i].idle_due <= now && all[i].closing.is_none() {
+            all[i].idle_due = FOREVER
+            out.push(.Idle { session_id: ids[i].clone(), generation: all[i].generation })
+        }
+        if all[i].flush_due < next { next = all[i].flush_due }
+        if all[i].idle_due < next { next = all[i].idle_due }
+    }
+    (out, next)
+}
+
+// ---- replies -----------------------------------------------------------------------------------
+
+priv fn session_gone(id: str) -> orch_model.SessionReply {
+    .Failed(orch_model.AdapterError { tag: .SessionStopped, driver: "", message: "The provider session is not active.", cause: "session $id" })
+}
+
+priv fn ring_slot(slots: std.sync.Shared<Slots>, i: u64) { std.sync.Shared.with(slots, { s => s.all[i].release(1) }) }
+
+/// Waits for the reply to `ticket`. After `timeout_ms` it gives up, and a later reply is dropped.
+priv fn await_reply(st: std.sync.Shared<std.sync.Mutex<State>>, slots: std.sync.Shared<Slots>, ticket: u64, timeout_ms: u64) -> orch_model.SessionReply {
+    let slot = std.sync.Shared.with_mutex(st, { mut s => match s.waiters.get_view(ticket) { .Some(w) => w.slot, .None => SLOTS } })
+    if slot == SLOTS { return no_answer(timeout_ms) }
+    let rung = std.sync.Shared.with(slots, { s => s.all[slot].acquire_timeout(1, std.time.Duration.from_millis(timeout_ms.to_i64())) })
+    let got = std.sync.Shared.with_mutex(st, { mut s => s.waiters.remove(ticket) })
+    let reply: Option<orch_model.SessionReply> = match got { .Some(w) => w.reply.clone(), .None => .None }
+    // A reply stored just after the wait ended still rings: take that ring before the slot is reused.
+    if reply.is_some() && !rung { std.sync.Shared.with(slots, { s => s.all[slot].acquire(1) }) }
+    std.sync.Shared.with_mutex(st, { mut s => s.free.push(slot) })
+    reply ?? no_answer(timeout_ms)
+}
+
+priv fn no_answer(timeout_ms: u64) -> orch_model.SessionReply {
+    .Failed(orch_model.AdapterError { tag: .InterruptTimeout, driver: "", message: "The provider did not answer in time.", cause: "no reply after $timeout_ms ms" })
+}
+
+/// About a millisecond, for the rare moment two threads want the same runs.
+priv fn pause() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration.from_millis(1)) }
