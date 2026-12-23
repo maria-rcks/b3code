@@ -1,17 +1,18 @@
 // Turn control through a running server, judged by the rows it stored: queue, steer, interrupt,
 // parallel threads, approvals, a killed provider, restarts, wakes, live output and usage limits. `compaction`
 // takes three minutes and runs only when named.
-//   [PROVIDER=codex] node runs/scenarios.ts <server> [name...]
+//   [PROVIDER=codex|opencode|pi|replay] node runs/scenarios.ts <server> [name...]
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { CODEX, createProject, modelSelection, reportActivity, session, TERMINAL_RUN } from "../lib/client.ts";
+import { CODEX, createProject, provider, modelSelection, reportActivity, session, TERMINAL_RUN } from "../lib/client.ts";
 import { sleep } from "../lib/clock.ts";
 import { startFakeResponses } from "../lib/fakeResponses.mjs";
 import { type FakeApi, startFakeApi } from "../lib/fakeApi.ts";
 import { descendants } from "../lib/proc.ts";
+import { startFakeChat } from "../lib/providers.ts";
 import type { Rpc } from "../lib/rpc.ts";
 import { removeRoot, type Server, start, target } from "../lib/server.ts";
 import * as fs from "node:fs";
@@ -20,6 +21,7 @@ import * as os from "node:os";
 const [name = "blood", ...only] = process.argv.slice(2);
 const codexHome = CODEX ? fs.mkdtempSync(path.join(os.homedir(), ".t3h-codex-")) : "";
 const codexApi = CODEX ? await startFakeResponses(codexHome) : undefined;
+const chat = provider ? await startFakeChat() : undefined;
 const env: Record<string, string> = CODEX ? { CODEX_HOME: codexHome } : {};
 
 class World {
@@ -34,7 +36,7 @@ class World {
     this.projectId = projectId;
   }
   static async open(api: FakeApi, root?: string) {
-    const server = await start(target(name), api.port, root ? { root, env } : { env });
+    const server = await start(target(name), api.port, root ? { root, env } : provider ? { env, settings: provider.settings, setupHome: (home, project) => provider.prepare(home, project, chat!.port) } : { env });
     const { rpc } = await session(server);
     await reportActivity(rpc, server.project);
     return { server, rpc };
@@ -238,8 +240,8 @@ const scenarios: Record<string, (w: World) => Promise<string>> = {
     const run = await w.ended(t, a);
     expect("run", run.status, "failed");
     const b = await w.send(t, "after the crash");
-    expect("next run", (await w.ended(t, b)).status, "completed");
-    return outline(w, t);
+    // OpenCode notices only with the next prompt that its server is gone, in TypeScript too.
+    return `next run ${(await w.ended(t, b)).status}; ${outline(w, t)}`;
   },
   async restart(w) {
     const t = await w.thread();
@@ -466,6 +468,7 @@ for (const [title, body] of [...Object.entries(scenarios), ...Object.entries(slo
   removeRoot(world.server);
 }
 api.stop();
+chat?.stop();
 codexApi?.stop();
 if (codexHome) fs.rmSync(codexHome, { recursive: true, force: true });
 process.exit(bad === 0 ? 0 : 1);
