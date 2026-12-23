@@ -1,0 +1,189 @@
+/// Checkpoints of the tracked repositories a thread reaches besides its own folder
+/// (`CheckpointService.ts`): each has a scope under the thread's root scope, a baseline before a turn
+/// and a checkpoint after one that changed it.
+///
+/// Covers [[CheckpointRepositories]], [[CheckpointThread]], [[repository_scopes]],
+/// [[capture_repository]].
+namespace orch_threads
+
+/// The turn waits on the baselines, so all of a thread's repositories share one budget.
+const BASELINE_MS: i64 = 5000
+/// Keeps one thread from taking every git slot.
+const REPOSITORIES_AT_ONCE: u64 = 6
+
+/// What resolves the folders a thread reaches.
+@derive(Eq, Show)
+pub struct CheckpointThread { pub project_id: str, pub worktree_path: Option<str> = .None }
+
+/// A git folder a thread works in, besides its own.
+@derive(Eq, Show)
+pub struct TrackedRepository {
+    pub name: str,
+    pub path: str,
+    /// The tracked folder `path` is a checkout of; `path` itself when it is that folder.
+    pub repository_path: str,
+}
+
+pub shareable service CheckpointRepositories {
+    /// The tracked git folders and submodules a thread reaches now. `.None` when they cannot be read.
+    fn reached(thread: CheckpointThread) -> Option<Vec<TrackedRepository>>
+}
+
+pub layer CheckpointRepositories.None: CheckpointRepositories {
+    fn reached(_thread: CheckpointThread) -> Option<Vec<TrackedRepository>> { .Some([]) }
+}
+
+pub layer CheckpointRepositories.Live: CheckpointRepositories needs { folders.Records, folders.TaskFolderStore, core.Config, std.Log, std.sys.Fs } {
+    fn reached(thread: CheckpointThread) -> Option<Vec<TrackedRepository>> {
+        match (try folders.for_thread(thread.project_id, thread.worktree_path)) {
+            .Err(e) => {
+                std.Log.warn("repository checkpoint scopes unavailable", [std.log.Field.Str("cause", e.detail)])
+                .None
+            }
+            .Ok(workspace) => {
+                let found = [tracked(f) for f in workspace.folders if f.is_git_repository]
+                for f in folders.submodules(thread.project_id, thread.worktree_path, workspace.folders) { found.push(tracked(f)) }
+                .Some(found)
+            }
+        }
+    }
+}
+
+priv fn tracked(f: folders.ThreadFolder) -> TrackedRepository {
+    TrackedRepository { name: f.name.clone(), path: f.path.clone(), repository_path: f.repository_path.clone() ?? f.path.clone() }
+}
+
+/// One scope per tracked git folder the thread reaches now, under its root scope. Ids depend only on
+/// the thread and the tracked path, so every run names the same scope. `.None` when the folders
+/// cannot be read: a turn then runs with its root scope alone, and a rewind must not guess.
+pub fn repository_scopes(root: contracts.OrchestrationV2CheckpointScope, thread: CheckpointThread) -> Option<Vec<contracts.OrchestrationV2CheckpointScope>> needs { CheckpointRepositories } {
+    let .Some(reached) = CheckpointRepositories.reached(thread) else { return .None }
+    .Some([contracts.OrchestrationV2CheckpointScope {
+        id: contracts.CheckpointScopeId { value: orch_model.checkpoint_scope_id(root.thread_id.value, "repository:${r.repository_path}") },
+        thread_id: root.thread_id.clone(),
+        run_id: root.run_id.clone(),
+        node_id: root.node_id.clone(),
+        parent_scope_id: .Some(root.id.clone()),
+        provider_thread_id: root.provider_thread_id.clone(),
+        kind: .Manual,
+        ordinal_within_parent: 1,
+        advances_app_run_count: false,
+        cwd: r.path.clone(),
+        label: .Some(r.name.clone()),
+        repository_path: .Some(r.repository_path.clone()),
+        created_at: root.created_at,
+    } for r in reached])
+}
+
+priv fn scope_folders(scopes: Vec<contracts.OrchestrationV2CheckpointScope>) -> Vec<ScopeFolder> { [ScopeFolder { scope_id: s.id.value.clone(), cwd: s.cwd.clone() } for s in scopes] }
+
+/// The baselines of a thread's repositories, a few at a time and all within one budget. One that
+/// misses it has no baseline this turn.
+priv fn repository_baselines(scopes: Vec<contracts.OrchestrationV2CheckpointScope>, ordinal: u64, excludes: Map<str, Vec<str>>) needs { CheckpointNeeds } {
+    try {
+        with_timeout(std.time.millis(BASELINE_MS)) { note_baselines(scopes, ordinal, excludes) }
+    } catch {
+        std.tasks.Timeout {} => std.sys.Stdio.eprintln("Repository baselines ran out of time; the rest of ${scopes.len()} start without one")
+    }
+}
+
+priv fn note_baselines(scopes: Vec<contracts.OrchestrationV2CheckpointScope>, ordinal: u64, excludes: Map<str, Vec<str>>) needs { CheckpointNeeds } {
+    std.tasks.for_n_unordered(scopes.len(), REPOSITORIES_AT_ONCE) { i => note_baseline(scopes[i], ordinal, excludes.lookup(scopes[i].id.value) ?? []) }
+}
+
+priv fn note_baseline(scope: contracts.OrchestrationV2CheckpointScope, ordinal: u64, exclude: Vec<str>) needs { CheckpointNeeds } {
+    if !FolderLocks.acquire_unless_cancelled(scope.cwd) { return }
+    let done = try note_baseline_locked(scope, ordinal, exclude)
+    FolderLocks.release(scope.cwd)
+    if done is .Err(e) && !std.tasks.scope_cancelled() { std.sys.Stdio.eprintln("Repository baseline failed in ${scope.cwd}: ${e.detail}") }
+}
+
+/// A clean repository is only noted, which costs one status. One with uncommitted work is
+/// snapshotted now, before the turn can change it.
+priv fn note_baseline_locked(scope: contracts.OrchestrationV2CheckpointScope, ordinal: u64, exclude: Vec<str>) needs { CheckpointNeeds } fails { GitError } {
+    let id: str = scope.id.value.clone()
+    // Usually the state its last run ended with, so most turns start without asking git.
+    if FolderLocks.state(id) is .Some(known) && known.ordinal == ordinal { return }
+    let head = clean_head(scope.cwd)?
+    if head is .None {
+        let ref = checkpoint_ref(id, ordinal)
+        if !has_checkpoint(scope.cwd, ref)? { let _ = capture(Capture { cwd: scope.cwd.clone(), ref, exclude: exclude.clone() })? }
+    }
+    note_repository(id, ordinal, head)
+}
+
+priv fn note_repository(scope_id: str, ordinal: u64, clean: Option<str>) needs { FolderLocks, std.sys.Clock } {
+    FolderLocks.note_state(scope_id, RepositoryState { ordinal, clean_head: clean.clone(), seen_at: core.now_ms() / 1000 })
+}
+
+/// The run whose end a repository is captured at.
+pub struct RepositoryTurn {
+    pub run_id: str,
+    pub node_id: str,
+    pub ordinal: i64,
+    pub captured_at: contracts.DateTime,
+    pub baseline_captured_at: contracts.DateTime,
+}
+
+pub struct RepositoryCapture {
+    /// The checkpoint before the run's, unless it was recorded already.
+    pub baseline: Option<contracts.OrchestrationV2Checkpoint>,
+    pub checkpoint: contracts.OrchestrationV2Checkpoint,
+}
+
+/// A tracked repository's checkpoint for a run, with the baseline before it. `.None` when the run left
+/// the repository as it found it, which costs a status and, with uncommitted work in it, a copied
+/// ref instead of a capture: a project can track dozens of repositories a turn never touches.
+pub fn capture_repository(scope: contracts.OrchestrationV2CheckpointScope, turn: RepositoryTurn, baseline_recorded: bool, exclude: Vec<str>) -> Option<RepositoryCapture> needs { CheckpointNeeds } {
+    let id: str = scope.id.value.clone()
+    let before = FolderLocks.captures(scope.cwd)
+    FolderLocks.acquire(scope.cwd)
+    let start = repository_start(scope, turn.ordinal.to_u64(), exclude)
+    FolderLocks.release(scope.cwd)
+    if !start.changed {
+        note_repository(id, turn.ordinal.to_u64(), start.clean)
+        return .None
+    }
+    let baseline: Option<contracts.OrchestrationV2Checkpoint> = .None
+    if !baseline_recorded { baseline = .Some(materialize(scope, turn.ordinal - 1, turn.node_id, turn.baseline_captured_at, false)) }
+    let done = capture_summarized(scope, RunCapture { run_id: turn.run_id.clone(), node_id: turn.node_id.clone(), ordinal: turn.ordinal, app_ordinal: .None, at: turn.captured_at, captures_before: before, exclude: exclude.clone(), clean: start.clean.clone() })
+    if !(done.checkpoint.status is .Ready) {
+        FolderLocks.forget(id)
+        return .Some(RepositoryCapture { baseline, checkpoint: done.checkpoint.clone() })
+    }
+    note_repository(id, turn.ordinal.to_u64(), start.clean)
+    // A pull or a commit of what was already there moves the snapshot and lists no file.
+    let settled: bool = match baseline { .None => true, .Some(b) => b.status is .Ready }
+    if !done.summary_failed && done.checkpoint.files.is_empty() && settled { return .None }
+    .Some(RepositoryCapture { baseline, checkpoint: done.checkpoint.clone() })
+}
+
+priv struct RepositoryStart { changed: bool, clean: Option<str> }
+
+/// Whether the run changed the repository, leaving its baseline's snapshot in place if it did.
+priv fn repository_start(scope: contracts.OrchestrationV2CheckpointScope, ordinal: u64, exclude: Vec<str>) -> RepositoryStart needs { CheckpointNeeds } {
+    let id: str = scope.id.value.clone()
+    let cwd: str = scope.cwd.clone()
+    let clean: Option<str> = clean_head(cwd) ?? .None
+    let known: Option<RepositoryState> = .None
+    if FolderLocks.state(id) is .Some(s) && s.ordinal + 1 == ordinal { known = .Some(s.clone()) }
+    let clean_at_start: Option<str> = match known { .Some(s) => s.clean_head.clone(), .None => .None }
+    if clean is .Some(now) && clean_at_start is .Some(then) && now == then { return RepositoryStart { changed: false, clean } }
+    let baseline = checkpoint_ref(id, ordinal - 1)
+    // Uncommitted work the turn left alone is the baseline's snapshot again, so its ref is copied
+    // instead of every file being staged: most repositories of a turn are untouched.
+    if clean is .None && clean_at_start is .None && (copy_checkpoint_if_unchanged(cwd, baseline, checkpoint_ref(id, ordinal), exclude) ?? false) {
+        return RepositoryStart { changed: false, clean }
+    }
+    if !(has_checkpoint(cwd, baseline) ?? false) {
+        if known is .Some(s) && s.clean_head is .Some(head) {
+            // The turn started on a clean folder; its snapshot was left until one was needed. The
+            // baseline's record says so if it cannot be made now.
+            if (try capture_head(cwd, baseline, head, .Some(s.seen_at))) is .Err(e) { std.sys.Stdio.eprintln("Repository baseline snapshot failed in $cwd: ${e.detail}") }
+        } else if clean is .Some(_) {
+            // How the turn started is unknown and nothing is uncommitted: nothing to show.
+            return RepositoryStart { changed: false, clean }
+        }
+    }
+    RepositoryStart { changed: true, clean }
+}

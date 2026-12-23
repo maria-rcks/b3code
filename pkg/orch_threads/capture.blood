@@ -10,9 +10,9 @@ pub struct Capture {
     pub previous_ref: str = "",
     /// Folders below `cwd` (relative, `/`-separated) that have their own checkpoints.
     pub exclude: Vec<str> = [],
-    /// How long staging may take: a baseline delays the turn it precedes.
-    pub stage_timeout_ms: u64 = 30_000,
 }
+
+pub bundle CaptureNeeds = { core.Config, core.Bus, std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random }
 
 /// What a capture learned about the turn since the previous checkpoint.
 @derive(Eq, Show)
@@ -32,6 +32,8 @@ const DIFF_MAX_BYTES: u64 = 10_000_000
 const FILES_MAX_BYTES: u64 = 16_777_216
 const FLAGGED_MAX_BYTES: u64 = 1_048_576
 const RECOVERY_MAX_CANDIDATES: u64 = 64
+const RECOVERY_MS: u64 = 5000
+const PUBLISH_FOLDERS_AT_ONCE: u64 = 16
 
 const IDENTITY: [str; 4] = [
     "GIT_AUTHOR_NAME=T3 Code",
@@ -212,9 +214,20 @@ priv fn last_config(listing: str, key: str) -> Option<str> {
     value
 }
 
-priv fn sparse_checkout(cwd: str) -> bool needs { core.Bus, std.sys.Process, std.sys.Clock } fails { GitError } {
-    let r = git(CAPTURE_OP, GitCmd { cwd: cwd.clone(), args: ["config", "--bool", "core.sparseCheckout"], allow_nonzero: true })?
-    r.text().trim() == "true"
+/// Whether captures must respect sparse patterns: the checkout is sparse and git's `add` knows it.
+priv fn sparse_checkout(cwd: str, config: CaptureConfig) -> bool needs { core.Bus, std.sys.Process, std.sys.Clock } fails { GitError } {
+    let .Some(value) = last_config(config.text, "core.sparsecheckout") else { return false }
+    if !config_flag(value) { return false }
+    let help = git(CAPTURE_OP, GitCmd { cwd: cwd.clone(), args: ["add", "-h"], allow_nonzero: true })?
+    let said = help.text()
+    for text in [said, help.err.clone()] { if text.contains("--sparse") || text.contains("--[no-]sparse") { return true } }
+    false
+}
+
+/// The working-tree root is never ignored. Probes the folder from its parent, without the slash
+/// git adds to ".", which a blank ignore line matches as an empty pattern.
+priv fn workspace_ignored(cwd: str, prefix: str) -> bool needs { core.Bus, std.sys.Process, std.sys.Clock } fails { GitError } {
+    !prefix.is_empty() && not_ignored(cwd, [leaf_of_prefix(prefix)])?.is_empty()
 }
 
 /// The scratch index, the private object store and the environment that points git at them.
@@ -253,9 +266,17 @@ priv fn quoted_path(path: str) -> str {
     q
 }
 
-priv fn discard_scratch(s: Scratch) needs { std.sys.Fs } {
+/// A second name for the index as staging left it, kept for the next capture.
+priv fn kept_name(s: Scratch) -> str { "${s.index}.keep" }
+
+priv fn drop_scratch_index(s: Scratch) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove(s.index)
     let _ = try std.sys.Fs.remove("${s.index}.lock")
+}
+
+priv fn discard_scratch(s: Scratch) needs { std.sys.Fs } {
+    drop_scratch_index(s)
+    let _ = try std.sys.Fs.remove(kept_name(s))
     let _ = try std.sys.Fs.remove_tree(s.objects)
 }
 
@@ -348,8 +369,7 @@ priv fn read_head(cwd: str, s: Scratch, sparse: bool) needs { core.Bus, std.sys.
         // Rebuilding a non-cone index loses exclusions; do not publish false deletions.
         if cone.text().trim() != "true" { fail GitError { operation: CAPTURE_OP, detail: "Cannot rebuild a checkpoint index for non-cone sparse checkout." } }
     }
-    let _ = try std.sys.Fs.remove(s.index)
-    let _ = try std.sys.Fs.remove("${s.index}.lock")
+    drop_scratch_index(s)
     let args = if sparse { indexed(["-c", "index.sparse=true", "read-tree", "--reset", "HEAD"]) } else { indexed(["read-tree", "HEAD"]) }
     let _ = git(CAPTURE_OP, scratched(cwd, s, args))?
 }
@@ -390,7 +410,7 @@ priv fn index_info(raw: str, skip_gitlinks: bool) -> str {
     input
 }
 
-priv fn add_files(cwd: str, s: Scratch, c: Capture, sparse: bool, ignored: bool, more: Vec<str>, ignore_errors: bool) -> GitOut needs { core.Bus, std.sys.Process, std.sys.Clock } fails { GitError } {
+priv fn add_files(cwd: str, s: Scratch, exclusions: Vec<str>, sparse: bool, ignored: bool, more: Vec<str>, ignore_errors: bool) -> GitOut needs { core.Bus, std.sys.Process, std.sys.Clock } fails { GitError } {
     let args = index_config()
     cat(mut args, durable().view_of())
     // safecrlf=true refuses LF files under CRLF conversion; capture them as git's default does.
@@ -401,10 +421,9 @@ priv fn add_files(cwd: str, s: Scratch, c: Capture, sparse: bool, ignored: bool,
     args.push(if ignored { "-u" } else { "-A" })
     args.push("--")
     args.push(".")
-    cat(mut args, excluded_pathspecs(c.exclude).view_of())
+    cat(mut args, exclusions.view_of())
     cat(mut args, more.view_of())
     let cmd = scratched(cwd, s, args)
-    cmd.timeout_ms = c.stage_timeout_ms
     cmd.allow_nonzero = ignore_errors
     let r = git(CAPTURE_OP, cmd)?
     // With --ignore-errors, exit 1 only reports the files it skipped.
@@ -412,11 +431,24 @@ priv fn add_files(cwd: str, s: Scratch, c: Capture, sparse: bool, ignored: bool,
     r
 }
 
-priv fn stage(cwd: str, s: Scratch, c: Capture, sparse: bool, ignored: bool) needs { core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { GitError } {
-    let first = try add_files(cwd, s, c, sparse, ignored, [], false)
+/// Stages the folder. `reused` says that the scratch index is a kept one.
+priv fn stage(cwd: str, s: Scratch, exclusions: Vec<str>, sparse: bool, ignored: bool, reused: bool) needs { CaptureNeeds } fails { GitError } {
+    let first = try add_files(cwd, s, exclusions, sparse, ignored, [], false)
     let .Err(failure) = first else { return }
-    if failure.timed_out { fail failure.clone() }
-    // Git cannot stage uncommitted embedded repositories; look for them only after staging fails.
+    if !failure.exited { fail failure.clone() }
+    // Recovery keeps indexed versions of unreadable files, which must be HEAD's.
+    if reused { fail GitError { stale: true, ..failure.clone() } }
+    try {
+        with_timeout(std.time.millis(RECOVERY_MS.to_i64())) { stage_recovered(cwd, s, exclusions, sparse, ignored, failure)? }
+    } catch {
+        std.tasks.Timeout {} => fail failure.clone()
+        _ => ?
+    }
+}
+
+/// Git cannot stage uncommitted embedded repositories; looks for them only after staging failed, and
+/// leaves out files it cannot read.
+priv fn stage_recovered(cwd: str, s: Scratch, exclusions: Vec<str>, sparse: bool, ignored: bool, failure: GitError) needs { core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { GitError } {
     let list = scratched(cwd, s, argv(["ls-files", "--others", "--exclude-standard", "-z", "--", "."]))
     list.max_bytes = FILES_MAX_BYTES
     let untracked = git(CAPTURE_OP, list)?
@@ -427,10 +459,10 @@ priv fn stage(cwd: str, s: Scratch, c: Capture, sparse: bool, ignored: bool) nee
     for entry in candidates {
         let nested = std.path.join(cwd, entry)
         if !(std.sys.Fs.exists(std.path.join(nested, ".git")) ?? false) { continue }
-        let head = try git(CAPTURE_OP, GitCmd { cwd: nested, args: ["rev-parse", "--verify", "HEAD"] })
-        if head is .Err(_) { more.push(":(exclude,literal)$entry") }
+        let head = git("GitVcsDriver.checkpoints.hasHeadCommit", GitCmd { cwd: nested, args: ["rev-parse", "--verify", "HEAD"], allow_nonzero: true })?
+        if head.code != 0 { more.push(":(exclude,literal)$entry") }
     }
-    let _ = add_files(cwd, s, c, sparse, ignored, more, true)?
+    let _ = add_files(cwd, s, exclusions, sparse, ignored, more, true)?
 }
 
 priv fn write_tree(cwd: str, s: Scratch) -> str needs { core.Bus, std.sys.Process, std.sys.Clock } fails { GitError } {
@@ -497,35 +529,61 @@ priv fn hex_name(name: str, lengths: [u64]) -> bool {
     true
 }
 
-/// Moves one private file into place. An object with the same name is the same object.
+/// Names one private file in the shared store. An object with the same name is the same object, and
+/// a hard link never replaces one another writer already depends on.
 priv fn publish_file(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let linked = try std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))
+    let .Err(e) = linked else { return }
+    if e.kind is .Exists { return }
+    // Git also falls back to a rename where the file system has no hard links.
+    if !(e.kind is .Denied | .Other { .. } | .Invalid) { fail e }
     if std.sys.Fs.exists(to)? { return }
     std.sys.Fs.rename(from, to)?
 }
 
-/// Moves new loose objects and packs into the shared store, packs after their indexes.
-priv fn publish_objects(s: Scratch) needs { std.sys.Fs } fails { std.sys.IoError } {
-    for entry in std.sys.Fs.list(s.objects)? {
-        let loose = hex_name(entry.name, [2])
-        if !loose && entry.name != "pack" { continue }
-        let source = std.path.join(s.objects, entry.name)
-        let destination = std.path.join(s.shared, entry.name)
-        std.sys.Fs.make_dir_all(destination)?
-        let names = [f.name.clone() for f in std.sys.Fs.list(source)?]
-        if loose {
-            for name in names {
-                if hex_name(name, [38, 62]) { publish_file(std.path.join(source, name), std.path.join(destination, name))? }
-            }
-            continue
-        }
+/// Creates a missing fanout folder with the mode git gave its private one: git has applied
+/// core.sharedRepository to that, and a mode set afterwards bypasses the umask. A folder that
+/// already exists keeps its mode.
+priv fn publish_folder(source: str, destination: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(destination)? { return }
+    let made = try std.sys.Fs.create_dir_mode(destination, 0o777)
+    if made is .Err(e) {
+        if e.kind is .Exists { return }
+        fail e
+    }
+    let mode = std.sys.Fs.stat(source)?.mode.to_u32() & 0o7777
+    let fd = std.sys.Fs.open(destination, .Read)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+/// Publishes new loose objects and packs, one fanout folder per worker. Shared links are never
+/// rolled back, and the ref comes last.
+priv fn publish_objects(s: Scratch) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let names = [e.name.clone() for e in std.sys.Fs.list(s.objects)? if e.name == "pack" || hex_name(e.name, [2])]
+    let done = std.tasks.for_n_bounded(names.len(), PUBLISH_FOLDERS_AT_ONCE) { i => try publish_fanout(s.objects, s.shared, names[i]) }
+    for d in done { if d is .Err(e) { fail e.clone() } }
+}
+
+priv fn publish_fanout(objects: str, shared: str, folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = std.path.join(objects, folder)
+    let destination = std.path.join(shared, folder)
+    publish_folder(source, destination)?
+    let names = [f.name.clone() for f in std.sys.Fs.list(source)?]
+    if folder != "pack" {
         for name in names {
-            if !name.starts_with("pack-") || !name.ends_with(".pack") { continue }
-            let base: str = name[0..name.len() - 5].clone()
-            if !names.contains("$base.idx") { continue }
-            for extension in [".keep", ".promisor", ".rev", ".idx", ".pack"] {
-                let file: str = "$base$extension"
-                if names.contains(file) { publish_file(std.path.join(source, file), std.path.join(destination, file))? }
-            }
+            if hex_name(name, [38, 62]) { publish_file(std.path.join(source, name), std.path.join(destination, name))? }
+        }
+        return
+    }
+    for name in names {
+        if !name.starts_with("pack-") || !name.ends_with(".pack") || !hex_name(name[5..name.len() - 5], [40, 64]) { continue }
+        let base: str = name[0..name.len() - 5].clone()
+        if !names.contains("$base.idx") { continue }
+        // Metadata before the pack, so an error cannot strand a large unindexed pack.
+        for extension in [".keep", ".promisor", ".rev", ".idx", ".pack"] {
+            let file: str = "$base$extension"
+            if names.contains(file) { publish_file(std.path.join(source, file), std.path.join(destination, file))? }
         }
     }
 }
@@ -565,20 +623,33 @@ priv fn copy_lfs(source: str, target: str, id: str) needs { std.sys.Fs } fails {
     }
 }
 
-priv fn snapshot(c: Capture, repo: Repo, moves: Vec<HeadMove>, s: Scratch) -> Option<Range> needs { core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { GitError } {
+priv fn snapshot(c: Capture, repo: Repo, moves: Vec<HeadMove>, s: Scratch, exclusions: Vec<str>, rebuild: bool) -> Option<Range> needs { CaptureNeeds } fails { GitError } {
     let mark = head_mark(moves, repo.head)
     let cwd: str = c.cwd.clone()
-    let listing = git(CAPTURE_OP, GitCmd { cwd: cwd.clone(), args: ["config", "--null", "--get-regexp", "^core\\.sparsecheckout$"], allow_nonzero: true })?.text()
-    let sparse = last_config(listing, "core.sparsecheckout").is_some() && sparse_checkout(cwd)?
-    // The working-tree root is never ignored. Probe the folder from its parent, without a slash.
-    let ignored = !repo.prefix.is_empty() && not_ignored(cwd, [leaf_of_prefix(repo.prefix)])?.is_empty()
-    if repo.head_exists {
+    let config = capture_config(cwd)?
+    let sparse = sparse_checkout(cwd, config)?
+    let ignored = workspace_ignored(cwd, repo.prefix)?
+    let keeps_index = !repo.head.is_empty() && !sparse && !ignored
+    let place = index_place(repo.common_dir, c.ref, cwd)
+    let fingerprint: str = if keeps_index { index_fingerprint(cwd, config, repo.common_dir, repo.top_level, repo.prefix)? } else { "" }
+    let previous_tree: Option<str> = .None
+    if keeps_index && !rebuild {
+        previous_tree = claim_index(Claim { place: index_place(repo.common_dir, c.ref, cwd), fingerprint: fingerprint.clone(), top_level: repo.top_level.clone(), prefix: repo.prefix.clone(), head: repo.head.clone(), exclude: c.exclude.clone() }, s) ?? .None
+    }
+    if repo.head_exists && previous_tree is .None {
+        drop_scratch_index(s)
         let reused = try reuse_index(cwd, repo, s, sparse)
         if !(reused is .Ok(true)) { read_head(cwd, s, sparse)? }
     }
     if ignored { seed_ignored(cwd, s)? }
-    stage(cwd, s, c, sparse, ignored)?
+    stage(cwd, s, exclusions, sparse, ignored, previous_tree.is_some())?
     let tree = write_tree(cwd, s)?
+    // Git converts a file whose stat is unchanged by the rules it was first hashed under.
+    if previous_tree is .Some(before) && attributes_changed(cwd, s, before, tree)? {
+        fail GitError { operation: CAPTURE_OP, detail: "An attributes file changed.", stale: true }
+    }
+    // Linked now: the branch-switch start below rewrites the scratch index.
+    let kept = keeps_index && (try std.sys.Fs.link_os(std.path.OsPath.from_str(s.index), std.path.OsPath.from_str(kept_name(s)))) is .Ok(_)
 
     let previous = previous_checkpoint(cwd, c.previous_ref)
     let start: Option<TurnStart> = .None
@@ -602,6 +673,7 @@ priv fn snapshot(c: Capture, repo: Repo, moves: Vec<HeadMove>, s: Scratch) -> Op
     let published = try publish_objects(s)
     if published is .Err(e) { fail storage_error(CAPTURE_OP, "publish", e) }
     let _ = git(CAPTURE_OP, GitCmd { cwd: cwd.clone(), args: written(["update-ref", c.ref.clone(), commit.clone()]) })?
+    if kept { save_index(place, kept_name(s), tree, fingerprint) }
 
     let .Some(p) = previous else { return .None }
     let from: str = p.commit.clone()
@@ -622,21 +694,30 @@ priv fn leaf_of_prefix(prefix: str) -> str {
     "../$leaf"
 }
 
-/// Captures one repository, without its submodules.
-priv fn capture_one(c: Capture) -> (Option<Range>, str) needs { core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { GitError } {
-    let exclude: Vec<str> = not_ignored(c.cwd, c.exclude)?
+/// Captures one repository, without its submodules. Returns its working-tree root too.
+priv fn capture_one(c: Capture, rebuild: bool) -> (Option<Range>, str) needs { CaptureNeeds } fails { GitError } {
+    // git add rejects a pathspec naming an ignored folder, and skips that folder anyway.
+    let exclusions = excluded_pathspecs(not_ignored(c.cwd, c.exclude)?)
     let repo = capture_repo(c.cwd)?
     // Read before the snapshot and pinned to the same HEAD: a switch that lands while files are
     // being staged then belongs to the next checkpoint instead of being applied to this one.
     let moves: Vec<HeadMove> = []
     if !repo.head.is_empty() { moves = head_moves(c.cwd) }
     let s = scratch(repo.common_dir)?
-    let input = Capture { cwd: c.cwd.clone(), ref: c.ref.clone(), previous_ref: c.previous_ref.clone(), exclude, stage_timeout_ms: c.stage_timeout_ms }
-    let done = try snapshot(input, repo, moves, s)
+    let done = try snapshot(c, repo, moves, s, exclusions, rebuild)
     discard_scratch(s)
     match done {
         .Err(e) => fail e.clone()
         .Ok(range) => (range.clone(), repo.top_level.clone())
+    }
+}
+
+/// A kept index that turns out stale costs one more capture, rebuilt from the user's index.
+priv fn capture_kept(c: Capture) -> (Option<Range>, str) needs { CaptureNeeds } fails { GitError } {
+    let first = try capture_one(c, false)
+    match move first {
+        .Ok(done) => done
+        .Err(e) => if e.stale { capture_one(c, true)? } else { fail e }
     }
 }
 
@@ -648,8 +729,8 @@ pub fn submodules(cwd: str) -> Vec<str> needs { core.Bus, std.sys.Process, std.s
 
 /// Takes a snapshot of `c.cwd` under `c.ref`. Each submodule keeps its own ref of the same name,
 /// since a tree records only a submodule's HEAD.
-pub fn capture(c: Capture) -> Option<Range> needs { core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { GitError } {
-    let (range, top_level) = capture_one(c)?
+pub fn capture(c: Capture) -> Option<Range> needs { CaptureNeeds } fails { GitError } {
+    let (range, top_level) = capture_kept(c)?
     if !(std.sys.Fs.exists(std.path.join(top_level, ".gitmodules")) ?? true) { return range }
     let listed = try submodules(c.cwd)
     let .Ok(folders) = listed else { return range }
@@ -658,6 +739,6 @@ pub fn capture(c: Capture) -> Option<Range> needs { core.Bus, std.sys.Process, s
 }
 
 /// A submodule that cannot be captured drops its ref, so restore leaves it alone.
-priv fn capture_submodule(cwd: str, ref: str) needs { core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+priv fn capture_submodule(cwd: str, ref: str) needs { CaptureNeeds } {
     if (try capture(Capture { cwd: cwd.clone(), ref: ref.clone() })) is .Err(_) { let _ = try delete_refs(cwd, [ref.clone()]) }
 }

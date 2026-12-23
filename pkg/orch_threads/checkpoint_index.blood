@@ -1,0 +1,403 @@
+/// The kept capture index (`vcs/checkpointCaptureIndex.ts`). Each checkpoint scope keeps the scratch
+/// index of its last capture, so the next `git add` trusts the stat data of files it already hashed
+/// instead of hashing every untracked or modified file again. It lives in the common git directory,
+/// never in the worktree, under the names and in the format the TypeScript server uses.
+///
+/// Covers [[copy_checkpoint_if_unchanged]].
+namespace orch_threads
+
+const INDEX_DIR: str = "t3-checkpoint-indexes"
+/// Archived threads stop capturing; their indexes age out instead of waiting for a delete.
+const INDEX_IDLE_NS: i64 = 1_209_600_000_000_000
+const INDEX_MAX: u64 = 32
+const INDEX_LIST_BYTES: u64 = 16_777_216
+
+/// What decides the blob of a file whose stat is unchanged, and whether the checkout is sparse.
+const CAPTURE_CONFIG: str = "^(core\\.(sparsecheckout|autocrlf|eol|filemode|symlinks|ignorecase|precomposeunicode|checkstat|trustctime|ignorestat|attributesfile|checkroundtripencoding)|filter\\..*)$$"
+
+@derive(std.Json)
+priv struct IndexMeta { scope: str, cwd: str, tree: str, fingerprint: str }
+
+/// Where a scope keeps the index of one folder.
+priv struct IndexPlace { scope: str, cwd: str, dir: str }
+
+/// Effect's `Hash.string` over UTF-16 units, as eight hex digits.
+@overflow(wrap)
+priv fn index_hash(text: str) -> str {
+    let units: Vec<u32> = []
+    for at in text.chars() {
+        let c: u32 = at
+        if c < 0x10000 {
+            units.push(c)
+        } else {
+            units.push(0xd800 + ((c - 0x10000) >> 10))
+            units.push(0xdc00 + ((c - 0x10000) & 0x3ff))
+        }
+    }
+    let h: u32 = 5381
+    let i = units.len()
+    while i > 0 {
+        i -= 1
+        h = (h * 33) ^ units[i]
+    }
+    let n = (h & 0xbfffffff) | ((h >> 1) & 0x40000000)
+    let out: str = ""
+    std.enc.push_hex(mut out, [(n >> 24).to_u8(), (n >> 16).to_u8(), (n >> 8).to_u8(), n.to_u8()], 4)
+    out
+}
+
+/// Refs of one scope differ only in their last segment, the ordinal.
+priv fn index_place(common_dir: str, ref: str, cwd: str) -> IndexPlace {
+    let end = loop (i: u64 = ref.len()) {
+        if i == 0 || ref.byte(i - 1) == '/' { break i }
+        continue(i - 1)
+    }
+    let scope: str = ref[0..end].clone()
+    let dir = std.path.join(std.path.join(common_dir, INDEX_DIR), "${index_hash(scope)}-${index_hash(cwd)}")
+    IndexPlace { scope, cwd: cwd.clone(), dir }
+}
+
+priv struct CaptureConfig { code: u64, text: str }
+
+priv fn capture_config(cwd: str) -> CaptureConfig needs { core.Bus, std.sys.Process, std.sys.Clock } fails { GitError } {
+    let r = git(CAPTURE_OP, GitCmd { cwd: cwd.clone(), args: ["config", "--null", "--get-regexp", CAPTURE_CONFIG], allow_nonzero: true })?
+    CaptureConfig { code: r.code, text: r.text() }
+}
+
+/// Git's boolean rules: an empty value is false, and an integer true unless zero (0x hex, 0 octal, a
+/// k, m or g unit).
+pub fn config_flag(value: str) -> bool {
+    let v = std.text.ascii_lower_str(value)
+    if v == "true" || v == "yes" || v == "on" { return true }
+    let at: u64 = 0
+    while at < v.len() && (v.byte(at) == ' ' || (v.byte(at) >= 9 && v.byte(at) <= 13)) { at += 1 }
+    if at < v.len() && (v.byte(at) == '+' || v.byte(at) == '-') { at += 1 }
+    let end = v.len()
+    if end > at && (v.byte(end - 1) == 'k' || v.byte(end - 1) == 'm' || v.byte(end - 1) == 'g') { end -= 1 }
+    if at >= end { return false }
+    let top: u8 = '9'
+    let hex = end > at + 2 && v.byte(at) == '0' && v.byte(at + 1) == 'x'
+    if hex { at += 2 } else if v.byte(at) == '0' { top = '7' }
+    let some: bool = false
+    for i in at..end {
+        let b = v.byte(i)
+        if !((b >= '0' && b <= top) || (hex && b >= 'a' && b <= 'f')) { return false }
+        if b != '0' { some = true }
+    }
+    some
+}
+
+/// `<mtime ms>:<size>:<inode>` of the file `path` leads to, `-` when there is none.
+priv fn stat_signature(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "-" }
+    let .Ok(st) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else { return "-" }
+    "${(st.modified.ns + 500_000) / 1_000_000}:${st.len}:${st.inode}"
+}
+
+priv fn resolved(base: str, path: str) -> str { if path.starts_with("/") { std.path.normalize(path) } else { std.path.normalize(std.path.join(base, path)) } }
+
+/// What decides the blob `git add` records for a file whose stat is unchanged, outside the files a
+/// capture stages: conversion config, and attribute files above the folder or outside the tree.
+priv fn index_fingerprint(cwd: str, config: CaptureConfig, common_dir: str, top_level: str, prefix: str) -> str needs { core.Config, core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { GitError } {
+    let global: str = ""
+    if last_config(config.text, "core.attributesfile") is .Some(_) {
+        // Git expands ~, ~user and %(prefix) itself, so only a configured value costs a command.
+        global = git(CAPTURE_OP, GitCmd { cwd: cwd.clone(), args: ["config", "--type=path", "--get", "core.attributesFile"], allow_nonzero: true })?.line()
+    } else {
+        let xdg: str = core.Config.env("XDG_CONFIG_HOME") ?? ""
+        let home: str = core.Config.env("HOME") ?? ""
+        if !xdg.is_empty() { global = std.path.join(xdg, "git/attributes") } else if !home.is_empty() { global = std.path.join(home, ".config/git/attributes") }
+    }
+    // Git reads relative paths after moving to the working-tree root.
+    if !global.is_empty() { global = resolved(top_level, global) }
+    let files: Vec<str> = [std.path.join(common_dir, "info/attributes"), global, std.path.join(top_level, ".gitattributes")]
+    // Files inside the folder are staged, so a change to a .gitattributes there shows in the tree;
+    // an ignored one above it, the root included, does not.
+    for i in 0..prefix.len() {
+        if prefix.byte(i) == '/' && i + 1 < prefix.len() { files.push(std.path.join(top_level, "${prefix[0..i + 1]}.gitattributes")) }
+    }
+    let out: str = "${config.code}\0${config.text}"
+    for f in files {
+        out.push("\0")
+        out.push(stat_signature(f))
+    }
+    out
+}
+
+/// Which paths, given from the working-tree root, a capture stages.
+priv struct Staged { prefix: str, excluded: Vec<str> }
+
+/// `.None` when an exclusion cannot be compared as text, so the index is rebuilt.
+priv fn staged_paths(prefix: str, exclude: Vec<str>) -> Option<Staged> {
+    let excluded: Vec<str> = []
+    for e in exclude {
+        let from: u64 = if e.starts_with("./") { 2 } else { 0 }
+        let end = e.len()
+        while end > from && e.byte(end - 1) == '/' { end -= 1 }
+        let full: str = "$prefix${e[from..end]}"
+        if full == prefix { return .None }
+        for part in full.split("/") { if part == ".." { return .None } }
+        excluded.push(full)
+    }
+    .Some(Staged { prefix: prefix.clone(), excluded })
+}
+
+priv fn Staged.holds(s: Staged, path: str) -> bool {
+    if !path.starts_with(s.prefix) { return false }
+    for e in s.excluded {
+        if path.starts_with(e) && (path.len() == e.len() || path.byte(e.len()) == '/') { return false }
+    }
+    true
+}
+
+/// Of captured paths HEAD lacks, the ones `git add -A` would leave out of a rebuilt index, where they
+/// are untracked: it skips them once ignored, and stages a directory that became a repository as
+/// one gitlink. `.None` when git cannot say.
+priv fn no_longer_staged(top_level: str, paths: Vec<str>) -> Option<Set<str>> needs { core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { GitError } {
+    // ./ avoids leading : pathspec magic; check-ignore rejects --literal-pathspecs.
+    let stdin: str = ""
+    for p in paths {
+        stdin.push("./")
+        stdin.push(p)
+        stdin.push("\0")
+    }
+    let max = stdin.len()
+    let r = git(CAPTURE_OP, GitCmd { cwd: top_level.clone(), args: ["check-ignore", "--no-index", "-z", "--stdin"], stdin, allow_nonzero: true, max_bytes: max, truncate: false })?
+    if r.code > 1 { return .None }
+    let dropped: Set<str> = []
+    for p in nul_records(r.text()) { let _ = dropped.insert(if p.starts_with("./") { p[2..].clone() } else { p.clone() }) }
+    // Whether each directory above a path is, or is inside, a repository of its own.
+    let inside: Map<str, bool> = Map.new()
+    for p in paths { if inside_repository(top_level, p, mut inside) { let _ = dropped.insert(p.clone()) } }
+    .Some(dropped)
+}
+
+priv fn inside_repository(top_level: str, path: str, mut known: Map<str, bool>) -> bool needs { std.sys.Fs } {
+    for i in 1..path.len() {
+        if path.byte(i) != '/' { continue }
+        let dir: str = path[0..i].clone()
+        if known.lookup(dir) is .Some(yes) {
+            if yes { return true }
+            continue
+        }
+        let yes = std.sys.Fs.exists(std.path.join(top_level, "$dir/.git")) ?? false
+        known.insert(dir, yes)
+        if yes { return true }
+    }
+    false
+}
+
+priv fn read_meta(place: IndexPlace) -> Option<IndexMeta> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(std.path.join(place.dir, "meta.json"))
+    let .Some(raw) = text else { return .None }
+    let .Ok(meta) = try std.json.decode<IndexMeta>(raw) else { return .None }
+    .Some(IndexMeta { scope: meta.scope.clone(), cwd: meta.cwd.clone(), tree: meta.tree.clone(), fingerprint: meta.fingerprint.clone() })
+}
+
+/// One entry of `diff-tree --raw`.
+priv struct RawChange { old_mode: str, new_mode: str, old_oid: str, new_oid: str, path: str }
+
+/// `:<old mode> <new mode> <old oid> <new oid> <status> NUL <path> NUL` records.
+priv fn raw_changes(text: str) -> Vec<RawChange> {
+    let fields = text.split("\0")
+    let out: Vec<RawChange> = []
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let head = fields[i][if fields[i].is_empty() { 0 } else { 1 }..].clone().split(" ")
+        out.push(RawChange { old_mode: head.get_cloned(0) ?? "", new_mode: head.get_cloned(1) ?? "", old_oid: head.get_cloned(2) ?? "", new_oid: head.get_cloned(3) ?? "", path: fields[i + 1].clone() })
+        i += 2
+    }
+    out
+}
+
+priv struct Claim { place: IndexPlace, fingerprint: str, top_level: str, prefix: str, head: str, exclude: Vec<str> }
+
+/// Moves the scope's index to the scratch index and makes it hold exactly what a rebuilt one would
+/// before `git add`: HEAD outside the staged pathspec, and inside it every previously captured path
+/// that `git add -A` would still stage, except a nested checkout HEAD does not track. Returns the
+/// tree it held, or `.None` to rebuild.
+priv fn claim_index(c: Claim, s: Scratch) -> Option<str> needs { core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { GitError, std.sys.IoError } {
+    let .Some(meta) = read_meta(c.place) else { return .None }
+    // Claimed before use: a capture that fails from here on leaves nothing to trust.
+    std.sys.Fs.remove(std.path.join(c.place.dir, "meta.json"))?
+    // A rename keeps the index's timestamp, which git's racy-entry check depends on.
+    std.sys.Fs.rename(std.path.join(c.place.dir, "index.${meta.tree}"), s.index)?
+    if meta.scope != c.place.scope || meta.cwd != c.place.cwd || meta.fingerprint != c.fingerprint { return .None }
+    let .Some(staged) = staged_paths(c.prefix, c.exclude) else { return .None }
+
+    let changed = git(CAPTURE_OP, GitCmd { cwd: c.top_level.clone(), args: ["diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-renames", meta.tree.clone(), c.head.clone()], max_bytes: INDEX_LIST_BYTES, truncate: false })?
+    let updates: str = ""
+    let candidates: Vec<RawChange> = []
+    let kept: Set<str> = []
+    for e in raw_changes(changed.text()) {
+        // U+FFFD marks a name that is not UTF-8 and so cannot be fed back to git from here.
+        if e.path.contains("�") { return .None }
+        // A kept gitlink HEAD lacks makes add -A run git status inside that nested checkout.
+        if !staged.holds(e.path) || e.old_mode == "000000" || (e.old_mode == "160000" && e.new_mode == "000000") {
+            // HEAD's entry, as a rebuilt index holds it; add -A then decides as it would there.
+            if e.new_mode == "000000" { updates.push("0 ${e.old_oid}\t${e.path}\0") } else { updates.push("${e.new_mode} ${e.new_oid}\t${e.path}\0") }
+        } else if e.new_mode == "000000" {
+            candidates.push(RawChange { old_mode: e.old_mode.clone(), new_mode: e.new_mode.clone(), old_oid: e.old_oid.clone(), new_oid: e.new_oid.clone(), path: e.path.clone() })
+        } else if e.old_mode != "160000" {
+            let _ = kept.insert(e.old_oid.clone())
+        }
+    }
+    if !candidates.is_empty() {
+        let .Some(dropped) = no_longer_staged(c.top_level, [e.path.clone() for e in candidates])? else { return .None }
+        for e in candidates {
+            if dropped.contains(e.path) { updates.push("0 ${e.old_oid}\t${e.path}\0") } else { let _ = kept.insert(e.old_oid.clone()) }
+        }
+    }
+    if kept.len() > 0 && !blobs_exist(c.top_level, kept)? { return .None }
+    if !updates.is_empty() {
+        // Restore the timestamp git's racy check reads; update-index advances it.
+        let seconds = std.sys.Fs.stat(s.index)?.modified.ns / 1_000_000_000
+        if seconds <= 0 { return .None }
+        let update = scratched(c.top_level, s, indexed(["update-index", "-z", "--index-info"]))
+        update.stdin = updates
+        let _ = git(CAPTURE_OP, update)?
+        std.sys.Fs.set_times(s.index, .Omit, .At { value: std.time.Timestamp { ns: seconds * 1_000_000_000 } })?
+    }
+    .Some(meta.tree.clone())
+}
+
+/// Only refs keep objects from gc; a blob whose checkpoint was deleted may be gone.
+priv fn blobs_exist(top_level: str, oids: Set<str>) -> bool needs { core.Bus, std.sys.Process, std.sys.Clock } fails { GitError } {
+    let stdin: str = ""
+    for oid in oids.items_view() {
+        stdin.push(oid)
+        stdin.push("\n")
+    }
+    let r = git(CAPTURE_OP, GitCmd { cwd: top_level.clone(), args: ["cat-file", "--batch-check=%(objectname) %(objecttype)"], stdin, max_bytes: oids.len() * 128, truncate: false })?
+    let present: Set<str> = []
+    for line in r.text().split("\n") { let _ = present.insert(line.clone()) }
+    for oid in oids.items_view() { if !present.contains("$oid blob") { return false } }
+    true
+}
+
+/// Whether `git add` may have trusted stale conversion rules: an attributes file changed.
+priv fn attributes_changed(cwd: str, s: Scratch, previous_tree: str, tree: str) -> bool needs { core.Bus, std.sys.Process, std.sys.Clock } fails { GitError } {
+    // The capture's environment, whose private object store holds the new tree.
+    let cmd = scratched(cwd, s, ["diff-tree", "-r", "-z", "--name-only", "--no-renames", previous_tree.clone(), tree.clone(), "--", ":(top,glob)**/.gitattributes"])
+    cmd.max_bytes = 1
+    git(CAPTURE_OP, cmd)?.out.len() > 0
+}
+
+/// Keeps a published capture's index for the next one. A failure only costs that one a rebuild.
+priv fn save_index(place: IndexPlace, index: str, tree: str, fingerprint: str) needs { std.sys.Clock, std.sys.Fs } {
+    let _ = try save_index_now(place, index, tree, fingerprint)
+    let _ = try std.sys.Fs.remove(index)
+}
+
+priv fn save_index_now(place: IndexPlace, index: str, tree: str, fingerprint: str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(place.dir)?
+    // Named by its tree, so a racing save can never pair one capture's index with another's meta.
+    let name: str = "index.$tree"
+    std.sys.Fs.rename(index, std.path.join(place.dir, name))?
+    let meta = std.path.join(place.dir, "meta.json")
+    std.sys.write_text("$meta.tmp", std.json.encode(IndexMeta { scope: place.scope.clone(), cwd: place.cwd.clone(), tree: tree.clone(), fingerprint: fingerprint.clone() }))?
+    std.sys.Fs.rename("$meta.tmp", meta)?
+    for e in std.sys.Fs.list(place.dir)? {
+        if e.name.starts_with("index.") && e.name != name { let _ = try std.sys.Fs.remove(std.path.join(place.dir, e.name)) }
+    }
+    drop_idle_indexes(place.dir)?
+}
+
+priv fn drop_idle_indexes(own: str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.parent(own) ?? return
+    let others: Vec<(i64, str)> = []
+    for e in std.sys.Fs.list(root)? {
+        let path = std.path.join(root, e.name)
+        if path == own { continue }
+        let at: i64 = match (try std.sys.Fs.stat(path)) { .Ok(st) => st.modified.ns, .Err(_) => 0 }
+        others.push((at, path))
+    }
+    others.sort_by { a, b => b.0.cmp(a.0) }
+    let now = core.now_ms() * 1_000_000
+    for i in 0..others.len() {
+        if i + 1 >= INDEX_MAX || now - others[i].0 > INDEX_IDLE_NS { let _ = try std.sys.Fs.remove_tree(others[i].1) }
+    }
+}
+
+priv struct Snapshotted { common_dir: str, top_level: str, prefix: str, commit: str, tree: str, head: str }
+
+/// Whether a capture now would write the checkpoint's tree again: the scope's index is the one that
+/// wrote it, and the `git add -A` of a capture would change nothing a rebuilt index would not also
+/// hold. It only reads, so the index stays as it is for the next capture.
+priv fn index_unchanged(place: IndexPlace, at: Snapshotted, exclude: Vec<str>) -> bool needs { core.Config, core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { GitError } {
+    let .Some(meta) = read_meta(place) else { return false }
+    if meta.tree != at.tree || meta.scope != place.scope || meta.cwd != place.cwd { return false }
+    if meta.fingerprint != index_fingerprint(place.cwd, capture_config(place.cwd)?, at.common_dir, at.top_level, at.prefix)? { return false }
+    let .Some(staged) = staged_paths(at.prefix, exclude) else { return false }
+    // The first column compares the index with HEAD, the second the files with the index. A gitlink
+    // records the commit a nested checkout is on, not the files in it. A status that refreshes the
+    // index would rewrite the timestamp its racy check reads.
+    let index = std.path.join(place.dir, "index.${meta.tree}")
+    let status = git(CAPTURE_OP, GitCmd {
+        cwd: place.cwd.clone(),
+        args: indexed(["status", "--porcelain=v2", "--branch", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=dirty", "--", "."]),
+        env: ["GIT_INDEX_FILE=$index", "GIT_OPTIONAL_LOCKS=0"],
+        max_bytes: INDEX_LIST_BYTES,
+    })?
+    if status.truncated { return false }
+    let head: str = ""
+    let added: Vec<str> = []
+    for record in nul_records(status.text()) {
+        if record.starts_with("# ") {
+            if record.starts_with("# branch.oid ") { head = record[13..].clone() }
+            continue
+        }
+        if record.starts_with("? ") {
+            if staged.holds(record[2..]) { return false }
+            continue
+        }
+        // "1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>"; an unmerged entry is a change.
+        let f = record.split(" ")
+        if f[0] != "1" || f.len() < 9 || f[1].len() != 2 { return false }
+        let path: str = std.text.join(f.slice(8, f.len()), " ")
+        let in_head = f[1].byte(0)
+        if !staged.holds(path) {
+            // A capture holds HEAD's entry for a path it does not stage.
+            if in_head != '.' { return false }
+            continue
+        }
+        if f[1].byte(1) != '.' { return false }
+        if in_head != 'A' && in_head != 'D' { continue }
+        // U+FFFD marks a name that is not UTF-8, which the checks below could not look up.
+        if path.contains("�") { return false }
+        if in_head == 'D' {
+            // Status lists a file that came back as untracked, unless it is ignored; add -A stages it
+            // either way, since HEAD tracks it.
+            if (try std.sys.Fs.stat(std.path.join(at.top_level, path))) is .Ok(_) { return false }
+            continue
+        }
+        // A rebuilt index stages a nested checkout HEAD lacks afresh; a claim drops it for that.
+        if f[4] == "160000" { return false }
+        added.push(path)
+    }
+    if head != at.head { return false }
+    if added.is_empty() { return true }
+    let .Some(dropped) = no_longer_staged(at.top_level, added)? else { return false }
+    dropped.len() == 0
+}
+
+/// Names `from`'s commit as `to` too, but only while a capture would record the same files on the
+/// same HEAD. Costs one status, where a capture stages the folder and writes a commit. The scope
+/// must be the one that captured `from`.
+pub fn copy_checkpoint_if_unchanged(cwd: str, from: str, to: str, exclude: Vec<str>) -> bool needs { core.Config, core.Bus, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { GitError } {
+    // A checkpoint's first parent is the HEAD it was captured on; one without has no kept index.
+    let r = git(CAPTURE_OP, GitCmd { cwd: cwd.clone(), args: ["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel", "--show-prefix", "$from^{commit}", "$from^{tree}", "$from^1"], allow_nonzero: true })?
+    // A path containing a newline spans lines.
+    let lines = r.text().split("\n")
+    if r.code != 0 || lines.len() != 7 { return false }
+    let at = Snapshotted { common_dir: lines[0].clone(), top_level: lines[1].clone(), prefix: lines[2].clone(), commit: lines[3].clone(), tree: lines[4].clone(), head: lines[5].clone() }
+    // A capture keeps no index for an ignored folder; one left from before must not be read.
+    if workspace_ignored(cwd, at.prefix)? { return false }
+    if !(index_unchanged(index_place(at.common_dir, to, cwd), at, exclude) ?? false) { return false }
+    // Submodules keep the checkpoint under the same ref, so each has to be unchanged as well.
+    if std.sys.Fs.exists(std.path.join(at.top_level, ".gitmodules")) ?? true {
+        for folder in submodules(cwd)? { if !copy_checkpoint_if_unchanged(folder, from, to, [])? { return false } }
+    }
+    set_ref(cwd, to, at.commit)?
+    true
+}
