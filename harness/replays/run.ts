@@ -48,8 +48,8 @@ const transcriptOf = (variant: any) => {
   return { header, entries: entries.slice(0, end) };
 };
 
-const versionOf = (driver: string, header: any) => {
-  const own = header.metadata?.kiroVersion ?? header.metadata?.fxVersion ?? header.metadata?.piVersion ?? header.metadata?.claudeCodeVersion;
+const versionOf = (driver: string, header: any, entries: any[]) => {
+  const own = header.metadata?.kiroVersion ?? header.metadata?.fxVersion ?? header.metadata?.piVersion ?? header.metadata?.claudeCodeVersion ?? (driver === "claudeAgent" ? entries.find((e) => e.frame?.claude_code_version)?.frame.claude_code_version : undefined);
   return own ?? (driver === "claudeAgent" ? "2.1.160" : driver === "acpRegistry" ? "1.0.0" : header.version);
 };
 
@@ -63,7 +63,7 @@ const runServer = async (server: string, c: Case, scenario: any, input: any) => 
   fs.mkdirSync(plan);
   const { header, entries } = transcriptOf(variant);
   const gates = scenario.steps.filter((s: any) => /^release_replay_gate/.test(s.type)).map((s: any) => s.label);
-  fs.writeFileSync(path.join(plan, "plan.json"), JSON.stringify({ entries, gates, workspace: project, cliVersion: versionOf(driver, header), model: variant.modelSelection.model }));
+  fs.writeFileSync(path.join(plan, "plan.json"), JSON.stringify({ entries, gates, workspace: project, cliVersion: versionOf(driver, header, entries), model: variant.modelSelection.model }));
   const program = path.join(root, `replay-${driver}`);
   fs.writeFileSync(program, `#!/bin/sh\nexec "${process.execPath}" "${CLI}" ${PROTOCOLS[driver]} "${plan}" "$@"\n`, { mode: 0o755 });
   const config = driver === "acpRegistry" ? { source: "local", commandPath: program, commandArgs: [] } : { enabled: true, binaryPath: program };
@@ -114,19 +114,18 @@ const runServer = async (server: string, c: Case, scenario: any, input: any) => 
     const existing = all("SELECT project_id FROM projection_projects WHERE deleted_at IS NULL")[0]?.project_id;
     if (existing) await rpc.call("projects.mutate", { type: "project.delete", commandId: "drop-project", projectId: existing }).catch(() => {});
     await rpc.call("projects.mutate", { type: "project.create", commandId: "make-project", projectId: scenario.commands[0].projectId, title: "replay", workspaceRoot: project, defaultModelSelection: variant.modelSelection });
-    const pending = new Map<string, Promise<any>>();
+    // A run's own policy cannot be asked for over RPC; the mode that means the same can.
+    if (variant.runtimePolicyOverride?.approvalPolicy === "on-request") scenario.commands[0].runtimeMode = "approval-required";
     for (const step of scenario.steps) {
       at = `${step.type} ${step.command?.type ?? step.label ?? step.status ?? ""}`;
       switch (step.type) {
         case "dispatch": {
-          const sent = send(JSON.parse(JSON.stringify(step.command)));
-          if (step.await ?? true) await sent;
-          else pending.set(step.key ?? step.command.commandId, sent.catch((error: any) => { problem ||= `background dispatch: ${String(error).slice(0, 300)}`; }));
+          // A command is answered when it is accepted, not when its run ends, so none has to go on beside the steps.
+          await send(JSON.parse(JSON.stringify(step.command)));
           break;
         }
         case "advance_clock": break;
-        case "await": await pending.get(step.key); break;
-        case "await_all": await Promise.all(pending.values()); break;
+        case "await": case "await_all": break;
         case "await_thread_idle": await idle(step.threadId); break;
         case "await_no_background_work": await idle(step.threadId); await sleep(300); break;
         case "await_run_steerable":
@@ -144,7 +143,11 @@ const runServer = async (server: string, c: Case, scenario: any, input: any) => 
         case "capture_shell_snapshot": break;
         case "respond_to_next_runtime_request": {
           let request: any;
-          await until("a request", () => (request = payloads("runtime_requests", step.threadId).find((r) => r.status === "pending")) !== undefined);
+          // Its row is stored just before its item; a person answers what the item shows.
+          await until("a request", () => {
+            request = payloads("runtime_requests", step.threadId).find((r) => r.status === "pending");
+            return request !== undefined && payloads("turn_items", step.threadId).some((i) => i.requestId === request.id);
+          });
           await send({ type: "runtime-request.respond", commandId: step.commandId, threadId: step.threadId, requestId: request.id, ...(step.decision ? { decision: step.decision } : {}), ...(step.answers ? { answers: step.answers } : {}) });
           break;
         }
@@ -159,13 +162,15 @@ const runServer = async (server: string, c: Case, scenario: any, input: any) => 
   }
   const rows = dump(all, project, root);
   const status = all("SELECT payload_json FROM orchestration_v2_projection_runs ORDER BY rowid").map((r) => JSON.parse(r.payload_json).status).join(",");
+  // For looking into a difference; the order of events is not compared here.
+  const events = all("SELECT sequence, stream_id, event_type, payload_json FROM orchestration_events ORDER BY sequence");
   db.close();
   await running.stop();
   const log = fs.existsSync(path.join(plan, "cli.log")) ? fs.readFileSync(path.join(plan, "cli.log"), "utf8") : "";
   const played = fs.existsSync(path.join(plan, "state.json")) ? JSON.parse(fs.readFileSync(path.join(plan, "state.json"), "utf8")).used.length : 0;
   const serverLog = fs.readFileSync(running.logFile, "utf8").slice(-6000);
   fs.rmSync(root, { recursive: true, force: true });
-  return { rows, status, problem, log, serverLog, played, of: entries.length };
+  return { rows, events, status, problem, log, serverLog, played, of: entries.length };
 };
 
 const prepare = (root: string, project: string, files: Record<string, string>, settings: object) => {

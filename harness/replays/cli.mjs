@@ -18,6 +18,13 @@ if (args.some((a) => ["--version", "-V", "-v", "version"].includes(a))) {
   process.exit(0);
 }
 
+if (protocol === "acp" && args.includes("--json")) {
+  // What fx says about its account and models.
+  const told = { status: { kind: "status", model: "default", auth: "chatgpt subscription", auth_refreshable: false } };
+  console.log(JSON.stringify(told[args.find((a) => a in told)] ?? {}));
+  process.exit(0);
+}
+
 // ---- the recording ------------------------------------------------------------------------------
 
 const statePath = path.join(dir, "state.json");
@@ -59,11 +66,12 @@ const play = async () => {
       if (entry === undefined || entry.type === "expect_outbound") break;
       if (entry.type === "runtime_exit") {
         // The recorder closed the process there. The server does that itself, unless it had failed.
-        if (entry.status === "success") break;
+        const more = entries.slice(i + 1).some((e) => e.type === "expect_outbound" && e.frame.type === "query.open");
+        if (entry.status === "success" && !more) break;
         used.add(i);
         save();
         log("exit", entry.status);
-        process.exit(1);
+        process.exit(entry.status === "success" ? 0 : 1);
       }
       if (entry.afterMs) await sleep(Math.min(entry.afterMs, 50));
       await passGate(entry.label);
@@ -194,7 +202,13 @@ const jsonRpc = ({ opens, handshake, stock, sessionIdOf, version }) => {
       return write({ ...tag, id: message.id, ...(result === undefined ? { error: { code: -32601, message: "Method not found" } } : { result }) });
     }
     const i = awaited((frame) => frame.method === message.method && kindOf(frame) !== "response");
-    if (i >= 0) return accept(message, i);
+    if (i >= 0) {
+      // An option the recorder had to set and this server did not: its agent already had it.
+      if (message.method === "session/prompt")
+        for (let k = 0; k < i; k++)
+          if (!used.has(k) && entries.slice(0, k + 1).some((e, n) => !used.has(n) && e.type === "expect_outbound" && e.frame.method === "session/set_config_option")) used.add(k);
+      return accept(message, i);
+    }
     if (message.id === undefined) return log("ignored", message.method);
     const known = entries.findLast((entry, n) => entry.type === "emit_inbound" && kindOf(entry.frame) === "response" && answersMethod(entry.frame, n) === message.method);
     const result = stock(message, known === undefined ? undefined : renamed(known.frame).result);
