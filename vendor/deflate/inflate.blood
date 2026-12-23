@@ -1,0 +1,811 @@
+/// Decoding one block at a time into a buffer that already holds the window.
+///
+/// From Blood 0.0.19's `std/compress/deflate/inflate` (tables.blood, compact.blood, prefix.blood, fast.blood),
+/// without the checksum and the whole-stream decoders. Changed: [[Output]] counts the history as used.
+namespace deflate
+
+@derive(Eq, Show, Copy)
+pub enum Error { Malformed, Truncated, OutputTooLarge }
+
+@derive(Copy)
+priv struct Bits { priv at: u64, priv buffer: u64, priv count: u64 }
+
+/// Zero-padded EOF refill kept out of line so every inline refill site stays compact.
+@cold
+@overflow(wrap)
+priv fn refill_tail(input: [u8], mut bits: Bits) {
+    if bits.count >= 56 { return }
+    let rem = input.len() - bits.at
+    let want = (63 - bits.count) >> 3
+    let take = if rem < want { rem } else { want }
+    if take == 0 { return }
+    let pad = [0u8; 8]
+    for i in 0..take { pad[i] = input[bits.at + i] }
+    bits.buffer |= std.bytes.load_u64_le(pad, 0) << (bits.count & 63)
+    bits.at += take
+    bits.count += take << 3
+}
+
+/// The low `count` bits are live. A word load can also see part of the next
+/// byte; advance only by whole bytes so the next refill ORs the same bits.
+/// At EOF the unused high bits are zero, never credited as input.
+@inline
+@overflow(wrap)
+priv fn refill(input: [u8], mut bits: Bits) {
+    if input.len() - bits.at >= 8 {
+        bits.buffer |= std.bytes.load_u64_le(input, bits.at) << (bits.count & 63)
+        bits.at += (63 ^ (bits.count & 63)) >> 3
+        bits.count |= 56
+    } else {
+        refill_tail(input, mut bits)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn read_bits(input: [u8], mut bits: Bits, count: u64) -> u64 fails { Error } {
+    if bits.count < count {
+        refill(input, mut bits)
+        if bits.count < count { fail Error.Truncated }
+    }
+    let value = bits.buffer & ((1u64 << count) - 1)
+    bits.buffer >>= count
+    bits.count -= count
+    value
+}
+
+/// Discard padding, not whole bytes prefetched from the next block or member.
+priv fn byte_position(bits: Bits) -> u64 { bits.at - (bits.count >> 3) }
+
+@derive(Copy)
+enum Alphabet { CodeLengths, Literals, Distances }
+
+/// True when a non-oversubscribed 15-bit Kraft sum `acc_used` is valid for `alphabet`: complete,
+/// a lone 1-bit code for literals/distances, or empty for distances.
+@inline
+priv fn kraft_is_valid(acc_used: u32, count1: u32, alphabet: Alphabet) -> bool {
+    acc_used == 32_768u32
+        || (!(alphabet is .CodeLengths) && acc_used == 16_384u32 && count1 == 1u32)
+        || (alphabet is .Distances && acc_used == 0u32)
+}
+
+priv fn fixed_lit_lengths() -> [u8; 288] {
+    let lit = [8u8; 288]
+    for i in 144..256 { lit[i] = 9 }
+    for i in 256..280 { lit[i] = 7 }
+    lit
+}
+
+// Sentinel entry for unassigned or longer-than-root codes in compact tiny-stream lookup tables.
+priv const COMPACT_NONE: u16 = 0xffffu16
+
+// Maximum root table widths for compact unfused tiny-stream dynamic decode (512 B lit + 128 B dist).
+priv const COMPACT_LIT_BITS: u64 = 8u64
+
+priv const COMPACT_DIST_BITS: u64 = 6u64
+
+priv struct CompactMeta {
+    priv used: [u32; 16],
+    priv first: [u16; 17],
+    priv max_len: u8,
+    priv tail_ready: bool,
+}
+
+priv fn compact_meta_empty() -> CompactMeta {
+    CompactMeta { used: [0u32; 16], first: [0u16; 17], max_len: 0u8, tail_ready: false }
+}
+
+@inline
+priv fn compact_is_lone(m: CompactMeta) -> bool {
+    m.used[15] == 16_384u32 && m.used[1] == 16_384u32
+}
+
+priv fn build_fixed_lit_9() -> [u16; 512] {
+    let lit = fixed_lit_lengths()
+    let tbl = [COMPACT_NONE; 512]
+    let next = code_starts(code_counts(lit))
+    for sym in 0..288u64 {
+        let w = lit[sym].to_u64()
+        let c = next[w]; next[w] += 1u32
+        let entry = ((sym << 4u64) | w).to_u16()
+        let at = reverse_bits(c, w).to_u64()
+        let step = 1u64 << w
+        while at < 512u64 { tbl[at] = entry; at += step }
+    }
+    tbl
+}
+
+priv fn build_fixed_dist_5() -> [u16; 32] {
+    let tbl = [COMPACT_NONE; 32]
+    for sym in 0..32u64 {
+        let at = reverse_bits(sym.to_u32(), 5u64).to_u64()
+        tbl[at] = ((sym << 4u64) | 5u64).to_u16()
+    }
+    tbl
+}
+
+priv const FIXED_LIT_9: [u16; 512] = build_fixed_lit_9()
+
+priv const FIXED_DIST_5: [u16; 32] = build_fixed_dist_5()
+
+// Run-length descriptor tables for dynamic block code-length decoding (symbols 0..=18).
+priv const RUN_EXTRAS: [u8; 19] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 7]
+
+/// Reads one dynamic Huffman block's 14-bit header and code lengths using a direct 128-entry
+/// stack precode table (`w | (tb << 3) | (ex << 7) | (sym << 10)`), bypassing `code_set`.
+@overflow(wrap)
+priv fn read_dynamic_lengths(
+    input: [u8], mut bits: Bits, mut lengths: [u8],
+) -> (u64, u64) fails { Error } {
+    if lengths.len() < 328u64 { fail Error.Malformed }
+    if bits.count < 14u64 {
+        refill(input, mut bits)
+        if bits.count < 14u64 { fail Error.Truncated }
+    }
+    let w = bits.buffer
+    let hlit = (w & 31u64) + 257u64
+    let hdist = ((w >> 5u64) & 31u64) + 1u64
+    if hlit > 286u64 || hdist > 30u64 { fail Error.Malformed }
+    let hclen = ((w >> 10u64) & 15u64) + 4u64
+    bits.buffer = w >> 14u64
+    bits.count -= 14u64
+
+    let code_lengths = [0u8; 32]
+    let cl_counts = [0u32; 8]
+    let need_cl = hclen * 3u64
+    if bits.count < 54u64 { refill(input, mut bits) }
+    if bits.count >= need_cl {
+        let bw = bits.buffer
+        for i in 0..hclen {
+            let cw = bw & 7u64
+            code_lengths[CL_ORDER[i].to_u64() & 31u64] = cw.to_u8()
+            cl_counts[cw] += 1u32
+            bw >>= 3u64
+        }
+        bits.buffer = bw
+        bits.count -= need_cl
+    } else if bits.count >= 54u64 && hclen == 19u64 {
+        let bw = bits.buffer
+        for i in 0..18u64 {
+            let cw = bw & 7u64
+            code_lengths[CL_ORDER[i].to_u64() & 31u64] = cw.to_u8()
+            cl_counts[cw] += 1u32
+            bw >>= 3u64
+        }
+        bits.buffer = bw
+        bits.count -= 54u64
+        if bits.count < 3u64 {
+            refill(input, mut bits)
+            if bits.count < 3u64 { fail Error.Truncated }
+        }
+        let cw = bits.buffer & 7u64
+        code_lengths[CL_ORDER[18].to_u64() & 31u64] = cw.to_u8()
+        cl_counts[cw] += 1u32
+        bits.buffer >>= 3u64
+        bits.count -= 3u64
+    } else {
+        for i in 0..hclen {
+            if bits.count < 3u64 {
+                refill(input, mut bits)
+                if bits.count < 3u64 { fail Error.Truncated }
+            }
+            let cw = bits.buffer & 7u64
+            code_lengths[CL_ORDER[i].to_u64() & 31u64] = cw.to_u8()
+            cl_counts[cw] += 1u32
+            bits.buffer >>= 3u64
+            bits.count -= 3u64
+        }
+    }
+    let next = [0u32; 8]
+    let left: i32 = 1i32
+    let code_acc: u32 = 0u32
+    let max_cl: u64 = 1u64
+    for len in 1..8u64 {
+        next[len] = code_acc
+        let c = cl_counts[len]
+        if c != 0u32 { max_cl = len }
+        left = left * 2i32 - c.to_i32()
+        if left < 0i32 { fail Error.Malformed }
+        code_acc = (code_acc + c) << 1u32
+    }
+    if left != 0i32 { fail Error.Malformed }
+
+    let cl_size: u64 = 1u64 << max_cl
+    let cl_mask: u64 = cl_size - 1u64
+    let cl_tbl = [0u16; 128]
+    for sym in 0..19u64 {
+        let cw = code_lengths[sym].to_u64() & 7u64
+        if cw == 0u64 { continue }
+        let c = next[cw]
+        next[cw] = c + 1u32
+        let ex = RUN_EXTRAS[sym].to_u64()
+        let tb = cw + ex
+        let entry = (tb | (cw << 4u64) | (ex << 7u64) | (sym << 10u64)).to_u16()
+        let at = REV8[(c & 127u32).to_u64()].to_u64() >> (8u64 - cw)
+        let step = 1u64 << cw
+        while at < cl_size {
+            cl_tbl[at] = entry
+            at += step
+        }
+    }
+
+    let zv = std.simd.u8x32.splat(0u8)
+    let z: u64 = 0u64
+    while z <= 288u64 {
+        std.simd.u8x32.store(zv, mut lengths, z)
+        z += 32u64
+    }
+    std.bytes.store_u64_le_slice(mut lengths, 320u64, 0u64)
+
+    let total = hlit + hdist
+    let n: u64 = 0u64
+    let last: u64 = 0u64
+    let in_len = input.len()
+    if in_len >= 8u64 {
+        let in_safe = in_len - 8u64
+        let at = bits.at
+        let buffer = bits.buffer
+        let count = bits.count
+        while n < total && at <= in_safe {
+            if count < 35u64 {
+                buffer |= std.bytes.load_u64_le(input, at) << (count & 63u64)
+                at += (63u64 ^ (count & 63u64)) >> 3u64
+                count |= 56u64
+            }
+            let entry = cl_tbl[buffer & cl_mask].to_u64()
+            let tb = entry & 15u64
+            let sym = entry >> 10u64
+            if sym <= 15u64 {
+                buffer >>= tb; count -= tb; lengths[n] = sym.to_u8(); last = sym; n += 1u64
+                if n < total {
+                    let e2 = cl_tbl[buffer & cl_mask].to_u64()
+                    let s2 = e2 >> 10u64
+                    if s2 <= 15u64 {
+                        let tb2 = e2 & 15u64
+                        buffer >>= tb2; count -= tb2; lengths[n] = s2.to_u8(); last = s2; n += 1u64
+                        if n < total {
+                            let e3 = cl_tbl[buffer & cl_mask].to_u64()
+                            let s3 = e3 >> 10u64
+                            if s3 <= 15u64 {
+                                let tb3 = e3 & 15u64
+                                buffer >>= tb3; count -= tb3; lengths[n] = s3.to_u8(); last = s3; n += 1u64
+                                if n < total {
+                                    let e4 = cl_tbl[buffer & cl_mask].to_u64()
+                                    let s4 = e4 >> 10u64
+                                    if s4 <= 15u64 {
+                                        let tb4 = e4 & 15u64
+                                        buffer >>= tb4; count -= tb4; lengths[n] = s4.to_u8(); last = s4; n += 1u64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let cw = (entry >> 4u64) & 7u64
+                let ex = (entry >> 7u64) & 7u64
+                let base: u64 = if sym == 18u64 { 11u64 } else { 3u64 }
+                let rep = base + ((buffer >> cw) & ((1u64 << ex) - 1u64))
+                buffer >>= tb
+                count -= tb
+                if rep > total - n { fail Error.Malformed }
+                if sym == 16u64 {
+                    if n == 0u64 { fail Error.Malformed }
+                    std.bytes.store_u64_le_slice(mut lengths, n, last * 0x0101_0101_0101_0101u64)
+                } else {
+                    std.bytes.store_u64_le_slice(mut lengths, n, 0u64)
+                    last = 0u64
+                }
+                n += rep
+            }
+        }
+        bits = Bits { at, buffer, count }
+    }
+    while n < total {
+        if bits.count < 14u64 { refill(input, mut bits) }
+        let entry = cl_tbl[bits.buffer & cl_mask].to_u64()
+        let tb = entry & 15u64
+        if tb > bits.count { fail Error.Truncated }
+        let sym = entry >> 10u64
+        if sym <= 15u64 {
+            bits.buffer >>= tb
+            bits.count -= tb
+            lengths[n] = sym.to_u8()
+            last = sym
+            n += 1u64
+        } else {
+            let cw = (entry >> 4u64) & 7u64
+            let ex = (entry >> 7u64) & 7u64
+            let base: u64 = if sym == 18u64 { 11u64 } else { 3u64 }
+            let rep = base + ((bits.buffer >> cw) & ((1u64 << ex) - 1u64))
+            bits.buffer >>= tb
+            bits.count -= tb
+            if rep > total - n { fail Error.Malformed }
+            if sym == 16u64 {
+                if n == 0u64 { fail Error.Malformed }
+                std.bytes.store_u64_le_slice(mut lengths, n, last * 0x0101_0101_0101_0101u64)
+            } else {
+                std.bytes.store_u64_le_slice(mut lengths, n, 0u64)
+                last = 0u64
+            }
+            n += rep
+        }
+    }
+    if lengths[256] == 0u8 { fail Error.Malformed }
+    (hlit, total)
+}
+
+pub const LENGTH_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+
+pub const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+
+pub const DIST_BASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+
+pub const DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+
+/// Validate canonical Kraft balance and populate a compact `(sym << 4) | width` root table of
+/// width `min(max_len, max_bits)`. Caller must initialize `tbl[0..(1 << max_bits)]` to
+/// `COMPACT_NONE`. Returns the chosen `root_bits` (`1..=max_bits`), or `0` if malformed.
+@overflow(wrap)
+priv fn compact_build_table(
+    lengths: [u8], max_bits: u64, allow_empty: bool,
+    mut meta: CompactMeta, mut tbl: [u16],
+) -> u64 {
+    let n = lengths.len()
+    if n > 288u64 || max_bits == 0u64 || max_bits > 9u64 { return 0u64 }
+    let counts = [0u16; 16]
+    let max_len: u64 = 0u64
+    for s in 0..n {
+        let w = lengths[s].to_u64()
+        if w > 15u64 { return 0u64 }
+        if w != 0u64 {
+            counts[w] += 1u16
+            if w > max_len { max_len = w }
+        }
+    }
+    meta.used[0] = 0u32
+    meta.first[0] = 0u16
+    meta.first[1] = 0u16
+    let next = [0u32; 16]
+    let acc_used: u32 = 0u32
+    let acc_sym: u32 = 0u32
+    let code_acc: u32 = 0u32
+    for len in 1..16u64 {
+        next[len] = code_acc
+        let c = counts[len].to_u32()
+        acc_used += c << (15u64 - len).to_u32()
+        if acc_used > 32_768u32 { return 0u64 }
+        meta.used[len] = acc_used
+        acc_sym += c
+        meta.first[len + 1u64] = acc_sym.to_u16()
+        code_acc = (code_acc + c) << 1u32
+    }
+    if !kraft_is_valid(acc_used, counts[1].to_u32(), if allow_empty { .Distances } else { .Literals }) { return 0u64 }
+    meta.max_len = max_len.to_u8()
+    let root_bits = if max_len == 0u64 { 1u64 } else if max_len < max_bits { max_len } else { max_bits }
+    meta.tail_ready = max_len <= root_bits
+    let size = 1u64 << root_bits
+    if tbl.len() < size { return 0u64 }
+    for sym in 0..n {
+        let w = lengths[sym].to_u64() & 15u64
+        if w == 0u64 || w > root_bits { continue }
+        let c = next[w]
+        next[w] = c + 1u32
+        let entry = ((sym << 4u64) | w).to_u16()
+        let at = reverse_bits(c, w).to_u64()
+        let step = 1u64 << w
+        while at < size {
+            tbl[at] = entry
+            at += step
+        }
+    }
+    root_bits
+}
+
+@cold
+@overflow(wrap)
+priv fn compact_fill_tail(lengths: [u8], root_bits: u64, mut meta: CompactMeta, mut sorted: [u16]) {
+    meta.tail_ready = true
+    let ml = meta.max_len.to_u64()
+    if ml <= root_bits || ml > 15u64 { return }
+    let offsets = [0u32; 16]
+    for len in (root_bits + 1u64)..(ml + 1u64) {
+        offsets[len] = meta.first[len].to_u32()
+    }
+    for s in 0..lengths.len() {
+        let w = lengths[s].to_u64() & 15u64
+        if w > root_bits && w <= ml {
+            let idx = offsets[w].to_u64()
+            if idx < sorted.len() {
+                sorted[idx] = s.to_u16()
+                offsets[w] = (idx + 1u64).to_u32()
+            }
+        }
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn compact_find(meta: CompactMeta, sorted: [u16], word: u64) -> u64 {
+    let c: u32 = reverse_bits(word.to_u32(), 15u64)
+    if c >= meta.used[15] { return 0u64 }
+    let len: u64 = meta.max_len.to_u64()
+    if len == 0u64 || len > 15u64 { return 0u64 }
+    while len > 1u64 && c < meta.used[len - 1u64] { len -= 1u64 }
+    let rank: u64 = ((c - meta.used[len - 1u64]) >> (15u64 - len).to_u32()).to_u64()
+    let idx: u64 = meta.first[len].to_u64() + rank
+    if idx >= sorted.len() { return 0u64 }
+    len | (sorted[idx].to_u64() << 8u64)
+}
+
+/// Where decoding writes: `used` counts the window that was there first, so a match may reach into it.
+@derive(Copy)
+priv struct Output { priv base: u64, priv used: u64, priv limit: u64 }
+
+/// Makes `b` at least `new_cap` long, keeping its first `used` bytes.
+priv fn grow_u8(mut b: buf<u8>, used: u64, new_cap: u64) {
+    if b.len() >= new_cap { return }
+    let next: buf<u8> = std.buf.filled<u8>(new_cap, 0u8)
+    next.copy_from_slice(0, b.slice_u8(0, used), 0, used)
+    b = move next
+}
+
+priv fn grow_output(mut buf: buf<u8>, base: u64, used: u64, count: u64, limit: u64) fails { Error } {
+    if count > limit - used { fail Error.OutputTooLarge }
+    let cur = std.num.min<u64>(buf.len() - base, limit)
+    let extra = std.num.min<u64>(limit - cur, std.num.max<u64>(cur, 4_096))
+    let next = std.num.max<u64>(used + count, cur + extra)
+    if next > std.u64.MAX - base { fail Error.OutputTooLarge }
+    if base + next > buf.len() {
+        grow_u8(mut buf, base + used, base + next)
+    }
+}
+
+/// A full lane can overlap earlier *stores* but never its own source.
+/// For short periods seed enough history to read a full lane at a
+/// multiple of the period. Only the requested bytes become history.
+@overflow(wrap)
+priv fn copy_match(mut dst: [u8], pos: u64, distance: u64, length: u64) {
+    let end = pos + length
+    let at = pos
+    let stride = distance
+    if distance == 1 && length >= 16 {
+        let b = dst[pos - 1]
+        if length >= 32 {
+            let lane32 = std.simd.u8x32.splat(b)
+            while at + 32 <= end {
+                std.simd.u8x32.store(lane32, mut dst, at)
+                at += 32
+            }
+        }
+        let lane = std.simd.u8x16.splat(b)
+        while at + 16 <= end {
+            std.simd.u8x16.store(lane, mut dst, at)
+            at += 16
+        }
+    } else {
+        while stride < 16 && at < end {
+            let stop = std.num.min<u64>(end, at + stride)
+            while at < stop { dst[at] = dst[at - distance]; at += 1 }
+            stride *= 2
+        }
+        if stride >= 32 {
+            while at < end && at + 32 <= dst.len() {
+                let lane = std.simd.u8x32.load(dst, at - stride)
+                std.simd.u8x32.store(lane, mut dst, at)
+                at += 32
+            }
+        }
+        while at < end && at + 16 <= dst.len() {
+            let lane = std.simd.u8x16.load(dst, at - stride)
+            std.simd.u8x16.store(lane, mut dst, at)
+            at += 16
+        }
+    }
+    while at < end { dst[at] = dst[at - distance]; at += 1 }
+}
+
+@derive(Copy)
+priv enum BlockStep { Done, PrefixReached, NeedInput }
+
+@inline
+priv fn truncated_step(used: u64, limit: u64) -> BlockStep {
+    if used == limit && limit > 0 { .PrefixReached } else { .NeedInput }
+}
+
+priv fn stored_block_prefix(
+    input: [u8], mut bits: Bits, mut buf: buf<u8>, mut out: Output,
+) -> BlockStep fails { Error } {
+    let at = byte_position(bits)
+    if input.len() - at < 4 { return truncated_step(out.used, out.limit) }
+    let header = std.bytes.load_u32_le(input, at).to_u64()
+    let len = header & 0xffff
+    if len ^ 0xffff != header >> 16 { fail Error.Malformed }
+    let rem_out = out.limit - out.used
+    let start = at + 4
+    let avail = input.len() - start
+    let need = std.num.min<u64>(len, rem_out)
+    let take = std.num.min<u64>(need, avail)
+    if take > 0 {
+        if take > buf.len() - (out.base + out.used) {
+            grow_output(mut buf, out.base, out.used, take, out.limit)?
+        }
+        buf.copy_from_slice(out.base + out.used, input, start, take)
+        out.used += take
+    }
+    bits = Bits { at: start + take, buffer: 0, count: 0 }
+    if avail < need {
+        .NeedInput
+    } else if len > rem_out {
+        .PrefixReached
+    } else {
+        .Done
+    }
+}
+
+/// Decodes one compressed block up to `out.limit`, clamping a match that crosses `out.limit` and
+/// distinguishing block completion, reached prefix, and truncated input without touching the
+/// whole-stream decode loops.
+@overflow(wrap)
+priv fn decode_prefix_block(
+    input: [u8], mut bits: Bits,
+    lit_tbl: [u16], lit_mask: u64, lit_bits: u64,
+    dist_tbl: [u16], dist_mask: u64, dist_bits: u64,
+    lit_lens: [u8], dist_lens: [u8],
+    mut lit_meta: CompactMeta, mut lit_sorted: [u16],
+    mut dist_meta: CompactMeta, mut dist_sorted: [u16],
+    max_window: u64, mut buf: buf<u8>, mut out: Output,
+) -> BlockStep fails { Error } {
+    if out.base > buf.len() || out.used > out.limit || out.used > buf.len() - out.base
+        || lit_bits > 9 || dist_bits > 6 || lit_tbl.len() <= lit_mask || dist_tbl.len() <= dist_mask
+    {
+        fail Error.Malformed
+    }
+    let in_len = input.len()
+    let has_in = in_len >= 8
+    let in_safe = if has_in { in_len - 8 } else { 0 }
+    let pos = out.used
+    let reader = bits
+    while true {
+        let span = std.num.min<u64>(buf.len() - out.base, out.limit)
+        if has_in && reader.at <= in_safe && pos < span {
+            let dst = buf.slice_u8_mut(out.base, out.base + span)
+            let at = reader.at
+            let buffer = reader.buffer
+            let count = reader.count
+            while at <= in_safe && pos < span {
+                if count < 15 {
+                    buffer |= std.bytes.load_u64_le(input, at) << (count & 63)
+                    at += (63 ^ (count & 63)) >> 3
+                    count |= 56
+                }
+                let e = lit_tbl[buffer & lit_mask].to_u64()
+                if e < 0x1000 {
+                    let w = e & 15
+                    dst[pos] = (e >> 4).to_u8()
+                    pos += 1
+                    buffer >>= w
+                    count -= w
+                    continue
+                }
+                if e == 0xffff { break }
+                let sym = e >> 4
+                let w = e & 15
+                if sym == 256 {
+                    bits = Bits { at, buffer: buffer >> w, count: count - w }
+                    out.used = pos
+                    return .Done
+                }
+                if sym > 285 { fail Error.Malformed }
+                let save_at = at; let save_buf = buffer; let save_cnt = count
+                buffer >>= w; count -= w
+                if count < 24 {
+                    if at > in_safe {
+                        at = save_at; buffer = save_buf; count = save_cnt
+                        break
+                    }
+                    buffer |= std.bytes.load_u64_le(input, at) << (count & 63)
+                    at += (63 ^ (count & 63)) >> 3
+                    count |= 56
+                }
+                let li = sym - 257
+                let lex = LENGTH_EXTRA[li].to_u64() & 15
+                let length = LENGTH_BASE[li].to_u64() + (buffer & ((1u64 << lex) - 1))
+                buffer >>= lex; count -= lex
+                let de = dist_tbl[buffer & dist_mask].to_u64()
+                if de == 0xffff {
+                    at = save_at; buffer = save_buf; count = save_cnt
+                    break
+                }
+                let dsym = de >> 4
+                let dw = de & 15
+                if dsym > 29 { fail Error.Malformed }
+                buffer >>= dw; count -= dw
+                let dex = DIST_EXTRA[dsym].to_u64() & 15
+                let dist = DIST_BASE[dsym].to_u64() + (buffer & ((1u64 << dex) - 1))
+                if dist == 0 || dist > pos || dist > max_window { fail Error.Malformed }
+                if length > span - pos {
+                    at = save_at; buffer = save_buf; count = save_cnt
+                    break
+                }
+                buffer >>= dex; count -= dex
+                if dist >= 8 && length <= 8 && span - pos >= 8 {
+                    std.bytes.store_u64_le_slice(mut dst, pos, std.bytes.load_u64_le(dst, pos - dist))
+                } else {
+                    copy_match(mut dst, pos, dist, length)
+                }
+                pos += length
+            }
+            reader = Bits { at, buffer, count }
+        }
+        let start = reader
+        if reader.count < 15 { refill(input, mut reader) }
+        let e = lit_tbl[reader.buffer & lit_mask].to_u64()
+        let sym: u64 = 0
+        let w: u64 = 0
+        if e != 0xffff {
+            sym = e >> 4
+            w = e & 15
+        } else {
+            if !lit_meta.tail_ready { compact_fill_tail(lit_lens, lit_bits, mut lit_meta, mut lit_sorted) }
+            let r = compact_find(lit_meta, lit_sorted, reader.buffer)
+            if r == 0 {
+                if compact_is_lone(lit_meta) && reader.count == 0 {
+                    bits = start; out.used = pos
+                    return truncated_step(pos, out.limit)
+                }
+                fail Error.Malformed
+            }
+            w = r & 0xff
+            sym = r >> 8
+        }
+        if w > reader.count {
+            bits = start; out.used = pos
+            return truncated_step(pos, out.limit)
+        }
+        if sym < 256 {
+            if pos == out.limit {
+                bits = start; out.used = pos
+                return .PrefixReached
+            }
+            if pos == span { grow_output(mut buf, out.base, pos, 1, out.limit)? }
+            let dst = buf.slice_u8_mut(out.base, out.base + pos + 1)
+            dst[pos] = sym.to_u8()
+            pos += 1
+            reader.buffer >>= w
+            reader.count -= w
+        } else if sym == 256 {
+            bits = Bits { at: reader.at, buffer: reader.buffer >> w, count: reader.count - w }
+            out.used = pos
+            return .Done
+        } else if sym > 285 {
+            fail Error.Malformed
+        } else {
+            reader.buffer >>= w
+            reader.count -= w
+            let li = sym - 257
+            let lex = LENGTH_EXTRA[li].to_u64()
+            if reader.count < lex {
+                refill(input, mut reader)
+                if reader.count < lex {
+                    bits = start; out.used = pos
+                    return truncated_step(pos, out.limit)
+                }
+            }
+            let length = LENGTH_BASE[li].to_u64() + (reader.buffer & ((1u64 << lex) - 1))
+            reader.buffer >>= lex
+            reader.count -= lex
+            if reader.count < 15 { refill(input, mut reader) }
+            let de = dist_tbl[reader.buffer & dist_mask].to_u64()
+            let dsym: u64 = 0
+            let dw: u64 = 0
+            if de != 0xffff {
+                dsym = de >> 4
+                dw = de & 15
+            } else {
+                if !dist_meta.tail_ready { compact_fill_tail(dist_lens, dist_bits, mut dist_meta, mut dist_sorted) }
+                let dr = compact_find(dist_meta, dist_sorted, reader.buffer)
+                if dr == 0 {
+                    if compact_is_lone(dist_meta) && reader.count == 0 {
+                        bits = start; out.used = pos
+                        return truncated_step(pos, out.limit)
+                    }
+                    fail Error.Malformed
+                }
+                dw = dr & 0xff
+                dsym = dr >> 8
+            }
+            if dw > reader.count {
+                bits = start; out.used = pos
+                return truncated_step(pos, out.limit)
+            }
+            if dsym > 29 { fail Error.Malformed }
+            reader.buffer >>= dw
+            reader.count -= dw
+            let dex = DIST_EXTRA[dsym].to_u64()
+            if reader.count < dex {
+                refill(input, mut reader)
+                if reader.count < dex {
+                    bits = start; out.used = pos
+                    return truncated_step(pos, out.limit)
+                }
+            }
+            let dist = DIST_BASE[dsym].to_u64() + (reader.buffer & ((1u64 << dex) - 1))
+            if dist == 0 || dist > pos || dist > max_window { fail Error.Malformed }
+            let rem_out = out.limit - pos
+            if length > rem_out {
+                if rem_out > 0 {
+                    if rem_out > span - pos { grow_output(mut buf, out.base, pos, rem_out, out.limit)? }
+                    let dst = buf.slice_u8_mut(out.base, out.base + pos + rem_out)
+                    copy_match(mut dst, pos, dist, rem_out)
+                    pos += rem_out
+                }
+                bits = start; out.used = pos
+                return .PrefixReached
+            }
+            reader.buffer >>= dex
+            reader.count -= dex
+            if length > span - pos { grow_output(mut buf, out.base, pos, length, out.limit)? }
+            let cur_span = std.num.min<u64>(buf.len() - out.base, out.limit)
+            let dst = buf.slice_u8_mut(out.base, out.base + cur_span)
+            copy_match(mut dst, pos, dist, length)
+            pos += length
+        }
+    }
+    .Done
+}
+
+priv fn decode_prefix_fixed(
+    input: [u8], mut bits: Bits, max_window: u64, mut buf: buf<u8>, mut out: Output,
+) -> BlockStep fails { Error } {
+    let lit_meta = compact_meta_empty()
+    let dist_meta = compact_meta_empty()
+    let lit_sorted = [0u16; 1]
+    let dist_sorted = [0u16; 1]
+    let empty_lens = [0u8; 1]
+    let step = decode_prefix_block(
+        input, mut bits,
+        FIXED_LIT_9, 511, 9,
+        FIXED_DIST_5, 31, 5,
+        empty_lens, empty_lens,
+        mut lit_meta, mut lit_sorted,
+        mut dist_meta, mut dist_sorted,
+        max_window, mut buf, mut out,
+    )?
+    step
+}
+
+priv fn decode_prefix_dynamic(
+    input: [u8], mut bits: Bits, block_start: Bits, max_window: u64,
+    mut lit_sorted: [u16], mut dist_sorted: [u16], mut lengths: [u8],
+    mut buf: buf<u8>, mut out: Output,
+) -> BlockStep fails { Error } {
+    let (hlit, total) = try {
+        read_dynamic_lengths(input, mut bits, mut lengths)?
+    } catch {
+        Error.Truncated => {
+            bits = block_start
+            return truncated_step(out.used, out.limit)
+        },
+        e => fail e,
+    }
+    if hlit > total || total > 316 || lengths.len() < 328 { fail Error.Malformed }
+    let lit_tbl = [COMPACT_NONE; 256]
+    let dist_tbl = [COMPACT_NONE; 64]
+    let lit_meta = compact_meta_empty()
+    let dist_meta = compact_meta_empty()
+    let lit_bits = compact_build_table(lengths[0..hlit], COMPACT_LIT_BITS, false, mut lit_meta, mut lit_tbl)
+    if lit_bits == 0 { fail Error.Malformed }
+    let dist_bits = compact_build_table(lengths[hlit..total], COMPACT_DIST_BITS, true, mut dist_meta, mut dist_tbl)
+    if dist_bits == 0 { fail Error.Malformed }
+    let step = decode_prefix_block(
+        input, mut bits,
+        lit_tbl, (1u64 << lit_bits) - 1, lit_bits,
+        dist_tbl, (1u64 << dist_bits) - 1, dist_bits,
+        lengths[0..hlit], lengths[hlit..total],
+        mut lit_meta, mut lit_sorted,
+        mut dist_meta, mut dist_sorted,
+        max_window, mut buf, mut out,
+    )?
+    step
+}

@@ -1,0 +1,165 @@
+/// Compression for the socket reactor (`permessage-deflate`, codec in `vendor/deflate`): small
+/// messages are done in place, the rest by a few threads, which hold a connection's stream while
+/// they work on it. A message whose bytes fit several connections is compressed once.
+///
+/// Covers [[PressJob]], [[Pressed]], [[Press]], [[Press.Live]], [[run_presses]], [[press_text]],
+/// [[restore_text]].
+namespace rpc
+
+pub enum PressJob {
+    Deflate { conn: u64, stream: deflate.Deflater, forgets: bool, texts: Vec<str> }
+    /// A client's message, its fragments joined.
+    Inflate { conn: u64, stream: deflate.Inflater, forgets: bool, payload: Vec<u8> }
+}
+
+pub enum Pressed {
+    /// WebSocket frames, ready to send.
+    Deflated { conn: u64, stream: deflate.Deflater, frames: std.bytes.Bytes }
+    /// The text, or the code to close with.
+    Inflated { conn: u64, stream: deflate.Inflater, text: Result<str, u16> }
+}
+
+/// `ws`'s threshold, which counts only for a stream that forgets.
+const FORGETFUL_THRESHOLD: u64 = 1024
+/// Shorter messages cost less than remembering them.
+const SHARED_FROM: u64 = 192
+const SHARED_KEPT: u64 = 8
+const SHARED_MAX: u64 = 1_048_576
+
+/// A compressed message and the history its matches point into.
+priv struct Shared { text: str, tail: Vec<u8>, bytes: Vec<u8>, window: u64 }
+
+pub shareable service Press {
+    /// `.Some(job)` hands it back when the queue is full.
+    fn offer(move job: PressJob) -> Option<PressJob>
+    fn take() -> Option<PressJob>
+    fn done(move result: Pressed)
+    fn collect(mut out: Vec<Pressed>)
+    /// Appends the message to `out` if another connection sent it after the same bytes.
+    fn known(stream: deflate.Deflater, text: str, mut out: Vec<u8>) -> bool
+    fn remember(text: str, move tail: Vec<u8>, bytes: [u8], window: u64)
+    fn install_waker(move w: std.sys.Waker)
+    fn clear_waker()
+    fn close()
+}
+
+priv fn presses_release(move ch: std.sync.Channel<PressJob>) { std.sync.Channel.release(move ch) }
+
+pub layer Press.Live: Press {
+    let jobs: std.sync.Channel<PressJob> = std.sync.Channel.new(4096)
+    defer presses_release(move jobs)
+    let ready: std.sync.Shared<std.sync.Mutex<Vec<Pressed>>> = std.sync.Shared.new_mutex<Vec<Pressed>>([])
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<Shared>>> = std.sync.Shared.new_mutex<Vec<Shared>>([])
+    let bell: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>> = std.sync.Shared.new_mutex<Option<std.sys.Waker>>(.None)
+    defer waker_release(move bell)
+
+    fn offer(move job: PressJob) -> Option<PressJob> {
+        match move jobs.try_send(move job) {
+            .Ok(_) => .None,
+            .Err(.Full { item }) => .Some(move item),
+            .Err(.Closed { item: _ }) => .None,
+        }
+    }
+    fn take() -> Option<PressJob> { (try jobs.recv()).ok() }
+    fn done(move result: Pressed) {
+        std.sync.Shared.with_mutex(ready, { mut r => r.push(move result) })
+        ring(bell)
+    }
+    fn collect(mut out: Vec<Pressed>) { std.sync.Shared.with_mutex(ready, { mut r => out = std.mem.take(mut r) }) }
+    fn known(stream: deflate.Deflater, text: str, mut out: Vec<u8>) -> bool {
+        std.sync.Shared.with_mutex(kept, { mut k => copy_known(k, stream, text, mut out) })
+    }
+    fn remember(text: str, move tail: Vec<u8>, bytes: [u8], window: u64) {
+        let one = Shared { text: text.clone(), tail: move tail, bytes: [], window }
+        one.bytes.push_bytes(bytes)
+        std.sync.Shared.with_mutex(kept, { mut k => keep(mut k, move one) })
+    }
+    fn install_waker(move w: std.sys.Waker) {
+        let old = std.sync.Shared.with_mutex(bell, { mut b => std.mem.replace(mut b, .Some(move w)) })
+        if move old is .Some(prev) { prev.release() }
+    }
+    fn clear_waker() {
+        let old = std.sync.Shared.with_mutex(bell, { mut b => std.mem.replace(mut b, .None) })
+        if move old is .Some(prev) { prev.release() }
+    }
+    fn close() { std.sync.Channel.close(jobs) }
+}
+
+priv fn copy_known(kept: Vec<Shared>, stream: deflate.Deflater, text: str, mut out: Vec<u8>) -> bool {
+    for one in kept {
+        if one.window == stream.window() && one.text == text && stream.tail(one.tail.len()) == one.tail.view_of() {
+            out.push_bytes(one.bytes)
+            return true
+        }
+    }
+    false
+}
+
+priv fn keep(mut kept: Vec<Shared>, move one: Shared) {
+    if kept.len() >= SHARED_KEPT { let _ = try kept.remove(0) }
+    kept.push(move one)
+}
+
+/// Appends the frames of one text message. `shared` is false when nobody else is connected.
+pub fn press_text(mut stream: deflate.Deflater, forgets: bool, shared: bool, text: str, mut ws: deflate.Workspace, mut out: std.bytes.Bytes) needs { Press } {
+    if forgets {
+        if text.len() < FORGETFUL_THRESHOLD { return http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_TEXT, text, .None) }
+        stream.reset()
+    }
+    let body: Vec<u8> = Vec.with_capacity_u8(text.len() / 8 + 64)
+    let common = shared && text.len() >= SHARED_FROM && text.len() <= SHARED_MAX
+    if common && Press.known(stream, text, mut body) {
+        stream.skip(text)
+    } else {
+        let tail: Vec<u8> = []
+        if common { tail.push_bytes(stream.tail(32_768)) }
+        let reach = stream.message(text, mut ws, mut body)
+        if common {
+            let needed: Vec<u8> = []
+            needed.push_bytes(tail.view_of()[tail.len() - reach..tail.len()])
+            Press.remember(text, move needed, body, stream.window())
+        }
+    }
+    http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_TEXT, body, .None, true)
+}
+
+/// A client's compressed message as text. `limit` bounds it before it is written.
+pub fn restore_text(mut stream: deflate.Inflater, forgets: bool, mut payload: Vec<u8>, limit: u64, retry: bool = false) -> Result<str, u16> {
+    let bytes: Vec<u8> = []
+    let done = try stream.message(mut payload, limit, mut bytes, retry)
+    if forgets && done.is_ok() { stream.reset() }
+    match done {
+        .Err(.OutputTooLarge) => .Err(1009)
+        .Err(_) => .Err(1007)
+        .Ok(_) => match (try std.text.from_utf8(bytes)) { .Ok(text) => .Ok(text), .Err(_) => .Err(1007) }
+    }
+}
+
+/// Runs `count` compressing threads until the queue closes.
+pub fn run_presses(count: u64) needs { Press, std.tasks.Tasks } {
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _i in 0..count { tasks.push_linear(fork { run_press() }) }
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+priv fn run_press() needs { Press } {
+    let ws = deflate.Workspace.new()
+    while Press.take() is .Some(job) { Press.done(press(move job, mut ws)) }
+}
+
+/// Does one job on the calling thread.
+pub fn press(move job: PressJob, mut ws: deflate.Workspace) -> Pressed needs { Press } {
+    match move job {
+        .Deflate { conn, stream, forgets, texts } => {
+            let frames = std.bytes.Bytes.new()
+            for text in texts { press_text(mut stream, forgets, true, text, mut ws, mut frames) }
+            .Deflated { conn, stream: move stream, frames: move frames }
+        }
+        .Inflate { conn, stream, forgets, payload } => {
+            let text = restore_text(mut stream, forgets, mut payload, MAX_MESSAGE_BYTES)
+            .Inflated { conn, stream: move stream, text: move text }
+        }
+    }
+}

@@ -6,6 +6,9 @@ import sys
 root = sys.argv[1]
 path = f"{root}/pkg/server/registry.blood"
 registry = open(path).read()
-registry = registry.replace("    server_browser.Live,\n", "    server_browser.Live,\n    DebugBrowser.Http,\n", 1)
+line = "    html_render.Live,\n"
+if line not in registry:
+    sys.exit("registry.blood: no html_render.Live line to add the test route after")
+registry = registry.replace(line, line + "    DebugBrowser.Http,\n", 1)
 open(path, "w").write(registry)
 open(f"{root}/pkg/server/debug_browser.blood", "w").write(open(f"{root}/tools/server-browser/debug_route.txt").read())
