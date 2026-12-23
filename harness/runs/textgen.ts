@@ -24,6 +24,8 @@ const answers: Record<string, unknown> = {
 /** A Messages API that fills in whatever structured output is asked for and keeps those requests. */
 const fakeApi = async () => {
   const asked: any[] = [];
+  /** What the agent's tool calls were answered with. */
+  const answered: string[] = [];
   const server = http.createServer((request, response) => {
     let raw = "";
     request.on("data", (chunk) => (raw += chunk));
@@ -38,10 +40,18 @@ const fakeApi = async () => {
       const last = body.messages.at(-1).content;
       const done = Array.isArray(last) && last.some((b: any) => b.type === "tool_result");
       if (tool && !done) asked.push(body);
-      const wanted = tool && !done;
-      const input = Object.fromEntries(Object.keys(tool?.input_schema.properties ?? {}).map((k) => [k, answers[k] ?? k]));
+      // An agent's turn calls the tool its prompt names, as `[[tool:NAME:base64url input]]`.
+      const spoke = body.messages.map((m: any) => m.role).lastIndexOf("assistant");
+      const named = !tool && !done ? /\[\[tool:([\w-]+):([\w-]+)\]\]/.exec(JSON.stringify(body.messages.slice(spoke + 1))) : null;
+      if (done && !tool) {
+        for (const block of last) if (block.type === "tool_result") answered.push(JSON.stringify(block.content));
+      }
+      const wanted = named !== null || (tool && !done);
+      const input = named
+        ? JSON.parse(Buffer.from(named[2]!, "base64url").toString())
+        : Object.fromEntries(Object.keys(tool?.input_schema.properties ?? {}).map((k) => [k, answers[k] ?? k]));
       const usage = { input_tokens: 10, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
-      const block = wanted ? { type: "tool_use", id: `toolu_${asked.length}`, name: "StructuredOutput", input: {} } : { type: "text", text: "" };
+      const block = wanted ? { type: "tool_use", id: `toolu_${asked.length}_${answered.length}`, name: named ? named[1] : "StructuredOutput", input: {} } : { type: "text", text: "" };
       const delta = wanted ? { type: "input_json_delta", partial_json: JSON.stringify(input) } : { type: "text_delta", text: "Done." };
       const stop = wanted ? "tool_use" : "end_turn";
       const message = { id: "msg_1", type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, stop_sequence: null, usage };
@@ -58,7 +68,7 @@ const fakeApi = async () => {
     });
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-  return { port: (server.address() as { port: number }).port, asked, stop: () => server.close() };
+  return { port: (server.address() as { port: number }).port, asked, answered, stop: () => server.close() };
 };
 
 const until = async <A>(what: string, look: () => A | undefined | Promise<A | undefined>, ms = 60_000): Promise<A> => {
@@ -75,7 +85,20 @@ const record = async (name: string) => {
   const api = await fakeApi();
   // github.com, so the new pull request's URL names a repository a thread can be linked to.
   const forge = await startForge("github.com");
-  const server = await start(target(name), api.port, { env: forge.env });
+  // Antigravity runs the stand-in `agy` of $AGY and the ACP agent is the scripted one.
+  const agent = path.join(import.meta.dirname, "../acp/agent.mjs");
+  fs.chmodSync(agent, 0o755);
+  const titled: Record<string, { driver: string; model: string; environment: object[]; config: object }> = {
+    acpRegistry: { driver: "acpRegistry", model: "default", environment: [], config: { source: "local", commandPath: agent } },
+    ...(process.env.AGY
+      ? { antigravity: { driver: "antigravity", model: "antigravity-default", environment: [{ name: "AGY_LOG", value: `/tmp/agy-${randomUUID()}.log`, sensitive: false }], config: { authMethod: "gemini-api-key", apiKey: "test-key", binaryPath: process.env.AGY } } }
+      : {}),
+  };
+  const providerInstances = Object.fromEntries(Object.entries(titled).map(([id, t]) => [id, { driver: t.driver, enabled: true, environment: t.environment, config: t.config }]));
+  const server = await start(target(name), api.port, {
+    env: forge.env,
+    settings: { textGenerationModelSelection: { instanceId: "claudeAgent", model: "claude-haiku-4-5" }, providerInstances },
+  });
   const outcome: Record<string, unknown> = {};
   try {
     const { rpc } = await session(server);
@@ -167,10 +190,44 @@ const record = async (name: string) => {
     refreshing.interrupt();
     const status = await rpc.call("vcs.refreshStatus", { cwd: dir });
     outcome.badge = status.pr && `#${status.pr.number} ${status.pr.state} ${status.pr.headRef}`;
+    // The agent's own tool: a draft with a label on a branch nothing pushed yet, then a private one,
+    // which GitHub does not have.
+    const create = async (input: object) => {
+      const marker = `[[tool:mcp__t3-code__pull_request_create:${Buffer.from(JSON.stringify(input)).toString("base64url")}]]`;
+      const before = api.answered.length;
+      const turn = await launchThread(rpc, forgeProjectId, `Open the pull request. ${marker}`);
+      const watching = await watchThread(rpc, turn.threadId);
+      await watching.runDone(turn.messageId, 60_000);
+      watching.interrupt();
+      return api.answered.slice(before).join(" ").replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, "<uuid>").slice(0, 600);
+    };
+    git(dir, "checkout", "-q", "-b", "from-agent", "main");
+    fs.writeFileSync(path.join(dir, "agent.txt"), "agent\n");
+    git(dir, "add", ".");
+    git(dir, "commit", "-qm", "agent work");
+    outcome.agentDraft = await create({ title: "From the agent", body: "A body.", draft: true, labels: ["bug"] });
+    outcome.agentPrivate = await create({ title: "Private", body: "A body.", private: true });
     git(dir, "checkout", "-q", "main");
     const prepared = await rpc.call("git.preparePullRequestThread", { cwd: dir, reference: "1", mode: "worktree", threadId: asking }).catch((e: Error) => e);
     outcome.prepared = prepared instanceof Error ? prepared.message.replaceAll(server.root, "<root>").slice(0, 300) : { branch: prepared.branch, worktree: Boolean(prepared.worktreePath) };
     outcome.setupScript = await until("the setup script's file", () => (fs.existsSync(path.join(server.root, "setup-ran")) ? fs.readFileSync(path.join(server.root, "setup-ran"), "utf8").trim().replace(server.root, "<root>").replace(/-[0-9a-f]{16}$/, "-<id>") || undefined : undefined), 20_000).catch(() => "did not run");
+    for (const [instanceId, t] of Object.entries(titled)) {
+      await rpc.call("server.updateSettings", { patch: { textGenerationModelSelection: { instanceId, model: t.model } } });
+      const id = randomUUID();
+      await rpc.call("orchestration.dispatchCommand", {
+        type: "thread.create", commandId: randomUUID(), threadId: id, projectId, title: "New thread",
+        modelSelection: { instanceId: "claudeAgent", model: "claude-haiku-4-5" },
+        runtimeMode: "full-access", interactionMode: "default", branch: null, worktreePath: null, createdBy: "user", creationSource: "web",
+      });
+      await rpc.call("orchestration.dispatchCommand", {
+        type: "message.dispatch", commandId: randomUUID(), threadId: id, messageId: randomUUID(), text: "Please add a sign-in page", titleSeed: "Please add a sign-in page",
+        attachments: [], createdBy: "user", creationSource: "web", dispatchMode: { type: "start_immediately" },
+      });
+      outcome[`title by ${instanceId}`] = await until(`a title from ${instanceId}`, async () => {
+        const thread = await threadOf(id);
+        return thread.titleRegeneration ? undefined : thread.title;
+      }, 40_000).catch((e) => e.message);
+    }
   } catch (error) {
     outcome.error = String((error as Error).message ?? error).slice(0, 600);
     console.error(server.output().slice(-2000));

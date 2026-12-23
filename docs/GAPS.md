@@ -2,8 +2,6 @@
 
 ## foundation (core, rpc, web, auth, environment, server)
 
-- **DPoP.** No proof checks, so proof-bound tokens and tickets are refused, `dpop-access-token` is not in the auth
-  descriptor and `accessTokenRenewal` is not advertised. Needs ES256 verification and replay markers.
 - **Auth routes.** Missing: `pairing-token`, pairing link and client revocation, T3 Connect devices, everything under
   `/oauth/mcp`, `subscribeAuthAccess`, the reusable dev token and desktop bootstrap tokens. `Auth.revoke` exists and
   closes a session's sockets, but only re-pairing a browser uses it.
@@ -70,6 +68,25 @@ Around the adapter (catalog, homes, skills, status, limits, resets, transcripts)
   sort by byte, not by `localeCompare`.
 - The model manifest's fetch, disk cache and schema belong to the providers package; `resolve_catalog` takes its
   `providers.claudeAgent` value and falls back to the bundled models.
+
+## provider_codex and codex_session
+
+`provider_codex` replays 212 recorded sessions of the TypeScript adapter (`tools/codex-golden`): its own 189 tests and all Codex replay
+fixtures. `pkg/codex_session/live/run.sh` drives a real, signed-out `codex` against a fake Responses API, and
+`PROVIDER=codex node runs/scenarios.ts <server>` runs whole turns through a server (`DUMP=<dir>` writes every stored row).
+
+- **What the recordings do not say.** Events, frames and results are compared as three ordered streams, not as one; a child thread's
+  `thread/read` and `thread/resume` are compared as a set; what follows the very last input is not checked.
+- **A command the person stops** from the process list is reported as one that ended by itself, and wakes the agent:
+  `terminal` and `processes` have no counterpart of `PortDiscovery.watchAgentCommandStops` to call `Core.command_stopped`.
+- **T3's own approval requests** over MCP (`showsApprovalRequests`) are not recognized, as `mcp.SessionDesk` has no way to ask for one, so
+  Codex's elicitation for a T3 tool shows as a plain MCP request.
+- **Codex versions.** A version T3 does not support is not refused at the handshake: nothing hands the adapter the manifest's rules.
+- **An MCP app that fails to show** keeps its stored page until the thread is deleted.
+- **Pictures a reply embeds** are found by scanning for Markdown links, not by parsing the Markdown.
+- **The native protocol log** (`logs/provider`, with its redaction) is not written.
+- **Malformed notifications** are read field by field; TypeScript drops one whose shape does not fit its schema.
+- **A signed-in account** was never used: rate limits, plans, reset credits and the token broker met only fakes.
 
 ## codex_host
 
@@ -326,13 +343,24 @@ Launch gaps:
 - A cancel does not interrupt the model call that names the branch; its result is dropped.
 - `scheduled.Launcher.consume_secret` answers an error: `workflows` owns that layer.
 
-2. **Rollback**: the `provider-thread.rollback` effect (`CheckpointRollbackService.ts`), the isolation rule
-   (`CheckpointRestoreSafety.ts`), worktree recreation, the `checkpoint.rollback.fail` report. It needs a
-   provider-session rollback from orch_run: declare a service here for it.
-3. **Settlement** (`ThreadSettlementService.ts`, `PendingSettleScripts.ts`), **fork** and **context handoff /
-   provider switching** (`ThreadForkService.ts`, `ContextHandoff*.ts`, `ProviderSwitchService.ts`), **deletion
-   and cleanup** (`ThreadDeletion.ts`, `ResourceCleanupService.ts`), **thread import** (`ThreadImportService.ts`)
-   and the native history import of `AgentSessionImporter.ts` (ACP sessions).
+Rollback, settlement, fork, context handoff and provider switching, deletion, resource cleanup, thread import and
+native history import are in. `harness/lifecycle-cross.ts` runs them through `server.main` and the TypeScript server
+from the same database and repository and compares rows, files, refs and the prompts the model got.
+
+Gaps there:
+
+- Turn start does not do two recoveries of the TypeScript server: Codex refusing a stored native history, and a native
+  session found gone only when the prompt is sent (ACP agents that restart under a loaded thread).
+- A handoff's size budget takes no model window from the adapter (`getModelContextWindow`), and the prompt does not
+  carry `inlineContextLength`.
+- A turn after a server restart is not told what background work the restart cancelled.
+- A rewind on a provider instance that was turned off is accepted by both servers; no shipped provider refuses a rewind
+  by capability, so that refusal has no run.
+- `provider_replay` differs from the ACP adapter in item ids, tool output, plan status and turn token usage; a new
+  session in the same agent process also goes on in its recorded turns instead of starting over.
+- `contracts` writes `null` for a provider thread's unset `contextUsage`, `nativeMetadata`, `goal` and an empty
+  `pendingBackgroundTasks`.
+
 4. **Pull request** sync and watch reactors and `ThreadPullRequestService.ts`, `NotificationMailbox.ts`,
    `DelegatedTaskQuestionReactor.ts`, `delegated-tasks.stop`, `WorktreeBranchSync.ts`,
    **title generation** (`thread-title.generate`).
@@ -473,41 +501,28 @@ Expo account or Simlock gateway.
 
 ## mcp
 
-- **Tool handlers.** See the table in [MCP.md](MCP.md). An unported tool answers `OrchestratorMcpFailure`.
-- **Outside MCP clients** cannot sign in: `/oauth/mcp/*` is missing from auth, so `Clients.None` refuses them.
-- **MCP events** (milestones, workflow events, webhooks with their pinned client) and `subscriptions/listen`
-  are not ported and not advertised.
-- **Gateway.** An upstream answer is held whole before it is passed on (32 MB, 5 minutes), so progress
-  arrives with the result; `GET` answers 405, so server-initiated messages do not arrive. Each relay holds
-  one of the 8 HTTP workers, as does each tool call: handlers that wait (`delegate_task`, `t3_thread_wait`)
-  need a bounded pool of their own before they are ported. A sign-in needed mid-turn is only logged, not
-  posted to the timeline. IPv4 and the pre-alpha TLS of `pkg/http` apply.
-- **MCP Apps** (`mcpApps.*`) and an agent's own sign-in (`provider.mcpSignIn.*`) are ported over
-  `mcp.AgentSessions`. Claude's adapter answers them; the server still wires `AgentSessions.None`, so they answer
-  `session-stopped` and "The agent session has ended" until `AgentSessions.Engine` takes its place (docs/STATUS.md).
-  Notes for the model (`updateModelContext`) and signing a gateway server in through T3 work without a live session,
-  but no run sends the notes yet. `McpSignIn.saveServer` (signing out a changed address, asking the thread to sign in)
-  is not ported, nor is ending open relays on sign-out.
-- **Preview tools** work over `mcp.Broker` and the server's own browser (`mcp.BrowserHost.Loops`), proved with
-  `tools/mcp-gen/browser.sh` (a real page in Chrome) and `automation.sh` (byte for byte against TypeScript over a
-  scripted browser). `server.main` registers neither `server_browser` nor the bridge yet, so there they answer
-  `PreviewAutomationNoAvailableHostError`. The bridge does not report live tabs (`focusHost`): with one host they decide
-  nothing. `t3_preview_close` closes a server-rendered tab's session itself when no browser is attached.
-- **Device tools** are ported over `device.Devices` and checked against TypeScript with a scripted device service. A
-  thread counts as idle, and gives up its device, by its runs and pending background work; TypeScript reads the shell,
-  which leaves out silent runs such as idle compaction.
-- **Server icons** find the registrable domain from the common country-code shapes, not the public suffix list.
+- **Tools.** All have handlers; [MCP.md](MCP.md) says which answers are compared and which differ.
+- **MCP events** (milestones, workflow events, webhooks with their pinned client) and
+  `subscriptions/listen` are not ported and not advertised.
+- **`pull_request_create`** cannot ask a client to approve push hooks: below full access it refuses a
+  repository with a `pre-push` hook. Labels and `private` are not passed on (the answer says labels were
+  not added). It needs `git_actions.create_pull_request` to take them and `McpClientInput`.
+- **`t3_thread_launch`** does not move an outside client's default model to the fallback model when the
+  default's usage is spent, and does not release claimed attachments when the launch is refused.
+- **`t3_thread_import`** refuses a handoff that carries a git bundle (`HandoffImport` is not ported).
+- **MCP Apps notes** (`updateModelContext`) are stored; no run sends them to a model until `orch_run`
+  calls `mcp.app_context`.
+- **Gateway.** A sign-in needed mid-turn is only logged, not posted to the timeline. IPv4 and the
+  pre-alpha TLS of `pkg/http` apply.
+- **Preview.** The bridge does not report live tabs (`focusHost`).
+- **Device tools.** A thread counts as idle, and gives up its device, by its runs and pending background
+  work; TypeScript reads the shell, which leaves out silent runs such as idle compaction.
+- **Server icons** find the registrable domain from the common country-code shapes, not the public suffix
+  list.
 - **`${NAME}` references** read the server's environment only, not the login shell's.
-- **Not ported around a call:** analytics, spans, tool result capture for adapters, elicitation
-  (`input_required`), managed-policy runtime ceilings, `T3-Sender-Thread`, `T3-Link-Expires-At`.
+- **Not ported around a call:** tool result capture for adapters, elicitation (`input_required`),
+  `T3-Mode-Limit`, `T3-Sender-Thread`, `T3-Link-Expires-At`.
 - **Credential endpoint** uses the configured port, so `--port 0` gives agents the wrong address.
-- **`pull_request_create`** makes the caller, thread and project checks and then answers that it does not run. It needs
-  `GitManager.createPullRequest` in `git_actions` (push, open with a given title and body, draft, private, labels, push
-  hook digests) and a way to ask the client for approval (`McpClientInput.ts`).
-- **A watched pull request wakes nobody**, and a new link's title, state and stack stay empty, until the watch and sync
-  reactors run: `watch_pull_request` records the watch exactly as TypeScript does.
-- **`write_pull_request_guides`** starts runs that fail until text generation provides `pull_requests.GuideWriter`.
-- **`pull_request_read`** reads the activity and the diff one after the other, not at once.
 
 ## workspace (files, listings, search)
 
@@ -611,6 +626,15 @@ Everything `packages/source-control-bitbucket` does is ported. What differs:
 - **Remote identity refinement.** `RepositoryIdentityResolver`'s `refine`, which asks a host's CLI about a remote nobody
   recognizes, is not wired to `forge.Drivers.refine_unknown_remote`.
 
+## orch_thread_view
+
+- **Stored rows are decoded and encoded again**, not passed through: nothing says whether a row was written with today's fields,
+  and an older one needs its defaults. For 500 rows (about 700 kB) it is 2.6 ms of a 10 ms snapshot.
+- **A slow client's buffer** is the event log itself. The stream ends with "The live event buffer is full" when more than 1,000
+  coalesced events or 8 MB wait, as in TypeScript, but it coalesces across the whole backlog first, so it ends later.
+- **An absent `progress`, `explanation` or tool `output`** is left out where TypeScript writes `null`; both decode to absent.
+- Ids that only ICU collation orders (letters outside ASCII) are ordered by byte value after the ASCII ones.
+
 ## orch_shell
 
 - A client that stops reading is not failed with "The live event buffer is full": its next pull coalesces what it missed.
@@ -692,12 +716,8 @@ Nothing is known to be missing or different.
 
 ## orch_output
 
-- **Thread transcript route.** Everything around the read is there (permission, V1 gate, both size checks, missing and deleted
-  threads), but reading a whole thread is `orch_model.Reads.projection`, which nothing implements yet, so an existing thread
-  answers 500 `orchestration_thread_snapshot_failed`. Swap `Histories.Unavailable` for `Histories.FromReads` in `orch_output.Live`
-  when it lands, then compare with `harness/reads/output.ts` (add an existing thread to its transcript cases).
-- **Nobody appends live output yet**, and nothing watches `orch_read.viewing_topic`: `subscribeCommandOutput` shows stored output
-  until the provider hosts call `CommandOutput.append`.
+- **Live output** of a command shows once its provider host calls `CommandOutput.append`; until then `subscribeCommandOutput`
+  shows stored output.
 - **Causes.** The three error answers leave out `cause`; TypeScript sends its internal error text there.
 - **Text cut inside a surrogate pair** never holds half a character here. JavaScript can keep a lone half in the middle of a
   final output of more than 256 K units that has no line break near the cut.
@@ -801,14 +821,15 @@ made-up credentials, the TypeScript token helper and `proper-lockfile`. No real 
 
 - **Sessions in the orchestrator.** Changing an account stops the sessions that hold a lease (`Runtime.open`, or `Accounts.enter`). Sessions
   known only to the orchestrator (`ProviderAuthService.stopSessions`) need a layer over `Sessions.Stopper`; `Sessions.LeasesOnly` stops none.
-- **The adapter** does not use `Runtime` yet, so a managed instance shows its status and models but cannot run a turn. Text generation and
-  skills per folder of a managed instance are missing for the same reason.
+- **A managed instance's turns** go through `Runtime` (`codex_session`), tried only with no real account. Its text generation and skills per
+  folder are missing.
 - **Product analytics** go to `Analytics.None`. The events and counts are built and wait for the package that sends them.
 - **Settings changes during a sign-in.** TypeScript ends a sign-in when its instance is rebuilt; here it runs to its end or five minutes.
 - **Windows** is not covered: named pipes for the token listener, `codex.exe`, `.cmd` shims, and `tar.exe`. macOS is written but was not run.
 - **The desktop app's own listener** (`shared/codexAuthCallback.ts`, `receiveCodexAuthCallback`) is Electron code that no server calls; the
   links it uses are in `handoff.blood`.
 - **Redirects of form posts** to the sign-in service are refused, where `fetch` would follow them with the code or refresh token in the body.
+- **A proxy** (`NODE_USE_ENV_PROXY=1` with `HTTPS_PROXY`) carries sign-in and renewals, but not the download of T3's own Codex.
 - **Endpoints** are cached for ten minutes, as the keys are; TypeScript keeps them as long as the instance lives.
 - **Downloads** were not tried against GitHub. Certificates need TLS 1.3 on every host, because `pkg/tls` has nothing older.
 
@@ -869,6 +890,47 @@ and Cursor's dashboard from local fakes) and by the `usage` and `usage-hubs` par
 - **Windows and macOS** paths (drive letters, `%APPDATA%`, `~/Library`) are ported where they are plain path rules, and none
   of it has run there.
 
+## DPoP (pkg/auth/dpop.blood)
+
+**Security decisions that rest on Blood's unaudited cryptography.** Proof checks are what make a stolen
+proof-bound token useless, so read this before trusting one:
+
+- **Whether a proof was signed by the key it carries:** ECDSA P-256 verification by `pkg/tls`
+  (`tls.ecdsa_verify`), Blood's own field and point arithmetic. A verifier that accepts a forged signature
+  lets anyone holding a bound token or ticket use it, and renew its session. Checked against the RFC 7515
+  A.3 ES256 example, proofs signed by WebCrypto that the TypeScript verifier accepts, and altered ones.
+- **Which key that is, and which token the proof names:** SHA-256 (`std.crypto.sha256`) over the JWK and
+  over the token. A collision is the only way it goes wrong.
+- **That a proof counts once:** the replay mark's file name is a SHA-256 of key and `jti`; the file is
+  created with an exclusive link, as in TypeScript, and removed after a day.
+- **That the session token itself is genuine:** `std.crypto.hmac_sha256_verify`, as for every session.
+
+ECDSA verification takes public inputs only, so its variable time leaks nothing. The method, URL, time
+window and thumbprint checks are plain comparisons.
+
+## peer (links between environments)
+
+**Unaudited code this rests on:** `pkg/tls` for every connection to another environment (its certificate
+check is what keeps the link's token and pairing code from a stranger), `std.crypto.sha256` for the PKCE
+challenge, and `std.sys.Random` for verifiers, states and secret names. Plain HTTP is used only to
+loopback and Tailscale addresses.
+
+`harness/runs/peer.ts` links a Blood server with a TypeScript one, both ways, and two Blood servers, and
+reads, hands off, pairs, answers the agent's cards and unlinks on each. Missing or different:
+
+- **Calling tools on a linked environment** (`PeerForwarding.ts`, `RemoteDelegation.ts`): `delegate_task`,
+  `t3_thread_*` and `t3_project_*` with an `environmentId` still answer that this server does not call
+  linked environments. `peer.Peer.call` is the transport they need; it serves only the thread move today.
+- **A linked session is not renewed by use** and `T3-Link-Expires-At` is not sent, so a link to this
+  server ends after 30 days. Renewal belongs to `auth.McpSessions.verify`.
+- **Listing links** asks them one after another, so each one that is down adds up to 3 seconds; a fork in a
+  recursive function is refused by `blood build` 0.0.19 (`bad_callback`).
+- **An open linked thread holds a thread here**, and only 32 may be open at once. The TypeScript server
+  has no such limit.
+- **A failed import** of a thread move can leave the branch the bundle created, at the sender's tip; the
+  checkout is removed.
+- **Certificate refusals** are reported as "did not answer", without the TLS code.
+
 ## guest
 
 Guest links (`pkg/guest`, `pkg/guest_model`). A link opens a thread to someone without an account, so read this list before
@@ -890,10 +952,6 @@ absence of flaws. Everything else (expiry, one use, revocation, the host check) 
 
 **Not ported or different:**
 
-- **Older turns.** `history` answers "not available" until `orch_thread_view` has history pages (`Threads.history`). The page's opening
-  snapshot, live events, single items, what a fork inherits, and command output work.
-- **T3 Connect.** `Connect.None` reports no tunnel, so `guestShare.create` answers `connect_unavailable`, as the TypeScript server does
-  without one. The package that runs the tunnel provides `guest.Connect` with the hostname the tunnel itself reports.
 - **Document text.** Guests' office files are stored, but no `.txt` is made beside them (`DocumentText.ensure`), so agents do not read them
   as text.
 - **Which images load** is decided by `pkg/md`, not by the clients' Markdown pipeline, and refuses when unsure: images in a reply that
@@ -1006,8 +1064,6 @@ Security decisions that rest on code nobody has audited:
 
 Missing or different:
 
-- **Pairing codes for linked devices.** `remote.Credentials.Unavailable` answers a valid mint request with 500 "Failed to
-  create pairing link." until `auth` can bind a code to a device's key. Every refusal is in place.
 - **Built-in relay and sign-in values.** TypeScript releases have them compiled in. Here they come from the environment
   only, as in TypeScript source builds, so an installed binary needs them set.
 - **Signing in** (`t3 connect`: browser and device login, its page) belongs to the CLI. The server reads, refreshes and
@@ -1047,8 +1103,6 @@ Missing or different:
 
 ## tailscale
 
-- **Not registered yet**: main's server does not build for want of memory, so the lines wait in docs/STATUS.md. Until they are in,
-  `--tailscale-serve` is accepted and does nothing.
 - **Two readers of `serve status`.** `pkg/policy/serve_routes.blood` has its own beside `tailscale.parse_routes_to`; policy
   could use this one.
 - **`read_exit_node`** has no caller: `cloud/ConnectReachability.ts` is `remote`'s.

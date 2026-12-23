@@ -181,6 +181,27 @@ export const randomThread = (r, id, o = {}) => {
   return { id, thread, runIds, rows, events };
 };
 
+/**
+ * Turns rows and events into what an older build could have left: fields that have a default today are gone, legacy
+ * spellings are back, and there are members nobody reads.
+ */
+export const ageThreads = (r, threads) => {
+  const optional = ["extensionStatuses", "pendingBackgroundTasks", "contextUsage", "nativeMetadata", "goal", "historyOrigin", "sideChat", "detailInTurnItem"];
+  const age = (payload) => {
+    const p = { ...payload };
+    for (const key of optional) if (key in p && key !== "historyOrigin" && r.chance(0.5)) delete p[key];
+    if (r.chance(0.3)) p.someFieldOfYesterday = { a: [1, null, "x"] };
+    if (p.type === "notification" && p.source?.kind === "subagent") p.source = { kind: "background_task", work: "subagent" };
+    if (p.type === "notification" && p.source?.kind === "monitor" && r.chance(0.5)) p.source = { ...p.source, extra: true };
+    // Members in an order no build writes today.
+    return r.chance(0.3) ? Object.fromEntries(Object.entries(p).reverse()) : p;
+  };
+  for (const t of threads) {
+    for (const [table, row] of t.rows) if (row.payload_json) row.payload_json = JSON.stringify(age(JSON.parse(row.payload_json), table));
+    for (const e of t.events) e.payload = age(e.payload);
+  }
+};
+
 /** Writes threads into a database; the newest events of each are kept (`keep`), as after pruning. */
 export const insertThreads = (db, threads, keep = Infinity) => {
   const statements = new Map();

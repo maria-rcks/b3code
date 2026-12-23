@@ -18,6 +18,8 @@ interface Entry {
   agent: boolean;
   marker: string | undefined;
   toolResult: boolean;
+  /** What the model was told since it last spoke, for runs that compare prompts. */
+  prompt?: string;
   endedAt?: number;
   prompt?: string;
   /** When each word of a slow reply was written. */
@@ -90,6 +92,7 @@ const reply = async (
   const messages: any[] = body.messages ?? [];
   const spoke = messages.map((m) => m.role).lastIndexOf("assistant");
   const newest = JSON.stringify(messages.slice(spoke + 1));
+  if (entry.agent && !entry.toolResult) entry.prompt = newest;
   const limit = /\[\[limit:(\d+)\]\]/.exec(newest);
   if (limit && entry.agent && !refused.has(limit[0])) {
     refused.add(limit[0]);
