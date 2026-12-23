@@ -190,32 +190,43 @@ does not use is refused with SQLite error 1 and a message, never ignored, except
 
 ## orch_threads
 
-Ported: checkpoint capture, restore, diff, authored paths, ref bookkeeping and the all-or-nothing rewind of
-several folders (`tools/checkpointproof/compare.ts` compares them with the TypeScript driver), the
-`orchestration.getTurnDiff` and `getFullThreadDiff` RPCs, and the title failure text. Not ported; no RPC
-method is registered for any of it, so clients get the "not available" defect:
+Ported and wired: checkpoint capture, restore, diff, authored paths and the all-or-nothing rewind
+(`tools/checkpointproof/compare.ts`); `orchestration.getTurnDiff` and `getFullThreadDiff`; the `checkpoint.capture`
+effect with per-folder locks; `agentSessions.scan` and `import` (`compare-sessions.ts`, parity).
+Written but nothing calls them yet: `capture_baseline` and `root_scope` (orch_run at turn start), `rewind`,
+the title failure text.
 
-- **Everything that writes orchestration events**, which needs `orch_core`'s dispatch and effect registration:
-  thread management and launch (worktree launches included), fork, import, deletion and resource cleanup,
-  settlement, context handoff and provider switching, the checkpoint capture and rollback effects (so nothing
-  calls `capture` or `rewind` in the server yet, and no checkpoint is recorded), rollback isolation rules,
-  pull request sync and watch reactors, the notification mailbox, delegated task questions, title generation,
-  the legacy V1 thread importer.
-- **Agent session scan and import** (`agentSessions.scan`, `agentSessions.import`; about 3,100 lines of
-  TypeScript). Needs no other package.
-- **Kept capture index** (`vcs/checkpointCaptureIndex.ts`). Each capture starts from the user's index, so it
-  rehashes every untracked and modified file again. Trees are the same; large dirty workspaces are slower.
-  Without it `copyCheckpointRefIfUnchanged` has no counterpart either.
-- **Capture budgets**: the 5 s baseline budget, the skip after repeated timeouts, per-folder locks and the
-  5 s limit on embedded-repository recovery. They belong to the service that will call `capture`.
-- **Publishing objects** renames them into the store (TypeScript hard-links first) and does not copy the
-  mode of a new fanout folder, so `core.sharedRepository` can end up with a narrower folder mode. Needs
-  hard links and chmod without FFI.
-- **git 2.31** or newer is required (`rev-parse --path-format`); TypeScript falls back for older ones.
-- Git LFS publication is ported but has no test: the proof machine has no `git-lfs`.
-- Diff file order follows the root collation for ASCII only; other letters sort by code point.
-- Turn diff parity is blocked until `projects.mutate` and thread creation exist; it is covered by
-  `pkg/orch_threads/diff_query_tests.blood` against the real schema.
+Not ported. Nothing below is blocked by a missing interface; it is unwritten. In the order to do it:
+
+1. **Thread launch** (`ThreadLaunchService.ts`: `orchestration.launchThread`, worktree launches, setup scripts,
+   branch names, retry of a failed preparation) and **ThreadManagementService** operations other packages need
+   (scheduled tasks and workflows ask for a launcher, see STATUS.md). `policy.clamp_mode` applies.
+2. **Rollback**: the `provider-thread.rollback` effect (`CheckpointRollbackService.ts`), the isolation rule
+   (`CheckpointRestoreSafety.ts`), worktree recreation, the `checkpoint.rollback.fail` report. It needs a
+   provider-session rollback from orch_run: declare a service here for it.
+3. **Settlement** (`ThreadSettlementService.ts`, `PendingSettleScripts.ts`), **fork** and **context handoff /
+   provider switching** (`ThreadForkService.ts`, `ContextHandoff*.ts`, `ProviderSwitchService.ts`), **deletion
+   and cleanup** (`ThreadDeletion.ts`, `ResourceCleanupService.ts`), **thread import** (`ThreadImportService.ts`)
+   and the native history import of `AgentSessionImporter.ts` (ACP sessions).
+4. **Pull request** sync and watch reactors and `ThreadPullRequestService.ts`, `NotificationMailbox.ts`,
+   `DelegatedTaskQuestionReactor.ts`, `delegated-tasks.stop`, `WorktreeBranchSync.ts`,
+   **title generation** (`thread-title.generate`), the **legacy V1 thread importer**.
+
+Gaps in what is ported:
+
+- Checkpoints cover the thread's own folder only: tracked repositories inside a workspace get no scopes, so
+  they have no checkpoints, diffs or rewind.
+- No kept capture index (`vcs/checkpointCaptureIndex.ts`): every untracked and modified file is hashed again
+  each capture. Same trees; slower on large dirty workspaces. No `copyCheckpointRefIfUnchanged` either.
+- The baseline budget bounds only the staging command (5 s), and embedded-repository recovery has no 5 s limit.
+- Publishing objects renames them into the store (TypeScript hard-links first) and does not copy a new fanout
+  folder's mode, so `core.sharedRepository` can end up narrower. git 2.31 or newer is required. LFS publication
+  is untested.
+- Session import: compressed rollouts over 512 MiB expanded are skipped (TypeScript allows 4 GiB); Linux file
+  birth times are not read, so they are not compared; a message sent to an imported thread while the import
+  refreshes it is not serialized against that refresh; titles are cut at approximate grapheme boundaries.
+- Diff file order follows the root collation for ASCII only.
+- Turn diff parity is blocked until threads can be created over RPC; `diff_query_tests.blood` covers them.
 
 ## assets
 
