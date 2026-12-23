@@ -854,9 +854,9 @@ turning the beta on.
 **Security decisions that rest on Blood's unaudited cryptography** (`std.crypto`, nothing of our own):
 
 - Whether an invite is genuine: HMAC-SHA256 truncated to 128 bits, compared with `std.crypto.ct_eq` (`token.blood`, `open_invite`).
-  A wrong answer lets anyone make a link to any thread that has one open.
+  A wrong answer lets someone who knows a share's id, which a guest's page address shows, spend its unused link.
 - Whether a guest's cookie is genuine, on every guest request: `std.crypto.hmac_sha256_verify` (`open_session`). A wrong answer
-  lets anyone read a shared thread and what its replies show from the host.
+  lets anyone who knows a thread's and its share's id read that thread and the host images its replies show, and send messages.
 - Whether an unauthenticated request may send a 10 MB body at all: the same check, on the head (`GuestShares.Gate`).
 - That share ids and the signing key cannot be guessed: the kernel's generator through `std.sys.Random` (`core.random_bytes`, 16
   and 32 bytes, the key in `secrets/guest-share-signing-key.bin`).
