@@ -71,6 +71,25 @@ Around the adapter (catalog, homes, skills, status, limits, resets, transcripts)
 - The model manifest's fetch, disk cache and schema belong to the providers package; `resolve_catalog` takes its
   `providers.claudeAgent` value and falls back to the bundled models.
 
+## provider_codex and codex_session
+
+`provider_codex` replays 212 recorded sessions of the TypeScript adapter (`tools/codex-golden`): its own 189 tests and all Codex replay
+fixtures. `pkg/codex_session/live/run.sh` drives a real, signed-out `codex` against a fake Responses API, and
+`PROVIDER=codex node runs/scenarios.ts <server>` runs whole turns through a server (`DUMP=<dir>` writes every stored row).
+
+- **What the recordings do not say.** Events, frames and results are compared as three ordered streams, not as one; a child thread's
+  `thread/read` and `thread/resume` are compared as a set; what follows the very last input is not checked.
+- **A command the person stops** from the process list is reported as one that ended by itself, and wakes the agent:
+  `terminal` and `processes` have no counterpart of `PortDiscovery.watchAgentCommandStops` to call `Core.command_stopped`.
+- **T3's own approval requests** over MCP (`showsApprovalRequests`) are not recognized, as `mcp.SessionDesk` has no way to ask for one, so
+  Codex's elicitation for a T3 tool shows as a plain MCP request.
+- **Codex versions.** A version T3 does not support is not refused at the handshake: nothing hands the adapter the manifest's rules.
+- **An MCP app that fails to show** keeps its stored page until the thread is deleted.
+- **Pictures a reply embeds** are found by scanning for Markdown links, not by parsing the Markdown.
+- **The native protocol log** (`logs/provider`, with its redaction) is not written.
+- **Malformed notifications** are read field by field; TypeScript drops one whose shape does not fit its schema.
+- **A signed-in account** was never used: rate limits, plans, reset credits and the token broker met only fakes.
+
 ## codex_host
 
 `tools/codexproof/compare.mjs` runs this driver and the TypeScript one on the same isolated homes with a real `codex` and compares every
@@ -801,14 +820,15 @@ made-up credentials, the TypeScript token helper and `proper-lockfile`. No real 
 
 - **Sessions in the orchestrator.** Changing an account stops the sessions that hold a lease (`Runtime.open`, or `Accounts.enter`). Sessions
   known only to the orchestrator (`ProviderAuthService.stopSessions`) need a layer over `Sessions.Stopper`; `Sessions.LeasesOnly` stops none.
-- **The adapter** does not use `Runtime` yet, so a managed instance shows its status and models but cannot run a turn. Text generation and
-  skills per folder of a managed instance are missing for the same reason.
+- **A managed instance's turns** go through `Runtime` (`codex_session`), tried only with no real account. Its text generation and skills per
+  folder are missing.
 - **Product analytics** go to `Analytics.None`. The events and counts are built and wait for the package that sends them.
 - **Settings changes during a sign-in.** TypeScript ends a sign-in when its instance is rebuilt; here it runs to its end or five minutes.
 - **Windows** is not covered: named pipes for the token listener, `codex.exe`, `.cmd` shims, and `tar.exe`. macOS is written but was not run.
 - **The desktop app's own listener** (`shared/codexAuthCallback.ts`, `receiveCodexAuthCallback`) is Electron code that no server calls; the
   links it uses are in `handoff.blood`.
 - **Redirects of form posts** to the sign-in service are refused, where `fetch` would follow them with the code or refresh token in the body.
+- **A proxy** (`NODE_USE_ENV_PROXY=1` with `HTTPS_PROXY`) carries sign-in and renewals, but not the download of T3's own Codex.
 - **Endpoints** are cached for ten minutes, as the keys are; TypeScript keeps them as long as the instance lives.
 - **Downloads** were not tried against GitHub. Certificates need TLS 1.3 on every host, because `pkg/tls` has nothing older.
 
