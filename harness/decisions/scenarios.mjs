@@ -186,9 +186,22 @@ export const scenarios = [
   { name: "imported history follows a provider change before the first turn", seed: [thread({ historyOrigin: "v1_import", activeProviderThreadId: "pt" }), conversation("pt", null, "codex", { nativeThreadRef: null, firstRunOrdinal: null, lastRunOrdinal: null }), prompt("old", 1, { runId: null, nodeId: null, providerThreadId: null, text: "Before" })], commands: [send("a", { modelSelection: model("claude", "opus") })] },
   { name: "a cleared conversation is not told again", seed: [...idle(), ...run(2, { freshContext: true, providerThreadId: "pt2" }, { reply: "After" }), conversation("pt2", "s1", "codex", { firstRunOrdinal: 2, lastRunOrdinal: 2 })], commands: [send("a", { modelSelection: model("claude", "opus") })] },
   { name: "a message after a scheduled side conversation continues the thread's own", seed: [...idle(), ...run(2, { freshContext: true, providerThreadId: "pt2" }, { item: { scheduledTaskId: "task" }, message: { scheduledTaskId: "task" } }), conversation("pt2", "s1", "codex", { firstRunOrdinal: 2, lastRunOrdinal: 2 })], commands: [send("a")] },
+  { name: "a thread is created with its first message", seed: [thread({ id: "t0" })], commands: [create("a", { initialMessage: { messageId: "m-a", text: "Do a", attachments: [], titleSeed: "Do a" } }), create("b", { threadId: "t5", initialMessage: { messageId: "m-b", text: "Do b", attachments: [], titleSeed: "Do b", workspaceStrategy: { type: "worktree", baseRef: "main" } } })] },
+  { name: "work sent to a finished child is a new task of its parent", seed: [...idle(), ...child()], commands: [send("a", { threadId: "t2" }), send("b", { threadId: "t2", text: "/compact" })] },
+  { name: "a chained send after another", seed: idle(), commands: [send("a"), send("b"), send("c", { deliveryIntent: "auto" }), send("d", { freshContext: true })] },
   { name: "threads that take no messages", seed: [thread({ creationSource: "provider", lineage: { parentThreadId: "t0", relationshipToParent: "subagent", rootThreadId: "t0" } }), thread({ id: "t3", handoff: { state: "departed", handoffId: "h1", environmentId: "env", threadId: "t9", label: "Laptop" } })], commands: [send("a"), send("b", { threadId: "t3" }), send("c", { threadId: "t4" })] },
 ];
 
+function create(id, p) {
+  return { type: "thread.create", commandId: `c-${id}`, threadId: "t1", projectId: "p", title: "New thread", modelSelection: model(), runtimeMode: "full-access", interactionMode: "default", branch: null, worktreePath: "/w", createdBy: "user", creationSource: "web", ...p };
+}
+function child() {
+  return [
+    task("k1", { childThreadId: "t2", completionDelivery: { state: "delivered", observedByRunId: null } }),
+    thread({ id: "t2", creationSource: "mcp", createdBy: "agent", activeProviderThreadId: "t2-pt", lineage: { parentThreadId: "t1", relationshipToParent: "subagent", rootThreadId: "t1" }, forkedFrom: { type: "node", threadId: "t1", nodeId: "k1" } }),
+    conversation("t2-pt", "s1", "codex", { appThreadId: "t2" }), ...run(1, {}, { thread: "t2", reply: "Result k1" }),
+  ];
+}
 function forked(lineage = {}, status = "pending") {
   return [
     thread({ id: "t2", lineage: { parentThreadId: "t1", relationshipToParent: "fork", rootThreadId: "t1", ...lineage }, forkedFrom: { type: "run", threadId: "t1", runId: "r1" } }),

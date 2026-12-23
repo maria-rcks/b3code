@@ -295,6 +295,11 @@ Gaps in what is ported:
   decomposition, so such a pick does not match its query again. Needs decomposition tables.
 - **An imported thread's provider thread** is stored with `"pendingBackgroundTasks":[]`, which TypeScript leaves out. Both
   decode to the same row; the contract types cannot tell the two apart.
+- **A new provider thread's row** also carries `contextUsage`, `goal` and `nativeMetadata` as null where TypeScript leaves them
+  out, for the same reason.
+- **A result's JSON Schema** (`outputSchema`) is refused for the keywords and references `SchemaRepresentation` cannot import.
+  Overlapping unions inside an intersection, circular aliases and references below a nested `$id` are accepted here and
+  refused there. Needs a port of that importer.
 - **Run outcome metrics** (`RunMetrics`) are not recorded when a run ends.
 - **Capabilities of a live session** (may it be interrupted, does it take steering) come from its stored row. TypeScript asks
   the running session object. They are the same unless an adapter changes them without attaching the session again.
