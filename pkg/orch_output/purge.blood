@@ -1,0 +1,88 @@
+/// Removing what a deleted thread said.
+namespace orch_output
+
+/// A run fork shows its source's history without copying it, through any chain of forks, and a pending merge-back
+/// still reads its source. A deleted thread that a live one shows keeps its content until that one is deleted too.
+const SHOWN_THREADS: str = "shown(thread_id) AS (SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL UNION SELECT transfer.source_thread_id FROM orchestration_v2_projection_context_transfers AS transfer JOIN orchestration_v2_projection_threads AS target ON target.thread_id = transfer.target_thread_id WHERE transfer.type = 'merge_back' AND transfer.status = 'pending' AND target.deleted_at IS NULL UNION SELECT json_extract(fork.payload_json, '$$.forkedFrom.threadId') FROM shown JOIN orchestration_v2_projection_threads AS fork ON fork.thread_id = shown.thread_id WHERE json_extract(fork.payload_json, '$$.forkedFrom.type') = 'run')"
+
+/// Not yet: earlier effects still read the thread (its title's generation needs nothing the purge removes), and a live
+/// parent settles its delegated task from this child's runs. A later purge or sweep takes it.
+const PURGEABLE: str = "SELECT thread.thread_id FROM candidate JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = candidate.thread_id WHERE thread.deleted_at IS NOT NULL AND thread.thread_id NOT IN (SELECT thread_id FROM shown WHERE thread_id IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox AS effect WHERE effect.thread_id = thread.thread_id AND effect.status IN ('pending', 'running') AND effect.effect_type NOT IN ('thread-content.purge', 'thread-title.generate')) AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents AS task JOIN orchestration_v2_projection_threads AS parent ON parent.thread_id = task.thread_id WHERE task.child_thread_id = thread.thread_id AND task.status IN ('idle', 'pending', 'running', 'waiting') AND parent.deleted_at IS NULL)"
+
+/// What the pruner keeps of any stream.
+const KEPT_EVENT: str = "event_type = 'run.updated' AND json_extract(payload_json, '$$.status') = 'running'"
+
+/// Threads whose content can go. One just deleted always counts, with the deleted sources it was the last to show; a
+/// sweep takes only threads with something left.
+priv fn purgeable_threads(deleted: Option<str>) -> Vec<str> needs { store.Store, std.sys.Fs, std.sys.Clock } fails { MaintenanceError } {
+    let rows = match deleted {
+        .Some(id) => select("WITH RECURSIVE $SHOWN_THREADS, candidate(thread_id) AS (SELECT ? UNION SELECT json_extract(fork.payload_json, '$$.forkedFrom.threadId') FROM candidate JOIN orchestration_v2_projection_threads AS fork ON fork.thread_id = candidate.thread_id WHERE json_extract(fork.payload_json, '$$.forkedFrom.type') = 'run') $PURGEABLE", [db.text(id)])?
+        .None => {
+            let title = db.text(DELETED_THREAD_TITLE)
+            select("WITH RECURSIVE $SHOWN_THREADS, candidate(thread_id) AS (SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NOT NULL) $PURGEABLE AND (${something_left()})", [title.clone(), title])?
+        }
+    }
+    [rows.text(i, 0) for i in 0..rows.len()]
+}
+
+priv fn something_left() -> str {
+    let stream: str = "SELECT 1 FROM orchestration_events INDEXED BY idx_orchestration_events_agent_stream_sequence WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = thread.thread_id"
+    // A thread renamed to the placeholder still has its first title in `thread.created`; an interrupted pass leaves
+    // events; the purge deletes settled requests and clears a failed one's error.
+    let out: str = "thread.title <> ? OR EXISTS ($stream AND event_type IN ('thread.created', 'thread.deleted') AND json_extract(payload_json, '$$.title') IS NOT ?) OR json_type(thread.payload_json, '$$.guestShare') IS NOT NULL OR EXISTS ($stream AND event_type NOT IN ('thread.created', 'thread.deleted') AND NOT ($KEPT_EVENT)) OR EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox AS effect WHERE effect.thread_id = thread.thread_id AND effect.effect_type <> 'thread-content.purge' AND (effect.status IN ('succeeded', 'cancelled') OR (effect.status = 'failed' AND effect.last_error IS NOT NULL)))"
+    for table in DELETED_THREAD_CONTENT_TABLES { out.push(" OR EXISTS (SELECT 1 FROM $table WHERE thread_id = thread.thread_id)") }
+    out
+}
+
+/// Purges one deleted thread, or every one with something left. The rows removed.
+priv fn purge_threads(deleted: Option<str>, mut pace: Pace) -> i64 needs { store.Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { MaintenanceError } {
+    let threads = purgeable_threads(deleted)?
+    let now = core.now_iso()
+    let purged: i64 = 0
+    for id in threads { purged += purge_thread(id, now, mut pace)? }
+    purged
+}
+
+/// A re-import restores a deleted thread in one transaction, and each statement here commits on its own, so each checks
+/// again that the thread is still deleted. Takes the thread id.
+const STILL_DELETED: str = "EXISTS (SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ? AND deleted_at IS NOT NULL)"
+/// The thread row's own payload without its title and guest link. Takes the title and the thread id.
+const TOMBSTONE: str = "(SELECT json_remove(json_set(payload_json, '$$.title', ?), '$$.guestShare') FROM orchestration_v2_projection_threads WHERE thread_id = ?)"
+
+priv fn purge_thread(thread_id: str, now: str, mut pace: Pace) -> i64 needs { store.Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { MaintenanceError } {
+    let id = db.text(thread_id)
+    let title = db.text(DELETED_THREAD_TITLE)
+    let batch = db.int(PURGE_BATCH_SIZE)
+    let _ = change("UPDATE orchestration_events SET payload_json = json_remove(json_set(payload_json, '$$.title', ?), '$$.guestShare') WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ? AND event_type IN ('thread.created', 'thread.deleted') AND $STILL_DELETED", [title.clone(), id.clone(), id.clone()])?
+    // The newest event only holds the stream's position, so any other kind becomes the tombstone. This comes first, so
+    // that it never borrows a prompt from an event deleted below.
+    let _ = change("UPDATE orchestration_events SET event_type = 'thread.deleted', payload_json = $TOMBSTONE, metadata_json = '{}' WHERE sequence = (SELECT MAX(sequence) FROM orchestration_events WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ?) AND event_type NOT IN ('thread.created', 'thread.deleted') AND NOT ($KEPT_EVENT) AND $STILL_DELETED", [title.clone(), id.clone(), id.clone(), id.clone()])?
+    let purged: i64 = 0
+    for table in DELETED_THREAD_CONTENT_TABLES {
+        purged += drain("DELETE FROM $table WHERE rowid IN (SELECT rowid FROM $table WHERE thread_id = ? LIMIT ?) AND $STILL_DELETED", [id.clone(), batch.clone(), id.clone()], mut pace)?
+    }
+    // Keeps only what the pruner keeps of any stream, so a replay still delivers the deletion. Newest first: an event
+    // that borrows its prompt goes before the one it borrows from.
+    purged += drain("DELETE FROM orchestration_events WHERE sequence IN (SELECT sequence FROM orchestration_events INDEXED BY idx_orchestration_events_agent_stream_sequence WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ? AND event_type NOT IN ('thread.created', 'thread.deleted') AND NOT ($KEPT_EVENT) AND sequence < (SELECT MAX(sequence) FROM orchestration_events WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ?) ORDER BY sequence DESC LIMIT ?) AND $STILL_DELETED", [id.clone(), id.clone(), batch.clone(), id.clone()], mut pace)?
+    // Settled requests can hold answers, feedback and titles. A failed one stays, because it is what keeps a deleted
+    // thread's worktree, so only its text goes.
+    let _ = change("DELETE FROM orchestration_v2_effect_outbox WHERE thread_id = ? AND status IN ('succeeded', 'cancelled') AND $STILL_DELETED", [id.clone(), id.clone()])?
+    let _ = change("UPDATE orchestration_v2_effect_outbox SET payload_json = CASE WHEN json_type(payload_json, '$$.title') = 'text' THEN json_set(payload_json, '$$.title', ?) ELSE json_remove(payload_json, '$$.feedback', '$$.answers') END, last_error = NULL WHERE thread_id = ? AND status = 'failed' AND $STILL_DELETED", [title.clone(), id.clone(), id.clone()])?
+    // Its V1 events then go with the imported ones, and no import fills it again.
+    let _ = change("UPDATE orchestration_v2_legacy_imports SET transcript_imported_at = ? WHERE thread_id = ? AND transcript_imported_at IS NULL AND $STILL_DELETED", [db.text(now), id.clone(), id.clone()])?
+    // Last, because the new title is what marks the purge as done.
+    let _ = change("UPDATE projection_threads SET title = ? WHERE thread_id = ? AND $STILL_DELETED", [title.clone(), id.clone(), id.clone()])?
+    let _ = change("UPDATE orchestration_v2_projection_threads SET title = ?, payload_json = $TOMBSTONE WHERE thread_id = ? AND deleted_at IS NOT NULL", [title.clone(), title, id.clone(), id.clone()])?
+    purged
+}
+
+/// Repeats a batched delete until a batch comes back short.
+priv fn drain(sql: str, args: Vec<db.Value>, mut pace: Pace) -> i64 needs { store.Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { MaintenanceError } {
+    let total: i64 = 0
+    loop {
+        let n = change(sql, args)?
+        total += n
+        rest(mut pace)?
+        if n < PURGE_BATCH_SIZE { return total }
+    }
+}

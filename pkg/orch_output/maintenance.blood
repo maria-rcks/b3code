@@ -1,0 +1,287 @@
+/// What keeps the database from growing for good: `ProjectionMaintenance.ts`. Events go once the projections cover
+/// them and a day has passed; a deleted thread keeps only its tombstone.
+///
+/// Every page and every batch is a statement or a transaction of its own, and rests are taken with no connection
+/// held, so a pass over a huge log never keeps the writer from anyone.
+///
+/// Covers [[Maintenance]], [[Maintenance.Live]], [[Pruned]], [[MaintenanceError]], [[DELETED_THREAD_TITLE]],
+/// [[DELETED_THREAD_CONTENT_TABLES]].
+namespace orch_output
+
+@derive(Eq, Show)
+pub enum MaintenanceError {
+    Storage { code: i64, message: str }
+    /// The server is shutting down. What was deleted stays deleted, and the next pass goes on from there.
+    Stopped
+}
+
+@derive(Eq, Show)
+pub struct Pruned { pub events: i64 = 0, pub receipts: i64 = 0, pub purged_rows: i64 = 0, pub reclaimable_bytes: i64 = 0 }
+
+pub shareable service Maintenance {
+    /// Deletes events the projections cover once they are older than the retained day, then purges every deleted thread
+    /// that still holds conversation. `gently` works at a tenth of one core: for a server in use.
+    fn prune_event_store(gently: bool) -> Pruned fails { MaintenanceError }
+    /// Removes a deleted thread's conversation, and that of deleted run-fork sources only it still showed. The rows
+    /// removed. The `thread-content.purge` effect.
+    fn purge_deleted_thread(thread_id: str) -> i64 fails { MaintenanceError }
+    /// Gives free pages back to the file system, at most a thousand or so at a time. How many.
+    fn reclaim_pages() -> u64 fails { MaintenanceError }
+}
+
+pub layer Maintenance.Live: Maintenance needs { store.Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fn prune_event_store(gently: bool) -> Pruned fails { MaintenanceError } { prune_all(Pace { gently, since: std.sys.Clock.now() })? }
+    fn purge_deleted_thread(thread_id: str) -> i64 fails { MaintenanceError } { purge_threads(.Some(thread_id.clone()), mut Pace { gently: false, since: 0 })? }
+    fn reclaim_pages() -> u64 fails { MaintenanceError } { free_pages()? }
+}
+
+/// Reconnecting clients and repeated command ids read this tail; an older cursor starts from a snapshot.
+const RETAINED_MS: i64 = 86_400_000
+const PAGE_SIZE: i64 = 50
+const REFERENCE_SCAN_WINDOW: i64 = 1000
+/// Bounds how long one statement holds the writer: indexes and count triggers make 500 turn items take 400 ms.
+const PURGE_BATCH_SIZE: i64 = 50
+const PROJECTION_SCHEMA_VERSION: i64 = 2
+
+const THREAD_PROJECTIONS: str = "thread-projections"
+const EVENT_LOG_PRUNE_MARK: str = "event-log-prune-mark"
+const EVENT_LOG_PRUNED_THROUGH: str = "event-log-pruned-through"
+/// Only the V2 migration made legacy receipts. This holds the newest one a pass left; later passes read no further.
+const LEGACY_RECEIPTS_THROUGH: str = "legacy-receipts-through"
+
+/// Titles default to the first message, so a tombstone cannot keep the real one.
+pub const DELETED_THREAD_TITLE: str = "Deleted thread"
+
+/// Every table with a `thread_id` that holds conversation text. The thread row stays as the tombstone, and what storage
+/// cleanup and usage history still read stays with it.
+pub const DELETED_THREAD_CONTENT_TABLES: Vec<str> = [
+    "orchestration_v2_turn_item_positions",
+    "orchestration_v2_projection_turn_items",
+    "orchestration_v2_projection_messages",
+    "orchestration_v2_projection_nodes",
+    "orchestration_v2_projection_runs",
+    "orchestration_v2_projection_subagents",
+    "orchestration_v2_projection_context_handoffs",
+    "orchestration_v2_projection_runtime_requests",
+    "orchestration_v2_projection_plans",
+    "mcp_app_model_context",
+    // A legacy thread's transcript source: without it the importer has nothing to restore.
+    "projection_thread_messages",
+]
+
+/// A slice of work before a rest is due.
+const SLICE_NS: u64 = 25_000_000
+
+priv struct Pace { gently: bool, since: u64 }
+
+/// Between pages, holding nothing. Rests nine times as long as the work took, also when one page took too long.
+priv fn rest(mut p: Pace) needs { std.sys.Clock, std.tasks.Tasks } fails { MaintenanceError } {
+    if !p.gently { return }
+    let worked = std.sys.Clock.now() - p.since
+    if worked < SLICE_NS { return }
+    if (try std.tasks.sleep(std.time.Duration { ns: (worked * 9).to_i64() })) is .Err(_) { fail .Stopped }
+    p.since = std.sys.Clock.now()
+}
+
+priv fn storage_failed(e: db.SqlError) -> MaintenanceError { .Storage { code: e.code, message: e.message.clone() } }
+
+priv fn select(sql: str, args: Vec<db.Value>) -> db.Rows needs { store.Store, std.sys.Fs, std.sys.Clock } fails { MaintenanceError } {
+    let got = try store.read { mut d => db.query(mut d, sql, args)? }
+    match move got { .Ok(rows) => move rows, .Err(e) => fail storage_failed(e) }
+}
+
+/// One statement in its own transaction. The rows it changed.
+priv fn change(sql: str, args: Vec<db.Value>) -> i64 needs { store.Store, std.sys.Fs, std.sys.Clock } fails { MaintenanceError } {
+    match (try store.write { mut d => db.run(mut d, sql, args)?.changes }) { .Ok(n) => n, .Err(e) => fail storage_failed(e) }
+}
+
+/// `(?, ?, ?)` for as many values.
+priv fn marks(n: u64) -> str {
+    let out: str = "("
+    for i in 0..n { out.push(if i == 0 { "?" } else { ", ?" }) }
+    out.push(")")
+    out
+}
+
+priv fn ints(values: Vec<i64>) -> Vec<db.Value> { [db.int(v) for v in values] }
+
+// ---- the pass ------------------------------------------------------------------------------------
+
+priv fn write_metadata(name: str, sequence: i64, now: str) needs { store.Store, std.sys.Fs, std.sys.Clock } fails { MaintenanceError } {
+    let _ = change("INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(projection_name) DO UPDATE SET last_sequence = excluded.last_sequence, updated_at = excluded.updated_at", [db.text(name), db.int(PROJECTION_SCHEMA_VERSION), db.int(sequence), db.text(now)])?
+}
+
+/// The metadata rows a pass reads: `(last_sequence, updated_at)` by name.
+priv fn metadata_row(rows: db.Rows, name: str) -> Option<(i64, str)> {
+    for i in 0..rows.len() { if rows.text_view(i, 0) == name { return .Some((rows.int(i, 1), rows.text(i, 2))) } }
+    .None
+}
+
+/// A pass prunes through the mark the previous one left once that mark is a day old, so a day of events always
+/// remains. Receipts stay: a repeated command id must find its result.
+priv fn prune_all(move pace: Pace) -> Pruned needs { store.Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { MaintenanceError } {
+    let now_ms = core.now_ms()
+    let now = core.iso(now_ms)
+    let metadata = select("SELECT projection_name, last_sequence, updated_at FROM orchestration_v2_projection_metadata WHERE projection_name IN (?, ?, ?, ?)", [db.text(THREAD_PROJECTIONS), db.text(EVENT_LOG_PRUNE_MARK), db.text(EVENT_LOG_PRUNED_THROUGH), db.text(LEGACY_RECEIPTS_THROUGH)])?
+    let projected: i64 = match metadata_row(metadata, THREAD_PROJECTIONS) { .Some(r) => r.0, .None => 0 }
+    let pruned_through: i64 = match metadata_row(metadata, EVENT_LOG_PRUNED_THROUGH) { .Some(r) => r.0, .None => 0 }
+    let mark = metadata_row(metadata, EVENT_LOG_PRUNE_MARK)
+    // Fixed bounds: what commits meanwhile waits for the next pass.
+    let bounds = select("SELECT COALESCE((SELECT MAX(sequence) FROM orchestration_events), 0) AS sequence, COALESCE((SELECT MAX(rowid) FROM orchestration_command_receipts), 0) AS receipt_row_id", [])?
+    let head = bounds.int(0, 0)
+    let out = Pruned {}
+    let mark_is_due = false
+    if mark is .Some(m) {
+        mark_is_due = match (try core.parse_iso(m.1)) { .Ok(at) => now_ms - at >= RETAINED_MS, .Err(_) => false }
+        if mark_is_due {
+            let through = std.num.max(std.num.min(m.0, projected), pruned_through)
+            // The boundary first, so a client that resumes takes a snapshot and never a log with holes.
+            if through > pruned_through { write_metadata(EVENT_LOG_PRUNED_THROUGH, through, now)? }
+            out.events += prune_events(through, head, mut pace)?
+        }
+    }
+    if mark.is_none() || mark_is_due { write_metadata(EVENT_LOG_PRUNE_MARK, head, now)? }
+
+    // Threads deleted before purging existed, and purges a crash cut short. Before the legacy prune, which then takes
+    // the V1 events of threads marked here.
+    out.purged_rows = purge_threads(.None, mut pace)?
+
+    let receipt_row_id = bounds.int(0, 1)
+    let legacy_through: Option<i64> = match metadata_row(metadata, LEGACY_RECEIPTS_THROUGH) { .Some(r) => .Some(r.0), .None => .None }
+    out.events += prune_legacy_events(head, mut pace)?
+    let (receipts, left_through): (i64, i64) = prune_legacy_receipts(std.num.min(receipt_row_id, legacy_through ?? receipt_row_id), mut pace)?
+    out.receipts = receipts
+    if legacy_through != .Some(left_through) { write_metadata(LEGACY_RECEIPTS_THROUGH, left_through, now)? }
+
+    let free = select("PRAGMA freelist_count", [])?
+    let page = select("PRAGMA page_size", [])?
+    out.reclaimable_bytes = free.int(0, 0) * page.int(0, 0)
+    out
+}
+
+// ---- events --------------------------------------------------------------------------------------
+
+const PROMPT_BORROWER: str = "event_type IN ('subagent.updated', 'turn-item.updated') AND json_type(payload_json, '$$.promptSequence') = 'integer'"
+
+/// The events in `(after, through]` borrow their prompts from these sequences.
+priv fn read_prompt_references(after: i64, through: i64, mut pace: Pace) -> Set<i64> needs { store.Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { MaintenanceError } {
+    let referenced: Set<i64> = Set.new()
+    let cursor = after
+    while cursor < through {
+        let end = std.num.min(cursor + REFERENCE_SCAN_WINDOW, through)
+        let rows = select("SELECT json_extract(payload_json, '$$.promptSequence') AS prompt_sequence FROM orchestration_events WHERE sequence > ? AND sequence <= ? AND $PROMPT_BORROWER", [db.int(cursor), db.int(end)])?
+        for i in 0..rows.len() { let _ = referenced.insert(rows.int(i, 0)) }
+        cursor = end
+        rest(mut pace)?
+    }
+    referenced
+}
+
+priv fn prune_events(through: i64, head: i64, mut pace: Pace) -> i64 needs { store.Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { MaintenanceError } {
+    let referenced = read_prompt_references(through, head, mut pace)?
+    // The newest event of each stream is kept, so what it borrows from must stay too.
+    let heads = select("SELECT json_extract(event.payload_json, '$$.promptSequence') AS prompt_sequence FROM (SELECT MAX(sequence) AS sequence FROM orchestration_events GROUP BY aggregate_kind, stream_id) AS heads JOIN orchestration_events AS event ON event.sequence = heads.sequence WHERE heads.sequence <= ? AND event.event_type IN ('subagent.updated', 'turn-item.updated') AND json_type(event.payload_json, '$$.promptSequence') = 'integer'", [db.int(through)])?
+    for i in 0..heads.len() { let _ = referenced.insert(heads.int(i, 0)) }
+    rest(mut pace)?
+    let references_through = head
+    let deleted: i64 = 0
+    let cursor: i64 = 0
+    while cursor < through {
+        // Kept: V1 events; `thread.created`, without which the legacy importer takes a thread for new; the start of
+        // each run attempt, where Codex usage history reads its model; and each stream's newest event, which carries
+        // its high water and version.
+        let rows = select("SELECT event.sequence, CASE WHEN event.application_event_version = 1 THEN 0 WHEN event.event_type = 'thread.created' THEN 0 WHEN event.event_type = 'run.updated' AND json_extract(event.payload_json, '$$.status') = 'running' THEN 0 WHEN event.sequence = (SELECT MAX(newer.sequence) FROM orchestration_events AS newer WHERE newer.aggregate_kind = event.aggregate_kind AND newer.stream_id = event.stream_id) THEN 0 ELSE 1 END AS prunable FROM orchestration_events AS event WHERE event.sequence > ? AND event.sequence <= ? ORDER BY event.sequence ASC LIMIT ?", [db.int(cursor), db.int(through), db.int(PAGE_SIZE)])?
+        let candidates: Vec<i64> = []
+        for i in 0..rows.len() { if rows.int(i, 1) == 1 { candidates.push(rows.int(i, 0)) } }
+        if !candidates.is_empty() {
+            match (try store.write { mut d => delete_unreferenced(mut d, candidates, mut referenced, mut references_through)? }) {
+                .Ok(n) => { deleted += n }
+                .Err(e) => fail storage_failed(e)
+            }
+        }
+        rest(mut pace)?
+        if rows.len().to_i64() < PAGE_SIZE { break }
+        cursor = rows.int(rows.len() - 1, 0)
+    }
+    deleted
+}
+
+/// Deletes the candidates nobody borrows from. Events appended since the last look may, so it looks again under the
+/// writer's lock.
+priv fn delete_unreferenced(mut d: db.Db, candidates: Vec<i64>, mut referenced: Set<i64>, mut references_through: i64) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let appended = db.query(mut d, "SELECT sequence, CASE WHEN $PROMPT_BORROWER THEN json_extract(payload_json, '$$.promptSequence') END AS prompt_sequence FROM orchestration_events WHERE sequence > ?", [db.int(references_through)])?
+    for i in 0..appended.len() {
+        if appended.opt_int(i, 1) is .Some(s) { let _ = referenced.insert(s) }
+        references_through = std.num.max(references_through, appended.int(i, 0))
+    }
+    let obsolete: Vec<i64> = [s for s in candidates if !referenced.contains(s)]
+    if obsolete.is_empty() { return 0 }
+    let _ = db.run(mut d, "DELETE FROM orchestration_events WHERE sequence IN ${marks(obsolete.len())}", ints(obsolete))?
+    obsolete.len().to_i64()
+}
+
+// ---- V1 history ----------------------------------------------------------------------------------
+
+/// Imported threads are served from V2 rows; nobody reads their V1 events.
+priv fn prune_legacy_events(through: i64, mut pace: Pace) -> i64 needs { store.Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { MaintenanceError } {
+    let deleted: i64 = 0
+    let cursor: i64 = 0
+    loop {
+        let rows = select("SELECT event.sequence, event.aggregate_kind = 'thread' AND EXISTS (SELECT 1 FROM orchestration_v2_legacy_imports AS legacy_import WHERE legacy_import.thread_id = event.stream_id AND legacy_import.transcript_imported_at IS NOT NULL) AS imported FROM orchestration_events AS event INDEXED BY idx_orchestration_events_application_sequence WHERE event.application_event_version = 1 AND event.sequence > ? AND event.sequence <= ? ORDER BY event.sequence ASC LIMIT ?", [db.int(cursor), db.int(through), db.int(PAGE_SIZE)])?
+        let obsolete: Vec<i64> = []
+        for i in 0..rows.len() { if rows.int(i, 1) == 1 { obsolete.push(rows.int(i, 0)) } }
+        if !obsolete.is_empty() {
+            let _ = change("DELETE FROM orchestration_events WHERE sequence IN ${marks(obsolete.len())}", ints(obsolete))?
+            deleted += obsolete.len().to_i64()
+        }
+        rest(mut pace)?
+        if rows.len().to_i64() < PAGE_SIZE { return deleted }
+        cursor = rows.int(rows.len() - 1, 0)
+    }
+}
+
+/// The receipts deleted, and the newest legacy receipt left.
+priv fn prune_legacy_receipts(through_row_id: i64, mut pace: Pace) -> (i64, i64) needs { store.Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { MaintenanceError } {
+    let deleted: i64 = 0
+    let left_through: i64 = 0
+    let cursor: i64 = 0
+    loop {
+        let rows = select("SELECT receipt.rowid AS row_id, receipt.command_id, receipt.command_type = 'legacy' AND receipt.aggregate_kind = 'thread' AS legacy, receipt.command_type = 'legacy' AND receipt.aggregate_kind = 'thread' AND EXISTS (SELECT 1 FROM orchestration_v2_legacy_imports AS legacy_import WHERE legacy_import.thread_id = receipt.aggregate_id AND legacy_import.transcript_imported_at IS NOT NULL) AS imported FROM orchestration_command_receipts AS receipt WHERE receipt.rowid > ? AND receipt.rowid <= ? ORDER BY receipt.rowid ASC LIMIT ?", [db.int(cursor), db.int(through_row_id), db.int(PAGE_SIZE)])?
+        let obsolete: Vec<db.Value> = []
+        for i in 0..rows.len() {
+            if rows.int(i, 3) == 1 {
+                obsolete.push(db.text(rows.text(i, 1)))
+            } else if rows.int(i, 2) == 1 {
+                left_through = rows.int(i, 0)
+            }
+        }
+        if !obsolete.is_empty() {
+            let _ = change("DELETE FROM orchestration_command_receipts WHERE command_id IN ${marks(obsolete.len())}", obsolete)?
+            deleted += obsolete.len().to_i64()
+        }
+        rest(mut pace)?
+        if rows.len().to_i64() < PAGE_SIZE { return (deleted, left_through) }
+        cursor = rows.int(rows.len() - 1, 0)
+    }
+}
+
+// ---- free pages ----------------------------------------------------------------------------------
+
+/// Bounds one pass to about a minute of churn.
+const RECLAIM_PAGES_PER_PASS: u64 = 1024
+/// Pages freed per transaction.
+const RECLAIM_BATCH: u64 = 16
+
+/// `DatabaseStorage.reclaim`: only a database with incremental auto-vacuum can shrink in place.
+priv fn free_pages() -> u64 needs { store.Store, std.sys.Fs, std.sys.Clock } fails { MaintenanceError } {
+    if select("PRAGMA auto_vacuum", [])?.int(0, 0) != 2 { return 0 }
+    let freed: u64 = 0
+    while freed < RECLAIM_PAGES_PER_PASS {
+        let free = select("PRAGMA freelist_count", [])?.int(0, 0).to_u64()
+        if free == 0 { break }
+        let n = std.num.min(free, RECLAIM_BATCH)
+        let _ = change("PRAGMA incremental_vacuum($n)", [])?
+        freed += n
+    }
+    freed
+}

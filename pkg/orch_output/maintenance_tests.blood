@@ -1,0 +1,262 @@
+namespace orch_output
+
+// The cases of ProjectionMaintenance.test.ts, on rows written here as the event sink writes them.
+// tools/orch-output/maintenance-compare.mts runs both servers' passes over one database and compares every table.
+
+priv fn exec(sql: str, args: Vec<db.Value>) needs { store.Store, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let _ = store.write { mut d => db.run(mut d, sql, args)? }?
+}
+
+priv fn texts(sql: str, args: Vec<db.Value>) -> Vec<str> needs { store.Store, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = store.read { mut d => db.query(mut d, sql, args)? }?
+    [rows.text(i, 0) for i in 0..rows.len()]
+}
+
+priv fn count(sql: str, args: Vec<db.Value>) -> i64 needs { store.Store, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    store.read { mut d => db.query(mut d, sql, args)?.int(0, 0) }?
+}
+
+/// Appends an event and moves the projections' mark past it. Its sequence.
+priv fn event(thread_id: str, name: str, kind: str, payload: str) -> i64 needs { store.Store, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let sequence = store.write { mut d => put_event(mut d, thread_id, kind, payload)? }?
+    exec("UPDATE orchestration_events SET event_id = ? WHERE sequence = ?", [db.text(name), db.int(sequence)])?
+    exec("INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at) VALUES ('thread-projections', 2, ?, '2026-12-01T00:00:00.000Z') ON CONFLICT (projection_name) DO UPDATE SET last_sequence = excluded.last_sequence", [db.int(sequence)])?
+    sequence
+}
+
+priv fn event_names(thread_id: str) -> Vec<str> needs { store.Store, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    texts("SELECT event_id FROM orchestration_events WHERE stream_id = ? ORDER BY sequence", [db.text(thread_id)])?
+}
+
+/// The mark as an earlier pass would have left it.
+priv fn age_mark(ms: i64) needs { store.Store, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    exec("UPDATE orchestration_v2_projection_metadata SET updated_at = ? WHERE projection_name = 'event-log-prune-mark'", [db.text(core.iso(core.now_ms() - ms))])?
+}
+
+const HOUR_MS: i64 = 3_600_000
+
+test "prunes covered events once the retained day has passed, and keeps what others need" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("prune")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { store.Store.Open(dir.join("p.sqlite")?, 2), Maintenance.Live } {
+            let _ = event("t", "created", "thread.created", "{}")?
+            for n in 0..3u64 { let _ = event("t", "command:$n", "turn-item.updated", "{\"output\":\"$n\"}")? }
+            let anchor = event("t", "subagent:0", "subagent.updated", "{\"prompt\":\"A\"}")?
+            let item_anchor = event("t", "subagent-item:0", "turn-item.updated", "{\"prompt\":\"A\"}")?
+            let _ = event("t", "running", "run.updated", "{\"status\":\"running\"}")?
+            let marked = event("t", "reasoning:0", "turn-item.updated", "{}")?
+            // The first pass only marks the head: nothing is a day old yet.
+            assert Maintenance.prune_event_store(false)?.events == 0
+            let _ = event("t", "subagent:repeat", "subagent.updated", "{\"promptSequence\":$anchor}")?
+            let _ = event("t", "subagent-item:repeat", "turn-item.updated", "{\"promptSequence\":$item_anchor}")?
+            let last = event("t", "command:3", "turn-item.updated", "{}")?
+            age_mark(23 * HOUR_MS)?
+            assert Maintenance.prune_event_store(false)?.events == 0
+            age_mark(24 * HOUR_MS)?
+            assert Maintenance.prune_event_store(false)?.events == 4
+            assert event_names("t")? == ["created", "subagent:0", "subagent-item:0", "running", "subagent:repeat", "subagent-item:repeat", "command:3"]
+            assert (store.read { mut d => orch_read.pruned_through(mut d)? })? == marked
+            assert (store.read { mut d => orch_read.latest_agent_sequence(mut d, "t")? })? == last
+            // The pass left a new mark, so the next one waits a day again.
+            assert count("SELECT last_sequence FROM orchestration_v2_projection_metadata WHERE projection_name = 'event-log-prune-mark'", [])? == last
+            assert Maintenance.prune_event_store(false)?.events == 0
+        }
+    }
+}
+
+test "keeps the event a retained stream head borrows its prompt from" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("prune")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { store.Store.Open(dir.join("p.sqlite")?, 2), Maintenance.Live } {
+            let _ = event("t", "created", "thread.created", "{}")?
+            let _ = event("t", "old", "subagent.updated", "{\"prompt\":\"A\"}")?
+            let anchor = event("t", "anchor", "turn-item.updated", "{\"prompt\":\"A\"}")?
+            let _ = event("t", "head", "turn-item.updated", "{\"promptSequence\":$anchor}")?
+            let _ = Maintenance.prune_event_store(false)?
+            age_mark(24 * HOUR_MS)?
+            // At a tenth of a core, which rests at least once here only if a page is slow.
+            assert Maintenance.prune_event_store(true)?.events == 1
+            assert event_names("t")? == ["created", "anchor", "head"]
+        }
+    }
+}
+
+/// A thread with a message, a command and its events. `fork` is its `forkedFrom`.
+priv fn write_thread(id: str, title: str, fork: str) needs { store.Store, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let payload = "{\"id\":\"$id\",\"title\":\"$title\",\"forkedFrom\":$fork,\"guestShare\":{\"token\":\"g\"}}"
+    exec("INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title, default_provider, provider_instance_id, runtime_mode, interaction_mode, created_at, updated_at, payload_json) VALUES (?, 'p', ?, 'codex', 'codex', 'full-access', 'default', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', ?)", [db.text(id), db.text(title), db.text(payload)])?
+    let secret = "secret in $id"
+    exec("INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, role, streaming, created_at, updated_at, payload_json, search_text) VALUES (?, ?, 'user', 0, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', ?, ?)", [db.text("message:$id"), db.text(id), db.text("{\"text\":\"$secret\"}"), db.opt_text(db.readable_search_text(secret))])?
+    exec("INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json) VALUES (?, ?, 1, 'command_execution', 'running', '2026-12-01T00:00:00.000Z', '{}')", [db.text("item:$id"), db.text(id)])?
+    let _ = event(id, "$id:created", "thread.created", payload)?
+    let _ = event(id, "$id:message", "message.updated", "{\"text\":\"$secret\"}")?
+    let _ = event(id, "$id:item", "turn-item.updated", "{}")?
+}
+
+priv fn delete_thread(id: str) needs { store.Store, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    exec("UPDATE orchestration_v2_projection_threads SET deleted_at = '2026-12-02T00:00:00.000Z' WHERE thread_id = ?", [db.text(id)])?
+    let payload = texts("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?", [db.text(id)])?
+    let _ = event(id, "$id:deleted", "thread.deleted", payload[0])?
+}
+
+priv fn content_rows(id: str) -> i64 needs { store.Store, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let total: i64 = 0
+    for table in DELETED_THREAD_CONTENT_TABLES { total += count("SELECT COUNT(*) FROM $table WHERE thread_id = ?", [db.text(id)])? }
+    total
+}
+
+/// Rows that still hold `text`: the log, the thread rows and the search index.
+priv fn traces(id: str, text: str) -> i64 needs { store.Store, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let like = db.text("%$text%")
+    count("SELECT (SELECT COUNT(*) FROM orchestration_events WHERE stream_id = ? AND payload_json LIKE ?) + (SELECT COUNT(*) FROM orchestration_v2_projection_threads WHERE thread_id = ? AND (payload_json LIKE ? OR title LIKE ?))", [db.text(id), like.clone(), db.text(id), like.clone(), like])?
+}
+
+priv fn found(text: str) -> i64 needs { store.Store, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    count("SELECT COUNT(*) FROM orchestration_v2_message_search WHERE orchestration_v2_message_search MATCH ?", [db.text("\"$text\"")])?
+}
+
+test "a deleted thread keeps only its tombstone, and nobody else loses anything" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("purge")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { store.Store.Open(dir.join("p.sqlite")?, 2), Maintenance.Live } {
+            write_thread("gone", "Private title", "null")?
+            write_thread("live", "Private title", "null")?
+            // More than one batch.
+            for i in 0..120u64 { exec("INSERT INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal) VALUES ('gone', ?, ?)", [db.text("p$i"), db.int(i.to_i64())])? }
+            // Alive: a purge asked for by mistake does nothing.
+            assert Maintenance.purge_deleted_thread("gone")? == 0 && found("secret in gone")? == 1
+            delete_thread("gone")?
+            assert Maintenance.purge_deleted_thread("gone")? == 124
+            assert content_rows("gone")? == 0 && traces("gone", "Private")? == 0 && traces("gone", "guestShare")? == 0
+            assert found("secret in gone")? == 0 && found("secret in live")? == 1
+            assert event_names("gone")? == ["gone:created", "gone:deleted"]
+            assert texts("SELECT title FROM orchestration_v2_projection_threads WHERE thread_id = 'gone' AND deleted_at IS NOT NULL", [])? == [DELETED_THREAD_TITLE]
+            assert content_rows("live")? == 2 && traces("live", "Private")? == 2 && event_names("live")?.len() == 3
+            assert Maintenance.purge_deleted_thread("gone")? == 0
+        }
+    }
+}
+
+test "a deleted run-fork source stays until the last live fork is deleted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("purge")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { store.Store.Open(dir.join("p.sqlite")?, 2), Maintenance.Live } {
+            write_thread("source", "s", "null")?
+            write_thread("fork", "f", "{\"type\":\"run\",\"threadId\":\"source\",\"runId\":\"r\"}")?
+            write_thread("fork of fork", "g", "{\"type\":\"run\",\"threadId\":\"fork\",\"runId\":\"r\"}")?
+            delete_thread("source")?
+            delete_thread("fork")?
+            assert Maintenance.purge_deleted_thread("source")? == 0 && Maintenance.prune_event_store(false)?.purged_rows == 0
+            assert content_rows("source")? == 2
+            delete_thread("fork of fork")?
+            assert Maintenance.purge_deleted_thread("fork of fork")? > 0
+            assert content_rows("source")? + content_rows("fork")? + content_rows("fork of fork")? == 0
+        }
+    }
+}
+
+test "a pass purges threads deleted earlier, once no effect needs them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("purge")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { store.Store.Open(dir.join("p.sqlite")?, 2), Maintenance.Live } {
+            write_thread("gone", "Private title", "null")?
+            delete_thread("gone")?
+            // A late transcript import leaves content as the newest event.
+            let _ = event("gone", "late", "turn-item.updated", "{\"text\":\"Private\"}")?
+            // Renamed to the placeholder before it was deleted: its first title is still on record.
+            write_thread("renamed", "Private title", "null")?
+            exec("UPDATE orchestration_v2_projection_threads SET title = ?, payload_json = json_set(payload_json, '$$.title', ?) WHERE thread_id = 'renamed'", [db.text(DELETED_THREAD_TITLE), db.text(DELETED_THREAD_TITLE)])?
+            delete_thread("renamed")?
+            exec("INSERT INTO orchestration_v2_effect_outbox (effect_id, command_id, thread_id, effect_type, payload_json, status, available_at, created_at, updated_at) VALUES ('e1', 'c1', 'gone', 'terminal.cleanup', '{}', 'pending', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'), ('e2', 'c2', 'renamed', 'x', '{\"title\":\"Private\",\"answers\":1}', 'failed', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')", [])?
+            let _ = Maintenance.prune_event_store(false)?
+            assert content_rows("gone")? == 2 && content_rows("renamed")? == 0
+            exec("UPDATE orchestration_v2_effect_outbox SET status = 'succeeded' WHERE effect_id = 'e1'", [])?
+            assert Maintenance.prune_event_store(false)?.purged_rows > 0
+            assert content_rows("gone")? == 0 && traces("gone", "Private")? == 0 && traces("renamed", "Private")? == 0
+            assert texts("SELECT event_type FROM orchestration_events WHERE stream_id = 'gone' ORDER BY sequence", [])? == ["thread.created", "thread.deleted", "thread.deleted"]
+            assert texts("SELECT payload_json FROM orchestration_v2_effect_outbox", [])? == ["{\"title\":\"$DELETED_THREAD_TITLE\",\"answers\":1}"]
+            assert Maintenance.prune_event_store(false)?.purged_rows == 0
+        }
+    }
+}
+
+test "a purge cut short leaves a log that still reads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("purge")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { store.Store.Open(dir.join("p.sqlite")?, 2), Maintenance.Live } {
+            write_thread("gone", "t", "null")?
+            let anchor = event("gone", "anchor", "turn-item.updated", "{\"prompt\":\"A\"}")?
+            delete_thread("gone")?
+            let _ = event("gone", "borrower", "turn-item.updated", "{\"promptSequence\":$anchor}")?
+            exec("INSERT INTO orchestration_v2_effect_outbox (effect_id, command_id, thread_id, effect_type, payload_json, status, available_at, created_at, updated_at) VALUES ('e1', 'c1', 'gone', 'x', '{}', 'succeeded', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')", [])?
+            exec("CREATE TRIGGER cut_short BEFORE DELETE ON orchestration_v2_effect_outbox BEGIN SELECT RAISE(ABORT, 'interrupted'); END", [])?
+            assert (try Maintenance.purge_deleted_thread("gone")) is .Err(.Storage { .. })
+            assert texts("SELECT event_type FROM orchestration_events WHERE stream_id = 'gone' ORDER BY sequence", [])? == ["thread.created", "thread.deleted", "thread.deleted"]
+            // The next pass finishes it.
+            exec("DROP TRIGGER cut_short", [])?
+            let _ = Maintenance.prune_event_store(false)?
+            assert texts("SELECT effect_id FROM orchestration_v2_effect_outbox", [])?.is_empty()
+        }
+    }
+}
+
+test "imported V1 history goes, waiting threads keep theirs, and receipts are read once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("legacy")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { store.Store.Open(dir.join("p.sqlite")?, 2), Maintenance.Live } {
+            exec("INSERT INTO orchestration_v2_legacy_imports (thread_id, source_updated_at, shell_imported_at, transcript_imported_at) VALUES ('in', '2026-12-01', '2026-12-01', '2026-12-01'), ('waiting', '2026-12-01', '2026-12-01', NULL)", [])?
+            for id in ["in", "waiting"] {
+                for i in 0..60u64 {
+                    exec("INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, actor_kind, payload_json, metadata_json, application_event_version) VALUES (?, 'thread', ?, ?, 'thread.message', '2026-12-01', 'server', '{}', '{}', 1)", [db.text("$id$i"), db.text(id), db.int(i.to_i64())])?
+                    exec("INSERT INTO orchestration_command_receipts (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, command_type) VALUES (?, 'thread', ?, '2026-12-01', 1, 'accepted', 'legacy')", [db.text("$id$i"), db.text(id)])?
+                }
+            }
+            let done = Maintenance.prune_event_store(false)?
+            assert done.events == 60 && done.receipts == 60
+            assert event_names("in")?.is_empty() && event_names("waiting")?.len() == 60
+            assert count("SELECT last_sequence FROM orchestration_v2_projection_metadata WHERE projection_name = 'legacy-receipts-through'", [])? == 120
+        }
+    }
+}
+
+test "free pages go back to the file system" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("free")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { store.Store.Open(dir.join("p.sqlite")?, 2), Maintenance.Live } {
+            exec("CREATE TABLE filler (b TEXT)", [])?
+            exec("INSERT INTO filler VALUES (?)", [db.text(std.text.repeat("x", 400_000))])?
+            exec("DELETE FROM filler", [])?
+            let before = count("PRAGMA page_count", [])?
+            let free = count("PRAGMA freelist_count", [])?
+            assert free > 90
+            assert Maintenance.reclaim_pages()?.to_i64() == free
+            assert count("PRAGMA freelist_count", [])? == 0 && count("PRAGMA page_count", [])? <= before - free
+            assert Maintenance.reclaim_pages()? == 0
+        }
+    }
+}
+
+/// Runs one pass and the purges `T3_MAINTENANCE_PURGE` names over the database at `T3_MAINTENANCE_DB`, for
+/// tools/orch-output/maintenance-compare.mjs. Without them there is nothing to compare and nothing is checked.
+test "one pass over a database another server wrote" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(path) = std.sys.Env.var("T3_MAINTENANCE_DB") else { return }
+        provide { store.Store.Open(path, 2), Maintenance.Live } {
+            let started = std.sys.Clock.now()
+            for id in (std.sys.Env.var("T3_MAINTENANCE_PURGE") ?? "").split(",") {
+                if !id.is_empty() { std.sys.Stdio.eprintln("purged $id: ${Maintenance.purge_deleted_thread(id)?}") }
+            }
+            let done = Maintenance.prune_event_store(false)?
+            assert done.events >= 0
+            std.sys.Stdio.eprintln("BLOOD ${done.events} ${done.receipts} ${done.purged_rows} ${done.reclaimable_bytes} in ${(std.sys.Clock.now() - started) / 1_000_000} ms")
+        }
+    }
+}
