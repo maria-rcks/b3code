@@ -17,9 +17,11 @@ const { values: args } = parseArgs({
     quick: { type: "boolean", default: false },
     only: { type: "string" },
     out: { type: "string" },
+    // Thread counts of the working scenario, such as 20.
+    working: { type: "string" },
   },
 });
-const settings = args.quick ? QUICK : FULL;
+const settings = { ...(args.quick ? QUICK : FULL), ...(args.working && { working: args.working.split(",").map(Number) }) };
 const names = args.servers.split(",");
 const rounds = Number(args.rounds);
 const only = args.only?.split(",") ?? Object.keys(SCENARIOS);
