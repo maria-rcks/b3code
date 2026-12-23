@@ -363,7 +363,7 @@ export class Parser {
       const at = LEVEL.get(t.v);
       if (at === undefined || at < level) break;
       // On a new line these begin a statement.
-      if (t.nl && (t.v === "-" || t.v === "*" || t.v === "&" || t.v === "|")) break;
+      if (t.nl && (t.v === "-" || t.v === "*" || t.v === "&" || (t.v === "|" && this.at(1).v !== "("))) break;
       this.i++;
       const right = this.expr(at + 1, cond);
       left = { e: "bin", op: t.v, a: left, b: right, line: t.line, at: left.at, opAt: t.at, end: this.k[this.i - 1].end };
@@ -636,7 +636,6 @@ export class Parser {
       case "race":
       case "defer":
       case "errdefer":
-      case "nursery":
         if ((this.at(1).v === "{" && !cond) || t.v === "defer" || t.v === "errdefer" || (this.at(1).v === "(" && t.v !== "all" && t.v !== "race")) {
           this.i++;
           if (this.is("(") && t.v !== "defer" && t.v !== "errdefer") this.args();

@@ -12,7 +12,7 @@ const text = new Set((process.env.TEXT_LINES ? fs.readFileSync(process.env.TEXT_
 const want = new Map();
 for (const s of open) {
   const o = s.origin;
-  if (!o?.fix || o.file.startsWith("pkg/within/") || (only.length && !only.some((p) => o.file.startsWith(p)))) continue;
+  if (!o?.fix || /^(pkg\/within|vendor)\//.test(o.file) || (only.length && !only.some((p) => o.file.startsWith(p)))) continue;
   if (!want.has(o.file)) want.set(o.file, new Map());
   want.get(o.file).set(`${o.at} ${o.end} ${o.fix}`, o);
 }

@@ -1,6 +1,6 @@
 // Random input for every way into the server, repeatable from its seed. Nothing may end the process, silence it,
 // or leave it working forever.
-//   T3_BLOOD=<binary> node fuzz/run.ts [--only rpc,git,http,frames,terminal,rows,files,forge] [--seconds 60] [--seed 1] [--jobs 6]
+//   T3_BLOOD=<binary> node fuzz/run.ts [--only rpc,git,http,frames,terminal,rows,files,forge,deep] [--seconds 60] [--seed 1] [--jobs 6]
 //   node fuzz/run.ts --again              # only the inputs in regressions.json, which once ended it
 //   node fuzz/run.ts --only rows --seed 4711 --rounds 1
 // Provider transcripts are `replays/run.ts --fuzz`. Methods that update, install or stop the server are left out.
@@ -23,7 +23,7 @@ import { bend, bytes, mutate, number, Rng, text } from "./wild.ts";
 
 const { values: args } = parseArgs({
   options: {
-    only: { type: "string", default: "rpc,git,http,frames,terminal,rows,files,forge" },
+    only: { type: "string", default: "rpc,git,http,frames,terminal,rows,files,forge,deep" },
     seconds: { type: "string", default: "60" },
     rounds: { type: "string", default: "1000000" },
     seed: { type: "string", default: "1" },
@@ -492,12 +492,49 @@ const forgeTarget = async (seed: number) => {
   }
 };
 
+/** Nesting far past what anyone writes: recursion that is not bounded overflows a stack. */
+const deepTarget = async (seed: number) => {
+  const r = new Rng(seed);
+  const root = fresh();
+  const names = known(root);
+  const rig = new Rig(() => ({ root }));
+  await rig.open();
+  const nest = (open: string, close: string, n: number, inner = "1") => open.repeat(n) + inner + close.repeat(n);
+  const depth = () => r.pick([300, 1000, 5000, 50_000, 400_000]);
+  const json = () => { const n = depth(); return r.pick([() => nest("[", "]", n), () => nest('{"a":', "}", n), () => nest('[{"a":', "}]", n), () => "[".repeat(n), () => nest('{"type":"object","properties":{"a":', "}}", n)])(); };
+  const words = () => { const n = r.pick([300, 3000, 20_000]); return r.pick([() => "> ".repeat(n) + "é", () => Array.from({ length: Math.min(n, 1500) }, (_, i) => `${" ".repeat(i * 2)}- a`).join("\n"), () => nest("[", "](x)", n, "é"), () => nest("*a **b ", " c** d*", n, "é"), () => nest("<div><b>", "</b></div>", n, "é"), () => "<svg>".repeat(n), () => nest("(", ")", n, "é"), () => "`".repeat(n), () => nest("{", "}", n), () => "![".repeat(n), () => `|${"a|".repeat(n)}\n|${"-|".repeat(n)}`])(); };
+  try {
+    for (let i = 0; i < 10; i++) {
+      const list = Array.from({ length: 12 }, () => {
+        const c = r.pick(byMethod.get(r.pick(methods))!);
+        const input = place(r, c.input, names);
+        if (!input || typeof input !== "object" || Array.isArray(input)) return { method: c.method, payload: json() };
+        const key = r.pick([...Object.keys(input), "zzz"]);
+        const rest = Object.fromEntries(Object.entries(input).filter(([k]) => k !== key));
+        const body = JSON.stringify(rest);
+        return { method: c.method, payload: `${body.slice(0, -1)}${body === "{}" ? "" : ","}${JSON.stringify(key)}:${r.chance(0.6) ? json() : JSON.stringify(words())}}` };
+      });
+      tally("deep").cases += list.length + 6;
+      await send(rig, "deep", list).catch(() => {});
+      await rig.rpc.call("orchestration.dispatchCommand", { type: "message.dispatch", commandId: `d${seed}-${i}`, threadId: r.pick(names.threadId!), messageId: `m${seed}-${i}`, text: words(), attachments: [], createdBy: "user", creationSource: "web", dispatchMode: { type: "start_immediately" } }, 5000).catch(() => {});
+      await Promise.all(["/mcp", "/api/projects/mutate", "/api/auth/browser-session", "/oauth/mcp/register", "/api/observability/v1/traces"].map((at) => fetch(rig.server.origin + at, { method: "POST", headers: { authorization: `Bearer ${rig.token}`, "content-type": "application/json", accept: "application/json, text/event-stream" }, body: json(), signal: AbortSignal.timeout(5000) }).then((x) => x.text(), () => "")));
+      const bad = await rig.check();
+      if (bad) return found({ ...bad, target: "deep", seed, input: list.map((c) => ({ ...c, payload: c.payload.slice(0, 300) })) });
+    }
+    await readAll(rig, "deep", names).catch(() => {});
+    const bad = await rig.check();
+    if (bad) found({ ...bad, target: "deep", seed, input: "reading back the messages" });
+  } finally {
+    await rig.close();
+  }
+};
+
 // ---- the run -----------------------------------------------------------------------------------
 
 const TARGETS: Record<string, (seed: number, once: boolean) => Promise<unknown>> = {
   rpc: rpcTarget("rpc", () => methods),
   git: rpcTarget("git", () => folderMethods, oddRepository),
-  http: httpTarget, frames: framesTarget, terminal: terminalTarget, rows: rowsTarget, files: filesTarget, forge: forgeTarget,
+  http: httpTarget, frames: framesTarget, terminal: terminalTarget, rows: rowsTarget, files: filesTarget, forge: forgeTarget, deep: deepTarget,
 };
 await seeded();
 /** Inputs that once ended the server, as small as they get. `send`: a request's text; `print`: what a program writes to a
