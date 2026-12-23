@@ -1,0 +1,467 @@
+/// Finding threads: `ThreadSearch` in o2/ThreadSearch.ts.
+///
+/// Covers [[ThreadSearch]], [[ThreadSearch.Live]], [[SearchError]], [[search_with_older_settled]].
+namespace orch_search
+
+/// A read that failed, or a stored value this build cannot read.
+@derive(Eq, Show)
+pub enum SearchError {
+    Query { reason: str }
+    Decode { reason: str }
+}
+
+/// One thread's best message.
+@derive(Eq, Show)
+pub struct MessageMatch {
+    pub thread_id: str,
+    pub message_id: str,
+    pub project_id: str,
+    pub from_user: bool,
+    pub snippet: str,
+    pub created_at: Option<str>,
+    pub quality: f64,
+    /// Matching messages of the thread at that quality.
+    pub hits: i64,
+}
+
+/// A thread an agent's search answers with, by its title or by a message.
+@derive(Eq, Show)
+pub struct ThreadHit {
+    pub thread_id: str,
+    pub project_id: str,
+    pub title: str,
+    /// The message that matched, or nothing for a match in the thread's names.
+    pub message: Option<HitMessage>,
+}
+
+@derive(Eq, Show)
+pub struct HitMessage { pub from_user: bool, pub snippet: str, pub created_at: Option<str> }
+
+pub struct SearchInput {
+    pub query: str,
+    pub limit: u64 = 50,
+    pub project_ids: Option<Vec<str>> = .None,
+}
+
+pub struct OlderSettledInput {
+    pub query: str,
+    pub before: str,
+    pub project_ids: Option<Vec<str>> = .None,
+    /// The caller's name for this environment, which its palette also matches.
+    pub environment_label: Option<str> = .None,
+    pub message_thread_ids: Vec<str>,
+}
+
+pub shareable service ThreadSearch {
+    /// Message matches, for clients that rank their own thread list.
+    fn search(input: SearchInput) -> Vec<MessageMatch> fails { SearchError }
+    /// Title, branch, pull request and project matches ranked as the palette ranks them, then message
+    /// matches of the other threads. `project_ids` holds at most one here.
+    fn search_threads(input: SearchInput) -> Vec<ThreadHit> fails { SearchError }
+    /// The settled threads before `before` that a client which leaves them out should get for a query:
+    /// the best title matches, then the older ones among `message_thread_ids` in their order.
+    fn search_older_settled(input: OlderSettledInput) -> Vec<str> fails { SearchError }
+}
+
+pub layer ThreadSearch.Live: ThreadSearch needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    fn search(input: SearchInput) -> Vec<MessageMatch> fails { SearchError } {
+        search_messages(input.query, input.limit, input.project_ids, [], true)?
+    }
+    fn search_threads(input: SearchInput) -> Vec<ThreadHit> fails { SearchError } { agent_search(input)? }
+    fn search_older_settled(input: OlderSettledInput) -> Vec<str> fails { SearchError } { older_settled(input)? }
+}
+
+/// Runs a read in one snapshot.
+priv fn reading<R>(f: (mut db.Db) -> R from { f } fails E) -> R needs { store.Store, std.sys.Fs } fails { db.SqlError, E } {
+    orch_shell.reading(f)?
+}
+
+priv fn query_failed(e: db.SqlError) -> SearchError { .Query { reason: "${e.message} (${e.code})" } }
+
+priv fn opt_list(ids: Option<Vec<str>>) -> Option<str> { if ids is .Some(l) { .Some(json_list(l)) } else { .None } }
+
+priv fn read_hits(mut d: db.Db, query: [u16], projects: Option<str>, excluded: str) -> Option<db.Rows> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let index = db.query(mut d, "SELECT 1 FROM sqlite_master WHERE name = 'orchestration_v2_message_search'", [])?
+    let .Some(m) = message_search(query, !index.is_empty()) else { return .None }
+    .Some(message_hits(mut d, m, projects, excluded)?)
+}
+
+/// When the user last wrote in the thread, as clients rank recency: agent notices and scheduled task
+/// prompts in the user role do not count.
+priv const LATEST_USER_MESSAGE: str = """
+    (
+      SELECT messages.updated_at
+      FROM orchestration_v2_projection_messages AS messages
+      WHERE messages.thread_id = threads.thread_id
+        AND messages.role = 'user'
+        AND COALESCE(json_extract(messages.payload_json, '$.createdBy'), 'user') = 'user'
+        AND json_extract(messages.payload_json, '$.scheduledTaskId') IS NULL
+      ORDER BY messages.updated_at DESC, messages.message_id DESC
+      LIMIT 1
+    )
+    """
+
+priv const HAS_USER_ROLE: str = "EXISTS (SELECT 1 FROM orchestration_v2_projection_messages AS messages WHERE messages.thread_id = threads.thread_id AND messages.role = 'user')"
+
+priv const USAGE_SQL: str = """
+    SELECT threads.thread_id,
+      json_extract(threads.payload_json, '$.opens'),
+      json_extract(threads.payload_json, '$.createdAt'),
+      ${LATEST_USER_MESSAGE},
+      ${HAS_USER_ROLE},
+      json_extract(threads.payload_json, '$.createdBy'),
+      json_extract(threads.payload_json, '$.settledOverride'),
+      json_extract(threads.payload_json, '$.pinnedAt')
+    FROM orchestration_v2_projection_threads AS threads
+    WHERE threads.thread_id IN (SELECT value FROM json_each(?))
+    """
+
+priv const LATEST_SQL: str = """
+    SELECT threads.thread_id, ${LATEST_USER_MESSAGE}, ${HAS_USER_ROLE}
+    FROM orchestration_v2_projection_threads AS threads
+    WHERE threads.thread_id IN (SELECT value FROM json_each(?))
+    """
+
+/// How a thread was opened, or nothing when the stored value does not decode.
+priv fn opens_of(json: Option<str>) -> Option<Opens> {
+    let .Some(text) = json else { return .None }
+    let .Ok(o) = try contracts.decode<contracts.OrchestrationV2ThreadOpens>(text) else { return .None }
+    .Some(opens_from(o))
+}
+
+priv fn opens_from(o: contracts.OrchestrationV2ThreadOpens) -> Opens {
+    Opens { opened_at: o.opened_at, scored_at: o.scored_at, score: o.score, picks: [Pick { query: p.query.clone(), at: p.at } for p in o.picks] }
+}
+
+/// Made by an agent or the system, and the user never opened it or wrote in it.
+priv fn is_untouched(created_by: Option<str>, wrote: bool, user_role: bool, opened: bool) -> bool {
+    !wrote && !opened && ((if created_by is .Some(by) { by != "user" } else { false }) || user_role)
+}
+
+priv struct Hit { row: u64, text: Vec<u16>, quality: f64, offset: u64, from_user: bool, created: str }
+
+/// The better match first, then what the user wrote, then the newest by when it was written.
+priv fn compare_hits(a: Hit, b: Hit) -> std.Ordering {
+    let quality = descending(a.quality, b.quality)
+    if !(quality is .Equal) { return quality }
+    if a.from_user != b.from_user { return if a.from_user { .Less } else { .Greater } }
+    newest_first(a.created, b.created)
+}
+
+/// `right.localeCompare(left)` for ISO timestamps, where ICU orders `-` before `:` before `.` before
+/// digits before letters.
+priv fn newest_first(a: str, b: str) -> std.Ordering {
+    let i: u64 = 0
+    while i < a.len() && i < b.len() {
+        let (x, y) = (collated(a.byte(i)), collated(b.byte(i)))
+        if x != y { return if x > y { .Less } else { .Greater } }
+        i += 1
+    }
+    b.len().cmp(a.len())
+}
+
+@inline
+priv fn collated(c: u8) -> u8 {
+    match c {
+        '-' => 1
+        ':' => 2
+        '.' => 3
+        '+' => 4
+        _ => c
+    }
+}
+
+@derive(Copy)
+priv struct Ranked { index: u64, word: bool, picked_at: f64, quality: f64, score: f64 }
+
+/// The best message of each thread, ranked as clients rank them.
+priv fn search_messages(query: str, limit: u64, projects: Option<Vec<str>>, excluded: [str], picks: bool) -> Vec<MessageMatch> needs { store.Store, std.sys.Fs, std.sys.Clock } fails { SearchError } {
+    let units = jstext.units(query)
+    let scope = opt_list(projects)
+    let left_out = json_list(excluded)
+    let read = try { reading { mut d => read_hits(mut d, units, scope, left_out)? }? } catch { e => fail query_failed(e) }
+    let .Some(rows) = read else { return [] }
+    let m = matcher(units)
+    let best: Vec<Hit> = []
+    let counts: Vec<i64> = []
+    let slots: Map<str, u64> = Map.new()
+    for r in 0..rows.len() {
+        let shown = jstext.units(shown_text(rows.text(r, H_TEXT)))
+        let .Some(g) = m.grade(shown) else { continue }
+        let hit = Hit { row: r, text: move shown, quality: g.quality, offset: g.offset, from_user: rows.text_view(r, H_ROLE) == "user", created: rows.text(r, H_CREATED) }
+        let thread = rows.text(r, H_THREAD)
+        if slots.get_cloned(thread) is .Some(i) {
+            // Weaker hits never add to a whole word's count.
+            if hit.quality > best[i].quality { counts[i] = 1 } else if hit.quality == best[i].quality { counts[i] += 1 }
+            if compare_hits(hit, best[i]) is .Less { best[i] = move hit }
+        } else {
+            slots.insert(move thread, best.len())
+            best.push(move hit)
+            counts.push(1)
+        }
+    }
+    if best.is_empty() { return [] }
+    let threads: Vec<str> = [rows.text(h.row, H_THREAD) for h in best]
+    let ids = json_list(threads)
+    let used = try { store.read { mut d => db.query(mut d, USAGE_SQL, [db.text(ids)])? }? } catch { e => fail query_failed(e) }
+    let q = thread_query(fold_query(units))
+    let now = core.now_ms().to_f64()
+    let ranked: Vec<Ranked> = []
+    let usage: Map<str, u64> = Map.new()
+    for i in 0..used.len() { usage.insert(used.text(i, 0), i) }
+    for i in 0..best.len() {
+        let .Some(u) = usage.get_cloned(rows.text(best[i].row, H_THREAD)) else { continue }
+        let own = message_usage(used, u)
+        let boost: f64 = if best[i].from_user { 1.35 } else { 1.0 }
+        let weight = 1.0 + std.f64.log2(1.0 + counts[i].to_f64())
+        let pick: Option<(f64, bool)> = if picks { active_pick(own, q, now) } else { .None }
+        ranked.push(Ranked { index: i, word: best[i].quality >= MESSAGE_PREFIX, picked_at: if pick is .Some(p) { p.0 } else { 0.0 }, quality: best[i].quality, score: weight * usage_boost(own, now) * boost })
+    }
+    ranked.sort_by { a, b => compare_ranked(a, b, best) }
+    let out: Vec<MessageMatch> = []
+    for k in ranked {
+        if out.len() == limit { break }
+        let h: view Hit = best[k.index]
+        out.push(MessageMatch {
+            thread_id: rows.text(h.row, H_THREAD),
+            message_id: rows.text(h.row, H_MESSAGE),
+            project_id: rows.text(h.row, H_PROJECT),
+            from_user: h.from_user,
+            snippet: snippet(h.text, h.offset),
+            created_at: rows.opt_text(h.row, H_CREATED),
+            quality: h.quality,
+            hits: counts[k.index],
+        })
+    }
+    out
+}
+
+/// Word matches first; among them a pick, then the closer match.
+priv fn compare_ranked(a: Ranked, b: Ranked, best: [Hit]) -> std.Ordering {
+    if a.word != b.word { return if a.word { .Less } else { .Greater } }
+    let picked = descending(a.picked_at, b.picked_at)
+    if !(picked is .Equal) { return picked }
+    let quality = descending(a.quality, b.quality)
+    if !(quality is .Equal) { return quality }
+    let score = descending(a.score, b.score)
+    if !(score is .Equal) { return score }
+    newest_first(best[a.index].created, best[b.index].created)
+}
+
+/// Row `i` of [[USAGE_SQL]].
+priv fn message_usage(rows: db.Rows, i: u64) -> Usage {
+    let opens = opens_of(rows.opt_text(i, 1))
+    let wrote = rows.opt_text(i, 3)
+    let untouched = is_untouched(rows.opt_text(i, 5), wrote.is_some(), rows.int(i, 4) > 0, opens.is_some())
+    Usage {
+        activity_at: date_ms(wrote ?? rows.text(i, 2)),
+        opens: move opens,
+        untouched_automated: untouched,
+        settled: rows.text_view(i, 6) == "settled",
+        pinned: !rows.is_null(i, 7),
+    }
+}
+
+/// Indexes of the matching candidates, best first. When the user last wrote is read only for matches,
+/// not for all of history.
+priv fn rank_candidates(q: ThreadQuery, move all: Vec<Candidate>, now: f64, picks: bool) -> Vec<u64> needs { store.Store, std.sys.Fs, std.sys.Clock } fails { SearchError } {
+    let matched = rank_titles(q, all, now, picks)
+    if matched.len() <= 1 { return matched }
+    let matched_ids: Vec<str> = [all[i].subject.id.clone() for i in matched]
+    let ids = json_list(matched_ids)
+    let latest = try { store.read { mut d => db.query(mut d, LATEST_SQL, [db.text(ids)])? }? } catch { e => fail query_failed(e) }
+    let rows: Map<str, u64> = Map.new()
+    for i in 0..latest.len() { rows.insert(latest.text(i, 0), i) }
+    let kept: Vec<Candidate> = []
+    let spare: Vec<Option<Candidate>> = Vec.with_capacity(all.len())
+    for c in move all { spare.push(.Some(move c)) }
+    for i in matched {
+        let .Some(c) = std.mem.take(mut spare[i]) else { continue }
+        let row = rows.get_cloned(c.subject.id)
+        let wrote: Option<str> = if row is .Some(r) { latest.opt_text(r, 1) } else { .None }
+        let user_role = if row is .Some(r) { latest.int(r, 2) > 0 } else { false }
+        c.usage.activity_at = if wrote is .Some(at) { date_ms(at) } else { c.created_ms }
+        c.usage.untouched_automated = is_untouched(c.created_by, wrote.is_some(), user_role, c.usage.opens.is_some())
+        kept.push(move c)
+    }
+    let order = rank_titles(q, kept, now, picks)
+    [matched[k] for k in order]
+}
+
+priv const TITLES_SQL: str = """
+    SELECT threads.payload_json, projects.title
+    FROM orchestration_v2_projection_threads AS threads
+    INNER JOIN projection_projects AS projects ON projects.project_id = threads.project_id
+    WHERE ${SEARCHABLE_THREAD} AND projects.deleted_at IS NULL AND (? IS NULL OR threads.project_id = ?)
+    """
+
+/// `searchThreads`: what the MCP tool answers.
+priv fn agent_search(input: SearchInput) -> Vec<ThreadHit> needs { store.Store, std.sys.Fs, std.sys.Clock } fails { SearchError } {
+    let project: Option<str> = if input.project_ids is .Some(p) && !p.is_empty() { .Some(p[0].clone()) } else { .None }
+    let rows = try { store.read { mut d => db.query(mut d, TITLES_SQL, [db.opt_text(project), db.opt_text(project)])? }? } catch { e => fail query_failed(e) }
+    let all: Vec<Candidate> = Vec.with_capacity(rows.len())
+    let named: Vec<(str, str)> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let t = try { contracts.decode<contracts.OrchestrationV2AppThreadJson>(rows.text_view(i, 0))? } catch { e => fail .Decode { reason: "Expected ${e.expected} at byte ${e.at}" } }
+        named.push((t.project_id.value.clone(), t.title.clone()))
+        let opens: Option<Opens> = if t.opens is .Some(.Some(.Some(o))) { .Some(opens_from(o)) } else { .None }
+        let by: str = match t.created_by { .User => "user", .Agent => "agent", .System => "system" }
+        let prs = searched_pull_requests(t.pull_requests ?? [], t.linked_pull_request ?? .None, t.branch_pull_request ?? .None)
+        let untouched = is_untouched(.Some(by.clone()), false, false, opens.is_some())
+        all.push(Candidate {
+            subject: subject(t.id.value, t.title, t.branch, rows.text(i, 1), .None, prs),
+            usage: Usage {
+                activity_at: t.created_at.epoch_ms.to_f64(), opens: move opens, untouched_automated: untouched,
+                settled: (if t.settled_override is .Some(s) { s is .Settled } else { false }), pinned: (t.pinned_at ?? .None).is_some(),
+            },
+            created_ms: t.created_at.epoch_ms.to_f64(),
+            created_by: .Some(by),
+        })
+    }
+    let ids: Vec<str> = [c.subject.id.clone() for c in all]
+    let query = jstext.units(input.query)
+    // An agent's search has no use for the user's palette picks.
+    let ranked = rank_candidates(thread_query(fold_query(query)), move all, core.now_ms().to_f64(), false)?
+    // The message slots are for threads the titles miss.
+    let shown: Vec<str> = [ids[i].clone() for i in ranked]
+    let titles: Map<str, u64> = Map.new()
+    for i in 0..ids.len() { titles.insert(ids[i].clone(), i) }
+    let messages: Vec<ThreadHit> = []
+    for m in search_messages(input.query, 50, if project is .Some(p) { .Some([p.clone()]) } else { .None }, shown, false)? {
+        let .Some(i) = titles.get_cloned(m.thread_id) else { continue }
+        messages.push(ThreadHit { thread_id: m.thread_id.clone(), project_id: m.project_id.clone(), title: named[i].1.clone(), message: .Some(HitMessage { from_user: m.from_user, snippet: m.snippet.clone(), created_at: m.created_at.clone() }) })
+    }
+    // Titles come first, but a fifth of the slots stay for message matches.
+    let slots = std.num.min(messages.len(), input.limit / 5)
+    let out: Vec<ThreadHit> = []
+    for i in ranked {
+        if out.len() == input.limit - slots { break }
+        out.push(ThreadHit { thread_id: ids[i].clone(), project_id: named[i].0.clone(), title: named[i].1.clone(), message: .None })
+    }
+    for m in move messages { if out.len() < input.limit { out.push(move m) } }
+    out
+}
+
+priv const OLDER_SQL: str = """
+    SELECT threads.thread_id,
+      json_extract(threads.payload_json, '$.title'),
+      json_extract(threads.payload_json, '$.branch'),
+      json_extract(threads.payload_json, '$.pullRequests'),
+      json_extract(threads.payload_json, '$.linkedPullRequest'),
+      json_extract(threads.payload_json, '$.branchPullRequest'),
+      json_extract(threads.payload_json, '$.opens'),
+      json_extract(threads.payload_json, '$.createdAt'),
+      json_extract(threads.payload_json, '$.createdBy'),
+      json_extract(threads.payload_json, '$.pinnedAt'),
+      projects.title
+    FROM orchestration_v2_projection_threads AS threads
+    INNER JOIN projection_projects AS projects ON projects.project_id = threads.project_id
+    WHERE ${SEARCHABLE_THREAD}
+      AND projects.deleted_at IS NULL
+      AND json_extract(threads.payload_json, '$.settledOverride') = 'settled'
+      AND json_extract(threads.payload_json, '$.settledAt') < ?
+      AND (? IS NULL OR threads.project_id IN (SELECT value FROM json_each(?)))
+    """
+
+priv const OLDER_IDS_SQL: str = """
+    SELECT threads.thread_id
+    FROM orchestration_v2_projection_threads AS threads
+    WHERE threads.thread_id IN (SELECT value FROM json_each(?))
+      AND ${SEARCHABLE_THREAD}
+      AND json_extract(threads.payload_json, '$.settledOverride') = 'settled'
+      AND json_extract(threads.payload_json, '$.settledAt') < ?
+      AND (? IS NULL OR threads.project_id IN (SELECT value FROM json_each(?)))
+    """
+
+/// Title rows a client gets per search, since a common word can match every thread.
+priv const OLDER_TITLE_ROWS: u64 = 15
+
+priv fn decoded<T: contracts.Codec>(json: Option<str>) -> Option<T> fails { contracts.DecodeError } {
+    if json is .Some(text) { .Some(contracts.decode<T>(text)?) } else { .None }
+}
+
+/// The values of a JSON array; none for no text.
+priv fn decoded_list<T: contracts.Codec>(json: str) -> Vec<T> fails { contracts.DecodeError } {
+    let out: Vec<T> = []
+    if json.is_empty() { return out }
+    contracts.validate(json)?
+    let s: [u8] = json
+    let at = std.json.skip_ws(s, 0)
+    if s[at] != '[' { fail contracts.DecodeError { at, expected: "Array" } }
+    at = std.json.skip_ws(s, at + 1)
+    while s[at] != ']' {
+        out.push(contracts.rd<T>(s, mut at)?)
+        at = std.json.skip_ws(s, at)
+        if s[at] == ',' { at = std.json.skip_ws(s, at + 1) }
+    }
+    out
+}
+
+priv fn older_candidate(rows: db.Rows, i: u64, environment: Option<str>) -> Candidate fails { contracts.DecodeError } {
+    let links: Vec<contracts.ThreadPullRequestLink> = decoded_list(rows.text_view(i, 3))?
+    let prs = searched_pull_requests(links, decoded(rows.opt_text(i, 4))?, decoded(rows.opt_text(i, 5))?)
+    let created = date_ms(rows.text(i, 7))
+    let by = rows.opt_text(i, 8)
+    let opens = opens_of(rows.opt_text(i, 6))
+    let untouched = is_untouched(by, false, false, opens.is_some())
+    Candidate {
+        subject: subject(rows.text(i, 0), rows.text(i, 1), rows.opt_text(i, 2), rows.text(i, 10), environment, prs),
+        usage: Usage { activity_at: created, opens: move opens, untouched_automated: untouched, settled: true, pinned: !rows.is_null(i, 9) },
+        created_ms: created,
+        created_by: move by,
+    }
+}
+
+priv fn older_settled(input: OlderSettledInput) -> Vec<str> needs { store.Store, std.sys.Fs, std.sys.Clock } fails { SearchError } {
+    let scope = opt_list(input.project_ids)
+    let rows = try { store.read { mut d => db.query(mut d, OLDER_SQL, [db.text(input.before), db.opt_text(scope), db.opt_text(scope)])? }? } catch { e => fail query_failed(e) }
+    let all: Vec<Candidate> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        all.push(try { older_candidate(rows, i, input.environment_label)? } catch { e => fail .Decode { reason: "Expected ${e.expected} at byte ${e.at}" } })
+    }
+    let ids: Vec<str> = [c.subject.id.clone() for c in all]
+    let ranked = rank_candidates(thread_query(fold_query(jstext.units(input.query))), move all, core.now_ms().to_f64(), true)?
+    let out: Vec<str> = []
+    for i in ranked { if out.len() < OLDER_TITLE_ROWS { out.push(ids[i].clone()) } }
+    let others: Vec<str> = []
+    for id in input.message_thread_ids { if !out.contains(id) && !others.contains(id) { others.push(id.clone()) } }
+    if others.is_empty() { return out }
+    let wanted = json_list(others)
+    let found = try { store.read { mut d => db.query(mut d, OLDER_IDS_SQL, [db.text(wanted), db.text(input.before), db.opt_text(scope), db.opt_text(scope)])? }? } catch { e => fail query_failed(e) }
+    let older: Set<str> = Set.new()
+    for i in 0..found.len() { let _ = older.insert(found.text(i, 0)) }
+    for id in others { if older.contains(id) { out.push(id.clone()) } }
+    out
+}
+
+/// `searchThreadsWithOlderSettledRows`: message hits, and with `olderSettledBefore` the rows of the best
+/// older settled matches, which shells that omit them do not hold.
+pub fn search_with_older_settled(input: contracts.OrchestrationV2SearchThreadsInput) -> contracts.OrchestrationV2SearchThreadsResult needs { ThreadSearch, store.Store, std.sys.Fs, std.sys.Clock } fails { SearchError } {
+    let projects: Option<Vec<str>> = if input.project_ids is .Some(p) { .Some([id.value.clone() for id in p]) } else { .None }
+    let limit: u64 = if input.limit is .Some(n) { n.to_u64() } else { 50 }
+    let found: Vec<MessageMatch> = if input.titles_only ?? false { [] } else { ThreadSearch.search(SearchInput { query: input.query.clone(), limit, project_ids: projects.clone() })? }
+    let out = contracts.OrchestrationV2SearchThreadsResult { matches: [wire_match(m) for m in found] }
+    let .Some(before) = input.older_settled_before else { return out }
+    // Ranked before the rows' transaction, so scoring never holds a reader.
+    let ids = ThreadSearch.search_older_settled(OlderSettledInput { query: input.query.clone(), before: before.clone(), project_ids: move projects, environment_label: input.environment_label.clone(), message_thread_ids: [m.thread_id.clone() for m in found] })?
+    let order: Map<str, u64> = Map.new()
+    for i in 0..ids.len() { order.insert(ids[i].clone(), i) }
+    let l = try { orch_shell.list_shells(.ActiveIds(move ids))? } catch { f => fail .Query { reason: f.reason.clone() } }
+    l.shells.sort_by { a, b => (order.get_cloned(a.id.value) ?? 0).cmp(order.get_cloned(b.id.value) ?? 0) }
+    out.snapshot_sequence = .Some(l.sequence)
+    out.threads = .Some(move l.shells)
+    out
+}
+
+priv fn wire_match(m: MessageMatch) -> contracts.OrchestrationThreadSearchMatch {
+    contracts.OrchestrationThreadSearchMatch {
+        thread_id: contracts.ThreadId { value: m.thread_id.clone() },
+        project_id: contracts.ProjectId { value: m.project_id.clone() },
+        source: if m.from_user { .User } else { .Assistant },
+        snippet: m.snippet.clone(),
+        message_created_at: m.created_at.clone(),
+        quality: .Some(m.quality),
+        hits: .Some(m.hits),
+        message_id: .Some(contracts.MessageId { value: m.message_id.clone() }),
+    }
+}
