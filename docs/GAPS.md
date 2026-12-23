@@ -61,7 +61,6 @@ Around the adapter (catalog, homes, skills, status, limits, resets, transcripts)
   feed. Working out who owns an install (npm, Homebrew, mise, pnpm, bun, MacPorts, Nix) is `maintenanceResolver.ts`, shared by all
   drivers and not ported, so nobody fills `versionAdvisory` and `scope_upgrade_message` has no caller yet. Nor does anybody
   fill `compatibilityAdvisory`. Both are the only differences from the TypeScript server's status for the same CLI.
-- `Accounts.check_usage` has no caller: TypeScript reads Claude's usage with its health checks too.
 - With gateway model discovery on, a status check takes the discovery grace (3 s by default) longer: the CLI is kept alive before
   the answer is returned, where TypeScript returns first and stops the CLI later. Needs a background task that owns the process.
 - Model routes compare the user, project, local and managed settings files. The agent SDK also reads managed settings from macOS
