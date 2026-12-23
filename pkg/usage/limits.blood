@@ -12,6 +12,8 @@ pub shareable service LimitSources {
     fn current() -> Vec<contracts.UsageLimitSourceSnapshot>
     /// Asks every enabled hub. Ends when all have answered or timed out.
     fn refresh()
+    /// How many refreshes have ended.
+    fn finished() -> u64
     fn consume(input: contracts.UsageLimitSourceConsumeResetCreditInput) -> contracts.ProviderConsumeResetCreditResult fails { HubFault }
 }
 
@@ -22,12 +24,13 @@ pub layer LimitSources.Live: LimitSources needs { core.Bus, settings.Settings, s
 
     fn current() -> Vec<contracts.UsageLimitSourceSnapshot> { std.sync.Shared.with_mutex(held, { mut h => h.sources.clone() }) }
     fn refresh() { std.sync.Shared.with_mutex(gate, { mut _g => refresh_gated(held) }) }
+    fn finished() -> u64 { std.sync.Shared.with_mutex(held, { mut h => h.finished }) }
     fn consume(input: contracts.UsageLimitSourceConsumeResetCreditInput) -> contracts.ProviderConsumeResetCreditResult fails { HubFault } {
-        std.sync.Shared.with_mutex(gate, { mut _g => consume_gated(held, input)? })?
+        std.sync.Shared.with_mutex(gate, { mut _g => consume_gated(held, input)? })
     }
 }
 
-pub struct ReadSources { sources: Vec<contracts.UsageLimitSourceSnapshot> = [], seq: u64 = 0 }
+pub struct ReadSources { sources: Vec<contracts.UsageLimitSourceSnapshot> = [], seq: u64 = 0, finished: u64 = 0 }
 
 priv fn nothing_read() -> std.sync.Shared<std.sync.Mutex<ReadSources>> { std.sync.Shared.new_mutex<ReadSources>(ReadSources {}) }
 
@@ -64,6 +67,7 @@ priv fn refresh_gated(held: std.sync.Shared<std.sync.Mutex<ReadSources>>) needs 
     let next: Vec<contracts.UsageLimitSourceSnapshot> = std.tasks.for_n_bounded(ids.len(), 16) { i => read_source(ids[i], configs[i]) }
     let before = std.sync.Shared.with_mutex(held, { mut h => h.sources.clone() })
     publish(held, keep_last_good(before, move next))
+    std.sync.Shared.with_mutex(held, { mut h => { h.finished += 1 } })
 }
 
 /// The key as text; `.None` when its secret provider did not give it.
@@ -173,7 +177,7 @@ pub layer LimitSources.Contrib: environment.Contrib needs { environment.Contrib,
         environment.Contrib.config(ask, mut out)
     }
     fn topics(ask: environment.ConfigAsk, mut out: Vec<str>) {
-        if ask.input.usage_limit_sources == .Some(true) { out.push(LIMITS_TOPIC) }
+        if ask.input.usage_limit_sources == .Some(true) { out.push(LIMITS_TOPIC.clone()) }
         environment.Contrib.topics(ask, mut out)
     }
     fn capabilities(mut out: contracts.ExecutionEnvironmentCapabilities) { environment.Contrib.capabilities(mut out) }
@@ -221,9 +225,16 @@ priv const LIMITS_TICK_MS: i64 = 1000
 pub layer LimitSources.Loops: core.Loops needs { core.Loops, LimitSources, settings.Settings, scheduled.BackgroundPolicy, std.sys.Clock, std.tasks.Tasks } {
     fn list(mut out: Vec<core.Loop>) {
         out.push(core.Loop { name: "usage.limits" })
+        out.push(core.Loop { name: "usage.limits.refresh", on_demand: true })
         core.Loops.list(mut out)
     }
-    fn run(name: str, arg: str) { if name == "usage.limits" { watch_limits() } else { core.Loops.run(name, arg) } }
+    fn run(name: str, arg: str) {
+        match name {
+            "usage.limits" => watch_limits()
+            "usage.limits.refresh" => LimitSources.refresh()
+            _ => core.Loops.run(name, arg)
+        }
+    }
 }
 
 /// Reads at once, again when the hubs in the settings change, and in between while a client watches.
@@ -272,7 +283,8 @@ priv fn routes_of(sources: Vec<contracts.UsageLimitSourceSnapshot>, driver: str,
     let full: str = if std.text.ascii_lower_str(m).ends_with("[1m]") { m[0..m.len() - 4].clone() } else { m.clone() }
     // A thinking suffix such as `gpt-5.2(high)` goes to its base model when a hub lists that.
     let base: str = full.clone()
-    if base.ends_with(")") && base.find("(") is .Ok(cut) { base = base[0..cut].clone() }
+    let cut: u64 = base.find("(") ?? base.len()
+    if base.ends_with(")") { base = base[0..cut].clone() }
     let slug = if lists_model(sources, base) { base } else { full }
     for s in sources { for a in s.accounts { if a.models is .Some(l) && l.contains(slug) && !out.serving.contains(a.driver.value) { out.serving.push(a.driver.value.clone()) } } }
     out.slug = .Some(slug)
@@ -311,6 +323,8 @@ pub fn pool_reset_at(sources: Vec<contracts.UsageLimitSourceSnapshot>, driver: s
     match earliest { .Some(t) => iso_or_none(t), .None => .None }
 }
 
+priv const RESET_WAIT_MS: f64 = 5000.0
+
 /// `UsageLimitResetFallback`: a turn that failed on a limit without naming its reset asks the hub it
 /// went through.
 pub shareable service LimitResets { fn reset_at(driver: str, endpoint: str, model: Option<str>) -> Option<str> }
@@ -318,12 +332,16 @@ pub shareable service LimitResets { fn reset_at(driver: str, endpoint: str, mode
 pub layer LimitResets.Live: LimitResets needs { LimitSources, core.Spawner, std.sys.Clock } {
     fn reset_at(driver: str, endpoint: str, model: Option<str>) -> Option<str> {
         let here = LimitSources.current()
-        here.retain { s => s.origin == .Some(endpoint) }
+        here.retain { s => s.origin is .Some(o) && o == endpoint }
         if here.is_empty() { return .None }
-        // The pool usually ran out after the last look, so the kept readings still show room.
-        LimitSources.refresh()
+        // The pool usually ran out after the last look, so the kept readings still show room. A hub
+        // that hangs must not hold the failure up.
+        let before = LimitSources.finished()
+        core.Spawner.start("usage.limits.refresh", "")
+        let until = now() + RESET_WAIT_MS
+        while LimitSources.finished() == before && now() < until && !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(10)) }
         let fresh = LimitSources.current()
-        fresh.retain { s => s.origin == .Some(endpoint) }
+        fresh.retain { s => s.origin is .Some(o) && o == endpoint }
         pool_reset_at(fresh, driver, model, now())
     }
 }
