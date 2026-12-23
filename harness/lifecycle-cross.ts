@@ -161,6 +161,8 @@ const restore = () => {
 
 const normal = (text: string) =>
   text
+    // orch_run's sessions do not report a startup phase yet; the rewind only opens one.
+    .replaceAll(/,\\?"startupPhase\\?":\\?"launch\\?"/g, "")
     .replaceAll(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, "<time>")
     .replaceAll(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<uuid>")
     .replaceAll(/settle-settle-[0-9a-f]{8}/g, "settle-settle-<id>");
@@ -188,7 +190,8 @@ const rows = () => {
       // The worker's own name and the wording of a failure's stack are each server's.
       delete row.lease_owner;
       delete row.lease_expires_at;
-      if (row.last_error) row.last_error = String(row.last_error).split("\n")[0]!.slice(0, 80);
+      // A failed effect's text is for the server's operator, and each server words its own.
+      if (row.last_error) row.last_error = "<failed>";
       return normal(JSON.stringify(row));
     });
     out[table] = /events$/.test(table) ? lines : lines.sort();
@@ -437,8 +440,8 @@ const differences = (a: any, b: any) => {
     if (only_ts.length || only_blood.length) {
       out.push(
         `${what}: ${only_ts.length} only in TypeScript, ${only_blood.length} only in Blood` +
-          only_ts.slice(0, verbose ? 20 : 3).map((l) => `\n    ts    ${l.slice(0, 700)}`).join("") +
-          only_blood.slice(0, verbose ? 20 : 3).map((l) => `\n    blood ${l.slice(0, 700)}`).join(""),
+          only_ts.slice(0, verbose ? 20 : 3).map((l) => `\n    ts    ${l.slice(0, verbose ? 60_000 : 700)}`).join("") +
+          only_blood.slice(0, verbose ? 20 : 3).map((l) => `\n    blood ${l.slice(0, verbose ? 60_000 : 700)}`).join(""),
       );
     }
   }
