@@ -371,6 +371,9 @@ Gaps in what is ported:
 - **Simlock hosts** (`pkg/device/simlock_host.blood`) are ported but not wired in: `Devices` does not call them and
   `SimlockTools`, which installs agent-device, has only its `None` layer. Errors carry the reason and no nested `cause`.
 - **Device hub proxy** (`/api/device-hub/*`, HTTP and WebSocket) is not registered: there is no hub to proxy to.
+- **SSH hosts that are this machine by IPv6** are recognized by binding a socket to the address, because Blood 0.0.19's
+  `std.sys.Net.local_addrs` lists IPv4 only. An address that cannot be bound (a tentative or link-local one without its
+  scope) counts as another machine. It would take an IPv6 interface list in `std`.
 
 ## html_render
 
