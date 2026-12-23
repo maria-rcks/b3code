@@ -1,0 +1,259 @@
+/// Signs an agent's MCP server in through the session that reported it needs one (`McpSignIn.ts`,
+/// `provider.mcpSignIn.*`). Agents keep the credential themselves, so this never starts a session.
+/// With the Labs MCP gateway, T3 signs a server it can relay in itself and keeps the token.
+///
+/// Covers [[SignInOwners]], [[SignInOwners.Live]], [[McpSignIn.Rpc]].
+namespace mcp
+
+/// Who runs each sign-in, fixed when it starts, so completion cannot switch owners.
+pub shareable service SignInOwners {
+    /// A new attempt; the number tells it from a newer one.
+    fn begin(key: str, by_t3: bool) -> u64
+    fn forget(key: str)
+    /// Forgets this attempt, never a newer one.
+    fn done(key: str, attempt: u64)
+    fn owner(key: str) -> Option<(u64, bool)>
+}
+
+priv struct Owned { next: u64 = 1, by_key: Map<str, (u64, bool)> }
+
+priv fn no_owners() -> std.sync.Shared<std.sync.Mutex<Owned>> { std.sync.Shared.new_mutex<Owned>(Owned { by_key: Map.new() }) }
+
+pub layer SignInOwners.Live: SignInOwners {
+    let owned: std.sync.Shared<std.sync.Mutex<Owned>> = no_owners()
+
+    fn begin(key: str, by_t3: bool) -> u64 {
+        std.sync.Shared.with_mutex(owned, { mut o =>
+            let attempt = o.next
+            o.next += 1
+            o.by_key.insert(key.clone(), (attempt, by_t3))
+            attempt
+        })
+    }
+    fn forget(key: str) { std.sync.Shared.with_mutex(owned, { mut o => let _ = o.by_key.remove(key) }) }
+    fn done(key: str, attempt: u64) {
+        std.sync.Shared.with_mutex(owned, { mut o => if o.by_key.lookup(key) is .Some(found) && found.0 == attempt { let _ = o.by_key.remove(key) } })
+    }
+    fn owner(key: str) -> Option<(u64, bool)> { std.sync.Shared.with_mutex(owned, { mut o => o.by_key.lookup(key) }) }
+}
+
+pub layer McpSignIn.Rpc: rpc.Methods needs { rpc.Methods, settings.Settings, OAuth, Gateway, ThreadFacts, orch_model.Records, AgentSessions, SignInOwners, core.Config, std.Log, std.sys.Clock } {
+    fn list(mut out: rpc.Table) {
+        out.add(.ProviderMcpSignInStart, .Slow)
+        out.add(.ProviderMcpSignInComplete, .Slow)
+        rpc.Methods.list(mut out)
+    }
+    fn call(c: rpc.Call) -> rpc.Exit {
+        match c.method {
+            .ProviderMcpSignInStart => match (try c.input<contracts.ProviderMcpSignInStartInput>()) {
+                .Err(bad) => bad.exit()
+                .Ok(input) => signin_exit(try signin_start(SignInAt { thread_id: input.thread_id.value.clone(), provider_thread_id: input.provider_thread_id.value.clone(), server: input.server.clone() }), input.server)
+            }
+            .ProviderMcpSignInComplete => match (try c.input<contracts.ProviderMcpSignInCompleteInput>()) {
+                .Err(bad) => bad.exit()
+                .Ok(input) => signin_exit(try signin_complete(SignInAt { thread_id: input.thread_id.value.clone(), provider_thread_id: input.provider_thread_id.value.clone(), server: input.server.clone() }, input.callback_url), input.server)
+            }
+            _ => rpc.Methods.call(c)
+        }
+    }
+    fn open(c: rpc.Call) -> rpc.Exit { rpc.Methods.open(c) }
+    fn pull(c: rpc.Call) -> rpc.Exit { rpc.Methods.pull(c) }
+}
+
+pub struct SignInAt { pub thread_id: str, pub provider_thread_id: str, pub server: str }
+
+priv struct SignInRefused { detail: str }
+
+priv fn signin_exit(done: Result<str, SignInRefused>, server: str) -> rpc.Exit {
+    match done { .Ok(json) => .Ok { json: json.clone() }, .Err(e) => sign_in_failed(server, e.detail) }
+}
+
+priv fn signin_key(at: SignInAt) -> str { "${at.thread_id}\0${at.provider_thread_id}\0${at.server}" }
+
+priv fn signin_stopped() -> SignInRefused { SignInRefused { detail: "The agent session has ended. Send a message, then sign in again." } }
+
+/// Adapter and lookup failures can echo addresses or tokens, so callers see only a generic line.
+priv fn signin_failure(at: SignInAt, cause: str, detail: str) -> SignInRefused needs { std.Log } {
+    std.Log.warn("mcp-sign-in.failed", [std.log.Field.Str("threadId", at.thread_id), std.log.Field.Str("server", at.server), std.log.Field.Str("cause", cause)])
+    SignInRefused { detail: detail.clone() }
+}
+
+/// What the adapter answered, or its own words when it refuses the sign-in itself.
+priv fn signin_ask(at: SignInAt, session_id: str, op: orch_model.SessionOp, detail: str) -> orch_model.SessionReply needs { AgentSessions, std.Log } fails { SignInRefused } {
+    match AgentSessions.ask(session_id, op) {
+        .Failed(e) => match e.tag {
+            .McpSignIn => fail SignInRefused { detail: e.message.clone() }
+            .SessionStopped => fail signin_stopped()
+            _ => fail signin_failure(at, "ProviderAdapterError", detail)
+        }
+        reply => reply.clone()
+    }
+}
+
+/// The card's provider thread; `.None` when the thread has no such one.
+priv fn signin_provider_thread(at: SignInAt, detail: str) -> Option<contracts.OrchestrationV2ProviderThread> needs { orch_model.Records, std.Log } fails { SignInRefused } {
+    match (try orch_model.Records.thread(at.thread_id, [.ProviderThreads], orch_model.Filter {})) {
+        .Err(_) => fail signin_failure(at, "ProjectionReadError", detail)
+        .Ok(p) => {
+            for t in p.provider_threads { if t.id.value == at.provider_thread_id { return .Some(t.clone()) } }
+            .None
+        }
+    }
+}
+
+priv struct Native { provider_thread: contracts.OrchestrationV2ProviderThread, session_id: str, traits: orch_model.SessionTraits }
+
+/// The live session that can sign the server in itself.
+priv fn signin_native(at: SignInAt, detail: str) -> Native needs { orch_model.Records, AgentSessions, std.Log } fails { SignInRefused } {
+    let .Some(thread) = signin_provider_thread(at, detail)? else { fail signin_stopped() }
+    let .Some(session) = thread.provider_session_id else { fail signin_stopped() }
+    let .Some(traits) = AgentSessions.traits(session.value) else { fail signin_stopped() }
+    if !traits.mcp_sign_in { fail SignInRefused { detail: "This agent can't sign MCP servers in from T3 Code." } }
+    Native { provider_thread: thread.clone(), session_id: session.value.clone(), traits }
+}
+
+/// `gatewayCandidate`: the server the gateway would route this thread to under current settings.
+priv fn signin_candidate(thread_id: str, name: str) -> Option<Server> needs { ThreadFacts, settings.Settings } {
+    let now = match (try settings.Settings.current()) { .Ok(v) => v.clone(), .Err(_) => return .None }
+    let .Some(fact) = ThreadFacts.thread(thread_id) else { return .None }
+    for s in agent_servers(now, fact.project_id, fact.tool_overrides) { if s.name == name && s.is_http() { return .Some(s.clone()) } }
+    .None
+}
+
+priv fn signin_gateway_on() -> bool needs { settings.Settings } {
+    match (try settings.Settings.current()) { .Ok(v) => flag_at(v, "mcpGatewayEnabled"), .Err(_) => false }
+}
+
+/// The server, when T3 signs it in itself for the gateway rather than the agent: Labs on now, and
+/// the card's provider thread on the provider instance the gateway routed for.
+priv fn signin_target(at: SignInAt, detail: str) -> Option<Server> needs { settings.Settings, Gateway, ThreadFacts, orch_model.Records, core.Config, std.Log } fails { SignInRefused } {
+    if !signin_gateway_on() { return .None }
+    let .Some(thread) = signin_provider_thread(at, detail)? else { return .None }
+    // Settings may have changed since the session was prepared: a route that no longer matches gives
+    // way to the server as it is now, and one added since is not routed yet.
+    if Gateway.sign_in_target(at.thread_id, thread.provider_instance_id.value, at.server) is .Some(routed) && still_allowed(at.thread_id, routed) {
+        return if destination(routed.url).is_some() { .Some(routed.clone()) } else { .None }
+    }
+    let .Some(candidate) = signin_candidate(at.thread_id, at.server) else { return .None }
+    let server = expand_server(candidate) ?? candidate
+    if destination(server.url).is_some() { .Some(server.clone()) } else { .None }
+}
+
+fn signin_start(at: SignInAt) -> str needs { settings.Settings, OAuth, Gateway, ThreadFacts, orch_model.Records, AgentSessions, SignInOwners, core.Config, std.Log, std.sys.Clock } fails { SignInRefused } {
+    let detail = "Couldn't start the sign-in to ${at.server}."
+    let key = signin_key(at)
+    SignInOwners.forget(key)
+    if signin_target(at, detail)? is .Some(server) {
+        match (try OAuth.start(server)) {
+            .Ok(url) => {
+                let _ = SignInOwners.begin(key, true)
+                return "{\"authorizationUrl\":${std.json.encode(url.clone())},\"signedInAt\":null}"
+            }
+            .Err(e) => {
+                // T3 refused where the server sends its sign-in: nothing else may sign it in either.
+                if e.untrusted { fail SignInRefused { detail: e.detail.clone() } }
+                // T3 cannot sign this one in; the agent's own sign-in still can, and then the server
+                // stays the agent's.
+                if (try signin_native(at, detail)) is .Err(_) { fail SignInRefused { detail: e.detail.clone() } }
+            }
+        }
+    }
+    let native = signin_native(at, detail)?
+    let _ = SignInOwners.begin(key, false)
+    let reply = signin_ask(at, native.session_id, .McpSignInStart { provider_thread: native.provider_thread.clone(), server: at.server.clone() }, detail)?
+    match reply {
+        .OptText(.Some(url)) => "{\"authorizationUrl\":${std.json.encode(url.clone())},\"signedInAt\":null}"
+        .OptText(.None) => "{\"authorizationUrl\":null,\"signedInAt\":\"${core.now_iso()}\"}"
+        _ => fail signin_failure(at, "UnexpectedReply", detail)
+    }
+}
+
+fn signin_complete(at: SignInAt, callback_url: str) -> str needs { settings.Settings, OAuth, Gateway, ThreadFacts, orch_model.Records, AgentSessions, SignInOwners, core.Config, std.Log, std.sys.Clock } fails { SignInRefused } {
+    let detail = "Couldn't finish the sign-in to ${at.server}."
+    let key = signin_key(at)
+    if SignInOwners.owner(key) is .Some(attempt) && attempt.1 {
+        // Labs, the provider instance and the server must all still route through T3.
+        let .Some(server) = signin_target(at, detail)? else {
+            SignInOwners.done(key, attempt.0)
+            fail SignInRefused { detail: "Start the sign-in to ${at.server} again." }
+        }
+        if (try OAuth.complete(server, callback_url)) is .Err(e) { fail SignInRefused { detail: e.detail.clone() } }
+        SignInOwners.done(key, attempt.0)
+        signin_connect(at, detail)?
+        return "{\"signedInAt\":\"${core.now_iso()}\"}"
+    }
+    let native = signin_native(at, detail)?
+    let _ = signin_ask(at, native.session_id, .McpSignInComplete { provider_thread: native.provider_thread.clone(), server: at.server.clone(), callback_url: callback_url.clone() }, detail)?
+    "{\"signedInAt\":\"${core.now_iso()}\"}"
+}
+
+/// Whether the thread's recorded route to the server still matches its current config.
+priv fn signin_route_current(at: SignInAt) -> bool needs { settings.Settings, Gateway, ThreadFacts, orch_model.Records, std.Log } {
+    let .Ok(found) = try signin_provider_thread(at, "") else { return false }
+    let .Some(thread) = found else { return false }
+    let .Some(routed) = Gateway.sign_in_target(at.thread_id, thread.provider_instance_id.value, at.server) else { return false }
+    still_allowed(at.thread_id, routed)
+}
+
+/// After T3 signs a server in: a server already routed takes the new grant on its next request, but
+/// a provider that failed it at startup has to connect it again, in the same session. One the agent
+/// still holds natively needs its session reopened through the gateway.
+priv fn signin_connect(at: SignInAt, detail: str) needs { settings.Settings, Gateway, ThreadFacts, orch_model.Records, AgentSessions, std.Log } fails { SignInRefused } {
+    // A route recorded for the server as it was configured then would reach the old address.
+    if !Gateway.routes(at.thread_id, at.server) || !signin_route_current(at) {
+        signin_reopen(at)
+        return
+    }
+    let .Ok(native) = try signin_native(at, detail) else { return }
+    if !native.traits.mcp_reconnect {
+        signin_reopen(at)
+        return
+    }
+    let _ = signin_ask(at, native.session_id, .McpReconnect { provider_thread: native.provider_thread.clone(), server: at.server.clone() }, detail)?
+}
+
+/// A live process keeps the config it opened with, so an idle one closes and the next message reopens
+/// it through the gateway. A busy one picks the sign-in up when it next reopens.
+priv fn signin_reopen(at: SignInAt) needs { orch_model.Records, AgentSessions, std.Log } {
+    let .Ok(found) = try signin_provider_thread(at, "") else { return }
+    let .Some(thread) = found else { return }
+    let .Some(session) = thread.provider_session_id else { return }
+    if AgentSessions.traits(session.value).is_none() { return }
+    if signin_unfinished(at.thread_id, session.value) || !AgentSessions.release_idle(session.value, "Signed in to ${at.server}; reopening through T3's MCP gateway.") {
+        std.Log.info("mcp-sign-in.reopen-deferred", [std.log.Field.Str("threadId", at.thread_id), std.log.Field.Str("server", at.server), std.log.Field.Str("reason", "busy")])
+    }
+}
+
+/// Background tasks, live requests and other threads' work outlive a turn; closing the process would
+/// kill them, so any of those, or a failed check, keeps the session.
+priv fn signin_unfinished(thread_id: str, session_id: str) -> bool needs { orch_model.Records, AgentSessions } {
+    for other in AgentSessions.sharing(session_id, thread_id) {
+        let .Ok(p) = try orch_model.Records.thread(other, [.Runs, .ProviderThreads], orch_model.Filter {}) else { return true }
+        if p.runs.any({ r => is_live_run(r.status) }) || p.provider_threads.any({ t => !t.pending_background_tasks.is_empty() }) { return true }
+    }
+    let .Ok(p) = try orch_model.Records.thread(thread_id, [.RuntimeRequests, .ProviderThreads], orch_model.Filter { runtime_request_statuses: .Some(["pending"]) }) else { return true }
+    for r in p.runtime_requests {
+        if r.response_capability is .Live(live) && live.provider_session_id.value == session_id { return true }
+    }
+    p.provider_threads.any({ t => signin_on_session(t, session_id) && !t.pending_background_tasks.is_empty() })
+}
+
+priv fn signin_on_session(t: contracts.OrchestrationV2ProviderThread, session_id: str) -> bool {
+    match t.provider_session_id { .Some(s) => s.value == session_id, .None => false }
+}
+
+/// After a sign-in from Settings: live sessions offered the server connect it now. Each is best
+/// effort; one that cannot still picks the sign-in up when it next opens.
+priv fn signin_connect_offering(server: str) needs { settings.Settings, OAuth, Gateway, ThreadFacts, orch_model.Records, AgentSessions, std.Log } {
+    for thread_id in Gateway.threads_offering(server) {
+        let .Ok(p) = try orch_model.Records.thread(thread_id, [.ProviderThreads], orch_model.Filter {}) else { continue }
+        for t in p.provider_threads {
+            if t.provider_session_id.is_none() { continue }
+            // Only a session whose server this grant serves: a project's same-named server at another
+            // address or client is left alone.
+            let .Some(candidate) = Gateway.sign_in_target(thread_id, t.provider_instance_id.value, server) else { continue }
+            if !OAuth.holds_token(candidate) { continue }
+            let _ = try signin_connect(SignInAt { thread_id: thread_id.clone(), provider_thread_id: t.id.value.clone(), server: server.clone() }, "")
+        }
+    }
+}
