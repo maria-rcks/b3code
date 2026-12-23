@@ -18,6 +18,7 @@ from it.
 | `environment` | descriptor, lifecycle events, server config |
 | `server` | command line, startup, shutdown, the registry |
 | `db` | one connection to `statev2.sqlite`, its migrations ([DB.md](DB.md)); the engine is `vendor/bsqlite/engine` |
+| `contracts` | the contract's types and codecs ([CONTRACTS.md](CONTRACTS.md)) |
 | `example` | the template; not in the registry |
 
 Dependencies point one way: `core` <- `rpc` <- `web` <- `auth` <- `environment` <- `server`, and
@@ -41,18 +42,18 @@ handles its own names and passes the rest on.
 | `rpc.Methods` | RPC methods |
 | `web.Routes` | HTTP routes |
 | `core.Loops` | background work |
-| `core.Contrib` | fields of the server config, capability flags, config events |
+| `environment.Contrib` | fields of the server config, capability flags, config events |
 
 ```blood
 pub layer Notes.Rpc: rpc.Methods needs { rpc.Methods, Notes, core.Bus } {
     fn list(mut out: rpc.Table) {
-        out.unary("example.add", .Fast)
-        out.stream("example.tail", .Fast, 8)
+        out.add(.IssuesCreate, .Fast)
+        out.add(.OrchestrationSearchThreadStream, .Fast, 8)
         rpc.Methods.list(mut out)
     }
     fn call(c: rpc.Call) -> rpc.Exit {
         match c.method {
-            "example.add" => add(c)
+            .IssuesCreate => add(c)
             _ => rpc.Methods.call(c)
         }
     }
@@ -60,8 +61,8 @@ pub layer Notes.Rpc: rpc.Methods needs { rpc.Methods, Notes, core.Bus } {
 }
 ```
 
-Before a method runs, the reactor has checked the session's scope for it against
-`pkg/rpc/scopes.blood`, generated from `RpcAuthorization.ts`. A check that depends on the payload is
+A method is a `contracts.RpcMethod`, so a misspelled one does not compile, and whether it streams comes
+from the contract. Before it runs, the reactor has checked the session for `method.scope()`. A check that depends on the payload is
 the handler's: `c.require("providers:manage")`. A method of the contract nobody registered answers
 with a defect naming it, and the log says so.
 
@@ -79,7 +80,8 @@ not advertised, which is the honest form of "not ported yet".
 | 8 HTTP workers | `web.Routes` handlers | yes |
 | 1 + loops | `core.Loops` | yes |
 
-Nothing is per connection. Idle threads are parked; the server holds about 17 MB at rest.
+Nothing is per connection. Idle threads are parked; the server holds about 21 MB at rest and
+32 MB with 300 subscribed sockets.
 
 **The bus** (`core.Bus`) carries everything from threads that work to clients that watch. Each RPC
 request owns a feed, a bounded queue the socket reactor drains as the client acknowledges chunks.
@@ -89,7 +91,7 @@ request owns a feed, a bounded queue the socket reactor drains as the client ack
 
   ```blood
   core.Bus.follow(c.feed, TOPIC)
-  for r in Notes.after(0)? { c.push(r.1); core.Bus.skip_through(c.feed, r.0.to_u64()) }
+  for r in Notes.after(0)? { c.push(r.1.title); core.Bus.skip_through(c.feed, r.0.to_u64()) }
   .Open
   ```
 
@@ -146,8 +148,9 @@ Compiler rules that cost time:
 - A `let` step in a layer is one call without nested calls; put the rest in a function.
 - A closure can hold neither another closure nor a `return`. Give `store.write` a block that calls
   one named function.
-- In one function, a second loop that forks into the same linear `Vec` fails to build
-  (`UseUninit`), though `blood check` passes. Fork from a helper with its own scope.
+- `blood build` once refused two fork loops in `server.serve` with `UseUninit` after `blood check` had
+  passed; small copies of the code build. If you meet it, fork from a helper with its own scope, as
+  `rpc.run_workers` does.
 - `view str` in a `const` passes `blood check` and fails `blood build`. Use `str`.
 - `blood check` does not find everything `blood build server.main` does. Build before you push.
 
@@ -168,25 +171,34 @@ Never call `read`, `write`, a process or the network inside a block. Eight reade
 
 ## 5. Wire conventions
 
-- **Errors.** A method's error union is an enum with `@std.Json(tag: "_tag")`, one variant per
-  tagged error, returned with `rpc.Exit.fail(e)`. What the contract has no error for is
-  `.Die { message }`. Messages are fixed text; causes go to the log. A payload that does not decode
-  is a defect, as in `RpcServer`.
-- **Names.** `@std.Json(rename_all: "camelCase")` on a struct. On an enum it renames the variants, so
-  fields inside a variant need their own `rename`.
-- **Null or absent.** `Schema.NullOr` is `Option<T>`; `Schema.optional` is `Option<T>` with
-  `omit_empty`. `Schema.Void` is `null` (`rpc.Exit.void()`).
+- **Types.** Use `contracts` for everything on the wire: `c.input<T>()`, `rpc.Exit.ok(v)`, `c.push(v)`,
+  `web.answer(200, v)`. The comment beside each `RpcMethod` names its payload, success and error
+  types. Never declare a second copy.
+- **Errors.** A service fails with its own small enum. One function in the package turns that into the
+  method's error union and returns `rpc.Exit.fail(...)`; see `failed` in the example. What the contract
+  has no error for is `.Die { message }`. Messages are fixed text; causes go to the log. A payload that
+  does not decode is a defect (`bad.exit()`), as in `RpcServer`.
+- **Null or absent.** Absent is `Option<T>`; absent or null is `Option<Option<T>>`. `Schema.Void` is
+  `null` (`rpc.Exit.void()`).
 - **Time.** `core.iso(ms)` writes what `toISOString()` writes, always three digits; the database
   compares these as text. `core.now_ms()` is `Date.now()`.
-- **Ids** are `str`. Brands add nothing on the wire; the contract's checks run when decoding.
+- **Ids.** Branded ids are `contracts.ThreadId { value }` in wire types. Inside a service and in SQL use
+  `str`.
+- **JSON outside the contract** (files, tokens) uses `@derive(std.Json)`. `rename_all: "camelCase"` on
+  an enum renames its variants, not their fields, and `rename_all_fields` is not in 0.0.19.
 - **Already JSON?** Use `.Ok { json }`, `c.push_json` and `web.json`; do not decode to encode again.
 - **Client capabilities** in the socket's URL are `c.param("clientCapabilities")`.
 
 ## 6. Contract types
 
-`contracts` generates types and codecs from `packages/contracts`. Until it lands, declare the few
-you need as private structs in the file that uses them, as `pkg/auth/http.blood` does, and replace
-them later. Do not start a second shared set.
+`pkg/contracts` is generated from `packages/contracts`; [CONTRACTS.md](CONTRACTS.md) says how to find a
+type and regenerate. A type that decodes or encodes differently from the TypeScript schema is a bug
+in the generator, not something to work around in a handler.
+
+The server config is assembled the same way everywhere: `environment.server_config` builds a
+`contracts.ServerConfig` with empty defaults, and each package fills its fields in
+`Contrib.config`. A package that owns settings, keybindings or providers replaces the defaults and
+lists the topics that carry its `ServerConfigStreamEvent`s.
 
 ## Build times
 
@@ -194,11 +206,11 @@ On the 8-core VM, Blood 0.0.19:
 
 | | |
 |---|---|
-| `blood check`, nothing cached | 13 s |
-| `blood check` after an edit in `core` / in a leaf | 1.5 s / 0.1 s |
-| `blood build server.main`, nothing cached | 37 s |
-| `blood build server.main` after an edit in `core` / in a leaf | 5.7 s / 5.9 s |
-| the same with `--dev`, after an edit in a leaf | 3.6 s (7 s cold) |
+| `blood check`, nothing cached | 16 s |
+| `blood check` after an edit in `core` / in a leaf | 1.8 s / 0.1 s |
+| `blood build server.main`, nothing cached | 40 s |
+| `blood build server.main` after an edit in `core` / in a leaf | 4.9 s / 5.9 s |
+| the same with `--dev`, after an edit in a leaf | 3.1 s (10 s cold) |
 
 An incremental build costs about the same wherever the edit is, because linking and the root's own
 code dominate. Building with an unchanged tree takes 0.1 s.

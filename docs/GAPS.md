@@ -1,5 +1,28 @@
 # Gaps
 
+## foundation (core, rpc, web, auth, environment, server)
+
+- **Database.** `db_interim` stands in for `db`: it makes only `auth_sessions` and `auth_pairing_links`, records no
+  migration, and cannot open a database the TypeScript server made. Replace it in `store`, `auth` and `server`.
+- **DPoP.** No proof checks, so proof-bound tokens and tickets are refused, `dpop-access-token` is not in the auth
+  descriptor and `accessTokenRenewal` is not advertised. Needs ES256 verification and replay markers.
+- **Auth routes.** Missing: `pairing-token`, pairing link and client revocation, T3 Connect devices, everything under
+  `/oauth/mcp`, `subscribeAuthAccess`, the reusable dev token and desktop bootstrap tokens. `Auth.revoke` exists and
+  closes a session's sockets, but only re-pairing a browser uses it.
+- **Client address.** `pkg/http` does not tell a handler who connected, so `client_ip_address` is known only from
+  `X-Forwarded-For`, and `--lan` (private networks only) cannot be enforced; the flag is refused as unknown.
+- **WebSocket compression** (`permessage-deflate`) is not negotiated and HTTP answers are not gzipped. Both cost
+  bandwidth on remote links, not correctness. `std.compress` has the codecs.
+- **IPv6.** `pkg/http` listens on IPv4 only; `--host ::1` is refused with a message.
+- **Defect texts** for undecodable payloads and invalid JSON are worded differently from Effect's.
+- **`serve` flags** not accepted: `--bootstrap-fd`, `--log-websocket-events`, `--tailscale-serve`, `--lan`,
+  `--completions`. `serve` prints the pairing URL but no QR code or app link.
+- **Startup.** No older-service check, legacy-owner check, managed policy, expired-upload sweep, no-copy-on-write
+  mark, tracing, OTLP export, analytics or `anonymous-id`. The lock file is not watched for being replaced.
+- **Server config** has empty `providers`, `keybindings` and `availableEditors` and default settings until the
+  packages that own them add a `Contrib` layer.
+- **Machine kind and label** are detected on Linux only.
+
 ## agentproc
 
 - Linux only: exit readiness uses `pidfd_open` and the fcntl constants are Linux's. macOS needs `EVFILT_PROC` and its own values.
