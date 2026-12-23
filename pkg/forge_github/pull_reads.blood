@@ -1,0 +1,1001 @@
+/// The read half of `GitHubPullRequestApi`.
+namespace forge_github
+
+const STATS_PER_DOCUMENT: u64 = 25
+const DIFF_MAX_BYTES: u64 = 8_388_608
+const WITHHELD_DIFF_MAX_BYTES: u64 = 33_554_432
+/// Withheld files are mostly minified bundles; megabyte lines would freeze the client's layout.
+const WITHHELD_LINE_UNITS: u64 = 1_000
+const DIFF_TIMEOUT_MS: u64 = 60_000
+const DIFF_FILE_MAX_BYTES: u64 = 1_048_576
+/// Larger pages make GitHub drop patches and report those files as 0/0.
+const DIFF_FILES_PER_PAGE: u64 = 30
+const FILE_PAGES: u64 = 5
+const THREAD_PAGES: u64 = 10
+const CONTEXT_PAGES: u64 = 10
+const SEARCH_MAX_ROWS: u64 = 100
+const LISTING_MAX_ROWS: u64 = 1_000
+const APPROVAL_LIMIT: u64 = 1_000
+const HOUR_MS: i64 = 3_600_000
+
+pub fn read_target(repo: forge.Repo, operation: str) -> Target { Target { host: repo.host.clone(), operation: operation.clone(), ctx: repo.ctx.clone() } }
+
+/// `parseRepositorySelector`
+pub fn owner_and_name(repository: str) -> (str, str) {
+    let parts = [p.clone() for p in repository.trim().split("/") if !p.is_empty()]
+    let n = parts.len()
+    (if n > 1 { parts[n - 2].clone() } else { "" }, if n > 0 { parts[n - 1].clone() } else { "" })
+}
+
+/// The `owner` and `name` variables every lookup starts with.
+pub fn repository_variables(repository: str) -> forge.Obj {
+    let (owner, name) = owner_and_name(repository)
+    let v = forge.jobj()
+    v.s("owner", owner)
+    v.s("name", name)
+    v
+}
+
+pub fn numbered_variables(repo: forge.Repo, number: i64) -> forge.Obj {
+    let v = repository_variables(repo.repository)
+    v.n("number", number)
+    v
+}
+
+pub fn optional_text(v: Option<str>) -> std.json.Value { match v { .Some(s) => forge.js(s), .None => .Null } }
+
+fn is_dotcom(host: str) -> bool { forge.ascii_lower(host) == "github.com" }
+
+priv fn part_char(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' }
+
+/// `owner/name` with nothing GitHub search or GraphQL could read as more than a repository.
+pub fn is_repository_selector(repository: str) -> bool {
+    let parts = repository.trim().split("/")
+    if parts.len() != 2 { return false }
+    for p in parts {
+        if p.is_empty() { return false }
+        for i in 0..p.len() { if !part_char(p.byte(i)) { return false } }
+    }
+    true
+}
+
+/// `pullRequestLookup`: a bad selector would fail a whole shared document, not just its own lookup.
+priv fn lookup_variables(repository: str, number: i64) -> Option<forge.Obj> {
+    if !is_repository_selector(repository) || number <= 0 || number > 2_147_483_647 { return .None }
+    let v = repository_variables(repository)
+    v.n("number", number)
+    .Some(v)
+}
+
+pub fn unaddressable(at: Target) -> ApiError { refusal(at, "A repository was named that GitHub cannot address.") }
+
+pub fn is_rate_limit(e: ApiError) -> bool { e.kind is .RateLimit }
+
+// Identity
+
+priv fn read_identity(host: str, credential: Credential) -> forge.RoutingIdentity needs { GitHubApi } fails { ApiError } {
+    let none = ApiError { kind: .Unreadable, host: host.clone(), operation: "getRoutingIdentity", message: "GitHub returned no login for the authenticated account." }
+    let user: std.json.Value = .Null
+    // Pinned, so an account switch cannot poison the cached answer.
+    match (try GitHubApi.rest(RestCall { host: host.clone(), operation: "getRoutingIdentity", path: "user", allow_reserve: .Some(true), pin: .Some(credential.clone()) })) {
+        .Ok(response) => { user = forge.parse_json(body_text(response)) ?? .Null }
+        .Err(e) => {
+            // The app sign-in's token may not read `user`.
+            if !(e.kind is .Response) || e.status != 403 { fail e.clone() }
+            let op = op_routing_identity_viewer()
+            let data = GitHubApi.graphql(GraphQlCall { host: host.clone(), operation: "getRoutingIdentity", query: op.document.clone(), operation_name: op.name.clone(), variables: forge.jobj().done(), allow_reserve: .Some(true), pin: .Some(credential.clone()) })?.data
+            let viewer = forge.jget(data, "viewer")
+            let v = forge.jobj()
+            v.v("id", forge.jget(viewer, "databaseId"))
+            v.v("login", forge.jget(viewer, "login"))
+            user = v.done()
+        }
+    }
+    let id = forge.jint(user, "id")
+    let login = pull_text(user, "login") ?? fail none
+    if id <= 0 { fail none }
+    forge.RoutingIdentity { account_id: "$id", viewer: login, credential_fingerprint: credential.fingerprint.clone() }
+}
+
+/// `captureVerifiedCredential`: who the credential is, asked once in ten minutes, and the credential
+/// remembered so calls whose `credential_scope` is its fingerprint use it and no other.
+pub fn verified_identity(repo: forge.Repo, for_repository: bool) -> forge.RoutingIdentity needs { GitHubApi, AppAccess, Kept } fails { ApiError } {
+    let host = if repo.host.is_empty() { "github.com" } else { forge.ascii_lower(repo.host) }
+    let held = if !repo.ctx.credential_scope.is_empty() || !for_repository || repo.repository.is_empty() {
+        GitHubApi.held_credential(host, repo.ctx, false)?
+    } else {
+        // A pinned credential is never handed on to another, so pick one that reaches the repository.
+        credential_for(host, repo.repository)?
+    }
+    let pin = Credential { source: "", ..held }
+    let key = "identity\n${pin.fingerprint}"
+    let gate = "gate $key"
+    Kept.enter(gate)
+    let found: Result<forge.RoutingIdentity, ApiError> = match Kept.note(key) {
+        .Some(text) => {
+            let v = forge.parse_json(text) ?? .Null
+            .Ok(forge.RoutingIdentity { account_id: forge.jtext(v, "accountId"), viewer: forge.jtext(v, "viewer"), credential_fingerprint: pin.fingerprint.clone() })
+        }
+        .None => {
+            let read = try read_identity(host, pin)
+            if read is .Ok(who) {
+                let v = forge.jobj()
+                v.s("accountId", who.account_id)
+                v.s("viewer", who.viewer)
+                Kept.keep(key, v.done().encode(), 600_000)
+            }
+            read.clone()
+        }
+    }
+    Kept.leave(gate)
+    match found {
+        .Ok(who) => {
+            GitHubApi.pin(pin)
+            who.clone()
+        }
+        .Err(e) => fail e.clone(),
+    }
+}
+
+// Lookups in one document
+
+/// `batchedRead`: a lookup GitHub cannot find is its own; anything else GraphQL says is unreadable.
+priv fn slice_error(at: Target, errors: Vec<GraphQlError>) -> ApiError {
+    if !is_not_found_only(errors) { return unreadable(at.host, at.operation) }
+    let said = describe_errors(errors)
+    ApiError { kind: .NotFound, host: at.host.clone(), operation: at.operation.clone(), message: "$NOT_FOUND GitHub said: ${joined(said, "; ")}", github_errors: said }
+}
+
+/// One document that runs `op` for every set of variables; equal sets run once and each fails alone.
+pub fn run_slices(at: Target, op: Operation, runs: Vec<std.json.Value>) -> Vec<Looked> needs { GitHubApi } {
+    let distinct: Vec<std.json.Value> = []
+    let seen: Map<str, u64> = Map.new()
+    let place: Vec<u64> = []
+    for r in runs {
+        let text = r.encode()
+        let index = seen.lookup(text) ?? distinct.len()
+        if index == distinct.len() {
+            seen.insert(text, index)
+            distinct.push(r.clone())
+        }
+        place.push(index)
+    }
+    let count = distinct.len()
+    let asked = try GitHubApi.graphql(GraphQlCall {
+        host: at.host.clone(),
+        operation: at.operation.clone(),
+        query: sliced_document(op, count),
+        operation_name: op.name.clone(),
+        variables: sliced_variables(distinct),
+        partial: true,
+        // The others in the document still want their answers.
+        ctx: forge.Ctx { cancel: .None, ..at.ctx.clone() },
+    })
+    let results: Vec<Looked> = []
+    match asked {
+        .Err(e) => {
+            let mine = if e.kind is .Response && !e.github_errors.is_empty() { unreadable(at.host, at.operation) } else { e.clone() }
+            for _ in 0..count { results.push(Looked { outcome: .Err(mine.clone()) }) }
+        }
+        .Ok(answer) => match split_slices(op, answer, count) {
+            .None => for _ in 0..count { results.push(Looked { outcome: .Err(if answer.errors.is_empty() { unreadable(at.host, at.operation) } else { slice_error(at, answer.errors) }) }) },
+            .Some(slices) => for s in slices {
+                let outcome: Result<std.json.Value, ApiError> = if !s.errors.is_empty() { .Err(slice_error(at, s.errors)) } else if !has_shape(s.data, op.shape) { .Err(unreadable(at.host, at.operation)) } else { .Ok(s.data.clone()) }
+                results.push(Looked { outcome })
+            },
+        },
+    }
+    [results[i].clone() for i in place]
+}
+
+/// Every lookup, 25 to a document and the documents side by side.
+priv fn run_lookups(at: Target, op: Operation, runs: Vec<std.json.Value>) -> Vec<Looked> needs { GitHubApi, std.tasks.Tasks } {
+    let chunks: Vec<Vec<std.json.Value>> = []
+    for i in 0..runs.len() {
+        if i % STATS_PER_DOCUMENT == 0 { chunks.push([]) }
+        chunks[i / STATS_PER_DOCUMENT].push(runs[i].clone())
+    }
+    let answers = std.tasks.par_map(chunks, { chunk => run_slices(at, op, chunk) })
+    let out: Vec<Looked> = []
+    for a in answers { for l in a { out.push(l.clone()) } }
+    out
+}
+
+/// One lookup that shares a document with others arriving within ten milliseconds under the same host and
+/// credential.
+priv fn batched(at: Target, op: Operation, run: std.json.Value) -> std.json.Value needs { GitHubApi, Kept } fails { ApiError } {
+    let key = "${op.name}\n${normalize_host(at.host)}\n${at.ctx.credential_scope}"
+    let ticket = Kept.join(key, run, STATS_PER_DOCUMENT)
+    if ticket.leads { Kept.settle(ticket.batch, run_slices(at, op, Kept.collect(ticket.batch))) }
+    match Kept.looked(ticket).outcome { .Ok(v) => v.clone(), .Err(e) => fail e.clone() }
+}
+
+pub fn read_summary(repo: forge.Repo, number: i64) -> forge.ChangeRequestSummary needs { GitHubApi, Kept } fails { ApiError } {
+    let at = read_target(repo, "getPullRequestSummary")
+    let v = lookup_variables(repo.repository, number) ?? fail unaddressable(at)
+    v.b("stacks", is_dotcom(repo.host))
+    let pr = pull_of(batched(at, op_pull_request_summary(), v.done())?)
+    if pr.is_null() { fail missing(repo.host, at.operation) }
+    pull_summary(pr)
+}
+
+/// `.None` makes the watch read the pull request in full.
+pub fn read_watch_fingerprint(repo: forge.Repo, number: i64) -> Option<forge.WatchFingerprint> needs { GitHubApi, Kept } fails { ApiError } {
+    let v = lookup_variables(repo.repository, number) ?? return .None
+    v.b("mergeQueue", is_dotcom(repo.host))
+    match (try batched(read_target(repo, "getPullRequestWatchFingerprint"), op_pull_request_watch_fingerprint(), v.done())) {
+        .Ok(data) => {
+            let pr = pull_of(data)
+            if pr.is_null() { .None } else { .Some(watch_fingerprint_of(pr)) }
+        }
+        .Err(e) => {
+            if e.kind is .NotFound && !e.github_errors.is_empty() { return .None }
+            fail e.clone()
+        }
+    }
+}
+
+pub fn read_stats(repo: forge.Repo, items: Vec<forge.RepositoryNumber>) -> Vec<forge.ChangeRequestStat> needs { GitHubApi, std.tasks.Tasks } fails { ApiError } {
+    let at = read_target(repo, "listPullRequestStats")
+    let runs: Vec<std.json.Value> = []
+    for item in items { runs.push((lookup_variables(item.repository, item.number) ?? fail unaddressable(at)).done()) }
+    if runs.is_empty() { return [] }
+    let out: Vec<forge.ChangeRequestStat> = []
+    let answers = run_lookups(at, op_pull_request_stats(), runs)
+    for i in 0..items.len() {
+        match answers[i].outcome {
+            .Ok(data) => {
+                let pr = pull_of(data)
+                if !pr.is_null() { out.push(forge.ChangeRequestStat { repository: items[i].repository.clone(), number: items[i].number, additions: forge.jint(pr, "additions"), deletions: forge.jint(pr, "deletions") }) }
+            }
+            .Err(e) => if !(e.kind is .NotFound) || e.github_errors.is_empty() { fail e.clone() },
+        }
+    }
+    out
+}
+
+// Listings
+
+priv fn qualifier_value(value: str) -> str { "\"${value.replace("\"", "").trim()}\"" }
+
+/// `filterQualifiers`
+priv fn filter_qualifiers(filters: Option<contracts.PullRequestListFilters>, viewer: str) -> Vec<str> {
+    let f = filters ?? return []
+    let out: Vec<str> = []
+    // Commas within a qualifier mean OR to GitHub.
+    for group in f.labels ?? [] { if !group.is_empty() { out.push("label:${joined([qualifier_value(l) for l in group], ",")}") } }
+    for l in f.excluded_labels ?? [] { out.push("-label:${qualifier_value(l)}") }
+    if f.author is .Some(author) { out.push("author:${qualifier_value(forge.author_filter(author, viewer))}") }
+    if f.draft is .Some(d) { out.push("draft:${if d is .Only { "true" } else { "false" }}") }
+    if f.review is .Some(r) {
+        let wanted: str = match r { .Approved => "approved", .ChangesRequested => "changes_requested", .ReviewRequired => "required", .None => "none" }
+        out.push("review:$wanted")
+    }
+    if f.checks is .Some(c) { out.push("status:${if c is .Passing { "success" } else { "failure" }}") }
+    out
+}
+
+/// `searchQuery`; `.None` when a repository could inject a qualifier.
+pub fn listing_search_query(repositories: Vec<str>, q: forge.ListQuery) -> Option<str> {
+    if repositories.is_empty() { return .None }
+    for r in repositories { if !is_repository_selector(r) { return .None } }
+    let parts: Vec<str> = ["is:pr"]
+    match q.state {
+        .All => {}
+        .Open => parts.push("is:open"),
+        .Closed => parts.push("is:closed is:unmerged"),
+        .Merged => parts.push("is:merged"),
+    }
+    match q.involvement {
+        .All => {}
+        .Authored => parts.push("author:${q.viewer}"),
+        .Reviewing => parts.push("review-requested:${q.viewer}"),
+    }
+    let text: str = (q.query ?? "").trim()
+    if !text.is_empty() { parts.push(search_phrase(text)) }
+    if q.cursor is .Some(c) { parts.push("updated:<=${c.updated_before}") }
+    for f in filter_qualifiers(q.filters, q.viewer) { parts.push(f.clone()) }
+    parts.push("sort:updated-desc")
+    for r in repositories { parts.push("repo:${r.trim()}") }
+    .Some(joined(parts, " "))
+}
+
+priv fn holds_label(labels: Vec<contracts.IssueLabel>, wanted: str) -> bool {
+    let w = forge.ascii_lower(wanted.trim())
+    for l in labels { if forge.ascii_lower(l.name.trim()) == w { return true } }
+    false
+}
+
+/// `matchesFilters`
+priv fn matches_filters(item: forge.ChangeRequest, filters: Option<contracts.PullRequestListFilters>, viewer: str) -> bool {
+    let f = filters ?? return true
+    if f.draft is .Some(d) && item.is_draft != (d is .Only) { return false }
+    if f.review is .Some(r) {
+        let wanted: Option<contracts.PullRequestReviewDecision> = match r { .Approved => .Some(.Approved), .ChangesRequested => .Some(.ChangesRequested), .ReviewRequired => .Some(.ReviewRequired), .None => .None }
+        if item.review_decision != wanted { return false }
+    }
+    if f.checks is .Some(c) && item.checks_state != .Some(if c is .Passing { contracts.PullRequestChecksState.Passing } else { contracts.PullRequestChecksState.Failing }) { return false }
+    for group in f.labels ?? [] {
+        let any = false
+        for l in group { if holds_label(item.labels, l) { any = true } }
+        if !any { return false }
+    }
+    for l in f.excluded_labels ?? [] { if holds_label(item.labels, l) { return false } }
+    if f.author is .Some(author) {
+        let who = item.author ?? return false
+        if forge.ascii_lower(who.login) != forge.ascii_lower(forge.author_filter(author, viewer)) { return false }
+    }
+    true
+}
+
+/// `matchesUnsortedListing`: the listing cannot search, so its rows are filtered here.
+priv fn matches_listing(row: PullRow, q: forge.ListQuery) -> bool {
+    let state_fits = match q.state { .All => true, .Open => row.item.state is .Open, .Closed => row.item.state is .Closed, .Merged => row.item.state is .Merged }
+    if !state_fits { return false }
+    let me = forge.ascii_lower(q.viewer)
+    let involved = match q.involvement {
+        .All => true,
+        .Authored => match row.item.author { .Some(a) => forge.ascii_lower(a.login) == me, .None => false },
+        .Reviewing => {
+            let asked = row.team_requested
+            for l in row.item.review_request_logins { if forge.ascii_lower(l) == me { asked = true } }
+            asked
+        }
+    }
+    involved && matches_filters(row.item, q.filters, q.viewer)
+}
+
+priv struct Collected { priv rows: Vec<PullRow>, priv raw_count: u64, priv truncated: bool }
+
+/// `collect`: pages of up to a hundred until `rows` arrived, each asking only for what is missing. A
+/// cursor GitHub repeats counts as cut short.
+priv fn collect_rows(rows: u64, page: (Option<str>, u64) -> PullRows from { page } fails E) -> Collected fails E {
+    let out = Collected { rows: [], raw_count: 0, truncated: false }
+    let seen: Set<str> = Set.new()
+    let after: Option<str> = .None
+    loop {
+        let read = page(after, rows - std.num.min<u64>(out.raw_count, rows))?
+        out.raw_count += read.raw_count
+        for r in read.rows { out.rows.push(r.clone()) }
+        let next: str = (read.end_cursor ?? break).clone()
+        if seen.contains(next) || out.raw_count >= rows {
+            out.truncated = true
+            break
+        }
+        let _ = seen.insert(next.clone())
+        after = .Some(next)
+    }
+    out
+}
+
+priv fn page_rows(rows: u64) -> i64 { std.num.clamp<u64>(rows, 1, SEARCH_MAX_ROWS).to_i64() }
+
+priv fn search_page(at: Target, query: str, after: Option<str>, rows: u64, stacks: bool, stats: bool) -> PullRows needs { GitHubApi } fails { ApiError } {
+    let v = forge.jobj()
+    v.s("q", query)
+    v.n("first", page_rows(rows))
+    v.v("after", optional_text(after))
+    v.b("stacks", stacks)
+    v.b("stats", stats)
+    pull_rows(forge.jget(gql(at, op_pull_request_search(), v.done())?, "search"))
+}
+
+priv fn listing_page(at: Target, repository: str, state: contracts.PullRequestListState, after: Option<str>, rows: u64) -> PullRows needs { GitHubApi } fails { ApiError } {
+    let v = repository_variables(repository)
+    let states: Vec<str> = match state { .All => ["OPEN", "CLOSED", "MERGED"], .Open => ["OPEN"], .Closed => ["CLOSED", "MERGED"], .Merged => ["MERGED"] }
+    v.v("states", forge.jstrs(states))
+    v.n("first", page_rows(rows))
+    v.v("after", optional_text(after))
+    v.b("stacks", false)
+    v.b("stats", true)
+    pull_rows(forge.jpath(gql(at, op_pull_request_list(), v.done())?, "repository.pullRequests"))
+}
+
+pub struct Listed { pub rows: Vec<PullRow> = [], pub truncated: bool = false, pub continues: bool = false }
+
+priv fn is_seen(item: forge.ChangeRequest, repository: str, cursor: Option<forge.ListCursor>) -> bool {
+    let c = cursor ?? return false
+    if item.updated_at != c.updated_before { return false }
+    for s in c.seen_at { if s.number == item.number && (repository.is_empty() || forge.ascii_lower(s.repository.trim()) == forge.ascii_lower(repository.trim())) { return true } }
+    false
+}
+
+priv fn first_rows(rows: Vec<PullRow>, limit: u64) -> Vec<PullRow> { rows.slice(0, std.num.min<u64>(rows.len(), limit)) }
+
+/// GitHub's search in `updated` order.
+priv fn read_searched(at: Target, query: str, q: forge.ListQuery) -> Listed needs { GitHubApi } fails { ApiError } {
+    let limit = q.limit.to_u64()
+    // Search cannot leave numbers out, so the rows already delivered at the boundary come back first;
+    // read past them so they do not use up the limit.
+    let seen: u64 = match q.cursor { .Some(c) => c.seen_at.len(), .None => 0 }
+    let got = collect_rows(limit + 1 + seen, { after, rows => search_page(at, query, after, rows, false, true)? })?
+    let kept = [r.clone() for r in got.rows if !is_seen(r.item, "", q.cursor)]
+    Listed { truncated: got.truncated || got.raw_count - (got.rows.len() - kept.len()) > limit, rows: first_rows(kept, limit), continues: true }
+}
+
+/// The repository's own listing, filtered here and read deeper until enough rows fit.
+priv fn read_listing(at: Target, repository: str, q: forge.ListQuery) -> Listed needs { GitHubApi } fails { ApiError } {
+    let limit = q.limit.to_u64()
+    let most = std.num.max<u64>(limit + 1, LISTING_MAX_ROWS)
+    let wanted = limit + 1
+    loop {
+        let got = collect_rows(wanted, { after, rows => listing_page(at, repository, q.state, after, rows)? })?
+        let kept = [r.clone() for r in got.rows if matches_listing(r, q)]
+        if kept.len() < limit && got.raw_count >= wanted && wanted < most {
+            wanted = std.num.min<u64>(wanted * 2, most)
+            continue
+        }
+        break Listed { truncated: got.truncated || kept.len() > limit || got.raw_count >= wanted, rows: first_rows(kept, limit), continues: false }
+    }
+}
+
+priv fn with_stacks(repo: forge.Repo, listed: Listed) -> Listed needs { GitHubApi, std.tasks.Tasks } {
+    let runs: Vec<std.json.Value> = []
+    let place: Vec<u64> = []
+    for i in 0..listed.rows.len() {
+        if lookup_variables(repo.repository, listed.rows[i].item.number) is .Some(v) {
+            runs.push(v.done())
+            place.push(i)
+        }
+    }
+    if runs.is_empty() { return listed.clone() }
+    let out = listed.clone()
+    let answers = run_lookups(read_target(repo, "listPullRequestStackMemberships"), op_pull_request_stack_membership(), runs)
+    for i in 0..place.len() {
+        // A listing without stack badges is better than none.
+        if answers[i].outcome is .Ok(data) { out.rows[place[i]].item.stack = stack_membership(pull_of(data)) }
+    }
+    out
+}
+
+pub fn read_list(repo: forge.Repo, q: forge.ListQuery) -> Listed needs { GitHubApi, std.tasks.Tasks } fails { ApiError } {
+    let at = read_target(repo, "listPullRequests")
+    let query = listing_search_query([repo.repository.clone()], q) ?? fail unaddressable(at)
+    // One personal credential for the whole read, so a token changed in between does not split it and a
+    // repository it cannot see names it. The app keeps its fallback.
+    let held = GitHubApi.held_credential(repo.host, repo.ctx, false)?
+    if !held.source.is_empty() && held.source != "app" {
+        GitHubApi.pin(held)
+        at.ctx.credential_scope = held.fingerprint.clone()
+    }
+    // Repositories search does not index silently return nothing, and search can fail while the listing
+    // answers. The listing cannot apply a text query or a cursor.
+    let listing_serves = q.cursor.is_none() && (q.query ?? "").trim().is_empty()
+    let listed: Listed = match (try read_searched(at, query, q)) {
+        .Ok(l) => if l.rows.is_empty() && listing_serves { read_listing(at, repo.repository, q)? } else { l.clone() },
+        .Err(e) => {
+            if !listing_serves || !(e.kind is .Response) || e.status < 500 { fail e.clone() }
+            read_listing(at, repo.repository, q)?
+        }
+    }
+    if !is_dotcom(repo.host) || listed.rows.is_empty() { return listed }
+    with_stacks(forge.Repo { ctx: at.ctx.clone(), ..repo.clone() }, listed)
+}
+
+pub fn read_across(repo: forge.Repo, repositories: Vec<str>, q: forge.ListQuery) -> Listed needs { GitHubApi } fails { ApiError } {
+    let at = read_target(repo, "searchPullRequests")
+    let query = listing_search_query(repositories, q) ?? fail unaddressable(at)
+    let limit = q.limit.to_u64()
+    let seen: u64 = match q.cursor { .Some(c) => c.seen_at.len(), .None => 0 }
+    let stacks = is_dotcom(repo.host)
+    let out = Listed { continues: true }
+    let ended_short = false
+    let raw_count: u64 = 0
+    let wanted = std.num.min<u64>(limit + 1, SEARCH_MAX_ROWS) + seen
+    let met: Set<str> = Set.new()
+    let after: Option<str> = .None
+    let rows: Vec<PullRow> = []
+    loop {
+        let left = wanted - std.num.min<u64>(raw_count, wanted)
+        let read = search_page(at, query, after, left, stacks, false)?
+        raw_count += read.raw_count
+        for r in read.rows { if r.repository.is_some() { rows.push(r.clone()) } }
+        let next: str = (read.end_cursor ?? break).clone()
+        // A short page that says it has more is where this read stops, not a gap to read past.
+        if read.raw_count < page_rows(left).to_u64() {
+            ended_short = true
+            break
+        }
+        if met.contains(next) || raw_count >= wanted {
+            out.truncated = true
+            break
+        }
+        let _ = met.insert(next.clone())
+        after = .Some(next)
+    }
+    let kept = [r.clone() for r in rows if !is_seen(r.item, r.repository ?? "", q.cursor)]
+    out.truncated = out.truncated || ended_short || raw_count - (rows.len() - kept.len()) > limit
+    out.rows = first_rows(kept, limit)
+    out
+}
+
+// Detail
+
+priv fn is_missing_pull_ref(e: GraphQlError) -> bool { e.type_ == "NOT_FOUND" && path_text(e.path ?? []) == "repository.pullRequest.baseRef.compare" }
+
+/// `isRefusedRequestedReviewersOnly`'s own half: a requested team the viewer may not see.
+priv fn is_refused_reviewer(e: GraphQlError) -> bool {
+    let path = e.path ?? return false
+    if e.type_ != "FORBIDDEN" || path.len() != 6 || !path[4].is_number() { return false }
+    path_text(path.slice(0, 4)) == "repository.pullRequest.reviewRequests.nodes" && (path[5].as_str() ?? "") == "requestedReviewer"
+}
+
+/// `readRequestedReviewers`: GitHub refuses a reviewer list holding a team the viewer cannot see. The
+/// refusal is remembered for ten minutes, so later reads go straight to the one without reviewers.
+/// Also `toleratingMissingPullRef`: GitHub can lack `refs/pull/<n>/head`, which only leaves the
+/// comparison unknown.
+priv fn ask_with_reviewers(at: Target, repo: forge.Repo, number: i64, op: Operation, wanted: i64, reserve: bool, variables: i64 -> std.json.Value from { variables }) -> std.json.Value needs { GitHubApi, Kept } fails { ApiError } {
+    let host = normalize_host(repo.host)
+    let fingerprint = GitHubApi.held_credential(host, repo.ctx, false)?.fingerprint
+    let key = "refused\n$fingerprint\n${forge.ascii_lower(repo.repository)}\n$number"
+    let first = if Kept.note(key).is_some() { 0 } else { wanted }
+    let call = GraphQlCall {
+        host,
+        operation: at.operation.clone(),
+        query: op.document.clone(),
+        operation_name: op.name.clone(),
+        variables: variables(first),
+        allow_reserve: if reserve { .Some(true) } else { .None },
+        ctx: at.ctx.clone(),
+        partial: true,
+    }
+    let answer = GitHubApi.graphql(call)?
+    if first > 0 && answer.status == 200 && !answer.errors.is_empty() {
+        let refused = false
+        let only = true
+        for e in answer.errors {
+            if is_refused_reviewer(e) { refused = true } else if !is_missing_pull_ref(e) { only = false }
+        }
+        if refused && only {
+            Kept.keep(key, "", 600_000)
+            call.variables = variables(0)
+            answer = GitHubApi.graphql(call)?
+        }
+    }
+    for e in answer.errors { if answer.status != 200 || !is_missing_pull_ref(e) { fail response_error(call, answer) } }
+    if !has_shape(answer.data, op.shape) { fail (if answer.errors.is_empty() { unreadable(repo.host, at.operation) } else { response_error(call, answer) }) }
+    answer.data
+}
+
+/// `readAllCheckContexts`: every context of a rollup the detail read cut at its first hundred. Each page
+/// names the head it read, so a push in between fails rather than mixing two revisions.
+priv fn read_all_contexts(at: Target, repo: forge.Repo, number: i64, pr: std.json.Value, reserve: bool) -> (Vec<CheckRead>, bool) needs { GitHubApi } fails { ApiError } {
+    let head = forge.jtext(pr, "headRefOid")
+    let first = contexts_of(pr)
+    let reads = read_checks_of(nodes_in(first))
+    let after = pull_next(first)
+    if after.is_none() { return (reads, true) }
+    let page: u64 = 1
+    while after is .Some(cursor) && page < CONTEXT_PAGES {
+        let v = numbered_variables(repo, number)
+        v.b("required", is_dotcom(repo.host))
+        v.s("after", cursor)
+        let next = pull_of(gql(at, op_pull_request_check_contexts(), v.done(), reserve)?)
+        if next.is_null() || forge.jtext(next, "headRefOid") != head { fail unreadable(repo.host, at.operation) }
+        let contexts = contexts_of(next)
+        let following = pull_next(contexts)
+        if following == .Some(cursor.clone()) { return (reads, true) }
+        for c in read_checks_of(nodes_in(contexts)) { reads.push(c.clone()) }
+        after = following
+        page += 1
+    }
+    (reads, after.is_some())
+}
+
+pub fn read_core(repo: forge.Repo, number: i64) -> PullCore needs { GitHubApi, Kept } fails { ApiError } {
+    let at = read_target(repo, "getPullRequestDetail")
+    let reserve = repo.ctx.interactive
+    let data = ask_with_reviewers(at, repo, number, op_pull_request_core(), 100, reserve, { reviewers => core_variables(repo, number, reviewers) })?
+    let core = pull_core(data) ?? fail missing(repo.host, at.operation)
+    if core.checks_truncated {
+        let (reads, truncated) = read_all_contexts(at, repo, number, pull_of(data), reserve)?
+        core.checks = checks_of(reads)
+        core.summary.checks_state = checks_state_of(reads)
+        core.checks_truncated = truncated
+    }
+    core
+}
+
+priv fn core_variables(repo: forge.Repo, number: i64, reviewers: i64) -> std.json.Value {
+    let v = numbered_variables(repo, number)
+    v.s("headRef", "refs/pull/$number/head")
+    // Older Enterprise servers may lack `isRequired`.
+    v.b("required", is_dotcom(repo.host))
+    v.n("requestedReviewers", reviewers)
+    v.b("mergeQueue", is_dotcom(repo.host))
+    v.done()
+}
+
+/// The head's workflow runs a conditional read already holds.
+pub struct KnownRuns { pub head_sha: str, pub runs: Vec<std.json.Value> }
+
+priv fn approval_refused(at: Target, message: str) -> ApiError { refusal(at, message) }
+
+priv fn is_only_open_head(at: Target, repo: forge.Repo, number: i64, core: PullCore) needs { GitHubApi } fails { ApiError } {
+    let heads: Vec<std.json.Value> = []
+    let after: Option<str> = .None
+    let truncated = false
+    loop {
+        let v = repository_variables(repo.repository)
+        v.s("head", core.summary.head_branch)
+        if after is .Some(cursor) { v.s("after", cursor) }
+        let page = forge.jpath(gql(at, op_pull_request_heads(), v.done(), true)?, "repository.pullRequests")
+        for n in nodes_in(page) { heads.push(n.clone()) }
+        let next = pull_next(page)
+        if next.is_none() { break }
+        if heads.len() > APPROVAL_LIMIT || next == after {
+            truncated = true
+            break
+        }
+        after = next
+    }
+    if truncated || heads.len() > APPROVAL_LIMIT { fail approval_refused(at, "GitHub returned more than $APPROVAL_LIMIT pull requests for this head branch.") }
+    let owner = forge.ascii_lower(core.head_repository_owner ?? "")
+    let head = core.head_sha ?? ""
+    let exact = [forge.jint(h, "number") for h in heads if forge.jtext(h, "headRefOid") == head && forge.jflag(h, "isCrossRepository") == core.is_cross_repository && forge.ascii_lower(forge.jtext(forge.jget(h, "headRepositoryOwner"), "login").trim()) == owner]
+    if exact.len() != 1 || exact[0] != number { fail approval_refused(at, "The head revision matched ${exact.len()} pull requests instead of uniquely matching #$number.") }
+}
+
+priv fn action_required_runs(at: Target, repo: forge.Repo, head_sha: str, branch: str, known: Option<KnownRuns>) -> Vec<WorkflowRun> needs { GitHubApi } fails { ApiError } {
+    if known is .Some(k) && k.head_sha == head_sha {
+        // Maintainer-gated runs can report completed/action_required.
+        return [workflow_run(r) for r in k.runs if (forge.jtext(r, "conclusion") == "action_required" || forge.jtext(r, "status") == "action_required") && forge.jtext(r, "head_branch") == branch]
+    }
+    let (owner, name) = owner_and_name(repo.repository)
+    let runs: Vec<WorkflowRun> = []
+    let page: u64 = 1
+    while runs.len() <= APPROVAL_LIMIT {
+        let body = match (try rest_call(at, "GET", "repos/$owner/$name/actions/runs?head_sha=${forge.encode_component(head_sha)}&branch=${forge.encode_component(branch)}&event=pull_request&status=action_required&per_page=100&page=$page")) {
+            .Ok(text) => text.clone(),
+            .Err(_) => fail unreadable(repo.host, at.operation),
+        }
+        let read = workflow_runs(body) ?? fail unreadable(repo.host, at.operation)
+        for r in read { runs.push(workflow_run(r)) }
+        if read.len() < 100 { break }
+        page += 1
+    }
+    runs
+}
+
+/// `listWorkflowRunsRequiringApproval`: refused unless this pull request is the only open one on its head,
+/// since GitHub ties a run to a branch rather than to a pull request.
+pub fn read_approvals(repo: forge.Repo, number: i64, core: PullCore, known: Option<KnownRuns> = .None) -> Vec<WorkflowRun> needs { GitHubApi, std.tasks.Tasks } fails { ApiError } {
+    let at = read_target(repo, "listWorkflowRunsRequiringApproval")
+    let head = core.head_sha ?? ""
+    let (_, runs) = all { is_only_open_head(at, repo, number, core)?, action_required_runs(at, repo, head, core.summary.head_branch, known)? }
+    if runs.len() > APPROVAL_LIMIT { fail approval_refused(at, "GitHub returned more than $APPROVAL_LIMIT workflow runs awaiting approval.") }
+    let out: Vec<WorkflowRun> = []
+    for r in runs {
+        if r.pull_requests.is_empty() {
+            if !core.is_cross_repository { fail unreadable(repo.host, at.operation) }
+            out.push(r.clone())
+        } else if r.pull_requests.contains(number) {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+/// `revalidatedRestRead`: the last ETag and body of each polled read, so an unchanged answer comes back as a
+/// 304, which GitHub does not charge. Keyed by credential, so a validator never revalidates another
+/// account's body.
+priv fn revalidated(at: Target, path: str) -> str needs { GitHubApi, Kept } fails { ApiError } {
+    let host = normalize_host(at.host)
+    let held = GitHubApi.held_credential(host, at.ctx, false)?
+    let key = "etag\n${held.fingerprint}\n$host\n$path"
+    let previous = Kept.note(key)
+    let etag: str = ""
+    let body: str = ""
+    if previous is .Some(text) {
+        let end: u64 = text.find("\n") ?? text.len()
+        etag = text[0..end].clone()
+        body = text[std.num.min<u64>(end + 1, text.len())..].clone()
+    }
+    let response = GitHubApi.rest(RestCall { host, operation: at.operation.clone(), path: path.clone(), if_none_match: if previous.is_some() { .Some(etag) } else { .None }, ctx: at.ctx.clone(), pin: .Some(Credential { source: "", ..held }) })?
+    if response.status == 304 && previous is .Some(text) {
+        Kept.keep(key, text, HOUR_MS)
+        return body
+    }
+    let fresh = body_text(response)
+    match forge.trimmed(response.header("etag")) { .Some(tag) => Kept.keep(key, "$tag\n$fresh", HOUR_MS), .None => Kept.drop_note(key) }
+    fresh
+}
+
+/// `listUnfinishedWorkflowRuns`: the latest hundred, which can have no check runs on the head yet.
+pub fn read_unfinished_runs(repo: forge.Repo, head_sha: str) -> Vec<WorkflowRun> needs { GitHubApi, Kept } fails { ApiError } {
+    let at = read_target(repo, "listUnfinishedWorkflowRuns")
+    let (owner, name) = owner_and_name(repo.repository)
+    let runs = workflow_runs(revalidated(at, "repos/$owner/$name/actions/runs?head_sha=${forge.encode_component(head_sha)}&per_page=100")?) ?? fail unreadable(repo.host, at.operation)
+    [workflow_run(r) for r in runs if is_unfinished_run(r)]
+}
+
+pub fn read_stack_of(repo: forge.Repo, number: i64, include_details: bool) -> Option<forge.Stack> needs { GitHubApi, Kept } fails { ApiError } {
+    match (try stack_with_details(repo, number, include_details)) {
+        .Ok(stack) => stack.clone(),
+        // 404 means stacks are unsupported; other failures keep the stacks already synced.
+        .Err(e) => {
+            if !(e.kind is .NotFound) { fail e.clone() }
+            .None
+        }
+    }
+}
+
+priv fn stack_with_details(repo: forge.Repo, number: i64, include_details: bool) -> Option<forge.Stack> needs { GitHubApi, Kept } fails { ApiError } {
+    let at = read_target(repo, "getPullRequestStack")
+    let (owner, name) = owner_and_name(repo.repository)
+    let found = read_stack(revalidated(at, "repos/$owner/$name/stacks?pull_request=$number")?) ?? fail unreadable(repo.host, at.operation)
+    let stack = found ?? return .None
+    if !include_details { return .Some(stack) }
+    read_stack("[${rest_call(at, "GET", "repos/$owner/$name/stacks/${stack.number}")?}]") ?? fail unreadable(repo.host, at.operation)
+}
+
+pub fn read_preview(repo: forge.Repo, number: i64) -> contracts.PullRequestPreview needs { GitHubApi } fails { ApiError } {
+    let at = read_target(repo, "getPullRequestPreview")
+    let pr = pull_of(gql(at, op_pull_request_preview(), numbered_variables(repo, number).done())?)
+    if pr.is_null() { fail missing(repo.host, at.operation) }
+    contracts.PullRequestPreview {
+        project_id: contracts.ProjectId { value: "" },
+        repository: "",
+        number: forge.jint(pr, "number"),
+        title: forge.jtext(pr, "title"),
+        url: forge.jtext(pr, "url"),
+        author: pull_actor(forge.jget(pr, "author")),
+        state: pull_state_of(forge.jtext(pr, "state"), .None),
+        is_draft: forge.jflag(pr, "isDraft"),
+        created_at: forge.jtext(pr, "createdAt"),
+    }
+}
+
+/// `getViewerAccess`
+pub fn read_access(repo: forge.Repo, number: i64, reserve: bool) -> PullAccess needs { GitHubApi } fails { ApiError } {
+    let at = read_target(repo, "getViewerAccess")
+    let repository = forge.jget(gql(at, op_viewer_permissions(), numbered_variables(repo, number).done(), reserve)?, "repository")
+    if repository.is_null() { fail missing(repo.host, at.operation) }
+    pull_access(repository)
+}
+
+// Conversation
+
+pub struct Remarks { pub author: Option<contracts.IssueActor>, pub comments: Vec<contracts.PullRequestComment> = [], pub commits: Vec<contracts.PullRequestCommit> = [], pub truncated: bool = false }
+
+priv fn remarks_at(at: Target, repo: forge.Repo, number: i64, first: bool, comments: (bool, Option<str>), reviews: (bool, Option<str>)) -> RemarksPage needs { GitHubApi } fails { ApiError } {
+    let v = numbered_variables(repo, number)
+    v.b("head", first)
+    v.b("withComments", comments.0)
+    v.v("commentsAfter", optional_text(comments.1))
+    v.b("withReviews", reviews.0)
+    v.v("reviewsAfter", optional_text(reviews.1))
+    remarks_page(gql(at, op_pull_request_activity(), v.done())?) ?? fail missing(repo.host, at.operation)
+}
+
+priv fn later_remarks(at: Target, repo: forge.Repo, number: i64, first: RemarksPage) -> RemarksPage needs { GitHubApi } fails { ApiError } {
+    let out = RemarksPage { author: .None, next_comments: first.next_comments.clone(), next_reviews: first.next_reviews.clone() }
+    let page: u64 = 1
+    while page < THREAD_PAGES && (out.next_comments.is_some() || out.next_reviews.is_some()) {
+        let read = remarks_at(at, repo, number, false, (out.next_comments.is_some(), out.next_comments.clone()), (out.next_reviews.is_some(), out.next_reviews.clone()))?
+        for r in read.remarks { out.remarks.push(r.clone()) }
+        out.next_comments = read.next_comments.clone()
+        out.next_reviews = read.next_reviews.clone()
+        page += 1
+    }
+    out
+}
+
+priv fn read_commit_stats(at: Target, ids: Vec<str>) -> Map<str, CommitStat> needs { GitHubApi } {
+    if ids.is_empty() { return Map.new() }
+    let v = forge.jobj()
+    v.v("ids", forge.jstrs(ids))
+    match (try gql(at, op_pull_request_commit_stats(), v.done())) { .Ok(data) => commit_stats_of(data), .Err(_) => Map.new() }
+}
+
+/// `getPullRequestActivity`
+pub fn read_remarks(repo: forge.Repo, number: i64) -> Remarks needs { GitHubApi, std.tasks.Tasks } fails { ApiError } {
+    let at = read_target(repo, "getPullRequestActivity")
+    let first = remarks_at(at, repo, number, true, (true, .None), (true, .None))?
+    let (later, stats) = all { later_remarks(at, repo, number, first)?, read_commit_stats(at, first.plain_commit_ids) }
+    let comments = first.remarks.clone()
+    for r in later.remarks { comments.push(r.clone()) }
+    sort_comments(mut comments)
+    let commits: Vec<contracts.PullRequestCommit> = []
+    for c in first.commits { commits.push(with_stat(c, stats.lookup(c.oid.clone()))) }
+    Remarks { author: first.author.clone(), comments, commits, truncated: later.next_comments.is_some() || later.next_reviews.is_some() }
+}
+
+pub fn with_stat(commit: contracts.PullRequestCommit, stat: Option<CommitStat>) -> contracts.PullRequestCommit {
+    let out = commit.clone()
+    if stat is .Some(s) {
+        out.additions = .Some(s.additions)
+        out.deletions = .Some(s.deletions)
+        if s.changed_files.is_some() { out.changed_files = s.changed_files }
+    }
+    out
+}
+
+/// `listReviewThreadComments`
+pub fn read_threads(repo: forge.Repo, number: i64) -> ThreadsRead needs { GitHubApi, Kept } fails { ApiError } {
+    let at = read_target(repo, "listReviewThreadComments")
+    let data = ask_with_reviewers(at, repo, number, op_review_threads(), 50, false, { reviewers => threads_variables(repo, number, reviewers) })?
+    let out = first_threads(data) ?? fail missing(repo.host, at.operation)
+    let page: u64 = 1
+    // Later pages carry the threads alone; what belongs to the whole pull request comes from the first.
+    while page < THREAD_PAGES && out.page.next is .Some(cursor) {
+        let v = numbered_variables(repo, number)
+        v.s("after", cursor)
+        let later = later_threads(gql(at, op_review_thread_pages(), v.done())?) ?? fail missing(repo.host, at.operation)
+        for t in later.threads { out.page.threads.push(t.clone()) }
+        out.page.people.join(later.people)
+        out.page.next = later.next.clone()
+        page += 1
+    }
+    let after = out.next_dismissal.clone()
+    let seen: Set<str> = Set.new()
+    while after is .Some(cursor) && seen.len() < THREAD_PAGES && !seen.contains(cursor) {
+        let _ = seen.insert(cursor.clone())
+        let v = numbered_variables(repo, number)
+        v.s("after", cursor)
+        let items = forge.jget(pull_of(gql(at, op_review_dismissals(), v.done())?), "timelineItems")
+        if items.is_null() { fail missing(repo.host, at.operation) }
+        read_dismissals(items, mut out.dismissals)
+        after = pull_next(items)
+    }
+    out
+}
+
+priv fn threads_variables(repo: forge.Repo, number: i64, reviewers: i64) -> std.json.Value {
+    let v = numbered_variables(repo, number)
+    v.n("requestedReviewers", reviewers)
+    v.done()
+}
+
+pub fn read_thread_comments(repo: forge.Repo, number: i64, thread_id: str, cursor: str) -> contracts.PullRequestThreadCommentsResult needs { GitHubApi } fails { ApiError } {
+    let at = read_target(repo, "getReviewThreadComments")
+    let v = numbered_variables(repo, number)
+    v.s("threadId", thread_id)
+    v.s("after", cursor)
+    thread_comments_page(gql(at, op_review_thread_comments(), v.done())?) ?? fail refusal(at, "The named subject did not belong to the named pull request.")
+}
+
+// Files
+
+priv fn files_page(repo: forge.Repo, number: i64, commit: Option<str>, page: u64) -> forge.DiffSlice needs { GitHubApi } fails { ApiError } {
+    let (owner, name) = owner_and_name(repo.repository)
+    let paging = "per_page=$DIFF_FILES_PER_PAGE&page=$page"
+    let path = match commit { .Some(sha) => "repos/$owner/$name/commits/$sha?$paging", .None => "repos/$owner/$name/pulls/$number/files?$paging" }
+    let response = GitHubApi.rest(RestCall { host: repo.host.clone(), operation: "getPullRequestDiff", path, max_bytes: DIFF_MAX_BYTES, timeout_ms: DIFF_TIMEOUT_MS, ctx: repo.ctx.clone() })?
+    if response.truncated { fail unreadable(repo.host, "getPullRequestDiff") }
+    let v = forge.parse_json(body_text(response)) ?? fail unreadable(repo.host, "getPullRequestDiff")
+    let shape = if commit.is_some() { "{files~?[*,}" } else { "[*" }
+    if !has_shape(v, shape) { fail unreadable(repo.host, "getPullRequestDiff") }
+    let files = files_patch(if commit.is_some() { forge.jlist_at(v, "files") } else { forge.jitems(v) })
+    forge.DiffSlice {
+        patch: files.patch,
+        truncated: files.truncated,
+        // Rows that did not decode still count, so they cannot end the paging early.
+        next_cursor: if files.raw_count >= DIFF_FILES_PER_PAGE { .Some("${page + 1}") } else { .None },
+        omitted_file_stats: if files.omitted.is_empty() { .None } else { .Some(files.omitted) },
+    }
+}
+
+priv fn full_diff(repo: forge.Repo, number: i64, commit: Option<str>, max_bytes: u64) -> forge.HttpResponse needs { GitHubApi } fails { ApiError } {
+    let (owner, name) = owner_and_name(repo.repository)
+    let path = match commit { .Some(sha) => "repos/$owner/$name/commits/$sha", .None => "repos/$owner/$name/pulls/$number" }
+    GitHubApi.rest(RestCall { host: repo.host.clone(), operation: "getPullRequestDiff", path, accept: "application/vnd.github.diff", max_bytes, timeout_ms: DIFF_TIMEOUT_MS, ctx: repo.ctx.clone() })?
+}
+
+/// `diffCursorPage`: one to seven digits, no leading zero.
+priv fn cursor_page(cursor: str) -> Option<u64> {
+    if cursor.len() > 7 || !is_digits(cursor) || cursor.starts_with("0") { return .None }
+    (try std.num.parse_u64(cursor)).ok()
+}
+
+priv fn bad_commit(at: Target) -> ApiError { refusal(at, "The named commit was not a commit sha.") }
+
+pub fn read_diff(repo: forge.Repo, number: i64, range: forge.DiffRange) -> forge.DiffSlice needs { GitHubApi } fails { ApiError } {
+    let at = read_target(repo, "getPullRequestDiff")
+    if range.commit is .Some(sha) && !forge.is_commit_sha(sha) { fail bad_commit(at) }
+    // GitHub has no diff of one file, so a withheld one is cut from the whole patch here.
+    if range.path is .Some(path) {
+        let response = full_diff(repo, number, range.commit, WITHHELD_DIFF_MAX_BYTES)?
+        if response.truncated { fail unreadable(repo.host, at.operation) }
+        let section = forge.patch_section(body_text(response), path) ?? fail unreadable(repo.host, at.operation)
+        return forge.DiffSlice { patch: forge.truncate_patch_lines(section, WITHHELD_LINE_UNITS) }
+    }
+    if range.cursor is .Some(cursor) { return files_page(repo, number, range.commit, cursor_page(cursor) ?? fail refusal(at, "The diff cursor was not one this pull request handed out."))? }
+    // A withheld file is read from the whole diff, so it is readable unless GitHub refused that.
+    if range.commit.is_some() { return forge.DiffSlice { withheld_files_readable: .Some(true), ..files_page(repo, number, range.commit, 1)? } }
+    match (try full_diff(repo, number, .None, DIFF_MAX_BYTES)) {
+        .Ok(response) => {
+            if response.truncated { return forge.DiffSlice { withheld_files_readable: .Some(true), ..files_page(repo, number, .None, 1)? } }
+            forge.DiffSlice { patch: body_text(response) }
+        }
+        // Above 300 files or about 20,000 lines GitHub answers 406; its files API pages instead.
+        .Err(e) => {
+            if !(e.kind is .Response) { fail e.clone() }
+            match (try files_page(repo, number, .None, 1)) { .Ok(slice) => slice.clone(), .Err(_) => fail e.clone() }
+        }
+    }
+}
+
+priv fn read_revision(repo: forge.Repo, revision: str, path: str) -> str needs { GitHubApi } fails { ApiError } {
+    let at = read_target(repo, "getPullRequestDiffFileContents")
+    let (owner, name) = owner_and_name(repo.repository)
+    let encoded = joined([forge.encode_component(p) for p in path.split("/")], "/")
+    let response = GitHubApi.rest(RestCall {
+        host: repo.host.clone(),
+        operation: at.operation.clone(),
+        accept: "application/vnd.github.raw+json",
+        path: "repos/$owner/$name/contents/$encoded?ref=${forge.encode_component(revision)}",
+        max_bytes: DIFF_FILE_MAX_BYTES,
+        timeout_ms: DIFF_TIMEOUT_MS,
+        ctx: repo.ctx.clone(),
+    })?
+    if response.truncated { fail refusal(at, "The diff file '$path' exceeds the 1 MB expansion limit.") }
+    let text: str = match (try response.body.to_str()) { .Ok(t) => t.clone(), .Err(_) => "\0" }
+    if text.contains("\0") { fail refusal(at, "The diff file '$path' is binary.") }
+    text
+}
+
+pub fn read_file_contents(repo: forge.Repo, number: i64, commit: Option<str>, change_type: str, old_path: str, new_path: str) -> forge.DiffFileContents needs { GitHubApi, std.tasks.Tasks } fails { ApiError } {
+    let at = read_target(repo, "getPullRequestDiffFileContents")
+    if commit is .Some(sha) && !forge.is_commit_sha(sha) { fail bad_commit(at) }
+    let (owner, name) = owner_and_name(repo.repository)
+    let root = "repos/$owner/$name"
+    let read = GitHubApi.rest(RestCall { host: repo.host.clone(), operation: at.operation.clone(), path: match commit { .Some(sha) => "$root/commits/$sha", .None => "$root/pulls/$number" }, timeout_ms: DIFF_TIMEOUT_MS, ctx: repo.ctx.clone() })?
+    let refs = forge.parse_json(body_text(read)) ?? .Null
+    let parents = forge.jlist_at(refs, "parents")
+    let base = if commit.is_none() { forge.jtext(forge.jget(refs, "base"), "sha") } else if parents.is_empty() { "" } else { forge.jtext(parents[0], "sha") }
+    let head = if commit.is_none() { forge.jtext(forge.jget(refs, "head"), "sha") } else { forge.jtext(refs, "sha") }
+    let root_commit = commit.is_some() && change_type == "new" && base.is_empty()
+    if !forge.is_commit_sha(head) || (!root_commit && !forge.is_commit_sha(base)) {
+        fail refusal(at, match commit { .Some(sha) => "Commit $sha reported no usable revisions for this file.", .None => "Pull request #$number reported no usable base and head revisions." })
+    }
+    let old = base.clone()
+    // The patch runs from the merge base, and the base branch may have moved on since. Page 2 of a compare
+    // leaves out the file list; a failed read falls back to the base branch's tip.
+    if commit.is_none() && change_type != "new" {
+        let compared = try GitHubApi.rest(RestCall { host: repo.host.clone(), operation: at.operation.clone(), path: "$root/compare/$base...$head?per_page=1&page=2", timeout_ms: DIFF_TIMEOUT_MS, ctx: repo.ctx.clone() })
+        if compared is .Ok(r) {
+            let fork_point = forge.jtext(forge.jget(forge.parse_json(body_text(r)) ?? .Null, "merge_base_commit"), "sha")
+            if forge.is_commit_sha(fork_point) { old = fork_point }
+        }
+    }
+    let (old_contents, new_contents) = all { side_contents(repo, change_type != "new", old, old_path)?, side_contents(repo, change_type != "deleted", head, new_path)? }
+    forge.DiffFileContents { old_contents, new_contents }
+}
+
+priv fn side_contents(repo: forge.Repo, exists: bool, revision: str, path: str) -> str needs { GitHubApi } fails { ApiError } {
+    if exists { read_revision(repo, revision, path)? } else { "" }
+}
+
+/// `readPages` over the changed files: at most five pages, and truncated when more remained.
+priv fn file_nodes(at: Target, repo: forge.Repo, number: i64, op: Operation) -> (Vec<std.json.Value>, bool) needs { GitHubApi } fails { ApiError } {
+    let out: Vec<std.json.Value> = []
+    let after: Option<str> = .None
+    let page: u64 = 0
+    loop {
+        let v = numbered_variables(repo, number)
+        if after is .Some(cursor) { v.s("after", cursor) }
+        let files = forge.jget(pull_of(gql(at, op, v.done())?), "files")
+        for n in nodes_in(files) { if !forge.jtext(n, "path").is_empty() { out.push(n.clone()) } }
+        page += 1
+        let next = pull_next(files)
+        if next.is_none() { return (out, false) }
+        if page >= FILE_PAGES || next == after { return (out, true) }
+        after = next
+    }
+}
+
+pub fn read_files_viewed(repo: forge.Repo, number: i64) -> forge.FilesViewed needs { GitHubApi } fails { ApiError } {
+    let (nodes, truncated) = file_nodes(read_target(repo, "getPullRequestFilesViewed"), repo, number, op_pull_request_files_viewed())?
+    let out = forge.FilesViewed { truncated }
+    for n in nodes {
+        let state: contracts.PullRequestFileViewedState = match forge.jtext(n, "viewerViewedState") { "VIEWED" => .Viewed, "DISMISSED" => .Dismissed, _ => .Unviewed }
+        out.files.push(contracts.PullRequestFileViewed { path: forge.jtext(n, "path"), state })
+    }
+    out
+}
+
+pub fn read_file_stats(repo: forge.Repo, number: i64) -> forge.FileStats needs { GitHubApi } fails { ApiError } {
+    let (nodes, truncated) = file_nodes(read_target(repo, "getPullRequestFileStats"), repo, number, op_pull_request_file_stats())?
+    forge.FileStats { files: [forge.FileStat { path: forge.jtext(n, "path"), additions: forge.jint(n, "additions"), deletions: forge.jint(n, "deletions") } for n in nodes], truncated }
+}

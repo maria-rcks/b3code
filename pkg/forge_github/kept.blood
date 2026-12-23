@@ -1,0 +1,167 @@
+/// What the pull request reads remember between calls: short-lived answers, lookups waiting to share one
+/// GraphQL document, and who is reading a key now.
+namespace forge_github
+
+priv struct Note { priv value: str, priv until: i64 }
+
+/// One lookup's answer in a batch.
+pub struct Looked { pub outcome: Result<std.json.Value, ApiError> }
+
+priv struct Batch { priv key: str, priv runs: Vec<std.json.Value>, priv open: bool, priv results: Vec<Looked>, priv left: u64 }
+
+@derive(Copy)
+pub struct Ticket { pub batch: u64, pub index: u64, pub leads: bool }
+
+/// `gitHubConditionalChecks`: one endpoint page as last answered.
+pub struct Validator { pub etag: str, pub next: bool, pub body: str = "" }
+
+pub struct ChecksEntry {
+    pub validators: Map<str, Validator>,
+    pub head_sha: str = "",
+    pub value: Option<forge.Checks> = .None,
+    pub read_at: i64 = 0,
+    pub supported: bool = true,
+    pub until: i64 = 0,
+}
+
+pub struct KeptState {
+    priv notes: Map<str, Note>,
+    priv batches: Map<u64, Batch>,
+    priv next_batch: u64,
+    priv busy: Set<str>,
+    priv checks: Map<str, ChecksEntry>,
+}
+
+/// Lookups that arrive this close together share a document: `SUMMARY_BATCH_WINDOW`.
+const BATCH_WINDOW_MS: i64 = 10
+const MAX_NOTES: u64 = 8_192
+const CHECKS_TTL_MS: i64 = 1_800_000
+const MAX_CHECKS: u64 = 128
+
+pub shareable service Kept {
+    fn note(key: str) -> Option<str>
+    fn keep(key: str, value: str, ttl_ms: i64)
+    fn drop_note(key: str)
+    /// Joins the open batch for `key`, or opens one and leads it.
+    fn join(key: str, run: std.json.Value, limit: u64) -> Ticket
+    /// Waits out the window, closes the batch and hands over its lookups.
+    fn collect(batch: u64) -> Vec<std.json.Value>
+    fn settle(batch: u64, results: Vec<Looked>)
+    /// Waits for this lookup's answer.
+    fn looked(ticket: Ticket) -> Looked
+    /// Waits until nobody else holds `key`. Every `enter` has its `leave`.
+    fn enter(key: str)
+    fn leave(key: str)
+    fn checks(key: str) -> ChecksEntry
+    fn keep_checks(key: str, entry: ChecksEntry)
+}
+
+priv fn fresh_kept() -> std.sync.Shared<std.sync.Mutex<KeptState>> {
+    std.sync.Shared.new_mutex<KeptState>(KeptState { notes: Map.new(), batches: Map.new(), next_batch: 0, busy: Set.new(), checks: Map.new() })
+}
+
+priv fn note_at(mut s: KeptState, key: str, now: i64) -> Option<str> {
+    if s.notes.get_view(key) is .Some(n) && n.until > now { return .Some(n.value.clone()) }
+    .None
+}
+
+priv fn put_note(mut s: KeptState, key: str, value: str, until: i64) {
+    let _ = s.notes.shift_remove(key.clone())
+    if s.notes.len() >= MAX_NOTES {
+        let oldest: str = s.notes.keys_view()[0].clone()
+        let _ = s.notes.shift_remove(oldest)
+    }
+    s.notes.insert(key.clone(), Note { value: value.clone(), until })
+}
+
+priv fn forget_note(mut s: KeptState, key: str) { let _ = s.notes.shift_remove(key.clone()) }
+
+priv fn join_batch(mut s: KeptState, key: str, run: std.json.Value, limit: u64) -> Ticket {
+    for id in s.batches.keys() {
+        let batch = s.batches.lookup(id) ?? continue
+        if batch.key != key || !batch.open || batch.runs.len() >= limit { continue }
+        let index = batch.runs.len()
+        batch.runs.push(run.clone())
+        batch.left += 1
+        s.batches.insert(id, batch)
+        return Ticket { batch: id, index, leads: false }
+    }
+    s.next_batch += 1
+    let id = s.next_batch
+    s.batches.insert(id, Batch { key: key.clone(), runs: [run.clone()], open: true, results: [], left: 1 })
+    Ticket { batch: id, index: 0, leads: true }
+}
+
+priv fn close_batch(mut s: KeptState, id: u64) -> Vec<std.json.Value> {
+    let batch = s.batches.lookup(id) ?? return []
+    batch.open = false
+    let runs = batch.runs.clone()
+    s.batches.insert(id, batch)
+    runs
+}
+
+priv fn settle_batch(mut s: KeptState, id: u64, results: Vec<Looked>) {
+    let batch = s.batches.lookup(id) ?? return
+    batch.results = results.clone()
+    s.batches.insert(id, batch)
+}
+
+priv fn take_result(mut s: KeptState, t: Ticket) -> Option<Looked> {
+    let batch = s.batches.lookup(t.batch) ?? return .None
+    let found = batch.results.get_cloned(t.index) ?? return .None
+    batch.left -= 1
+    if batch.left == 0 { let _ = s.batches.remove(t.batch) } else { s.batches.insert(t.batch, batch) }
+    .Some(found)
+}
+
+priv fn try_enter(mut s: KeptState, key: str) -> bool { s.busy.insert(key.clone()) }
+priv fn end_busy(mut s: KeptState, key: str) { let _ = s.busy.remove(key.clone()) }
+
+priv fn checks_at(mut s: KeptState, key: str, now: i64) -> ChecksEntry {
+    if s.checks.lookup(key.clone()) is .Some(e) && e.until > now { return e.clone() }
+    ChecksEntry { validators: Map.new(), until: now + CHECKS_TTL_MS }
+}
+
+priv fn put_checks(mut s: KeptState, key: str, entry: ChecksEntry) {
+    if !s.checks.contains(key.clone()) && s.checks.len() >= MAX_CHECKS {
+        let oldest: str = s.checks.keys_view()[0].clone()
+        let _ = s.checks.shift_remove(oldest)
+    }
+    s.checks.insert(key.clone(), entry.clone())
+}
+
+pub layer Kept.Live: Kept needs { std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<KeptState>> = fresh_kept()
+
+    fn note(key: str) -> Option<str> {
+        let now = core.now_ms()
+        std.sync.Shared.with_mutex(state) { mut s => note_at(mut s, key, now) }
+    }
+    fn keep(key: str, value: str, ttl_ms: i64) {
+        let until = core.now_ms() + ttl_ms
+        std.sync.Shared.with_mutex(state) { mut s => put_note(mut s, key, value, until) }
+    }
+    fn drop_note(key: str) { std.sync.Shared.with_mutex(state) { mut s => forget_note(mut s, key) } }
+    fn join(key: str, run: std.json.Value, limit: u64) -> Ticket { std.sync.Shared.with_mutex(state) { mut s => join_batch(mut s, key, run, limit) } }
+    fn collect(batch: u64) -> Vec<std.json.Value> {
+        std.sys.Clock.sleep(std.time.millis(BATCH_WINDOW_MS))
+        std.sync.Shared.with_mutex(state) { mut s => close_batch(mut s, batch) }
+    }
+    fn settle(batch: u64, results: Vec<Looked>) { std.sync.Shared.with_mutex(state) { mut s => settle_batch(mut s, batch, results) } }
+    fn looked(ticket: Ticket) -> Looked {
+        loop {
+            let found = std.sync.Shared.with_mutex(state) { mut s => take_result(mut s, ticket) }
+            if found is .Some(l) { break l.clone() }
+            std.sys.Clock.sleep(std.time.millis(3))
+        }
+    }
+    fn enter(key: str) {
+        while !std.sync.Shared.with_mutex(state, { mut s => try_enter(mut s, key) }) { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    fn leave(key: str) { std.sync.Shared.with_mutex(state) { mut s => end_busy(mut s, key) } }
+    fn checks(key: str) -> ChecksEntry {
+        let now = core.now_ms()
+        std.sync.Shared.with_mutex(state) { mut s => checks_at(mut s, key, now) }
+    }
+    fn keep_checks(key: str, entry: ChecksEntry) { std.sync.Shared.with_mutex(state) { mut s => put_checks(mut s, key, entry) } }
+}

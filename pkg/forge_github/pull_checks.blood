@@ -1,0 +1,209 @@
+/// `gitHubConditionalChecks.ts`: checks are read again only when an ETag says something moved. The head
+/// and its check runs, statuses and workflow runs are revalidated with 304s GitHub does not charge.
+namespace forge_github
+
+/// A read without its answer: what to do is the caller's.
+priv enum Page { Same { next: bool }, Fresh { validator: Validator }, Missing { unsupported: bool } }
+
+priv fn http_failure(repo: forge.Repo, status: u64) -> ApiError {
+    ApiError { kind: .Response, host: normalize_host(repo.host), operation: "revalidateChecks", message: "GitHub returned HTTP $status.", status }
+}
+
+priv fn revalidate(repo: forge.Repo, endpoint: str, previous: Option<Validator>) -> Page needs { GitHubApi } fails { ApiError } {
+    let etag: Option<str> = match previous { .Some(p) => if p.etag.is_empty() { .None } else { .Some(p.etag.clone()) }, .None => .None }
+    let response = match (try GitHubApi.rest(RestCall { host: repo.host.clone(), operation: "revalidateChecks", path: endpoint.clone(), if_none_match: etag, ctx: repo.ctx.clone() })) {
+        .Ok(r) => r.clone(),
+        .Err(e) => {
+            if e.kind is .NotFound { return .Missing { unsupported: true } }
+            if e.kind is .Response { return .Missing { unsupported: e.status == 405 || e.status == 501 } }
+            fail e.clone()
+        }
+    }
+    if response.status == 304 && previous is .Some(p) { return .Same { next: p.next } }
+    if response.status != 200 || response.truncated { fail http_failure(repo, response.status.to_u64()) }
+    .Fresh { validator: Validator { etag: (response.header("etag") ?? "").trim(), next: (response.header("link") ?? "").contains("rel=\"next\""), body: body_text(response) } }
+}
+
+/// One endpoint's pages, each depending on the one before.
+priv struct Walk { priv pages: Vec<str> = [], priv fresh: Vec<(str, Validator)> = [], priv missing: bool = false, priv unsupported: bool = false }
+
+priv fn walk(repo: forge.Repo, endpoint: str, known: Map<str, Validator>, keep_bodies: bool) -> Walk needs { GitHubApi } fails { ApiError } {
+    let out = Walk {}
+    let page: u64 = 1
+    loop {
+        if page > 100 { fail http_failure(repo, 200) }
+        let paged = "$endpoint${if endpoint.contains("?") { "&" } else { "?" }}per_page=100&page=$page"
+        out.pages.push(paged.clone())
+        let next = match revalidate(repo, paged, known.lookup(paged))? {
+            .Same { next } => next,
+            .Fresh { validator } => {
+                let v = validator.clone()
+                if !keep_bodies { v.body = "" }
+                out.fresh.push((paged, v))
+                validator.next
+            }
+            .Missing { unsupported } => {
+                out.missing = true
+                out.unsupported = unsupported
+                break
+            }
+        }
+        if !next { break }
+        page += 1
+    }
+    out
+}
+
+const HEAD: str = "{head:{sha:s,repo:?{id:i,},},base:{repo:{id:i,},},}"
+
+/// The head sha of a pull request's REST answer, when it is one.
+priv fn head_sha_of(body: str) -> Option<str> {
+    let v = forge.parse_json(body) ?? return .None
+    if !has_shape(v, HEAD) { return .None }
+    let sha = forge.jtext(forge.jget(v, "head"), "sha")
+    if sha.len() < 40 || !forge.is_commit_sha(sha) || sha != forge.ascii_lower(sha) { return .None }
+    .Some(sha)
+}
+
+pub fn wire_checks(read: ChecksRead) -> forge.Checks {
+    forge.Checks { state: read.core.summary.state, checks: [forge.Check { check: c.clone() } for c in read.checks], workflow_approvals_required: read.approvals }
+}
+
+/// Checks for `getChangeRequestChecks`. Only a verified credential has an identity to keep validators under.
+pub fn read_checks(repo: forge.Repo, number: i64) -> forge.Checks needs { GitHubApi, Kept, std.tasks.Tasks, std.sys.Clock } fails { ApiError } {
+    if repo.ctx.credential_scope.is_empty() { return wire_checks(read_with_checks(repo, number)?) }
+    let key = "checks\n${repo.ctx.credential_scope}\n${repo.host}\n${repo.repository}\n$number"
+    Kept.enter(key)
+    let entry = Kept.checks(key)
+    let outcome = try revalidated_checks(repo, number, mut entry)
+    Kept.keep_checks(key, entry)
+    Kept.leave(key)
+    match outcome { .Ok(c) => c.clone(), .Err(e) => fail e.clone() }
+}
+
+priv fn revalidated_checks(repo: forge.Repo, number: i64, mut entry: ChecksEntry) -> forge.Checks needs { GitHubApi, Kept, std.tasks.Tasks, std.sys.Clock } fails { ApiError } {
+    if !entry.supported { return wire_checks(read_with_checks(repo, number)?) }
+    let root = "repos/${repo.repository}"
+    let pull = "$root/pulls/$number"
+    match revalidate(repo, pull, entry.validators.lookup(pull))? {
+        .Same { .. } => {}
+        .Missing { unsupported } => {
+            entry.value = .None
+            entry.supported = !unsupported
+            return wire_checks(read_with_checks(repo, number)?)
+        }
+        .Fresh { validator } => {
+            entry.value = .None
+            let sha = head_sha_of(validator.body) ?? fail http_failure(repo, 200)
+            if sha != entry.head_sha { entry.validators = Map.new() }
+            entry.head_sha = sha
+            entry.validators.insert(pull, Validator { body: "", ..validator.clone() })
+        }
+    }
+    let sha = entry.head_sha.clone()
+    let known = entry.validators.clone()
+    let (runs, statuses, workflows) = all {
+        walk(repo, "$root/commits/$sha/check-runs?filter=all", known, false)?,
+        walk(repo, "$root/commits/$sha/status", known, false)?,
+        walk(repo, "$root/actions/runs?head_sha=$sha&event=pull_request", known, true)?
+    }
+    let missing = false
+    for w in [runs.clone(), statuses.clone(), workflows.clone()] {
+        if w.missing || !w.fresh.is_empty() { entry.value = .None }
+        if w.missing { missing = true }
+        if w.unsupported { entry.supported = false }
+        for f in w.fresh { entry.validators.insert(f.0.clone(), f.1.clone()) }
+    }
+    if missing { return wire_checks(read_with_checks(repo, number)?) }
+    let now = core.now_ms()
+    if entry.value is .Some(held) && now - entry.read_at < 300_000 { return held.clone() }
+    let read = read_with_checks(repo, number, known_runs(sha, workflows.pages, entry.validators))?
+    let value = wire_checks(read)
+    // An answer without its approvals, or of another head, is not kept.
+    entry.value = if read.approvals.is_some() && read.core.head_sha == .Some(sha.clone()) { .Some(value.clone()) } else { .None }
+    entry.read_at = now
+    value
+}
+
+priv fn known_runs(head_sha: str, pages: Vec<str>, validators: Map<str, Validator>) -> Option<KnownRuns> {
+    let out = KnownRuns { head_sha: head_sha.clone(), runs: [] }
+    for p in pages {
+        let held = validators.lookup(p.clone()) ?? return .None
+        let runs = workflow_runs(held.body) ?? return .None
+        for r in runs { out.runs.push(r.clone()) }
+    }
+    .Some(out)
+}
+
+pub struct ChecksRead {
+    pub core: PullCore,
+    pub checks: Vec<contracts.PullRequestCheck>,
+    /// `.None` when GitHub could not say whether workflows await approval.
+    pub approvals: Option<i64>,
+}
+
+/// The run a check's URL belongs to.
+priv fn run_id_of(url: Option<str>) -> Option<i64> {
+    let text = url ?? return .None
+    let at: u64 = text.find("/actions/runs/") ?? return .None
+    let start = at + 14
+    let end = start
+    while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+    if end == start || (end < text.len() && text.byte(end) != '/') { return .None }
+    (try std.num.parse_i64(text[start..end])).ok()
+}
+
+/// `withUnfinishedWorkflowRuns` and `withWorkflowApprovals`: GitHub adds a run's checks only as its jobs
+/// start, and none at all while a maintainer must approve it.
+pub fn with_runs(checks: Vec<contracts.PullRequestCheck>, unfinished: Vec<WorkflowRun>, approvals: Vec<WorkflowRun>, unavailable: bool) -> Vec<contracts.PullRequestCheck> {
+    let out = checks.clone()
+    let running: Vec<i64> = []
+    for c in checks { if (c.status is .Pending || c.status is .ActionRequired) && run_id_of(c.url) is .Some(id) { running.push(id) } }
+    for r in unfinished {
+        if !running.contains(r.id) { out.push(contracts.PullRequestCheck { name: r.name.clone(), status: .Pending, description: .Some("This workflow run has not finished."), url: r.url.clone() }) }
+    }
+    let shown: Vec<i64> = []
+    for c in out { if c.status is .ActionRequired && run_id_of(c.url) is .Some(id) { shown.push(id) } }
+    for r in approvals {
+        if !shown.contains(r.id) { out.push(contracts.PullRequestCheck { name: r.name.clone(), status: .ActionRequired, description: .Some("A maintainer must approve this workflow before it can run."), url: r.url.clone() }) }
+    }
+    if unavailable { out.push(contracts.PullRequestCheck { name: "Workflow approval status", status: .ActionRequired, description: .Some("GitHub could not determine whether workflows are awaiting approval."), url: .None, placeholder: .Some(true) }) }
+    out
+}
+
+priv struct Runs { priv runs: Vec<WorkflowRun> = [], priv unavailable: bool = false }
+
+priv fn approvals_or_unknown(repo: forge.Repo, number: i64, core: PullCore, known: Option<KnownRuns>) -> Runs needs { GitHubApi, std.tasks.Tasks } fails { ApiError } {
+    if core.head_sha.is_none() || core.head_repository_owner.is_none() { return Runs { unavailable: true } }
+    match (try read_approvals(repo, number, core, known)) {
+        .Ok(runs) => Runs { runs: runs.clone() },
+        .Err(e) => {
+            if is_rate_limit(e) { fail e.clone() }
+            Runs { unavailable: true }
+        }
+    }
+}
+
+priv fn unfinished_or_none(repo: forge.Repo, core: PullCore) -> Vec<WorkflowRun> needs { GitHubApi, Kept } fails { ApiError } {
+    let head = core.head_sha ?? return []
+    match (try read_unfinished_runs(repo, head)) {
+        .Ok(runs) => runs.clone(),
+        .Err(e) => {
+            if is_rate_limit(e) { fail e.clone() }
+            []
+        }
+    }
+}
+
+/// The provider's `readChecks`: a pull request with the workflow runs its rollup does not show.
+pub fn read_with_checks(repo: forge.Repo, number: i64, known: Option<KnownRuns> = .None) -> ChecksRead needs { GitHubApi, Kept, std.tasks.Tasks } fails { ApiError } {
+    let core = read_core(repo, number)?
+    let approvals = Runs {}
+    let unfinished: Vec<WorkflowRun> = []
+    if core.summary.state is .Open {
+        let (a, u) = all { approvals_or_unknown(repo, number, core, known)?, unfinished_or_none(repo, core)? }
+        approvals = a
+        unfinished = u
+    }
+    ChecksRead { checks: with_runs(core.checks, unfinished, approvals.runs, approvals.unavailable), approvals: if approvals.unavailable { .None } else { .Some(approvals.runs.len().to_i64()) }, core }
+}
