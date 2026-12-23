@@ -164,7 +164,7 @@ outcome is not compared: `SessionHost` cannot cancel an operation. Not ported or
 - **Extracted document text** is found beside an attachment (`<file>.txt`), but nothing extracts it yet.
 - **Port discovery** is not told that an agent runs (`trackAgent`).
 - **Windows**: process trees, `PATH` lookup and home variables follow Linux only.
-- An attachment id cut inside a surrogate pair, and other lone surrogates, are dropped: strings are UTF-8.
+- Text that JavaScript would cut inside a surrogate pair loses that character instead: strings here are UTF-8.
 
 ## contracts
 
