@@ -763,3 +763,6 @@ made-up credentials, the TypeScript token helper and `proper-lockfile`. No real 
   `generateTranscriptionPostProcessing` with `resolveSpeechPostProcessingModelSelection`, in place of `Writer.None`.
 - **Cloud requests** go over IPv4, TLS 1.3 and HTTP/1.1 only, without a proxy, because that is what `pkg/http`'s client does. A client
   that hangs up does not stop its upload; the two-minute limit does.
+## orch_core: effect worker
+- `delegated-tasks.stop` has no 30 s bound: a handler is a thread, and Blood cannot end one from outside. A stop that hangs keeps its thread's lane until it returns. It would take a deadline inside the handler.
+- The claim counters and queue-wait histogram (`orchestrationEffectClaimsTotal`, `orchestrationEffectQueueWait`) are not recorded.

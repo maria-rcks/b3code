@@ -97,7 +97,12 @@ pub layer Outbox.Live: orch_model.Outbox needs { EffectDesk, store.Store, std.sy
 /// The chain the worker's loops join. `Effects` is called from here only.
 pub struct Worker {}
 
-pub layer Worker.Loops: core.Loops needs { core.Loops, core.Spawner, EffectDesk, orch_model.Effects, store.Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+/// Building it cancels and requeues what the last process left, before the server takes a command: later,
+/// that would also cancel a turn a client just asked for. A layer that recovers runs goes below this one,
+/// because it needs to see what was unsettled.
+pub layer Worker.Loops: core.Loops needs { core.Loops, core.Spawner, EffectDesk, orch_model.Effects, store.Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { db.SqlError } {
+    let _left: (i64, i64) = settle_last_process()?
+
     fn list(mut out: Vec<core.Loop>) {
         out.push(core.Loop { name: "orch_core.effects" })
         out.push(core.Loop { name: "orch_core.effect", on_demand: true })
@@ -112,6 +117,12 @@ pub layer Worker.Loops: core.Loops needs { core.Loops, core.Spawner, EffectDesk,
             _ => core.Loops.run(name, arg)
         }
     }
+}
+
+priv fn settle_last_process() -> (i64, i64) needs { store.Store, std.sys.Fs, std.sys.Clock, std.Log } fails { db.SqlError } {
+    let left = store.write { mut d => reconcile_after_process_loss(mut d)? }?
+    if left.0 + left.1 > 0 { std.Log.info("settled the effects of the last process", [std.log.Field.Int("requeued", left.0), std.log.Field.Int("cancelled", left.1)]) }
+    left
 }
 
 priv fn claim_effects() needs { core.Spawner, EffectDesk, store.Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
@@ -148,7 +159,7 @@ priv fn owns_starting_run(r: contracts.OrchestrationEffectRequestV2) -> bool {
     match r { .ProviderTurnStart(_) => true, .ProviderTurnRestart(_) => true, .ProviderSessionDetach(d) => d.handoff_run_id.is_some(), _ => false }
 }
 
-priv fn run_effect(id: str) needs { EffectDesk, orch_model.Effects, store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+priv fn run_effect(id: str) needs { EffectDesk, orch_model.Effects, store.Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
     let .Some(e) = EffectDesk.get(id) else { return }
     // A Stop can cancel the row between its claim and here.
     let now = try store.read { mut d => effect(mut d, id)? }
@@ -157,23 +168,33 @@ priv fn run_effect(id: str) needs { EffectDesk, orch_model.Effects, store.Store,
     EffectDesk.finish(id)
 }
 
-priv fn settle_effect(e: orch_model.Effect, end: orch_model.EffectEnd) needs { store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
-    let (status, error): (str, Option<str>) = match end {
-        .Done => ("succeeded", .None)
-        .FailedForGood { error } => ("failed", .Some(error.clone()))
-        .Failed { error } => (if e.attempt_count >= MAX_ATTEMPTS && !owns_starting_run(e.request) { "failed" } else { "retry" }, .Some(error.clone()))
+/// How a row leaves `running`.
+priv struct RowEnd { status: str, error: Option<str> = .None, delay: i64 = 0 }
+
+priv fn settle_effect(e: orch_model.Effect, end: orch_model.EffectEnd) needs { store.Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let backoff: i64 = std.num.min(30_000, 100 << std.num.clamp(e.attempt_count - 1, 0, 20))
+    let to: RowEnd = match end {
+        .Done => RowEnd { status: "succeeded" }
+        .FailedForGood { error } => RowEnd { status: "failed", error: .Some(error.clone()) }
+        .Failed { error } => RowEnd { status: if e.attempt_count >= MAX_ATTEMPTS && !owns_starting_run(e.request) { "failed" } else { "retry" }, error: .Some(error.clone()), delay: backoff }
     }
-    if error is .Some(why) { std.Log.warn("an effect failed", [std.log.Field.Str("effect", e.id), std.log.Field.Str("type", orch_model.effect_type(e.request)), std.log.Field.Int("attempt", e.attempt_count), std.log.Field.Str("error", why)]) }
-    let delay: i64 = std.num.min(30_000, 100 << std.num.clamp(e.attempt_count - 1, 0, 20))
-    // The row stays running, and its thread blocked, until this is stored.
-    let pause: i64 = 100
+    if to.error is .Some(why) { std.Log.warn("an effect failed", [std.log.Field.Str("effect", e.id), std.log.Field.Str("type", orch_model.effect_type(e.request)), std.log.Field.Int("attempt", e.attempt_count), std.log.Field.Str("error", why)]) }
+    let .Some(cause) = store_end(e.id, to) else { return }
+    std.Log.warn("an effect's end could not be stored", [std.log.Field.Str("effect", e.id), std.log.Field.Str("cause", cause)])
+    // A running row blocks its thread, so it ends some other way: again if that is safe, else failed.
+    let safe = to.status == "retry" || (to.status == "succeeded" && orch_model.REPLAY_SAFE.contains(orch_model.effect_type(e.request)))
+    let other = if safe { RowEnd { status: "retry", error: .Some("Worker failed before settling the claimed effect: $cause"), delay: backoff } } else { RowEnd { status: "failed", error: .Some("Worker failed to settle a process-bound effect after execution started: $cause") } }
+    if store_end(e.id, other) is .Some(again) { std.Log.error("an effect stays claimed until the server restarts", [std.log.Field.Str("effect", e.id), std.log.Field.Str("cause", again)]) }
+}
+
+/// The cause when it could not be stored. Waits as long as the database is locked: nobody else ends a
+/// claimed row. At shutdown the next start settles it.
+priv fn store_end(id: str, to: RowEnd) -> Option<str> needs { store.Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     loop {
-        let done = try store.write { mut d => end_row(mut d, e.id, status, error, delay)? }
-        let .Err(bad) = done else { return }
-        std.Log.warn("an effect's end could not be stored", [std.log.Field.Str("effect", e.id), std.log.Field.Str("cause", bad.message)])
-        if pause > 30_000 { return }
-        std.sys.Clock.sleep(std.time.millis(pause))
-        pause = pause * 3
+        let .Err(bad) = (try store.write { mut d => end_row(mut d, id, to.status, to.error, to.delay)? }) else { return .None }
+        let primary = bad.code & 255
+        if primary != 5 && primary != 6 { return .Some(bad.message.clone()) }
+        if (try std.tasks.sleep(std.time.millis(100))) is .Err(_) { return .None }
     }
 }
 
