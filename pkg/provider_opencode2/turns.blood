@@ -1,0 +1,700 @@
+/// The orchestrator's turn calls: start, steer, interrupt, answer and stop.
+namespace provider_opencode2;
+
+/// A refused adapter call, by the name of TypeScript's error class.
+pub struct OpError {
+    tag: str
+    detail: str = ""
+    /// `previous_turn_active` when the caller should wait and try again.
+    reason: str = ""
+}
+
+fn protocol(detail: str) -> OpError { OpError { tag: "ProviderAdapterProtocolError", detail: detail.clone() } }
+
+fn wrapped(tag: str, r: Reply) -> OpError { OpError { tag: tag.clone(), detail: r.why() } }
+
+fn stream_error(c: Core) -> OpError { OpError { tag: "ProviderAdapterEventStreamError", detail: c.stream_failure.clone() } }
+
+pub const STILL_STOPPING: str = "OpenCode is still stopping the previous turn. Send the message again in a moment."
+
+/// Rejections that prove the prompt was not admitted; after any other failure it may have been.
+fn clear_rejection(r: Reply) -> bool {
+    match r.tag() {
+        "InvalidRequestError" => true
+        "ConflictError" => true
+        "UnauthorizedError" => true
+        "CommandNotFoundError" => true
+        "SkillNotFoundError" => true
+        _ => false
+    }
+}
+
+fn native_id(thread: std.json.Value) -> str fails { OpError } {
+    if string_at(get(thread, "nativeThreadRef"), "nativeId") is .Some(id) { return id }
+    fail protocol("Provider thread ${text(thread, "id")} has no OpenCode session")
+}
+
+/// A turn OpenCode started itself, which T3 now records.
+fn is_continuation(input: std.json.Value) -> bool {
+    let m = get(input, "message")
+    text(m, "createdBy") == "agent" && text(m, "creationSource") == "provider"
+}
+
+/// Runs checks and setup one at a time per session, so a rollback or fork sees either no turn or
+/// the installed one.
+fn Core.enter(mut c: Core, session: str) needs { Outside } {
+    while c.gates.contains(session) { Outside.pause(mut c, 10) }
+    c.gates.insert(session.clone(), true)
+}
+
+fn Core.leave(mut c: Core, session: str) { let _ = c.gates.shift_remove(session) }
+
+fn Core.begin_turn(mut c: Core, s: u64, input: std.json.Value, awaiting_start: bool) -> u64 needs { Native } fails { OpError } {
+    if !c.stream_failure.is_empty() { fail stream_error(c) }
+    let now = Native.now()
+    let session = c.states[s].id.clone()
+    let attempt = text(input, "attemptId")
+    let provider_thread = text(get(input, "providerThread"), "id")
+    let native: str = if is_continuation(input) { "$session:wake:$attempt" } else { turn_prompt_id(session, attempt) }
+    let owner = Owner {
+        app_thread: get(input, "appThread")
+        thread: text(input, "threadId")
+        run: get(input, "runId")
+        run_ordinal: number_at(input, "runOrdinal") ?? 0
+        root: text(input, "rootNodeId")
+        selection: get(input, "modelSelection")
+        cwd: text(get(input, "runtimePolicy"), "cwd")
+    }
+    let t = c.new_turn(owner, TurnRecord {
+        native: "$session:attempt:$attempt"
+        provider_thread
+        node: text(input, "rootNodeId")
+        attempt: get(input, "attemptId")
+        native_ref: weak(native)
+        ordinal: number_at(input, "providerTurnOrdinal") ?? 1
+        started: now.clone()
+    }, "", awaiting_start)
+    c.states[s].active = .Some(t)
+    c.states[s].session_scoped = false
+    c.emit_turn(t, c.turns[t].record)
+    c.set_thread(s, "status", jstr("active"))
+    if get(c.states[s].thread, "firstRunOrdinal").is_null() { c.set_thread(s, "firstRunOrdinal", get(input, "runOrdinal")) }
+    c.set_thread(s, "lastRunOrdinal", get(input, "runOrdinal"))
+    c.set_thread(s, "updatedAt", jstr(now))
+    c.emit_thread(s)
+    c.set_status("running", .None)
+    t
+}
+
+fn Core.replay(mut c: Core, wake: Wake) needs { Native, Host } {
+    c.replaying = .Some(Wake { events: [], ..wake.clone() })
+    for e in wake.events { c.route(e, true) }
+    c.replaying = .None
+}
+
+fn Core.sync_tree(mut c: Core, s: u64) needs { Native } {
+    let sessions = c.sessions_of(s)
+    sessions.reverse()
+    for i in sessions { c.sync_roster(i) }
+    c.sync_ancestors(s)
+}
+
+/// Drops held wakes and marks the children they launched as strays to stop.
+fn Core.discard_wakes(mut c: Core, caller: u64, wakes: Vec<Wake>) {
+    let retired: Map<str, bool> = Map.new()
+    for wake in wakes { for child in wake.children.keys() { c.retire(caller, child, mut retired) } }
+    let grew = !retired.is_empty()
+    while grew {
+        grew = false
+        for child in c.announced.keys() {
+            let parent = text(c.announced.lookup(child) ?? null(), "parentID")
+            if parent.is_empty() || !retired.contains(parent) { continue }
+            c.retire(caller, child, mut retired)
+            grew = true
+        }
+    }
+}
+
+fn Core.retire(mut c: Core, caller: u64, child: str, mut retired: Map<str, bool>) {
+    let .Some(info) = c.announced.shift_remove(child) else { return }
+    let _ = c.child_owners.shift_remove(child)
+    c.strays.insert(child.clone(), caller)
+    retired.insert(child.clone(), true)
+    if c.thread_at(text(info, "parentID")) is .Some(p) { c.states[p].stopped_children.insert(child.clone(), true) }
+}
+
+/// Stops strays one by one outside the event lock; an unresponsive child must not hold up events.
+fn Core.stop_strays(mut c: Core, thread: u64) needs { Native, Outside } {
+    for child in c.strays.keys() {
+        let .Some(caller) = c.strays.lookup(child) else { continue }
+        if c.root_of(caller) != thread { continue }
+        let reply = Outside.send(mut c, session_interrupt(child, 10_000))
+        if reply.ok() || reply.tag() == "SessionNotFoundError" {
+            let _ = c.strays.shift_remove(child)
+        } else {
+            Native.log("Could not stop a stray OpenCode subagent: ${reply.why()}")
+        }
+    }
+}
+
+/// A user's prompt joins an execution OpenCode is running on its own, in place of its continuation.
+fn Core.take_running_wake(mut c: Core, s: u64) needs { Native, Host } {
+    let n = c.states[s].wakes.len()
+    if n == 0 || !c.states[s].wakes[n - 1].running { return }
+    let wake = c.states[s].wakes[n - 1].clone()
+    c.states[s].wakes.truncate(n - 1)
+    c.replay(wake)
+    c.sync_tree(s)
+}
+
+fn Core.run_wake(mut c: Core, s: u64, input: std.json.Value) needs { Native, Host } fails { OpError } {
+    let _ = c.begin_turn(s, input, false)?
+    let message = text(get(input, "message"), "messageId")
+    let found: Option<u64> = .None
+    for i in 0..c.states[s].wakes.len() { if found.is_none() && c.states[s].wakes[i].message == message { found = .Some(i) } }
+    let .Some(at) = found else {
+        c.finish_turn(s, End { status: "completed" }, false)
+        return
+    }
+    // Continuations cannot reorder; earlier wakes stranded by a cancel or a failed dispatch would
+    // pin the session.
+    let wakes = c.states[s].wakes.clone()
+    c.discard_wakes(s, wakes.slice(0, at))
+    c.jobs.push(.StopStrays(s))
+    let wake = wakes[at].clone()
+    c.states[s].wakes = wakes.slice(at + 1, wakes.len())
+    if c.states[s].active is .Some(t) {
+        if !wake.after.is_empty() { c.turns[t].before = .Some(wake.after.clone()) }
+        // Fork and rollback cut where its history begins.
+        if !wake.first.is_empty() { c.turns[t].record = with(c.turns[t].record, "nativeTurnRef", weak(wake.first)) }
+    }
+    if wake.running { c.states[s].unsettled = false }
+    c.replay(wake)
+    c.sync_tree(s)
+}
+
+fn Core.cancel_stranded_steers(mut c: Core, s: u64) needs { Native, Outside } {
+    for inbox in c.states[s].stranded_steers.keys() {
+        let reply = Outside.send(mut c, inbox_cancel(c.states[s].id, inbox))
+        if reply.ok() {
+            let _ = c.states[s].stranded_steers.shift_remove(inbox)
+        } else {
+            Native.log("Could not take back an OpenCode steer: ${reply.why()}")
+        }
+    }
+}
+
+@derive(Copy)
+struct Started {
+    state: u64
+    turn: u64
+}
+
+/// The last selection, rules, agent and MCP servers go to OpenCode before the turn is installed.
+fn Core.set_up_turn(mut c: Core, session: str, input: std.json.Value) -> Option<Started> needs { Native, Outside, Host } fails { OpError } {
+    let .Some(s) = c.thread_at(session) else { fail protocol("OpenCode session $session is not registered") }
+    if c.states[s].active.is_some() {
+        fail OpError { tag: "ProviderAdapterProtocolError", detail: "OpenCode session $session already has an active turn", reason: "previous_turn_active" }
+    }
+    c.sweep()
+    if is_continuation(input) {
+        c.run_wake(s, input)?
+        return .None
+    }
+    let after_unsettled = c.states[s].unsettled
+    if after_unsettled {
+        let active = Outside.send(mut c, session_active())
+        if !active.ok() { fail wrapped("ProviderAdapterTurnStartError", active) }
+        if has(active.data(), session) {
+            let reply = Outside.send(mut c, session_interrupt(session, 10_000))
+            if !reply.ok() { Native.log("Could not stop an OpenCode session: ${reply.why()}") }
+            let _ = c.begin_turn(s, input, true)?
+            c.finish_turn(s, failed(STILL_STOPPING, "provider_error"), false)
+            return .None
+        }
+        c.states[s].unsettled = false
+    }
+    let policy = get(input, "runtimePolicy")
+    let cwd = text(policy, "cwd")
+    let model = c.model_ref(get(input, "modelSelection"), cwd)
+    if model.is_null() {
+        let _ = c.begin_turn(s, input, after_unsettled)?
+        c.finish_turn(s, failed(malformed_model(text(get(input, "modelSelection"), "model")), "validation_error"), false)
+        return .None
+    }
+    // Switch to the plan agent before writing rules, to keep its own path allows.
+    let agent: str = if text(policy, "interactionMode") == "plan" { "plan" } else { "build" }
+    if agent != c.states[s].agent {
+        let reply = Outside.send(mut c, session_agent(session, agent))
+        if !reply.ok() { fail wrapped("ProviderAdapterTurnStartError", reply) }
+        c.states[s].agent = agent
+    }
+    let written = c.write_rules(s, policy, 0)
+    if !written.ok() { fail wrapped("ProviderAdapterTurnStartError", written) }
+    // A root thread's seed or generated title is left to OpenCode, which titles the session itself.
+    let app = get(input, "appThread")
+    if flag(app, "titleRenamed") || !get(get(app, "lineage"), "parentThreadId").is_null() {
+        let title = text(app, "title").trim()
+        if !title.is_empty() && c.states[s].title != .Some(title.clone()) {
+            let reply = Outside.send(mut c, session_title(session, title))
+            if reply.ok() { c.states[s].title = .Some(title) } else { Native.log("Could not title an OpenCode session: ${reply.why()}") }
+        }
+    }
+    // Best effort for running subagents, because they outlive this turn.
+    for k in c.running_calls(s) {
+        if c.calls[k].child is .Some(child) {
+            let reply = c.write_rules(child, policy, 10_000)
+            if !reply.ok() { Native.log("Could not refresh an OpenCode subagent's rules: ${reply.why()}") }
+        }
+    }
+    if !same_model(model, c.states[s].model) {
+        let reply = Outside.send(mut c, session_model(session, model))
+        if !reply.ok() { fail wrapped("ProviderAdapterTurnStartError", reply) }
+        c.states[s].model = model
+    }
+    // Old undelivered steers would run first; a failed rollback's stage would commit on this prompt.
+    c.cancel_stranded_steers(s)
+    if c.staged_reverts.contains(session) {
+        let reply = c.clear_revert(session)
+        if !reply.ok() { fail wrapped("ProviderAdapterTurnStartError", reply) }
+    }
+    let ready = c.prepare_turn(s, input)
+    if !ready.ok() { fail wrapped("ProviderAdapterTurnStartError", ready) }
+    let t = c.begin_turn(s, input, after_unsettled)?
+    c.turns[t].unsent = true
+    c.take_running_wake(s)
+    .Some(Started { state: s, turn: t })
+}
+
+pub fn Core.start_turn(mut c: Core, input: std.json.Value) needs { Native, Outside, Host } fails { OpError } {
+    // Waited out before the session's gate, so a rollback or fork is not held behind a reconnect.
+    if !c.stream_failure.is_empty() { Outside.await_stream(mut c, 30_000) }
+    if !c.stream_failure.is_empty() { fail stream_error(c) }
+    let session = native_id(get(input, "providerThread"))?
+    c.enter(session)
+    let set_up = try c.set_up_turn(session, input)
+    c.leave(session)
+    let started: Option<Started> = match set_up {
+        .Ok(value) => value
+        .Err(e) => fail e.clone()
+    }
+    let .Some(at) = started else { return }
+    let reply = c.submit(at.state, at.turn, input)
+    if reply.ok() { return }
+    let s = at.state
+    if reply.tag() == "SessionNotFoundError" {
+        // Forget sessions deleted outside T3, so the next turn makes a new one with a handoff.
+        c.finish_turn(s, failed("The OpenCode session no longer exists. Send the message again to continue in a new session.", "provider_error"), true)
+        let _ = c.threads.shift_remove(session)
+        return
+    }
+    if c.states[s].active == .Some(at.turn) {
+        if !clear_rejection(reply) { c.mark_unsettled(s) }
+        c.finish_turn(s, End { status: "failed", failure: failure_of(reply) }, false)
+    }
+    fail wrapped("ProviderAdapterTurnStartError", reply)
+}
+
+/// `/compact` as a turn of its own.
+pub fn Core.compact_thread(mut c: Core, input: std.json.Value) needs { Native, Outside, Host } fails { OpError } {
+    c.start_turn(with(input, "message", with(get(input, "message"), "text", jstr("/compact"))))?
+}
+
+/// Continues a run whose prompt OpenCode already has.
+pub fn Core.resume_turn(mut c: Core, input: std.json.Value) needs { Native, Outside, Host } fails { OpError } {
+    let m = obj()
+    m.v("messageId", get(input, "messageId"))
+    m.s("text", "")
+    m.v("attachments", list([]))
+    m.s("createdBy", "user")
+    m.s("creationSource", "server")
+    c.start_turn(with(with(without(input, "messageId"), "resume", jbool(true)), "message", m.done()))?
+}
+
+fn done_reply() -> Reply { Reply { status: 204 } }
+
+/// Marks the prompt as sent; false when Stop came first.
+fn Core.sending(mut c: Core, s: u64, t: u64) -> bool {
+    if c.states[s].active != .Some(t) || c.turns[t].interrupted { return false }
+    c.turns[t].unsent = false
+    true
+}
+
+fn Core.skill_ids(mut c: Core, directory: str, mut into: Vec<str>) needs { Outside } {
+    let reply = Outside.send(mut c, skill_list(directory))
+    for skill in list_at(reply.body, "data") { into.push(text(skill, "id")) }
+}
+
+/// A directory OpenCode is still scanning lists none or some of its skills. OpenCode 2.2.5 answers
+/// its model list only once the scan has ended (observed, not documented).
+fn Core.skills_mentioned(mut c: Core, directory: str, message: str) -> Vec<str> needs { Native, Outside } {
+    let mentions = skill_mentions(message)
+    if mentions.is_empty() { return [] }
+    let known: Vec<str> = []
+    c.skill_ids(directory, mut known)
+    let missing = false
+    for name in mentions { if !known.contains(name) { missing = true } }
+    if missing {
+        c.read_models(directory)
+        c.skill_ids(directory, mut known)
+    }
+    let out: Vec<str> = []
+    for name in mentions { if known.contains(name) { out.push(name.clone()) } }
+    out
+}
+
+fn file_uri(path: str) -> str {
+    let parts: Vec<str> = []
+    for part in path.split("/") { parts.push(encode_uri_component(part).replace("%3A", ":").replace("%40", "@").replace("%24", "$$").replace("%26", "&").replace("%2B", "+").replace("%2C", ",").replace("%3B", ";").replace("%3D", "=")) }
+    "file://${std.text.join(parts, "/")}"
+}
+
+/// Images OpenCode reads itself. An external server may not share T3's attachment directory.
+fn Core.prompt_files(c: Core, attachments: Vec<std.json.Value>) -> Vec<std.json.Value> needs { Host } {
+    let out: Vec<std.json.Value> = []
+    if c.server.external { return out }
+    for a in attachments {
+        if !supported_image(a) { continue }
+        let .Some(path) = Host.attachment_path(a) else { continue }
+        // OpenCode rejects the whole prompt if an attached file is missing.
+        if !Host.file_exists(path) { continue }
+        let o = obj()
+        o.s("uri", file_uri(path))
+        o.v("name", get(a, "name"))
+        out.push(o.done())
+    }
+    out
+}
+
+fn Core.finish_control(mut c: Core, s: u64, t: u64) -> Reply needs { Native, Host } {
+    if c.states[s].active == .Some(t) { c.finish_turn(s, End { status: "completed" }, false) }
+    done_reply()
+}
+
+fn Core.read_goal(mut c: Core, s: u64) -> Reply needs { Native, Outside } {
+    let revision = c.states[s].goal_revision
+    let reply = Outside.send(mut c, goal_get(c.states[s].id, c.states[s].directory))
+    if !reply.ok() { return reply }
+    let goal = get(reply.body, "output")
+    if !valid_goal(goal) { return Reply { lost: "decode" } }
+    if c.states[s].goal_revision == revision { c.update_goal(s, goal) }
+    done_reply()
+}
+
+/// Sends the turn's prompt, slash command or compaction.
+fn Core.submit(mut c: Core, s: u64, t: u64, input: std.json.Value) -> Reply needs { Native, Outside, Host } {
+    let session = c.states[s].id.clone()
+    let message = get(input, "message")
+    let said = text(message, "text").trim()
+    let attachments = list_at(message, "attachments")
+    let id = turn_prompt_id(session, text(input, "attemptId"))
+    let goal: str = if c.goals() { goal_command(text(message, "text"), attachments.len()) } else { "" }
+    if goal == "show" {
+        if !c.sending(s, t) { return done_reply() }
+        let reply = c.read_goal(s)
+        return if reply.ok() { c.finish_control(s, t) } else { reply }
+    }
+    if attachments.is_empty() && said == "/compact" {
+        return if c.sending(s, t) { Outside.send(mut c, session_compact(session, id)) } else { done_reply() }
+    }
+    let directory = c.directory_of(text(get(input, "runtimePolicy"), "cwd"))
+    if attachments.is_empty() {
+        if command_of(said) is .Some(command) {
+            let listed = Outside.send(mut c, command_list(directory))
+            for entry in list_at(listed.body, "data") { if listed.ok() && text(entry, "name") == command.name { return c.run_command(s, t, command, goal) } }
+        }
+    }
+    let skills = c.skills_mentioned(directory, said)
+    let files = c.prompt_files(attachments)
+    let words: str = if flag(input, "resume") { "" } else { text_with_attachments(text(message, "text"), attachments).trim() }
+    if !c.sending(s, t) { return done_reply() }
+    Outside.send(mut c, session_prompt(session, Prompt { id, text: words, files, skills }))
+}
+
+fn Core.run_command(mut c: Core, s: u64, t: u64, command: Command, goal: str) -> Reply needs { Native, Outside, Host } {
+    let session = c.states[s].id.clone()
+    // session.command neither accepts nor returns our id; record the history boundary before it.
+    let newest = Outside.send(mut c, message_list(session, Page { order: "desc", limit: 1 }))
+    if !newest.ok() { return newest }
+    let entries = list_at(newest.body, "data")
+    let before: str = if entries.is_empty() { "" } else { text(entries[0], "id") }
+    let previous = string_at(get(newest.body, "cursor"), "previous")
+    if !c.sending(s, t) { return done_reply() }
+    c.turns[t].before = .Some(before.clone())
+    if previous.is_some() || before.is_empty() {
+        c.turns[t].record = with(c.turns[t].record, "nativeTurnRef", weak("$COMMAND_CURSOR${previous ?? ""}"))
+    }
+    if goal == "pause" || goal == "clear" {
+        let reply = Outside.send(mut c, session_command(session, command))
+        // OpenCode rejects pausing or clearing a missing goal; Codex treats that as a no-op.
+        let nothing = reply.tag() == "CommandExecutionError" && text(reply.body, "message") == "No goal is set."
+        return if reply.ok() || nothing { c.finish_control(s, t) } else { reply }
+    }
+    c.command_starts.insert(session.clone(), false)
+    let replied = Outside.command(mut c, session, session_command(session, command))
+    let _ = c.command_starts.shift_remove(session)
+    // Once started, the execution's events own the turn.
+    let .Some(reply) = replied else { return done_reply() }
+    if !reply.ok() { return reply }
+    // A command that never prompts the model starts no execution, so no event ends its turn.
+    if c.states[s].active != .Some(t) || c.is_busy(session) { return done_reply() }
+    let active = Outside.send(mut c, session_active())
+    if !active.ok() {
+        Native.log("Could not check whether an OpenCode command started: ${active.why()}")
+        return done_reply()
+    }
+    if has(active.data(), session) { return done_reply() }
+    // An execution that already ended left history behind; its events may still trail this reply.
+    let page = Page { order: "desc", limit: 1, timeout_ms: 5_000 }
+    loop {
+        let reply = Outside.send(mut c, message_list(session, page))
+        if !reply.ok() {
+            Native.log("Could not check whether an OpenCode command ran: ${reply.why()}")
+            return done_reply()
+        }
+        let reached = false
+        for m in list_at(reply.body, "data") {
+            if text(m, "id") == before {
+                reached = true
+                break
+            }
+            let kind = text(m, "type")
+            if kind == "user" || kind == "assistant" || kind == "idle" { return done_reply() }
+        }
+        let next = text(get(reply.body, "cursor"), "next")
+        if reached || next.is_empty() || get(reply.body, "data").len() == 0 { break }
+        page = Page { limit: 1, cursor: next, timeout_ms: 5_000 }
+    }
+    if c.states[s].active == .Some(t) && !c.is_busy(session) {
+        c.end_execution(s, t, End { status: if c.turns[t].interrupted { "interrupted" } else { "completed" } })
+    }
+    done_reply()
+}
+
+const COMMAND_CURSOR: str = "command-cursor:"
+
+pub fn Core.steer_turn(mut c: Core, input: std.json.Value) needs { Native, Outside, Host } fails { OpError } {
+    let session = native_id(get(input, "providerThread"))?
+    let turn_id = text(input, "providerTurnId")
+    let inactive = protocol("OpenCode turn $turn_id is not active")
+    let .Some(s) = c.thread_at(session) else { fail inactive }
+    let .Some(t) = c.states[s].active else { fail inactive }
+    if c.turns[t].id != turn_id || c.turns[t].interrupted { fail inactive }
+    let message = get(input, "message")
+    let attachments = list_at(message, "attachments")
+    let inbox = steer_prompt_id(session, text(message, "messageId"))
+    if c.turns[t].settled_inbox.contains(inbox) { return }
+    c.turns[t].steers.insert(inbox.clone(), true)
+    let _ = c.states[s].stranded_steers.shift_remove(inbox)
+    let files = c.prompt_files(attachments)
+    let words = text_with_attachments(text(message, "text"), attachments).trim()
+    let skills = c.skills_mentioned(c.directory_of(c.turns[t].owner.cwd), text(message, "text"))
+    if c.states[s].active != .Some(t) || c.turns[t].interrupted {
+        let _ = c.turns[t].steers.shift_remove(inbox)
+        // Stop may have stranded this steer, but it never reached OpenCode.
+        let _ = c.states[s].stranded_steers.shift_remove(inbox)
+        if c.states[s].active == .Some(t) {
+            if c.turns[t].interrupted && c.turns[t].held_end.is_some() { c.turns[t].held_end = .Some(End { status: "interrupted" }) }
+            c.end_if_settled(s, t)
+        }
+        fail inactive
+    }
+    let reply = Outside.send(mut c, session_prompt(session, Prompt { id: inbox.clone(), text: words, files, skills, delivery: "steer" }))
+    if reply.ok() { return }
+    let _ = c.turns[t].steers.shift_remove(inbox)
+    if !clear_rejection(reply) { c.states[s].stranded_steers.insert(inbox.clone(), true) }
+    if c.states[s].active == .Some(t) { c.end_if_settled(s, t) }
+    fail wrapped("ProviderAdapterSteerRunError", reply)
+}
+
+fn Core.stop_background(mut c: Core, s: u64) needs { Native, Outside, Host } {
+    for id in c.shells.keys() {
+        let .Some(shell) = c.shells.lookup(id) else { continue }
+        if !shell.running || !c.sessions_of(s).contains(shell.state) { continue }
+        let why = c.stop_shell(id)
+        if !why.is_empty() { Native.log("Could not stop an OpenCode shell: $why") }
+    }
+    let calls: Vec<u64> = []
+    for k in c.running_calls(s) { if c.calls[k].background { calls.push(k) } }
+    let callers = c.sessions_of(s)
+    // Ended subagent calls can run again to answer their own background reports.
+    let follow_ups: Vec<str> = []
+    for i in callers {
+        if c.states[i].sub is .Some(sub) { if c.is_busy(c.states[i].id) && !is_active_work(c.calls[sub.call].status) { follow_ups.push(c.states[i].id.clone()) } }
+    }
+    let children: Map<str, u64> = Map.new()
+    let unreached: Map<str, bool> = Map.new()
+    for k in calls { for child in c.children_of_call(k) { children.insert(child.clone(), c.calls[k].state) } }
+    for child in children.keys() {
+        c.states[children.lookup(child) ?? s].stopped_children.insert(child.clone(), true)
+        let reply = Outside.send(mut c, session_interrupt(child, 10_000))
+        if !reply.ok() && reply.tag() != "SessionNotFoundError" {
+            Native.log("Could not stop an OpenCode subagent: ${reply.why()}")
+            unreached.insert(child.clone(), true)
+        }
+    }
+    for session in follow_ups { let _ = Outside.send(mut c, session_interrupt(session, 10_000)) }
+    for k in calls {
+        let reached = true
+        for child in c.children_of_call(k) { if unreached.contains(child) { reached = false } }
+        if reached { c.settle_call(k, "interrupted", .None) }
+    }
+    for i in callers { for r in c.states[i].reports.values() { c.states[i].stopped_children.insert(r.child.clone(), true) } }
+    let wakes = std.mem.take(mut c.states[s].wakes)
+    let running = false
+    for w in wakes { if w.running { running = true } }
+    c.discard_wakes(s, wakes)
+    c.sync_ancestors(s)
+    if running {
+        c.mark_unsettled(s)
+        let reply = Native.send(session_interrupt(c.states[s].id, 10_000))
+        if !reply.ok() { Native.log("Could not stop an OpenCode follow-up: ${reply.why()}") }
+    }
+    c.stop_strays(s)
+}
+
+/// The sessions a call runs in. Children are announced before call progress names them, so an
+/// unnamed call answers for every unnamed child of its thread.
+fn Core.children_of_call(c: Core, k: u64) -> Vec<str> {
+    if c.calls[k].child is .Some(child) { return [c.states[child].id.clone()] }
+    let caller = c.states[c.calls[k].state].id.clone()
+    let out: Vec<str> = []
+    for info in c.announced.values() { if text(info, "parentID") == caller { out.push(text(info, "sessionID")) } }
+    out
+}
+
+pub fn Core.interrupt_turn(mut c: Core, input: std.json.Value) needs { Native, Outside, Host } fails { OpError } {
+    let session = native_id(get(input, "providerThread"))?
+    let turn_id = text(input, "providerTurnId")
+    let .Some(s) = c.thread_at(session) else { return }
+    let active = c.states[s].active
+    // A user's Stop ends background children and what answers their reports; steering keeps them.
+    if flag(input, "requestRuntimeRestart") { c.stop_background(s) }
+    let .Some(t) = active else { return }
+    if c.turns[t].id != turn_id { return }
+    c.turns[t].interrupted = true
+    let reply = Outside.send(mut c, session_interrupt(session, 10_000))
+    if reply.lost == "timeout" {
+        if c.states[s].active != .Some(t) { return }
+        // The turn stays open: its tools may still run, and the user decides whether to force it.
+        fail OpError { tag: "ProviderAdapterInterruptTimeoutError", detail: "OpenCode did not answer the interrupt within 10 seconds" }
+    }
+    if !reply.ok() {
+        c.turns[t].interrupted = false
+        fail wrapped("ProviderAdapterInterruptError", reply)
+    }
+    let stopped = flag(reply.body, "interrupted")
+    if stopped && !c.stream_failure.is_empty() {
+        // Recovery may hold the terminal event behind a blocked history read.
+        if c.states[s].active != .Some(t) { return }
+        c.mark_unsettled(s)
+        c.finish_turn(s, End { status: "interrupted" }, false)
+        return
+    }
+    if stopped || c.states[s].active != .Some(t) { return }
+    // Stop between steer executions retracts pending steers and skips any run they already started.
+    if c.turns[t].held_end.is_some() {
+        c.mark_unsettled(s)
+        c.finish_turn(s, End { status: "interrupted" }, false)
+        c.cancel_stranded_steers(s)
+        return
+    }
+    if c.turns[t].unsent {
+        c.finish_turn(s, End { status: "interrupted" }, false)
+        return
+    }
+    c.turns[t].interrupted = false
+    fail protocol("OpenCode session $session had nothing running to stop")
+}
+
+/// Marks background shells a turn waits for. Returns the ids that are running.
+pub fn Core.await_background_tasks(mut c: Core, thread: std.json.Value, tasks: Vec<str>, awaited: bool) -> Vec<str> needs { Native } {
+    let out: Vec<str> = []
+    let .Some(s) = c.thread_at(text(get(thread, "nativeThreadRef"), "nativeId")) else { return out }
+    let sessions = c.sessions_of(s)
+    for id in tasks {
+        if out.contains(id) { continue }
+        if c.shells.lookup(id) is .Some(shell) {
+            if shell.running && sessions.contains(shell.state) { out.push(id.clone()) }
+        } else if c.wake_launching(s, id).is_some() {
+            out.push(id.clone())
+        }
+    }
+    for id in out {
+        if c.shells.lookup(id) is .Some(shell) {
+            let _ = c.shells.modify(id) { mut one => one.awaited = awaited }
+            c.sync_ancestors(shell.state)
+        } else if c.wake_launching(s, id) is .Some(at) {
+            if awaited {
+                c.states[at.0].wakes[at.1].awaited.insert(id.clone(), true)
+            } else {
+                let _ = c.states[at.0].wakes[at.1].awaited.shift_remove(id)
+            }
+        }
+    }
+    out
+}
+
+pub fn Core.stop_task(mut c: Core, thread: std.json.Value, task: str) needs { Native, Host } fails { OpError } {
+    let .Some(s) = c.thread_at(text(get(thread, "nativeThreadRef"), "nativeId")) else { return }
+    let .Some(shell) = c.shells.lookup(task) else { return }
+    if !c.sessions_of(s).contains(shell.state) { return }
+    if !c.stop_shell(task).is_empty() { fail protocol("Could not stop the OpenCode shell.") }
+}
+
+fn approves(decision: str) -> bool { decision == "accept" || decision == "acceptForSession" || decision == "acceptAlways" }
+
+const DECLINED: str = "The user declined this request."
+const DISMISSED: str = "The user dismissed this question. Continue without an answer."
+
+pub fn Core.respond(mut c: Core, input: std.json.Value) needs { Native, Outside, Host } fails { OpError } {
+    let id = text(input, "requestId")
+    let decision = text(input, "decision")
+    let answers = get(input, "answers")
+    let .Some(entry) = c.pending.lookup(id) else { fail protocol("No pending OpenCode request $id") }
+    if entry.answering { fail protocol("No pending OpenCode request $id") }
+    let permission = entry.kind == "permission"
+    if permission && decision.is_empty() { fail protocol("OpenCode approval request $id requires a decision") }
+    let _ = c.pending.modify(id) { mut one => one.answering = true }
+    // OpenCode's own "always" grants would persist in the asking subagent's project, so T3 keeps
+    // them in the session's rules.
+    let asker = c.thread_at(entry.session) ?? entry.state
+    if permission && (decision == "acceptForSession" || decision == "acceptAlways") {
+        for resource in entry.save {
+            let known = false
+            for g in c.states[asker].grants { if text(g, "action") == entry.action && text(g, "resource") == resource { known = true } }
+            if !known { c.states[asker].grants.push(rule(entry.action, resource, "allow")) }
+        }
+        let root = c.root_of(asker)
+        let reply = c.write_rules(asker, c.states[root].policy.clone(), 0)
+        if !reply.ok() { Native.log("Could not save an OpenCode grant: ${reply.why()}") }
+    }
+    if permission && decision == "decline" {
+        // Steer before declining; otherwise the model sees only "Unable to execute command" and
+        // tries again.
+        let what: str = if entry.resources.is_empty() { "" } else { " (${std.text.join(entry.resources, ", ")})" }
+        let note = "The user declined the ${entry.action} request$what. Do not retry it; continue without it or ask the user how to proceed."
+        let reply = Outside.send(mut c, session_synthetic(entry.session, note))
+        if !reply.ok() { Native.log("Could not tell OpenCode about a declined request: ${reply.why()}") }
+    }
+    let answer: Request = if permission {
+        // Rejection without a message stops the whole execution, which is what Cancel means.
+        permission_reply(entry.session, entry.native, if approves(decision) { "once" } else { "reject" }, if decision == "decline" { DECLINED } else { "" })
+    } else if answers.is_null() || decision == "decline" || decision == "cancel" {
+        // Without a message OpenCode aborts the step, and a background subagent never reports.
+        form_cancel(entry.session, entry.native, if c.is_child(asker) { DISMISSED } else { "" })
+    } else {
+        form_reply(entry.session, entry.native, form_answer(entry.form, answers))
+    }
+    let delivered = false
+    for _ in 0..2 {
+        let reply = Outside.send(mut c, answer)
+        if reply.ok() || gone(reply) {
+            delivered = true
+            break
+        }
+        if reply.lost == "timeout" { break }
+    }
+    let _ = c.forget_request(id)
+    if !delivered { c.abandon_request(asker, "answer not delivered") }
+}

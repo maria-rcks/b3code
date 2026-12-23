@@ -1,0 +1,357 @@
+/// Background shells and image jobs, which outlive the turn that launched them.
+namespace provider_opencode2;
+
+const SHELL_TEXT: u64 = 262_144
+
+struct ShellText {
+    cursor: u64
+    output: str
+}
+
+/// Reads new output with a byte cursor. Bounded in pages and kept text; a settled shell skips to its tail.
+fn next_shell_text(mut from: ShellText, reply: Reply, settled: bool) -> bool {
+    let data = reply.data()
+    from.output = utf16_suffix("${from.output}${text(data, "output")}", SHELL_TEXT)
+    let previous = from.cursor
+    let cursor = number_at(data, "cursor") ?? previous
+    let size = number_at(data, "size") ?? cursor
+    from.cursor = cursor
+    if cursor >= size || cursor <= previous { return false }
+    if settled && size - cursor > SHELL_TEXT {
+        from.cursor = size - SHELL_TEXT
+        from.output = ""
+    }
+    true
+}
+
+fn Core.read_shell_output(mut c: Core, id: str, settled: bool) needs { Native } {
+    let .Some(shell) = c.shells.lookup(id) else { return }
+    let at = ShellText { cursor: shell.cursor, output: shell.output }
+    let directory = c.states[shell.state].directory.clone()
+    let pages: u64 = if settled { 5 } else { 4 }
+    for _ in 0..pages {
+        let reply = Native.send(shell_output(id, directory, at.cursor))
+        if !reply.ok() {
+            Native.log("Could not read an OpenCode shell's output: ${reply.why()}")
+            return
+        }
+        if !next_shell_text(mut at, reply, settled) { break }
+    }
+    let _ = c.shells.modify(id) { mut s =>
+        s.cursor = at.cursor
+        s.output = at.output.clone()
+    }
+}
+
+fn Core.set_shell(mut c: Core, id: str, shell: Shell) { c.shells.insert(id.clone(), shell.clone()) }
+
+fn Core.emit_shell(mut c: Core, id: str, status: str, exit: std.json.Value) needs { Native, Host } {
+    let .Some(shell) = c.shells.lookup(id) else { return }
+    let .Some(t) = shell.turn else {
+        let now = Native.now()
+        let thread = c.states[shell.state].thread.clone()
+        let app = text(thread, "appThreadId")
+        let o = obj()
+        o.s("id", turn_item_id(id))
+        o.s("threadId", if app.is_empty() { text(c.input, "threadId") } else { app })
+        o.v("runId", shell.recovered_run)
+        o.null("nodeId")
+        o.s("providerThreadId", text(thread, "id"))
+        o.null("providerTurnId")
+        o.v("nativeItemRef", strong(id))
+        o.null("parentItemId")
+        o.n("ordinal", 0)
+        o.s("status", status)
+        o.null("title")
+        o.s("startedAt", if shell.started.is_empty() { now } else { shell.started })
+        o.v("completedAt", if status == "running" { null() } else { jstr(now) })
+        o.s("updatedAt", now)
+        o.s("type", "command_execution")
+        o.s("input", shell.command)
+        o.s("output", shell.output)
+        if !exit.is_null() { o.v("exitCode", exit) }
+        let e = event("turn_item.updated")
+        e.b("sessionScoped", true)
+        e.v("turnItem", o.done())
+        c.out.push(e.done())
+        let _ = c.shells.modify(id) { mut s => s.published = true }
+        return
+    }
+    c.turns[t].tools.insert(shell.tool_id.clone(), shell.tool.clone())
+    let metadata = obj()
+    metadata.s("shellID", id)
+    if !exit.is_null() { metadata.v("exit", exit) }
+    c.emit_tool(shell.state, t, shell.tool_id, status, .Some(ToolResult { output: .Some(shell.output.clone()), native_task: id.clone(), metadata: metadata.done() }))
+    let _ = c.turns[t].tools.shift_remove(shell.tool_id)
+    let _ = c.shells.modify(id) { mut s => s.published = true }
+}
+
+/// "" once the shell is stopped, else why it was not.
+fn Core.stop_shell(mut c: Core, id: str) -> str needs { Native, Host } {
+    let .Some(shell) = c.shells.lookup(id) else { return "" }
+    if !shell.running { return "" }
+    c.read_shell_output(id, true)
+    let _ = c.shells.modify(id) { mut s => s.stopping = true }
+    let reply = Native.send(shell_remove(id, c.states[shell.state].directory))
+    let _ = c.shells.modify(id) { mut s => s.stopping = false }
+    if !reply.ok() { return reply.why() }
+    let _ = c.shells.modify(id) { mut s => s.running = false }
+    c.states[shell.state].stopped_children.insert(id.clone(), true)
+    c.emit_shell(id, "interrupted", .Null)
+    let _ = c.shells.shift_remove(id)
+    let _ = c.shell_info.shift_remove(id)
+    c.sync_ancestors(shell.state)
+    ""
+}
+
+fn shell_status(info: std.json.Value) -> str {
+    let status = text(info, "status")
+    if status == "running" { "running" } else if status == "killed" { "interrupted" } else if get(info, "exit").as_f64() == .Some(0.0) { "completed" } else { "failed" }
+}
+
+/// Whether a tool result says its command went to the background.
+fn launched_shell(metadata: std.json.Value) -> str {
+    let id = field(metadata, "shellID") ?? ""
+    if id.is_empty() || has(metadata, "exit") || has(metadata, "signal") || flag(metadata, "timeout") { "" } else { id }
+}
+
+/// The held wake whose events launch this shell, as `(thread, index)`. T3 routes them only when
+/// it starts the wake's run, so marks wait on the wake.
+fn Core.held_launch(c: Core, s: u64, shell: str) -> Option<(u64, u64)> {
+    for i in c.sessions_of(s) {
+        for w in 0..c.states[i].wakes.len() {
+            for e in c.states[i].wakes[w].events {
+                if e.kind == "session.tool.success" && launched_shell(get(e.data, "metadata")) == shell { return .Some((i, w)) }
+            }
+        }
+    }
+    .None
+}
+
+/// `held_launch`, unless that shell has already ended.
+fn Core.wake_launching(c: Core, s: u64, shell: str) -> Option<(u64, u64)> {
+    let .Some(at) = c.held_launch(s, shell) else { return .None }
+    let wake = c.states[at.0].wakes[at.1].clone()
+    if wake.ended.contains(shell) { return .None }
+    if c.shell_info.lookup(shell) is .Some(info) {
+        if text(info, "status") != "running" { return .None }
+    }
+    // An end report held with the launch replays after it.
+    for e in wake.events {
+        if e.kind != "session.inbox.enqueued" { continue }
+        let item = get(e.data, "item")
+        let metadata = get(get(item, "payload"), "metadata")
+        if text(item, "type") == "synthetic" && text(metadata, "source") == "shell" && text(metadata, "shellID") == shell { return .None }
+    }
+    .Some(at)
+}
+
+/// Finds the shells OpenCode still runs for a thread after a restart or a reconnect.
+fn Core.recover_shells(mut c: Core, s: u64) needs { Native, Host } {
+    if !version_at_least(c.server.version, "2.2.1") { return }
+    let found: Vec<std.json.Value> = []
+    let from_jobs = false
+    let ok = true
+    if version_at_least(c.server.version, "2.2.6") {
+        let reply = Native.send(jobs(c.states[s].id, "shell"))
+        if reply.ok() {
+            from_jobs = true
+            for job in list_at(reply.body, "data") {
+                let o = obj()
+                o.v("id", get(job, "shellID"))
+                o.v("command", get(job, "command"))
+                o.v("session", get(job, "sessionID"))
+                found.push(o.done())
+            }
+        }
+    }
+    if !from_jobs {
+        let reply = Native.send(shell_list(c.states[s].directory))
+        if reply.ok() {
+            for info in list_at(reply.body, "data") { found.push(with(info, "session", get(get(info, "metadata"), "sessionID"))) }
+        } else {
+            Native.log("Could not list OpenCode's shells: ${reply.why()}")
+            ok = false
+        }
+    }
+    for info in found {
+        let id = text(info, "id")
+        let session = field(info, "session") ?? ""
+        if session.is_empty() || c.shells.contains(id) { continue }
+        let owner = c.owner_of(session)
+        if c.thread_at(session) is .Some(own) { owner = .Some(own) }
+        if owner.is_none() && from_jobs { owner = .Some(s) }
+        let .Some(state) = owner else { continue }
+        if !c.sessions_of(s).contains(state) { continue }
+        if c.states[s].active.is_none() && !c.has_background(s) {
+            c.states[s].session_scoped = true
+            c.states[s].published_background = .None
+        }
+        let command = text(info, "command")
+        let shell = Shell { state, command: command.clone() }
+        for task in list_at(c.states[s].thread, "pendingBackgroundTasks") {
+            if text(task, "taskId") == id && flag(task, "awaited") { shell.awaited = true }
+        }
+        if c.wake_launching(s, id) is .Some(at) {
+            if c.states[at.0].wakes[at.1].awaited.contains(id) { shell.awaited = true }
+        }
+        if c.request_turn(c.states[state].id) is .Some(target) {
+            let input = obj()
+            input.s("command", command)
+            shell.turn = .Some(target.1)
+            shell.tool_id = id.clone()
+            shell.tool = Tool { name: "shell", input: input.done() }
+        } else if number_at(c.states[state].thread, "lastRunOrdinal") is .Some(ordinal) {
+            let app = text(c.states[state].thread, "appThreadId")
+            shell.recovered_run = jstr(run_id(if app.is_empty() { text(c.input, "threadId") } else { app }, ordinal))
+        }
+        c.shells.insert(id, shell)
+    }
+    for id in c.shells.keys() {
+        let .Some(shell) = c.shells.lookup(id) else { continue }
+        if !ok || !shell.running || !c.sessions_of(s).contains(shell.state) { continue }
+        let reply = Native.send(shell_get(id, c.states[shell.state].directory))
+        if reply.tag() == "ShellNotFoundError" {
+            let _ = c.shells.modify(id) { mut one => one.running = false }
+            c.emit_shell(id, "interrupted", .Null)
+            let _ = c.shells.shift_remove(id)
+            continue
+        }
+        if !reply.ok() {
+            Native.log("Could not recover an OpenCode shell: ${reply.why()}")
+            c.emit_shell(id, "running", .Null)
+            continue
+        }
+        let info = reply.data()
+        let running = text(info, "status") == "running"
+        let started = whole(get(get(info, "time"), "started"))
+        let _ = c.shells.modify(id) { mut one => one.started = iso_from_millis(if started > 0 { started.to_u64() } else { 0 }) }
+        c.read_shell_output(id, !running)
+        let _ = c.shells.modify(id) { mut one => one.running = running }
+        c.emit_shell(id, shell_status(info), get(info, "exit"))
+        if !running { let _ = c.shells.shift_remove(id) }
+    }
+    for id in c.shells.keys() {
+        let .Some(shell) = c.shells.lookup(id) else { continue }
+        if shell.running && !shell.published && c.sessions_of(s).contains(shell.state) { c.emit_shell(id, "running", .Null) }
+    }
+    c.sync_ancestors(s)
+}
+
+fn Core.is_image_tool(c: Core, s: u64, t: u64, tool: str) -> bool {
+    for job in c.states[s].images.values_view() {
+        if job.turn == t && job.tool_id == tool { return true }
+    }
+    false
+}
+
+/// The file a completion notice names: `Saved image: <path> (<details>).`
+fn saved_image(said: str, stem: str) -> str {
+    let .Some(at) = index_of(said, "Saved image: ", 0) else { return "" }
+    let from = at + 13
+    let line = index_of(said, "\n", from) ?? said.len()
+    let end: u64 = 0
+    let from_at = from
+    while index_of(said[0..line], " (", from_at) is .Some(next) {
+        if index_of(said[0..line], ").", next).is_some() { end = next }
+        from_at = next + 2
+    }
+    if end <= from { return "" }
+    let path = said[from..end].clone()
+    if path.starts_with("$stem.") { path } else { "" }
+}
+
+/// What became of a background image: settles its tool, with a preview when the file can be read.
+fn Core.image_report(mut c: Core, s: u64, said: str, metadata: std.json.Value) needs { Native, Host } {
+    let id = field(metadata, "jobID") ?? ""
+    let outcome = field(metadata, "state") ?? ""
+    let .Some(job) = c.states[s].images.lookup(id) else { return }
+    if outcome != "completed" && outcome != "error" && outcome != "cancelled" { return }
+    // The job list gives the stem, while a completion notice names the saved file.
+    let path = saved_image(said, job.path)
+    if job.status != "running" && !(job.status == "completed" && outcome == "completed" && !job.previewed && !path.is_empty()) { return }
+    let files: Vec<std.json.Value> = []
+    if outcome == "completed" && !path.is_empty() {
+        let image: std.json.Value = if c.server.external { read_remote_image(path, c.states[s].directory) } else { Host.read_image(path) }
+        if !image.is_null() { files.push(image) }
+    }
+    c.states[s].images.insert(id.clone(), ImageJob { status: outcome.clone(), previewed: job.previewed || !files.is_empty(), ..job.clone() })
+    c.turns[job.turn].tools.insert(job.tool_id.clone(), job.tool.clone())
+    let status: str = if outcome == "completed" { "completed" } else if outcome == "error" { "failed" } else { "interrupted" }
+    c.emit_tool(s, job.turn, job.tool_id, status, .Some(ToolResult { output: .Some(said.clone()), files }))
+    let _ = c.turns[job.turn].tools.shift_remove(job.tool_id)
+    c.sync_ancestors(s)
+}
+
+pub fn image_mime(path: str) -> str {
+    let low = lower(path)
+    if low.ends_with(".png") { return "image/png" }
+    if low.ends_with(".jpg") || low.ends_with(".jpeg") { return "image/jpeg" }
+    if low.ends_with(".webp") { return "image/webp" }
+    if low.ends_with(".gif") { "image/gif" } else { "" }
+}
+
+/// Reads a saved image through a server that may run on another machine. OpenCode confines reads
+/// to the location asked for, so a file outside the directory is read from its own folder.
+fn read_remote_image(path: str, directory: str) -> std.json.Value needs { Native } {
+    let mime = image_mime(path)
+    if mime.is_empty() { return .Null }
+    let inside = path.starts_with(if directory.ends_with("/") { directory.clone() } else { "$directory/" })
+    let slash: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { slash = i } }
+    let root: str = if inside { directory.clone() } else if slash == 0 { "/" } else { path[0..slash].clone() }
+    let file: str = if inside { path[directory.len() + (if directory.ends_with("/") { 0 } else { 1 })..path.len()].clone() } else { path[slash + 1..path.len()].clone() }
+    let r = listing("image.read", "/api/fs/read/${encode_uri_component(file)}", root, 10_000)
+    let reply = Native.send(r)
+    // The transport hands binary bodies over as `{base64, bytes}`.
+    if !reply.ok() || (number_at(reply.body, "bytes") ?? (MAX_IMAGE_BYTES + 1)) > MAX_IMAGE_BYTES { return .Null }
+    let o = obj()
+    o.s("uri", "data:$mime;base64,${text(reply.body, "base64")}")
+    o.s("mime", mime)
+    o.done()
+}
+
+/// Reads image outcomes a reconnect missed, from history and then OpenCode's own job list.
+fn Core.recover_images(mut c: Core, s: u64) needs { Native, Host } {
+    if !c.has_running_image(s) { return }
+    let cursor: str = ""
+    loop {
+        let page = Page { limit: 100, kind: "synthetic", cursor, timeout_ms: 5_000 }
+        let reply = Native.send(message_list(c.states[s].id, page))
+        if !reply.ok() {
+            Native.log("Could not read OpenCode's image reports: ${reply.why()}")
+            return
+        }
+        for m in list_at(reply.body, "data") {
+            if text(m, "type") == "synthetic" && text(get(m, "metadata"), "source") == "experimental_image_generate" { c.image_report(s, text(m, "text"), get(m, "metadata")) }
+        }
+        cursor = text(get(reply.body, "cursor"), "next")
+        if cursor.is_empty() || get(reply.body, "data").len() == 0 { break }
+    }
+    if !c.has_running_image(s) || !version_at_least(c.server.version, "2.2.6") { return }
+    let reply = Native.send(jobs(c.states[s].id, "image"))
+    if !reply.ok() {
+        Native.log("Could not list OpenCode's image jobs: ${reply.why()}")
+        return
+    }
+    for job in list_at(reply.body, "data") {
+        let status = text(job, "status")
+        if text(job, "kind") != "image" || text(job, "sessionID") != c.states[s].id || status == "running" { continue }
+        let metadata = obj()
+        metadata.s("source", "experimental_image_generate")
+        metadata.v("jobID", get(job, "id"))
+        metadata.s("state", status)
+        c.image_report(s, "Image generation $status. Output path: ${text(job, "path")} (${text(job, "model")}).", metadata.done())
+    }
+}
+
+fn Core.has_running_image(c: Core, s: u64) -> bool {
+    for job in c.states[s].images.values_view() { if job.status == "running" { return true } }
+    false
+}
+
+test "saved image paths" {
+    assert saved_image("Saved image: /tmp/a (b).png (1024x1024).", "/tmp/a (b)") == "/tmp/a (b).png"
+    assert saved_image("Saved image: /tmp/x.png (1).", "/tmp/a") == ""
+    assert saved_image("nothing", "/tmp/a") == ""
+}

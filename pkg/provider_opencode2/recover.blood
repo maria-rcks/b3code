@@ -1,0 +1,368 @@
+/// Losing the event stream: terminal events are only sent live, so after a reconnect the adapter
+/// reads history and OpenCode's list of running sessions to settle what ended unseen.
+namespace provider_opencode2;
+
+/// A read the recovery depends on failed.
+struct Unread {
+    why: str
+    permanent: bool
+}
+
+fn unread(r: Reply) -> Unread { Unread { why: r.why(), permanent: r.permanent() } }
+
+const LOST_BACKGROUND: str = "T3 Code lost its connection to OpenCode while this subagent ran, so its result is not shown."
+
+fn Core.fail_all(mut c: Core, message: str) needs { Native, Host } {
+    c.stream_failure = message.clone()
+    for s in c.threads.values() { c.finish_turn(s, failed(message, "transport_error"), true) }
+    for s in c.threads.values() {
+        for k in c.running_calls(s) { c.settle_call(k, "failed", .None) }
+        for id in c.states[s].images.keys() {
+            if (c.states[s].images.lookup(id) ?? continue).status != "running" { continue }
+            let metadata = obj()
+            metadata.s("jobID", id)
+            metadata.s("state", "error")
+            c.image_report(s, message, metadata.done())
+        }
+        c.states[s].wakes = []
+        c.states[s].reports.clear()
+        c.sync_ancestors(s)
+    }
+    c.set_status("error", .Some(message.clone()))
+    c.ended = true
+}
+
+/// The stream ended. Afterwards either every thread is settled against OpenCode's state and new
+/// events may be read, or the session has failed (`has_failed`).
+pub fn Core.stream_lost(mut c: Core) needs { Native, Outside, Host } {
+    c.stream_failure = "The OpenCode event stream was lost. Reconnecting."
+    Native.log("Lost the OpenCode event stream; reconnecting.")
+    c.set_phase("connecting")
+    let back = false
+    let owned = !c.server.external
+    for attempt in 0..5 {
+        if attempt > 0 { Outside.pause(mut c, 2_000) }
+        let .Some(server) = Outside.reconnect(mut c) else { continue }
+        c.adopt(server)
+        let failure = c.settle_gap(owned)
+        if failure is .Some(u) {
+            Native.log("Could not catch up with OpenCode: ${u.why}")
+            if u.permanent && owned { break }
+            continue
+        }
+        back = true
+        break
+    }
+    c.set_phase("")
+    if !back {
+        Native.log("Could not reconnect to the OpenCode event stream; failing the session.")
+        c.fail_all("The OpenCode event stream was lost and could not reconnect.")
+        return
+    }
+    c.stream_failure = ""
+}
+
+pub fn Core.has_failed(c: Core) -> bool { c.ended }
+
+fn Core.adopt(mut c: Core, server: Connection) needs { Native, Outside } {
+    c.server = server.clone()
+    let caps = get(c.session, "capabilities")
+    c.session = with(c.session, "capabilities", with(caps, "turns", with(get(caps, "turns"), "supportsNativeGoals", jbool(c.goals()))))
+    // A restarted server forgot T3's MCP servers; the next turn adds them again. The user's stay
+    // tracked for removal: a server that only dropped its stream still holds them. The gap may
+    // have started a pending prompt unseen, so none may set a later wake's boundary.
+    for s in c.threads.values() {
+        c.states[s].mcp = .None
+        c.states[s].goal_fresh = false
+        c.states[s].goal_refreshing = false
+        c.states[s].goal_revision += 1
+        for id in c.states[s].external.keys() {
+            if c.states[s].external.lookup(id) is .Some(p) { c.states[s].external.insert(id.clone(), External { text: p.text.clone(), leads: false }) }
+        }
+    }
+    if !c.goals() { return }
+    for s in c.threads.values() {
+        let reply = c.read_goal(s)
+        if !reply.ok() { Native.log("Could not read an OpenCode goal: ${reply.why()}") }
+    }
+}
+
+/// Reads until it succeeds while an owned server lives; a server T3 does not own gets one try.
+fn Core.settle_gap(mut c: Core, owned: bool) -> Option<Unread> needs { Native, Outside, Host } {
+    for s in c.threads.values() { c.recover_shells(s) }
+    let wait: u64 = 2_000
+    loop {
+        let result = try c.reconcile()
+        let failure: Unread = match result {
+            .Ok(_) => return .None
+            .Err(u) => u.clone()
+        }
+        if !owned || failure.permanent || failure.why == "exited" { return .Some(failure) }
+        Outside.pause(mut c, wait)
+        wait = std.num.min<u64>(wait * 2, 30_000)
+    }
+}
+
+/// What history says of a turn: `running`, `missing`, or an idle item's outcome.
+fn Core.backfill(mut c: Core, session: str, s: u64, t: u64) -> str needs { Native, Outside, Host } fails { Unread } {
+    let native = text(get(c.turns[t].record, "nativeTurnRef"), "nativeId")
+    let known = c.turns[t].before.is_some()
+    let before = c.turns[t].before.clone() ?? ""
+    if !known && !native.starts_with("msg_") { return "running" }
+    let start: str = if known { before.clone() } else { native }
+    let read: Vec<std.json.Value> = []
+    let found = start.is_empty()
+    let page = Page { order: "desc", limit: 50 }
+    loop {
+        let reply = Outside.send(mut c, message_list(session, page))
+        if reply.tag() == "SessionNotFoundError" { return if c.states[s].active == .Some(t) { "missing" } else { "running" } }
+        if !reply.ok() { fail unread(reply) }
+        for m in list_at(reply.body, "data") {
+            read.push(m.clone())
+            if !start.is_empty() && text(m, "id") == start {
+                found = true
+                break
+            }
+        }
+        let next = text(get(reply.body, "cursor"), "next")
+        if (found && !start.is_empty()) || next.is_empty() || get(reply.body, "data").len() == 0 { break }
+        page = Page { limit: 50, cursor: next }
+    }
+    if c.states[s].active != .Some(t) { return "running" }
+    // Without this turn's start in history, everything read is older.
+    if !found { return "running" }
+    if known && !before.is_empty() { read.truncate(read.len() - 1) }
+    let outcome = "running"
+    let assistant: std.json.Value = .Null
+    for m in read {
+        let kind = text(m, "type")
+        if kind == "user" && c.turns[t].steers.shift_remove(text(m, "id")).is_some() { c.turns[t].settled_inbox.insert(text(m, "id"), true) }
+        if kind == "idle" && outcome == "running" { outcome = text(m, "outcome") }
+        if kind == "assistant" && assistant.is_null() { assistant = m.clone() }
+    }
+    let retry = get(assistant, "retry")
+    if !retry.is_null() {
+        // Snapshots omit when the retry was scheduled, so only its remaining delay is known.
+        let left = whole(get(retry, "at")) - millis_from_iso(Native.now()).to_i64()
+        c.update_retry(s, t, int_at(retry, "attempt") ?? 1, get(retry, "error"), left)
+    } else if c.turns[t].retry.is_some() && !assistant.is_null() && get(assistant, "error").is_null() && get(assistant, "content").len() > 0 {
+        c.emit_retry(s, t, "completed", .Null)
+        c.turns[t].retry = .None
+    }
+    read.reverse()
+    for m in read {
+        if text(m, "type") == "assistant" && c.states[s].active == .Some(t) { c.backfill_message(s, t, m) }
+    }
+    outcome
+}
+
+fn Core.backfill_message(mut c: Core, s: u64, t: u64, m: std.json.Value) needs { Native, Host } {
+    let id = text(m, "id")
+    let content = list_at(m, "content")
+    let texts: u64 = 0
+    let thoughts: u64 = 0
+    for i in 0..content.len() {
+        let part = content[i].clone()
+        let kind = text(part, "type")
+        if kind == "text" || kind == "reasoning" {
+            let ordinal = if kind == "text" { texts } else { thoughts }
+            if kind == "text" { texts += 1 } else { thoughts += 1 }
+            // OpenCode saves a block's text only when the block ends, so the last block of a
+            // response still streaming stays open and keeps the text that already arrived.
+            let open = !has(get(m, "time"), "streamed") && i + 1 == content.len()
+            let saved = text(part, "text")
+            let shown: str = if c.turns[t].texts.lookup("$id:$kind:$ordinal") is .Some(b) { b.text.clone() } else { "" }
+            let change: TextChange = if open && !saved.starts_with(shown) { .Keep } else { .Replace(saved) }
+            c.emit_text(s, t, id, ordinal, kind, change, !open, "")
+            continue
+        }
+        if kind != "tool" { continue }
+        let tool = text(part, "id")
+        let state = get(part, "state")
+        c.turns[t].closing = .None
+        if !c.turns[t].tools.contains(tool) {
+            c.turns[t].tools.insert(tool.clone(), Tool { name: text(part, "name"), input: obj().done() })
+            c.turns[t].started.insert(tool.clone(), Native.now())
+        }
+        if get(state, "input").is_object() {
+            let name = (c.turns[t].tools.lookup(tool) ?? Tool { name: "", input: .Null }).name.clone()
+            c.turns[t].tools.insert(tool.clone(), Tool { name, input: get(state, "input") })
+        }
+        match text(state, "status") {
+            "completed" => {
+                let output = get(state, "content")
+                c.emit_tool(s, t, tool, "completed", .Some(ToolResult { output: .Some(result_text(output)), files: result_files(output), metadata: get(state, "metadata") }))
+                if !c.is_image_tool(s, t, tool) { let _ = c.turns[t].tools.shift_remove(tool) }
+            }
+            "error" => {
+                c.emit_tool(s, t, tool, "failed", .Some(ToolResult { output: .Some(text(get(state, "error"), "message")), metadata: get(state, "metadata") }))
+                let _ = c.turns[t].tools.shift_remove(tool)
+            }
+            _ => c.emit_tool(s, t, tool, "running", .None)
+        }
+    }
+}
+
+fn Core.reconcile(mut c: Core) needs { Native, Outside, Host } fails { Unread } {
+    // Read the deepest sessions first; subagent turns end before the parents that wait for them.
+    let running: Vec<(str, u64)> = []
+    let background: Vec<u64> = []
+    let marked = false
+    for session in c.threads.keys() {
+        let .Some(s) = c.thread_at(session) else { continue }
+        if c.states[s].active.is_some() { running.push((session.clone(), c.calls_above(session).len())) }
+        if !c.is_child(s) && c.has_background(s) { background.push(s) }
+        if c.states[s].unsettled { marked = true }
+    }
+    running.sort_by { a, b => b.1.cmp(a.1) }
+    if running.is_empty() && background.is_empty() && c.busy.is_empty() && !marked && c.strays.is_empty() { return }
+    let reply = Outside.send(mut c, session_active())
+    if !reply.ok() { fail unread(reply) }
+    let active: Map<str, bool> = Map.new()
+    for session in keys(reply.data()) { active.insert(session.clone(), true) }
+    for session in c.busy.keys() { if !active.contains(session) { let _ = c.busy.shift_remove(session) } }
+    for s in c.threads.values() { if c.states[s].unsettled && !active.contains(c.states[s].id) { c.states[s].unsettled_started = true } }
+    for child in c.strays.keys() { if !active.contains(child) { let _ = c.strays.shift_remove(child) } }
+    for entry in running {
+        let session = entry.0.clone()
+        let .Some(s) = c.thread_at(session) else { continue }
+        let .Some(t) = c.states[s].active else { continue }
+        c.turns[t].missed = true
+        let outcome = c.backfill(session, s, t)?
+        if outcome == "missing" {
+            let _ = active.shift_remove(session)
+            let _ = c.busy.shift_remove(session)
+        }
+        if c.states[s].active != .Some(t) { continue }
+        if active.contains(session) {
+            c.turns[t].held_end = .None
+            continue
+        }
+        match outcome {
+            "missing" => c.finish_turn(s, End { status: "interrupted" }, true)
+            "succeeded" => c.end_execution(s, t, End { status: if c.turns[t].interrupted { "interrupted" } else { "completed" } })
+            "failed" => c.end_execution(s, t, failed("OpenCode ended the turn with an error while T3 Code was reconnecting.", "provider_error"))
+            // Restarts keep the previous outcome; without an idle item the lost run was interrupted.
+            _ => c.end_execution(s, t, End { status: "interrupted" })
+        }
+    }
+    for s in c.threads.values() { c.recover_images(s) }
+    for s in background {
+        for k in c.running_calls(s) {
+            let alive = false
+            if c.calls[k].child is .Some(child) { alive = active.contains(c.states[child].id) }
+            if !alive { c.settle_call(k, "interrupted", .Some(LOST_BACKGROUND)) }
+        }
+        let sessions = c.sessions_of(s)
+        for i in sessions {
+            let wakes = std.mem.take(mut c.states[i].wakes)
+            c.discard_wakes(i, wakes)
+            c.states[i].reports.clear()
+        }
+        sessions.reverse()
+        for i in sessions { c.sync_roster(i) }
+    }
+    // Stopped outside the event lock; one still running waits for a Stop.
+    let roots: Vec<u64> = []
+    for caller in c.strays.values() {
+        let root = c.root_of(caller)
+        if !roots.contains(root) { roots.push(root) }
+    }
+    for root in roots { c.jobs.push(.StopStrays(root)) }
+    c.recover_requests(active)?
+}
+
+/// Shows requests asked while the stream was down, and withdraws those answered meanwhile.
+fn Core.recover_requests(mut c: Core, active: Map<str, bool>) needs { Native, Outside, Host } fails { Unread } {
+    let listed: Map<str, bool> = Map.new()
+    for session in active.keys() {
+        let owner = c.owner_of(session)
+        if owner.is_none() { continue }
+        let target = c.request_turn(session)
+        // Replies may settle during these reads; an older snapshot must not ask again.
+        let known: Map<str, bool> = Map.new()
+        for p in c.pending.values_view() { known.insert(p.native.clone(), true) }
+        let permissions = Outside.send(mut c, permission_list(session))
+        if !permissions.ok() { fail unread(permissions) }
+        let forms = Outside.send(mut c, form_list(session))
+        if !forms.ok() { fail unread(forms) }
+        if c.owner_of(session) != owner || c.request_turn(session) != target { continue }
+        for r in list_at(permissions.body, "data") {
+            listed.insert("$session\n${text(r, "id")}", true)
+            if !known.contains(text(r, "id")) && !c.shows(text(r, "id")) { c.asked("permission", r) }
+        }
+        for f in list_at(forms.body, "data") {
+            listed.insert("$session\n${text(f, "id")}", true)
+            if !known.contains(text(f, "id")) && !c.shows(text(f, "id")) { c.asked("form", f) }
+        }
+    }
+    for id in c.pending.keys() {
+        let .Some(entry) = c.pending.lookup(id) else { continue }
+        if !listed.contains("${entry.session}\n${entry.native}") { c.settle_request(id, "cancelled") }
+    }
+}
+
+fn Core.shows(c: Core, native: str) -> bool {
+    for p in c.pending.values_view() { if p.native == native { return true } }
+    false
+}
+
+/// Does the work queued while events were handled. Call it whenever nothing else waits.
+pub fn Core.run_jobs(mut c: Core) needs { Native, Outside, Host } {
+    while !c.jobs.is_empty() {
+        for job in std.mem.take(mut c.jobs) { c.run_job(job) }
+    }
+}
+
+fn Core.run_job(mut c: Core, job: Job) needs { Native, Outside, Host } {
+    match job {
+        .ReadModels(directory) => c.read_models(directory)
+        .StopStrays(s) => c.stop_strays(s)
+        .RefreshGoal { state, revision } => {
+            let reply = c.read_goal(state)
+            if !reply.ok() { Native.log("Could not refresh OpenCode goal state: ${reply.why()}") }
+            if c.states[state].goal_revision == revision {
+                c.states[state].goal_refreshing = false
+            } else if !reply.ok() {
+                // A newer goal event or a reconnect's read owns settlement now.
+                return
+            }
+            if c.states[state].active is .Some(t) { c.end_if_settled(state, t) }
+        }
+    }
+}
+
+pub fn Core.has_jobs(c: Core) -> bool { !c.jobs.is_empty() }
+
+/// Publishes new output of running background shells; about every two seconds.
+pub fn Core.poll_shells(mut c: Core) needs { Native, Outside, Host } {
+    for id in c.shells.keys() {
+        let .Some(before) = c.shells.lookup(id) else { continue }
+        if !before.running { continue }
+        let at = ShellText { cursor: before.cursor, output: before.output.clone() }
+        let directory = c.states[before.state].directory.clone()
+        let ok = true
+        for _ in 0..4 {
+            let reply = Outside.send(mut c, shell_output(id, directory, at.cursor))
+            if !reply.ok() {
+                ok = false
+                break
+            }
+            if !next_shell_text(mut at, reply, false) { break }
+        }
+        // An exit, Stop or recovery may have consumed this cursor while the request was in flight.
+        let .Some(now) = c.shells.lookup(id) else { continue }
+        if !ok || !now.running || now.cursor != before.cursor || at.cursor <= now.cursor { continue }
+        let _ = c.shells.modify(id) { mut one =>
+            one.cursor = at.cursor
+            one.output = at.output.clone()
+        }
+        c.emit_shell(id, "running", .Null)
+    }
+}
+
+/// Whether `poll_shells` has anything to read.
+pub fn Core.has_shells(c: Core) -> bool {
+    for shell in c.shells.values_view() { if shell.running { return true } }
+    false
+}
