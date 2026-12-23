@@ -62,8 +62,8 @@ Around the adapter (catalog, homes, skills, status, limits, resets, transcripts)
   feed. Working out who owns an install (npm, Homebrew, mise, pnpm, bun, MacPorts, Nix) is `maintenanceResolver.ts`, shared by all
   drivers and not ported, so nobody fills `versionAdvisory` and `scope_upgrade_message` has no caller yet. Nor does anybody
   fill `compatibilityAdvisory`. Both are the only differences from the TypeScript server's status for the same CLI.
-- The registry has no call for a workspace's skills and commands, for a usage-only refresh or for runtime mode limits.
-  `Accounts.workspace` and `Accounts.check_usage` answer the first two and wait for a caller, as `Accounts.turn_catalog` and
+- The registry has no call for a usage-only refresh or for runtime mode limits. `Accounts.check_usage` answers the first
+  and waits for a caller, as `Accounts.turn_catalog` and
   `Accounts.overage_name` wait for the session adapter, and `transcript_usage` for the usage page.
 - With gateway model discovery on, a status check takes the discovery grace (3 s by default) longer: the CLI is kept alive before
   the answer is returned, where TypeScript returns first and stops the CLI later. Needs a background task that owns the process.
@@ -83,8 +83,8 @@ field, the shadow home's files and what the child receives.
 
 - **Usage windows.** The read and its failures are done, but turning Codex's rate limits into windows is `provider_codex`'s
   `usage_limits.blood`; until it lands a signed-in ChatGPT account shows "not available on this server yet".
-- **Skills per folder and usage-only refreshes.** `Instance.skills(cwd)` and `Instance.usage()` work on a warm helper, but `providers.Drivers`
-  has no operation that asks for them, so clients get skills and usage from the full check.
+- **Usage-only refreshes.** `Instance.usage()` works on a warm helper, but `providers.Drivers` has no operation that
+  asks for it, so clients get usage from the full check.
 - **Model manifest and updates.** `apply_catalog` and `maintenance.blood` hold the Codex rules; nothing passes a manifest in or looks up
   versions yet, so legacy marks, "needs a newer Codex" and update offers are missing.
 - **Managed accounts** (`setupMode: "managed"`) pass down the driver chain to `codex_account`.
@@ -471,8 +471,11 @@ Gaps in what is ported:
 - **Usage limits.** A `limitsOnly` refresh runs the whole status check. The `/usage-limits` slash command
   (`withUsageLimitsCommands`), reset-time fallbacks from hubs and live updates from running turns are not ported.
 - **Model manifest.** Claude's adapter block is checked by its driver only, which falls back to the bundled copy.
-- **Workspace snapshots** (`refreshProviders` with a `cwd`, per-project skills and commands) and
-  `getProviderRuntimeModeLimits` (always empty) need driver support in the interface.
+- **Workspace snapshots.** `refreshProviders` with a `cwd` scans Claude's skills and commands and Codex's skills.
+  Missing: scans for the other drivers and managed Codex, per-folder models and options, `providerCatalogsOnDemand`
+  (catalog digests), rescans a session asks for itself, the git-root scan directory, and dropping the entry from
+  other clients' config stream for those that asked for `workspaceSnapshotsOnDemand`.
+- **Runtime mode limits** (`getProviderRuntimeModeLimits`) are always empty.
 - **Document text** extraction for attachments (`documentTextWorker.ts`: PDF and Office readers) is not ported.
 - **`packages/provider-core`** is ported only as far as the registry needs: snapshot builder, display names, custom
   models. Process probe helpers, maintenance and turn-usage helpers are left to the drivers.

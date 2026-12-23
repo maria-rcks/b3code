@@ -40,6 +40,8 @@ Add the layer to your bundle and list your package **before `providers.Live`** i
 - `handle` receives `provider.auth.*`, `provider.install.*`, `provider.chatgpt.*` and
   `provider.consumeResetCredit` for your instances. Return `.Unknown` (by passing on) for what you do
   not implement; the client then gets `ProviderSetupError`.
+- A directory scan arrives at `handle` as `server.refreshProviders` with `ask.current` set. Answer
+  `providers.scanned(skills, slash_commands, pending)` for `providers.scan_directory(c)`, or pass on.
 - An instance nobody probes is listed as unavailable: "Driver 'x' is not registered in this build."
 
 ## Settings
