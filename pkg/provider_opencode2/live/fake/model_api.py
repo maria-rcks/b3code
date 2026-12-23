@@ -2,7 +2,7 @@
 
 python3 model_api.py PORT   (serves until killed; logs one line per request)
 """
-import http.server, json, sys, time
+import http.server, json, re, sys, time
 
 
 def last_user(messages):
@@ -42,7 +42,11 @@ class Api(http.server.BaseHTTPRequestHandler):
         said = last_user(messages)
         tools = [t["function"]["name"] for t in request.get("tools", []) if "function" in t]
         after_tool = bool(messages) and messages[-1].get("role") == "tool"
-        print("POST", self.path, "last:", said[:60].replace("\n", " "), "| tools:", ",".join(tools)[:120], flush=True)
+        print("POST", self.path, "last:", said[:60].replace("\n", " "), "| tools:", ",".join(tools)[:4000], flush=True)
+        # OpenCode 2 offers MCP servers' tools through its `execute` tool.
+        found = sorted(set(re.findall(r"t3[_-]code[\w.-]{0,60}", json.dumps(request))))
+        if found:
+            print("  MCP servers named:", ", ".join(found)[:600], flush=True)
         if after_tool:
             print("  tool result:", json.dumps(messages[-1].get("content"))[:200], flush=True)
         self.send_response(200)
@@ -55,6 +59,11 @@ class Api(http.server.BaseHTTPRequestHandler):
             if "RUN_TOOL" in said and not after_tool:
                 args = json.dumps({"command": "echo LIVE_TOOL", "description": "Say hello"})
                 self.chunk({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "shell", "arguments": args}}]})
+                self.chunk({}, "tool_calls", usage)
+            elif "RUN_MCP" in said and not after_tool:
+                name = re.search(r"t3-code-[0-9a-f]+", json.dumps(request))
+                code = f'return await tools["{name.group(0) if name else "none"}"].t3_mcp_servers_read({{}})'
+                self.chunk({"tool_calls": [{"index": 0, "id": "call_2", "type": "function", "function": {"name": "execute", "arguments": json.dumps({"code": code})}}]})
                 self.chunk({}, "tool_calls", usage)
             elif "SLOW" in said:
                 for i in range(200):
