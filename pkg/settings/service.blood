@@ -1,0 +1,224 @@
+/// The settings service: one cached copy of `settings.json`, secrets moved to the secret store, and
+/// an event for every change, whoever wrote the file (`serverSettings.ts`).
+///
+/// Covers [[Settings]], [[Settings.Live]], [[SettingsFault]], [[Snapshot]], [[TOPICS]], [[topic_for]], [[for_client]].
+namespace settings
+
+/// Why a read or write failed, as `ServerSettingsError` names it.
+@derive(Eq, Show)
+pub struct SettingsFault {
+    pub operation: str,
+    pub instance: Option<str> = .None,
+    pub variable: Option<str> = .None,
+}
+
+/// What a client may see, chosen by its `clientCapabilities`.
+@derive(Copy, Eq, Show)
+pub struct ClientShape { pub secret_references: bool = false, pub http_usage_sources: bool = false }
+
+pub fn shape_of(query: str) -> ClientShape {
+    let caps = (rpc.query_param(query, "clientCapabilities") ?? "").split(",")
+    ClientShape { secret_references: caps.contains("settings-secret-references"), http_usage_sources: caps.contains("http-usage-limit-sources") }
+}
+
+pub const TOPICS: [str; 4] = ["server.config.settings", "server.config.settings.r", "server.config.settings.h", "server.config.settings.rh"]
+
+pub fn topic_for(s: ClientShape) -> str {
+    let at: u64 = (if s.secret_references { 1 } else { 0 }) + (if s.http_usage_sources { 2 } else { 0 })
+    TOPICS[at].clone()
+}
+
+pub shareable service Settings {
+    fn path() -> str
+    /// The effective settings with secrets filled in: what drivers run with.
+    fn current() -> std.json.Value fails { SettingsFault }
+    /// A counter that moves with every change, for loops that reconcile.
+    fn version() -> u64
+    fn update(patch: std.json.Value, mutation: Option<std.json.Value>) -> std.json.Value fails { SettingsFault }
+    /// Reads the file again if it changed on disk, and tells subscribers.
+    fn refresh()
+}
+
+priv struct State {
+    loaded: bool = false,
+    failed: bool = false,
+    /// The file as last read or written.
+    raw: str = "",
+    stored: std.json.Value = .Null,
+    effective: std.json.Value = .Null,
+    version: u64 = 0,
+}
+
+pub layer Settings.Live: Settings needs { core.Config, core.Secrets, core.Bus, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let file: str = settings_path()
+    let st: std.sync.Shared<std.sync.Mutex<State>> = fresh_state()
+
+    fn path() -> str { file.clone() }
+    fn current() -> std.json.Value fails { SettingsFault } {
+        match std.sync.Shared.with_mutex(st, { mut s => read_current(mut s, file) }) { .Ok(v) => v.clone(), .Err(e) => fail e.clone() }
+    }
+    fn version() -> u64 { std.sync.Shared.with_mutex(st, { mut s => s.version }) }
+    fn update(patch: std.json.Value, mutation: Option<std.json.Value>) -> std.json.Value fails { SettingsFault } {
+        match std.sync.Shared.with_mutex(st, { mut s => update_locked(mut s, file, patch, mutation) }) { .Ok(v) => v.clone(), .Err(e) => fail e.clone() }
+    }
+    fn refresh() {
+        std.sync.Shared.with_mutex(st, { mut s => refresh_locked(mut s, file) })
+    }
+}
+
+priv fn settings_path() -> str needs { core.Config } { core.Config.paths().settings }
+priv fn fresh_state() -> std.sync.Shared<std.sync.Mutex<State>> { std.sync.Shared.new_mutex<State>(State {}) }
+
+priv fn read_raw(file: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(file)
+    text ?? ""
+}
+
+priv fn read_current(mut s: State, file: str) -> Result<std.json.Value, SettingsFault> needs { core.Secrets, core.Bus, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !s.loaded { load(mut s, file) }
+    .Ok(s.effective.clone())
+}
+
+priv fn refresh_locked(mut s: State, file: str) needs { core.Secrets, core.Bus, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !s.loaded {
+        load(mut s, file)
+    } else if read_raw(file) != s.raw {
+        load(mut s, file)
+        publish(s.effective)
+    }
+}
+
+/// Secrets written inline move to the store; the file keeps a marker.
+priv fn move_inline(settings: std.json.Value) -> std.json.Value needs { core.Secrets } {
+    let moves = Decisions {}
+    for slot in secret_slots(settings) {
+        if slot.environment || slot.redacted || slot.value.is_empty() { continue }
+        if (try core.Secrets.set(slot.name, std.bytes.of_str(slot.value))) is .Ok(_) {
+            moves.by_name.insert(slot.name.clone(), SecretValue { value: "", redacted: true })
+        }
+    }
+    let out = rewrite_secrets(settings, move moves)
+    // A redacted MCP value with nothing stored shows as empty; a failed read counts as stored.
+    let missing: Map<str, std.json.Value> = Map.new()
+    for site in mcp_sites(out) {
+        if get(site.variable, "sensitive").as_bool() != .Some(true) || get(site.variable, "valueRedacted").as_bool() != .Some(true) { continue }
+        if !str_at(site.variable, "value").is_empty() { continue }
+        if (try core.Secrets.get(site.name())) is .Ok(found) && !found.is_some() {
+            missing.insert(site.name(), without(site.variable, "valueRedacted"))
+        }
+    }
+    map_mcp(out, move missing)
+}
+
+priv struct Loaded { settings: std.json.Value, failed: bool }
+
+priv fn load_file(file: str) -> Loaded needs { core.Secrets, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let exists = (try std.sys.Fs.exists(file)).ok() ?? false
+    let read = if exists { decode_file(read_raw(file)) } else { FileRead { settings: defaults(), legacy: obj() } }
+    let settings = with_idle_compaction(read.settings, idle_compaction(read.settings))
+    // A file that failed to decode must stay on disk for the user to repair.
+    if read.failed { return Loaded { settings: migrate_display_names(normalize_instances(settings)), failed: true } }
+    let providers = find(read.legacy, "providers")
+    let base = if providers is .Some(legacy) { migrate_providers(settings, legacy, provider_history()) } else { settings.clone() }
+    let loaded = migrate_display_names(normalize_instances(base))
+    let folded = if get(loaded, "projectSettingsFolded").as_bool() == .Some(true) { loaded.clone() } else { fold_projects(loaded, project_rows()) }
+    let (moved, retired, moves) = migrate_source_control(folded, read.legacy)
+    let migrated = move_inline(moved)
+    if migrated != loaded || providers.is_some() || retired {
+        if (try write_atomically(file, render(migrated))) is .Ok(_) {
+            for m in moves { let _ = try core.Secrets.remove(m) }
+        }
+    }
+    Loaded { settings: migrated, failed: false }
+}
+
+priv fn load(mut s: State, file: str) needs { core.Secrets, core.Bus, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let found = load_file(file)
+    s.loaded = true
+    s.failed = found.failed
+    s.raw = read_raw(file)
+    s.stored = found.settings.clone()
+    s.effective = effective(found.settings)
+    s.version += 1
+}
+
+/// What leaves the service: secrets filled from the store, the text generation selection resolved.
+priv fn effective(stored: std.json.Value) -> std.json.Value needs { core.Secrets } {
+    let filled = Decisions {}
+    for slot in secret_slots(stored) {
+        if !slot.sensitive || !slot.redacted { continue }
+        let value = stored_secret(slot.name)
+        filled.by_name.insert(slot.name.clone(), SecretValue { value, redacted: slot.environment })
+    }
+    let out = rewrite_secrets(stored, move filled)
+    let servers: Map<str, std.json.Value> = Map.new()
+    for site in mcp_sites(out) {
+        if get(site.variable, "sensitive").as_bool() != .Some(true) || get(site.variable, "valueRedacted").as_bool() != .Some(true) { continue }
+        if !str_at(site.variable, "value").is_empty() { continue }
+        servers.insert(site.name(), with(site.variable, "value", text(stored_secret(site.name()))))
+    }
+    resolve_text_generation(map_mcp(out, move servers))
+}
+
+priv fn stored_secret(name: str) -> str needs { core.Secrets } {
+    match (try core.Secrets.get(name)) {
+        .Ok(found) => match move found {
+            .Some(bytes) => std.text.from_utf8(bytes) ?? "",
+            .None => "",
+        },
+        .Err(_) => "",
+    }
+}
+
+/// Publishes to each client shape that somebody follows.
+priv fn publish(settings: std.json.Value) needs { core.Bus } {
+    for i in 0..4 {
+        let topic = TOPICS[i].clone()
+        if core.Bus.listeners(topic) == 0 { continue }
+        let shaped = for_client(settings, ClientShape { secret_references: i == 1 || i == 3, http_usage_sources: i >= 2 })
+        core.Bus.publish(core.Event { topic, json: "{\"version\":1,\"type\":\"settingsUpdated\",\"payload\":{\"settings\":${enc(shaped)}}}" })
+    }
+}
+
+priv fn update_locked(mut s: State, file: str, patch: std.json.Value, mutation: Option<std.json.Value>) -> Result<std.json.Value, SettingsFault> needs { core.Secrets, core.Bus, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try { write_locked(mut s, file, patch, mutation)? }
+}
+
+priv fn check_secret_providers(patch: std.json.Value) fails { SettingsFault } {
+    let entries = get(patch, "secretProviders")
+    for id in keys(entries) {
+        let entry = get(entries, id)
+        if !entry.is_null() && str_at(entry, "kind") != "onepassword" { fail SettingsFault { operation: "write-secret-provider" } }
+    }
+}
+
+priv fn write_locked(mut s: State, file: str, patch: std.json.Value, mutation: Option<std.json.Value>) -> std.json.Value needs { core.Secrets, core.Bus, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SettingsFault } {
+    load(mut s, file)
+    if s.failed { fail SettingsFault { operation: "read-file" } }
+    let current = s.stored.clone()
+    check_secret_providers(patch)?
+    if mutation is .Some(m) && str_at(m, "operation") == "create" && has(get(current, "providerInstances"), str_at(m, "instanceId")) {
+        fail SettingsFault { operation: "create-provider-instance", instance: .Some(str_at(m, "instanceId")) }
+    }
+    let updated = apply_patch(current, patch)
+    if mutation is .Some(m) { updated = apply_instance_mutation(updated, m) }
+    updated = echo_references(current, updated)
+    updated = echo_urls(current, updated)
+    updated = drop_redirected(current, updated)
+    let .Some(normal) = normalize(updated) else { fail SettingsFault { operation: "normalize" } }
+    let plan = plan_secrets(current, drop_removed_providers(current, normal))
+    let .Some(next) = normalize(plan.settings) else { fail SettingsFault { operation: "normalize" } }
+    let undo = apply_changes(plan.changes)?
+    let contents = render(next)
+    if (try write_atomically(file, contents)) is .Err(_) {
+        roll_back(undo)
+        fail SettingsFault { operation: "write-file" }
+    }
+    s.stored = next.clone()
+    s.effective = effective(next)
+    s.raw = contents
+    s.failed = false
+    s.version += 1
+    publish(s.effective)
+    s.effective.clone()
+}
