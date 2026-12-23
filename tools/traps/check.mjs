@@ -33,8 +33,8 @@ const { values: args, positionals } = parseArgs({
 const root = path.resolve(import.meta.dirname, "../..");
 const list = path.join(import.meta.dirname, "allowed.tsv");
 // Generated code, tests and proofs do not run in the server or are checked where they are written. `vendor` is the
-// language's own libraries, fuzzed upstream; what we wrote or changed there is named.
-const SKIP = /_tests\.blood$|(^|\/)(package|workspace)\.blood$|^pkg\/contracts\/gen|^pkg\/server\/weave\/|^tools\/|\/live(_host)?\/|^pkg\/example\/|^vendor\/(bsqlite|pty|http)\//;
+// language's own libraries, fuzzed upstream; what we wrote there is included.
+const SKIP = /_tests\.blood$|(^|\/)(package|workspace)\.blood$|^pkg\/contracts\/gen|^pkg\/server\/weave\/|^tools\/|\/live(_host)?\/|^pkg\/example\/|^vendor\/(bsqlite\/(?!engine\/)|pty\/|http\/)/;
 const files = execFileSync("git", ["ls-files", "-co", "--exclude-standard", "*.blood"], { cwd: root, encoding: "utf8" }).trim().split("\n").filter((f) => !SKIP.test(f) && fs.existsSync(path.join(root, f)));
 
 const world = new World();
