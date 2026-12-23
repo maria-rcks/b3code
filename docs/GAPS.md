@@ -142,6 +142,29 @@ Also missing or different:
   apply the repository-hooks policy.
 - Not proven against TypeScript, only ported: the 30 s request, 10 s `cafe`, 5 s probe and 30 s repository admission
   timeouts, the 5 minute and 10 second lifetimes of tokens, and a source file whose text passes 1 MiB while its `size` does not.
+## provider_pi
+
+The adapter reproduces the TypeScript events, call results and outbound records for the 8 recorded sessions and for the
+115 recorded unit cases in `testdata/unit` (3 more, with 57 MB of images, were replayed but are not committed). Only
+clock values and random ids are normalized. In a case where the TypeScript test cancels a waiting call, that call's own
+outcome is not compared: `SessionHost` cannot cancel an operation. Not ported or not connected:
+
+- **Running in the server.** `Pi.Adapters` and `Pi.Host` are not in the registry: nothing there implements
+  `orch_model.SessionHost` yet. Add both, `Pi.Adapters` after `orch_model.Adapters.None`, once `orch_run` does.
+- **Turns for work Pi starts by itself.** The adapter buffers it, adopts it into a turn and can drop it
+  (`wake_is_current`, `clear_wake`), but the interface has no way to ask for a continuation turn, so `Pi.Host.offer_wake`
+  declines and the session ends with the TypeScript text for unowned work. Needs a request on `SessionHost` and two
+  operations back.
+- **MCP credentials** are issued by `Pi.Host` with default capabilities. The TypeScript session manager decides about
+  browser tools and subagents; pass its credential in through `OpenSession` when it exists.
+- **Text generation** (`generate_for`) and **workspace commands** (`workspace_commands`) have no caller yet: prompts, JSON
+  replies and the per-folder snapshot belong to `text_generation` and `providers`.
+- **Compatibility policy and updates.** No check refuses a Pi version the policy rates broken, and there is no version
+  advisory or `pi update --self` / npm / mise maintenance: `providers` has no such services yet.
+- **Extracted document text** is found beside an attachment (`<file>.txt`), but nothing extracts it yet.
+- **Port discovery** is not told that an agent runs (`trackAgent`).
+- **Windows**: process trees, `PATH` lookup and home variables follow Linux only.
+- An attachment id cut inside a surrogate pair, and other lone surrogates, are dropped: strings are UTF-8.
 
 ## contracts
 
