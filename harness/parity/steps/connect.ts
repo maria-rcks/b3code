@@ -2,6 +2,7 @@
 // signs the proofs with its own key and checks what the server signs. Nothing leaves the machine, since
 // the relay's address is a port nobody listens on.
 import * as NodeCrypto from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 import type { Group } from "./index.ts";
 
@@ -58,7 +59,8 @@ export const connectGroups: Group[] = [
 
       // What this server signs, checked by node with the key it presents.
       const request = {
-        challenge: `x.${b64({ iat: 1_800_000_000 })}.x`,
+        // Its clock is what the proof's own times follow.
+        challenge: sign(relay.privateKey, "t3-link-challenge+jwt", { iat: 1_800_000_000 }),
         relayIssuer: `${RELAY}/`,
         endpoint: { httpBaseUrl: "https://env.example.test", wsBaseUrl: "wss://env.example.test", providerKind: "cloudflare_tunnel" },
         origin: { localHttpHost: "172.24.162.233", localHttpPort: 5432 },
@@ -77,6 +79,8 @@ export const connectGroups: Group[] = [
         endpoint: proof.claims.endpoint,
         descriptor: JSON.stringify(proof.claims.descriptor?.environmentId) === JSON.stringify(environmentId),
       });
+      const unread = open((await post("/api/connect/link-proof", "unreadable challenge", { ...request, challenge: "opaque" }))?.body, "t3-env-link+jwt");
+      t.check("HTTP POST /api/connect/link-proof", "own clock without a readable challenge", unread.ok && Math.abs(unread.claims.iat - Date.now() / 1000) < 60);
       await post("/api/connect/link-proof", "unsupported endpoint", { ...request, endpoint: { ...request.endpoint, providerKind: "t3_relay" } });
       await post("/api/connect/link-proof", "bad body", { challenge: 1 });
 
@@ -100,7 +104,7 @@ export const connectGroups: Group[] = [
         ["/api/t3-connect/mint-credential", "t3-cloud-mint+jwt", { scope: ["environment:connect"], clientProofKeyThumbprint: "jkt-1", cnf: { jkt: "jkt-1" } }, "t3-env-mint+jwt"],
       ] as const) {
         const claims = (change: object = {}) => ({ ...base, ...extra, jti: `jti-${++serial}`, nonce: `nonce-${serial}`, ...change });
-        const send = (label: string, value: string) => post(route, label, { proof: value }, { token: undefined, ignore: ["proof", "credential", "checkedAt", "expiresAt"], shapeKeys: ["descriptor"] });
+        const send = (label: string, value: string) => post(route, label, { proof: value }, { token: undefined, ignore: ["proof", "credential", "checkedAt", "expiresAt", "descriptor"] });
         const refused: Array<[string, string]> = [
           ["another key", sign(keys(9).privateKey, typ, claims())],
           ["another type", sign(relay.privateKey, "t3-link-challenge+jwt", claims())],
@@ -128,6 +132,8 @@ export const connectGroups: Group[] = [
           aud: said.claims.aud,
           nonce: said.claims.requestNonce === genuine.nonce,
           credential: said.claims.credential === answer.credential,
+          // The descriptor itself is compared where it is served.
+          descriptor: isDeepStrictEqual(answer.descriptor, said.claims.descriptor),
         });
         await send("used again", good);
         await send("same nonce, new id", sign(relay.privateKey, typ, claims({ nonce: genuine.nonce })));
