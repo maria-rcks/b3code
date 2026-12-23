@@ -269,4 +269,30 @@ export const queue = [
   { name: "a prepared run is released", seed: [...preparing(), preparation()], commands: [act("prepared-run.progress", "a", { runId: "r1", phase: "worktree" }), act("prepared-run.progress", "b", { runId: "r1", phase: "setup" }), act("prepared-run.release", "c", { runId: "r1" }), act("prepared-run.release", "d", { runId: "r1" })] },
   { name: "a prepared run fails and is tried again", seed: [...preparing(), preparation(), ...held(2)], commands: [act("prepared-run.fail", "a", { runId: "r1", failure: failure({ class: "validation_error", message: "No such branch", retryable: false, resetAt: undefined }) }), act("prepared-run.retry", "b", { runId: "r1" }), act("prepared-run.retry", "c", { runId: "r1" })] },
   { name: "a stopped preparation is tried again", seed: [...preparing({ status: "interrupted", startedAt: null }), preparation({ status: "interrupted" }), stopped(), item("stop-2", "run_interrupt_result", 1_900_001, { message: "Stopped", title: "Stopped" })], commands: [act("prepared-run.retry", "a", { runId: "r1" })] },
+
+  // Entries with `events` are rows a provider writes; the server's own reaction to them follows.
+  { name: "a finished run starts the next one", seed: [...busy(), ...held(2, { queueHeld: undefined }), ...held(3, { queueHeld: undefined })], commands: [ends("completed")] },
+  { name: "a provider failure holds what people sent, not the provider's own wake", seed: [...busy(), ...held(2, { queueHeld: undefined }), ...held(3, { queueHeld: undefined }, { message: { ...note, creationSource: "provider" } })], commands: [ends("failed", { class: "provider_error" })] },
+  { name: "a refused request holds nothing", seed: [...busy(), ...held(2, { queueHeld: undefined })], commands: [ends("failed", { class: "validation_error" })] },
+  { name: "a usage limit leaves the queue waiting", seed: [...busy(), ...held(2, { queueHeld: undefined })], commands: [ends("failed", { resetAt: "2099-01-01T00:00:00.000Z" })] },
+  { name: "a worktree that was never made holds the queue", seed: [...preparing(), thread({ activeProviderThreadId: "pt", worktreePath: null }), preparation(), ...held(2, { queueHeld: undefined })], commands: [act("prepared-run.fail", "a", { runId: "r1", failure: failure({ class: "unknown", resetAt: undefined }) }), { events: [] }] },
+  { name: "a later run releases what nobody will review", seed: [...busy(), ...held(2), ...held(3, {}, { message: { createdBy: "agent", creationSource: "server" } }), ...held(4, {}, { message: { scheduledTaskId: "task" } })], commands: [ends("completed")] },
+  { name: "but not a stopped one", seed: [...busy(), stopped(), ...held(2, {}, { message: { createdBy: "agent", creationSource: "server" } })], commands: [ends("completed")] },
+  { name: "steers a run never read go back in front", seed: [...busy(), steer("s1", 1_000_010), steerMessage("s1"), ...held(2, { queueHeld: undefined }), steer("s2", 1_000_011, { inputIntent: "promoted_queued_to_steer" }), steerMessage("s2", { followsThreadSelection: true })], commands: [ends("completed")] },
+  { name: "a stop drops the steers it reached, in words", seed: [...busy(), stopped(), steer("s1", 1_000_010), steerMessage("s1")], commands: [ends("interrupted")] },
+  { name: "a restarted turn that took no prompt is tried again", seed: [thread({ activeProviderThreadId: "pt" }), session("s1"), conversation("pt", "s1"), ...run(1, { status: "interrupted" }), ...run(2, { status: "running", restartContinuationOfRunId: "r1" }, { turn: null })], commands: [ends("failed", { class: "transport_error" }, 2)] },
+  { name: "a parked message goes in once the turn runs", live: ["s1"], seed: [...busy({}, { turn: null }), ...held(2, { queueHeld: undefined, steerWhenReadyRunId: "r1" }), ...held(3, { queueHeld: undefined, steerWhenReadyRunId: "r1" })], commands: [{ events: [event("provider-turn.updated", "t1", { id: "u-r1", providerThreadId: "pt", nodeId: "n-r1", runAttemptId: "a-r1", nativeTurnRef: { driver: "codex", nativeId: "turn-r1", strength: "strong" }, ordinal: 1, status: "running", startedAt: at(10), completedAt: null }, { runId: "r1" })] }] },
 ];
+
+/** The provider's rows for the end of run `n`, with the error a failed one leaves. */
+function ends(status, fail = {}, n = 1) {
+  const [created] = run(n, { status, ...(n === 2 ? { restartContinuationOfRunId: "r1" } : {}) }, { turn: null });
+  const error = item(`e-r${n}`, "error", n * 1_000_000 + 50, { runId: `r${n}`, nodeId: `n-r${n}`, status: "failed", updatedAt: at(20), failure: failure({ resetAt: undefined, ...fail }) });
+  return { events: [...(status === "failed" ? [error] : []), { ...created, type: "run.updated" }] };
+}
+function steer(id, ordinal, p = {}) {
+  return prompt(`m-${id}`, ordinal, { inputIntent: "steer", status: "pending", text: `Steer ${id}`, completedAt: null, ...p });
+}
+function steerMessage(id, p = {}) {
+  return event("message.updated", "t1", { createdBy: "user", creationSource: "web", id: `m-${id}`, threadId: "t1", runId: "r1", nodeId: "n-r1", role: "user", text: `Steer ${id}`, attachments: [], streaming: false, createdAt: AT, updatedAt: AT, ...p }, { runId: "r1" });
+}

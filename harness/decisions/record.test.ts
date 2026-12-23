@@ -82,13 +82,24 @@ for (const [file, written] of [...(scenarios as Array<any>).map((s) => ["golden"
       let after = (yield* sql<{ n: number }>`SELECT MAX(sequence) AS n FROM orchestration_events`)[0]!.n;
       let effectRow = 0;
       for (const command of scenario.commands) {
-        const sent = orchestrator.dispatch(decodeCommand(command));
-        yield* (scenario.limit === undefined ? sent : sent.pipe(Effect.provideService(DispatchModeLimit, scenario.limit))).pipe(Effect.exit);
+        if (command.events !== undefined) {
+          yield* sink.write({ events: command.events.map((e: unknown) => decodeEvent(e)) });
+          // The server reacts on fibers of its own: done once nothing was written for a while.
+          for (let quiet = 0, last = -1; quiet < 4; ) {
+            yield* Effect.sleep("100 millis");
+            const { n } = (yield* sql<{ n: number }>`SELECT (SELECT MAX(sequence) FROM orchestration_events) + (SELECT COUNT(*) FROM orchestration_v2_effect_outbox) AS n`)[0]!;
+            quiet = n === last ? quiet + 1 : 0;
+            last = n;
+          }
+        } else {
+          const sent = orchestrator.dispatch(decodeCommand(command));
+          yield* (scenario.limit === undefined ? sent : sent.pipe(Effect.provideService(DispatchModeLimit, scenario.limit))).pipe(Effect.exit);
+        }
         const events = yield* sql<any>`SELECT sequence, command_id, event_id, stream_id, event_type, payload_json, metadata_json FROM orchestration_events WHERE sequence > ${after} ORDER BY sequence`;
         after = events.at(-1)?.sequence ?? after;
         const effects = yield* sql<any>`SELECT rowid AS n, effect_id, command_id, thread_id, payload_json FROM orchestration_v2_effect_outbox WHERE rowid > ${effectRow} ORDER BY rowid`;
         effectRow = effects.at(-1)?.n ?? effectRow;
-        const receipt = (yield* sql<any>`SELECT status, error FROM orchestration_command_receipts WHERE command_id = ${command.commandId}`)[0];
+        const receipt = (yield* sql<any>`SELECT status, error FROM orchestration_command_receipts WHERE command_id = ${command.commandId ?? ""}`)[0];
         results.push(value({
           receipt: receipt === undefined ? "none" : (receipt.error ?? receipt.status),
           events: events.map((e: any) => ({ id: e.event_id, command: e.command_id, thread: e.stream_id, type: e.event_type, more: JSON.parse(e.metadata_json), payload: JSON.parse(e.payload_json) })),

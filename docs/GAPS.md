@@ -299,6 +299,9 @@ Gaps in what is ported:
 - **Capabilities of a live session** (may it be interrupted, does it take steering) come from its stored row. TypeScript asks
   the running session object. They are the same unless an adapter changes them without attaching the session again.
 - **Malformed answers** to a question are refused with one fixed text naming the question; TypeScript shows the schema library's own.
+- **Stopping a workspace retry while `prepared-run.retry` waits to be decided** is not refused with "Workspace preparation
+  retry was stopped." TypeScript passes that flag along the fiber. The caller that retries (thread launch) must look at its
+  own stop flag before it sends the command; the command itself decides at once, so the window is small.
 
 ## preview
 
