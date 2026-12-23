@@ -61,8 +61,7 @@ Around the adapter (catalog, homes, skills, status, limits, resets, transcripts)
   feed. Working out who owns an install (npm, Homebrew, mise, pnpm, bun, MacPorts, Nix) is `maintenanceResolver.ts`, shared by all
   drivers and not ported, so nobody fills `versionAdvisory` and `scope_upgrade_message` has no caller yet. Nor does anybody
   fill `compatibilityAdvisory`. Both are the only differences from the TypeScript server's status for the same CLI.
-- The registry has no call for a usage-only refresh (runtime mode limits are answered). `Accounts.check_usage` and
-  `mode_availability` answer them and wait for a caller, as `transcript_usage` waits for the usage page.
+- `Accounts.check_usage` has no caller: TypeScript reads Claude's usage with its health checks too.
 - With gateway model discovery on, a status check takes the discovery grace (3 s by default) longer: the CLI is kept alive before
   the answer is returned, where TypeScript returns first and stops the CLI later. Needs a background task that owns the process.
 - Model routes compare the user, project, local and managed settings files. The agent SDK also reads managed settings from macOS
@@ -80,8 +79,6 @@ field, the shadow home's files and what the child receives.
 
 - **Usage windows.** The read and its failures are done, but turning Codex's rate limits into windows is `provider_codex`'s
   `usage_limits.blood`; until it lands a signed-in ChatGPT account shows "not available on this server yet".
-- **Usage-only refreshes.** `Instance.usage()` works on a warm helper, but `providers.Drivers` has no operation that
-  asks for it, so clients get usage from the full check.
 - **Model manifest and updates.** `apply_catalog` and `maintenance.blood` hold the Codex rules; nothing passes a manifest in or looks up
   versions yet, so legacy marks, "needs a newer Codex" and update offers are missing.
 - **Managed accounts** (`setupMode: "managed"`) pass down the driver chain to `codex_account`.
@@ -527,8 +524,7 @@ Gaps in what is ported:
   live sessions when credentials change and signing out from a chat prompt need orch-run.
 - **Managed installs.** `provider.install.*` is refused: `provider_antigravity.Runtime` exists but has no
   `providers.Drivers` layer to answer it, and T3's managed Codex install is not ported.
-- **Usage limits.** A `limitsOnly` refresh runs the whole status check. The `/usage-limits` slash command
-  (`withUsageLimitsCommands`), reset-time fallbacks from hubs and live updates from running turns are not ported.
+- **Usage limits.** Reset-time fallbacks from hubs and live updates from running turns are not ported.
 - **Model manifest.** Claude's adapter block is checked by its driver only, which falls back to the bundled copy.
 - **Known wire differences.** Codex status has no `auth.canLogout` (Codex sign-out is not ported), an invalid
   settings patch dies with other wording than TypeScript's schema error, and Replay (dev) accepts an unknown model
@@ -859,8 +855,6 @@ made-up credentials, the TypeScript token helper and `proper-lockfile`. No real 
 What is here is compared with the TypeScript server by `harness/usage/run.sh` (generated histories of every reader, prices
 and Cursor's dashboard from local fakes) and by the `usage` and `usage-hubs` parity groups.
 
-- **The `/usage-limits` command** (`withUsageLimitsCommands`) is not added to the providers sent to clients. It belongs where
-  `providers` answers and streams its list; `usage.LimitSources.current()` has the hubs it needs.
 - **When a limited turn can go on.** `usage.LimitResets.reset_at(driver, endpoint, model)` answers for a turn that failed on
   a hub's limit without a reset time. No adapter asks it yet, so such a failure names no time.
 - **Hub quotas in the config stream** come with the first snapshot (`config.usageLimitSources`) where TypeScript sends a
