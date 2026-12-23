@@ -1,0 +1,123 @@
+/// The cross-process lock around a change to an account: refresh tokens are single use, so two servers
+/// sharing a secret store must never renew at once. It is `proper-lockfile`'s own: a `<file>.lock`
+/// folder whose modification time the holder keeps fresh, so the TypeScript server respects it and
+/// is respected (`CodexChatGptSessionLock.ts`).
+///
+/// Covers [[with_session_lock]].
+namespace codex_account
+
+const STALE_MS: i64 = 120_000
+const UPDATE_MS: i64 = 10_000
+const RETRIES: u64 = 80
+const RETRY_NS: i64 = 500_000_000
+
+priv enum Held { Got { mtime_ms: i64 }, Busy, Broken }
+
+/// Milliseconds as Node's `stat.mtime.getTime()` rounds them.
+priv fn mtime_ms(st: std.sys.Stat) -> i64 { (st.modified.ns + 500_000) / 1_000_000 }
+
+priv fn set_mtime(path: str, ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let t: std.sys.FileTime = .At { value: std.time.Timestamp { ns: ms * 1_000_000 } }
+    std.sys.Fs.set_times(path, t, t)?
+}
+
+/// One attempt. Of two processes that find the lock stale, `mkdir` lets one win.
+priv fn try_lock(path: str, check_stale: bool) -> Held needs { std.sys.Fs, std.sys.Clock } {
+    match (try std.sys.Fs.create_dir_mode(path, 0o777)) {
+        .Ok(_) => {
+            // Off the second, as the library probes the file system's precision.
+            let ms: i64 = (core.now_ms() + 999) / 1000 * 1000 + 5
+            let made = try {
+                set_mtime(path, ms)?
+                mtime_ms(std.sys.Fs.stat(path)?)
+            }
+            match made {
+                .Ok(got) => .Got { mtime_ms: got }
+                .Err(_) => {
+                    let _ = try std.sys.Fs.remove_tree(path)
+                    .Broken
+                }
+            }
+        }
+        .Err(e) => {
+            if !(e.kind is .Exists) { return .Broken }
+            if !check_stale { return .Busy }
+            match (try std.sys.Fs.stat(path)) {
+                .Err(gone) => if gone.kind is .NotFound { try_lock(path, false) } else { .Broken }
+                .Ok(st) => {
+                    if mtime_ms(st) >= core.now_ms() - STALE_MS { return .Busy }
+                    if !drop_lock(path) { return .Broken }
+                    try_lock(path, false)
+                }
+            }
+        }
+    }
+}
+
+/// Removes an empty lock folder, never one with something in it.
+priv fn drop_lock(path: str) -> bool needs { std.sys.Fs } {
+    let listed = try std.sys.Fs.list(path)
+    if listed is .Ok(entries) && !entries.is_empty() { return false }
+    match (try std.sys.Fs.remove_tree(path)) { .Ok(_) => true, .Err(e) => e.kind is .NotFound }
+}
+
+/// Keeps the lock fresh until its scope is cancelled. The folder vanishing or changing hands means
+/// someone else thinks they hold it: `owned` turns false.
+priv fn heartbeat(owned: std.sync.Atomic<bool>, path: str, first_ms: i64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let mine = first_ms
+    let last = core.now_ms()
+    let wait = UPDATE_MS
+    while (try std.tasks.sleep(std.time.millis(wait))).is_ok() {
+        let now = core.now_ms()
+        let beaten: Result<bool, std.sys.IoError> = try {
+            if mtime_ms(std.sys.Fs.stat(path)?) != mine {
+                false
+            } else {
+                set_mtime(path, now)?
+                true
+            }
+        }
+        let lost = match beaten { .Ok(ours) => !ours, .Err(e) => e.kind is .NotFound || last + STALE_MS < now }
+        if lost {
+            owned.store(false, .Release)
+            return
+        }
+        if beaten.is_ok() {
+            mine = now
+            last = now
+        }
+        wait = if beaten.is_ok() { UPDATE_MS } else { 1000 }
+    }
+}
+
+priv fn lock_failure() -> SetupError { setup_error("credential-lock", "Could not lock the ChatGPT connection for an update. Try again.") }
+
+priv fn take_lock(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { SetupError } {
+    for i in 0..=RETRIES {
+        match try_lock(path, true) {
+            .Got { mtime_ms } => return mtime_ms
+            // The library retries every failure, not only a held lock.
+            .Busy | .Broken => if i < RETRIES { std.sys.Clock.sleep(std.time.Duration { ns: RETRY_NS }) }
+        }
+    }
+    fail lock_failure()
+}
+
+/// Runs `body` while holding the lock of `key`'s secret. Without a folder (a hand-off keeps its secrets
+/// in memory) there is nobody to exclude. Losing the lock fails the update even if `body` finished.
+pub fn with_session_lock<R>(dir: Option<str>, key: str, body: () -> Result<R, SetupError>) -> R needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { SetupError } {
+    let .Some(folder) = dir else { return body()? }
+    let path = std.path.join(folder, "$key.bin.lock")
+    let mtime = take_lock(path)?
+    let owned = std.sync.Atomic.new(true)
+    let out: Result<R, SetupError> = scope {
+        let beat = fork { heartbeat(owned, path, mtime) }
+        let r = body()
+        std.tasks.Task.cancel(move beat)
+        r
+    }
+    // A lost lock is someone else's to remove.
+    if !owned.load(.Acquire) { fail lock_failure() }
+    let _ = drop_lock(path)
+    out?
+}

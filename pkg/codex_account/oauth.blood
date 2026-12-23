@@ -1,0 +1,186 @@
+/// OpenAI's side of the flow: discovery, keys, the token endpoint and revocation.
+///
+/// Covers [[Endpoints]], [[Tokens]], [[Trouble]].
+namespace codex_account
+
+pub struct Endpoints {
+    pub issuer: str,
+    pub authorization: str,
+    pub token: str,
+    pub jwks: str,
+    pub revocation: Option<str> = .None,
+}
+
+pub struct Tokens {
+    pub access: str,
+    pub refresh: Option<str>,
+    pub id: Option<str>,
+    pub kind: str,
+    pub expires_in_s: f64,
+    pub scopes: Vec<str>,
+    pub earliest_refresh_at: Option<f64>,
+}
+
+/// Why a request to the sign-in service failed. After `Transient` a token that still works may be
+/// used; after a refusal it may not.
+@derive(Eq, Show)
+pub enum Trouble {
+    Transient { detail: str }
+    Refused(SetupError)
+}
+
+pub fn Trouble.setup(t: Trouble, operation: str) -> SetupError { match t { .Transient { detail } => setup_error(operation, detail), .Refused(e) => e.clone() } }
+
+/// Endpoints and keys are asked for again after ten minutes.
+const CACHE_MS: i64 = 600_000
+
+const NO_SIGN_IN: str = "Could not reach ChatGPT sign-in. Try again."
+const NOT_NOW: str = "ChatGPT sign-in is temporarily unavailable. Try again."
+
+priv fn transient_status(status: u64) -> bool { status == 408 || status == 429 || status >= 500 }
+
+/// Time left until `deadline` (monotonic).
+priv fn left_ms(deadline: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now() / 1_000_000
+    if deadline > now { deadline - now } else { 0 }
+}
+
+pub fn deadline_in(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 + ms }
+
+priv fn read_endpoints(v: std.json.Value) -> Endpoints fails { BadRecord } {
+    Endpoints {
+        issuer: need_str(v, "issuer")?,
+        authorization: need_str(v, "authorization_endpoint")?,
+        token: need_str(v, "token_endpoint")?,
+        jwks: need_str(v, "jwks_uri")?,
+        revocation: maybe_str(v, "revocation_endpoint")?,
+    }
+}
+
+/// Every address is on the issuer's own origin.
+priv fn all_openai(e: Endpoints) -> bool {
+    let urls: Vec<str> = [e.authorization.clone(), e.token.clone(), e.jwks.clone()]
+    if e.revocation is .Some(r) && !r.is_empty() { urls.push(r.clone()) }
+    for u in urls {
+        let origin: Option<str> = match (try parse_url(u)) { .Ok(p) => .Some(p.origin()), .Err(_) => .None }
+        if origin != .Some(ISSUER) { return false }
+    }
+    e.issuer == ISSUER
+}
+
+pub fn discover(st: std.sync.Shared<std.sync.Mutex<Controls>>, deadline: u64) -> Endpoints needs { Wire, Issuer, std.sys.Clock } fails { Trouble } {
+    let now = core.now_ms()
+    let kept: Option<(Endpoints, i64)> = std.sync.Shared.with_mutex(st, { mut c => c.endpoints.clone() })
+    if kept is .Some(k) && now < k.1 && now >= k.1 - CACHE_MS { return k.0.clone() }
+    let got = try Wire.get(Issuer.discovery(), .None, left_ms(deadline))
+    let reply = match move got { .Ok(r) => r, .Err(_) => fail .Transient { detail: NO_SIGN_IN } }
+    if !reply.ok() {
+        if transient_status(reply.status) { fail .Transient { detail: NO_SIGN_IN } }
+        fail .Refused(setup_error("discover", NO_SIGN_IN))
+    }
+    let body = reply.object() ?? .Null
+    let read = try read_endpoints(body)
+    let found = match move read { .Ok(e) => e, .Err(_) => fail .Refused(setup_error("discover", NO_SIGN_IN)) }
+    if Issuer.pinned() && !all_openai(found) { fail .Refused(setup_error("verify", "ChatGPT sign-in configuration could not be verified.")) }
+    std.sync.Shared.with_mutex(st, { mut c => c.endpoints = .Some((found.clone(), now + CACHE_MS)) })
+    found
+}
+
+priv fn fetch_keys(st: std.sync.Shared<std.sync.Mutex<Controls>>, url: str) -> KeySet needs { Wire, std.sys.Clock } fails { SetupError } {
+    let reply = Wire.get(url, .None, 5000) catch { Unreachable { .. } => fail setup_error("verify", NO_SIGN_IN) }
+    if reply.status != 200 { fail setup_error("verify", NO_SIGN_IN) }
+    let keys = parse_key_set(reply.object() ?? .Null) catch { BadRecord { .. } => fail setup_error("verify", NO_SIGN_IN) }
+    std.sync.Shared.with_mutex(st, { mut c => c.keys = .Some((keys.clone(), core.now_ms() + CACHE_MS)) })
+    keys
+}
+
+/// Verifies an ID token for `audience`, fetching the keys once more when it names one nobody knows.
+pub fn identify(st: std.sync.Shared<std.sync.Mutex<Controls>>, token: str, audience: str, deadline: u64) -> Claims needs { Wire, Issuer, std.sys.Clock } fails { SetupError } {
+    let endpoints = discover(st, deadline) catch { t => fail t.setup("discover") }
+    let unverified = setup_error("verify", "identity")
+    let kept: Option<(KeySet, i64)> = std.sync.Shared.with_mutex(st, { mut c => c.keys.clone() })
+    let now = core.now_ms()
+    if kept is .Some(k) && now < k.1 {
+        match (try verify_id_token(token, k.0, endpoints.issuer, audience, now)) {
+            .Ok(claims) => return claims.clone()
+            .Err(.KeyNotFound) => {}
+            .Err(_) => fail unverified
+        }
+    }
+    let fresh = fetch_keys(st, endpoints.jwks)?
+    match (try verify_id_token(token, fresh, endpoints.issuer, audience, now)) { .Ok(claims) => claims.clone(), .Err(_) => fail unverified }
+}
+
+/// Seconds since the epoch, or a date.
+priv fn earliest_ms(v: std.json.Value) -> Option<f64> fails { BadRecord } {
+    if v.as_f64() is .Some(n) { return .Some(n * 1000.0) }
+    let s = v.as_str() ?? fail BadRecord {}
+    let day = if s.len() == 10 { "${s}T00:00:00Z" } else { s.clone() }
+    match (try core.parse_iso(day)) { .Ok(ms) => .Some(ms.to_f64()), .Err(_) => .None }
+}
+
+priv fn read_tokens(v: std.json.Value) -> Tokens fails { BadRecord } {
+    let access = need_str(v, "access_token")?
+    let refresh = maybe_str(v, "refresh_token")?
+    let expires = need_num(v, "expires_in")?
+    if access.is_empty() || refresh == .Some("") || expires <= 0.0 || expires.to_i64().to_f64() != expires { fail BadRecord {} }
+    Tokens {
+        access,
+        refresh,
+        id: maybe_str(v, "id_token")?,
+        kind: need_str(v, "token_type")?,
+        expires_in_s: expires,
+        scopes: words(need_str(v, "scope")?),
+        earliest_refresh_at: if member(v, "earliest_refresh_at") is .Some(e) { earliest_ms(e)? } else { .None },
+    }
+}
+
+priv fn words(s: str) -> Vec<str> { [w.clone() for w in s.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") if !w.is_empty()] }
+
+/// The refresh token is spent or withdrawn: only a new sign-in helps.
+const DEAD_GRANT: [str; 6] = ["invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused"]
+
+/// Turns the token endpoint's refusal into what the user reads. An explicit OAuth error wins over
+/// the status: a 429 that says `access_denied` is a denial.
+priv fn refusal(status: u64, body: Option<std.json.Value>, refresh: bool) -> Trouble {
+    let code: Option<str> = if body is .Some(v) { (member(v, "error") ?? .Null).as_str() } else { .None }
+    let .Some(oauth) = code else {
+        if transient_status(status) { return .Transient { detail: NOT_NOW } }
+        return .Refused(setup_error("exchange", "ChatGPT did not accept this sign-in. Try again."))
+    }
+    if refresh && listed(DEAD_GRANT, oauth) { return .Refused(setup_error("refresh", "Your ChatGPT connection expired or was disconnected. Sign in again.")) }
+    if oauth == "invalid_client" { return .Refused(setup_error("client", "OpenAI rejected this app's client registration. Check the ChatGPT connection configuration.")) }
+    if !refresh && oauth == "invalid_grant" { return .Refused(setup_error("code-expired", "This sign-in code expired. Start again.")) }
+    if oauth == "temporarily_unavailable" || oauth == "server_error" { return .Transient { detail: "ChatGPT could not complete sign-in. Try again." } }
+    .Refused(setup_error("exchange", if oauth == "access_denied" { "ChatGPT sign-in was declined. Sign in again when you are ready." } else { "ChatGPT could not complete sign-in. Try again." }))
+}
+
+/// Trades a code or a refresh token at the token endpoint.
+pub fn exchange(st: std.sync.Shared<std.sync.Mutex<Controls>>, form: Params, deadline: u64) -> Tokens needs { Wire, Issuer, std.sys.Clock } fails { Trouble } {
+    let endpoints = discover(st, deadline)?
+    let got = try Wire.post_form(endpoints.token, form.encode(), left_ms(deadline))
+    let reply = match move got { .Ok(r) => r, .Err(_) => fail .Transient { detail: NOT_NOW } }
+    let body = reply.object()
+    if !reply.ok() { fail refusal(reply.status, body, form.get("grant_type") == .Some("refresh_token")) }
+    match (try read_tokens(body ?? .Null)) { .Ok(t) => t.clone(), .Err(_) => fail .Refused(setup_error("exchange", "ChatGPT returned an invalid token response. Sign in again.")) }
+}
+
+/// Asks OpenAI to forget a refresh token; `true` once it confirms. Three tries over a few seconds:
+/// signing out must not hang on it.
+pub fn revoke_remote(st: std.sync.Shared<std.sync.Mutex<Controls>>, client_id: str, refresh_token: str) -> bool needs { Wire, Issuer, std.sys.Clock } {
+    let form = Params { fields: [("token", refresh_token.clone()), ("token_type_hint", "refresh_token"), ("client_id", client_id.clone())] }
+    for attempt in 0..3u64 {
+        let deadline = deadline_in(10_000)
+        let retry = true
+        if (try discover(st, deadline)) is .Ok(endpoints) {
+            let .Some(url) = endpoints.revocation else { return false }
+            if (try Wire.post_form(url, form.encode(), left_ms(deadline))) is .Ok(reply) {
+                if reply.status == 200 { return true }
+                retry = reply.status >= 500
+            }
+        }
+        if !retry || attempt == 2 { return false }
+        std.sys.Clock.sleep(std.time.millis(if attempt == 0 { 250 } else { 1000 }))
+    }
+    false
+}

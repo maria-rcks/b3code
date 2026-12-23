@@ -1,0 +1,605 @@
+/// The accounts themselves: signing in and out, access with renewal, and moving an account between
+/// machines (`CodexChatGptAuth.ts`, `CodexChatGptHandoff.ts`).
+///
+/// A provider session of a managed instance takes a lease with [[Accounts.enter]] and gives it back
+/// with [[Accounts.leave]]. When the account changes the lease is revoked: [[lease_topic]] fires,
+/// [[Accounts.revoked]] turns true, and the session has [[LEASE_WAIT_MS]] to stop and leave.
+///
+/// Covers [[Accounts]], [[Accounts.Live]], [[Vault]].
+namespace codex_account
+
+/// Renew well ahead of the minutes Codex keeps a token for.
+pub const RENEWAL_MARGIN_MS: i64 = 180_000
+/// How long a helper waits for a token: the lock's 40 s, OpenAI's 20 s and some room.
+pub const COMMAND_TIMEOUT_MS: u64 = 80_000
+const EXCHANGE_MS: u64 = 20_000
+pub const LEASE_WAIT_MS: u64 = 30_000
+
+pub shareable service Accounts {
+    /// The sign-in as `owner`, a client's session id, may see it. Changes fire [[auth_topic]].
+    fn state(instance: str, owner: str) -> contracts.ProviderAuthState
+    fn start(instance: str, owner: str, ask: Start) -> contracts.ProviderAuthState fails { SetupError }
+    /// Takes the redirect address the client caught or the user pasted.
+    fn complete(instance: str, owner: str, flow_id: str, url: str) -> contracts.ProviderAuthState fails { SetupError }
+    fn cancel(instance: str, owner: str, flow_id: str) -> contracts.ProviderAuthState fails { SetupError }
+    fn logout(instance: str) -> contracts.ProviderAuthState fails { SetupError }
+    fn remove_method(instance: str, method_id: str) -> contracts.ProviderAuthState fails { SetupError }
+    /// What another machine needs to sign this account in again.
+    fn reconnect_profile(instance: str, method_id: str) -> Option<contracts.ChatGptReconnectProfile> fails { SetupError }
+    /// Adopts an account another machine signed in to.
+    fn import_profile(instance: str, profile: contracts.ChatGptTransferredProfile) -> contracts.ProviderAuthState fails { SetupError }
+
+    /// Opens a sign-in for another machine; the key names its state.
+    fn open_handoff(input: contracts.ChatGptHandoffInput, owner: str, feed: core.Feed) -> str fails { SetupError }
+    /// What to tell that machine now, and whether it is the last word.
+    fn handoff_state(key: str) -> (contracts.ChatGptHandoffState, bool) fails { SetupError }
+    fn close_handoff(key: str)
+
+    /// Runs a started sign-in to its end: the body of the loop behind [[Accounts.start]].
+    fn run(key: str, flow_id: str)
+
+    /// The signed-in account, without checking or renewing it.
+    fn read(instance: str) -> Option<Credentials> fails { SetupError }
+    /// The account with a token that lasts, renewed if need be. `expected` refuses any other sign-in than
+    /// the one whose [[profile_key]] it is.
+    fn access(instance: str, expected: Option<str>) -> Credentials fails { SetupError }
+
+    fn enter(instance: str) -> u64 fails { SetupError }
+    fn revoked(lease: u64) -> bool
+    fn leave(lease: u64)
+}
+
+/// Secrets of a hand-off: in memory, gone with it.
+pub layer Vault: core.Secrets {
+    let kept: std.sync.Shared<std.sync.Mutex<Map<str, Vec<u8>>>> = std.sync.Shared.new_mutex<Map<str, Vec<u8>>>(Map.new())
+
+    fn get(name: str) -> Option<Vec<u8>> fails { core.SecretError } { std.sync.Shared.with_mutex(kept, { mut m => m.get_cloned(name) }) }
+    fn set(name: str, value: [u8]) fails { core.SecretError } { std.sync.Shared.with_mutex(kept, { mut m => m.insert(name.clone(), std.slice.to_vec<u8>(value)) }) }
+    fn create(name: str, _value: [u8]) -> bool fails { core.SecretError } { fail core.SecretError { operation: "create", name: name.clone() } }
+    fn get_or_create(name: str, _bytes: u64) -> Vec<u8> fails { core.SecretError } { fail core.SecretError { operation: "create", name: name.clone() } }
+    fn remove(name: str) fails { core.SecretError } {
+        std.sync.Shared.with_mutex(kept, { mut m =>
+            let _ = m.remove(name)
+        })
+    }
+}
+
+const HANDOFF: str = "handoff:"
+
+pub layer Accounts.Live: Accounts needs { core.Config, core.Identity, core.Secrets, core.Bus, core.Spawner, Wire, Issuer, Instances, Analytics, Sessions.Stopper, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let st: std.sync.Shared<std.sync.Mutex<Controls>> = new_shelf()
+
+    fn state(instance: str, owner: str) -> contracts.ProviderAuthState { current_state(st, instance, owner) }
+    fn start(instance: str, owner: str, ask: Start) -> contracts.ProviderAuthState fails { SetupError } {
+        let _ = current_state(st, instance, owner)
+        start_flow(st, instance, instance, owner, ask, "codex_account.sign_in")?.0
+    }
+    fn complete(instance: str, owner: str, flow_id: str, url: str) -> contracts.ProviderAuthState fails { SetupError } {
+        let now = core.now_ms()
+        let out: Result<contracts.ProviderAuthState, SetupError> = std.sync.Shared.with_mutex(st, { mut c => on(mut c, instance, instance, { mut one => paste_redirect(mut one, owner, flow_id, url, now) }) })
+        out?
+    }
+    fn cancel(instance: str, owner: str, flow_id: str) -> contracts.ProviderAuthState fails { SetupError } { cancel_and_wait(st, instance, owner, flow_id)? }
+    fn logout(instance: str) -> contracts.ProviderAuthState fails { SetupError } { sign_out(st, local_target(instance))? }
+    fn remove_method(instance: str, method_id: str) -> contracts.ProviderAuthState fails { SetupError } { forget_method(st, local_target(instance), method_id)? }
+    fn reconnect_profile(instance: str, method_id: str) -> Option<contracts.ChatGptReconnectProfile> fails { SetupError } { profile_for(instance, method_id)? }
+    fn import_profile(instance: str, profile: contracts.ChatGptTransferredProfile) -> contracts.ProviderAuthState fails { SetupError } { adopt(st, local_target(instance), profile)? }
+
+    fn open_handoff(input: contracts.ChatGptHandoffInput, owner: str, feed: core.Feed) -> str fails { SetupError } {
+        let key = "$HANDOFF${core.uuid()}"
+        let instance = input.instance_id.value.clone()
+        let made = start_flow(st, key, instance, owner, Start { method: .Some("chatgpt"), return_url: input.return_url.clone() }, "")?
+        std.sync.Shared.with_mutex(st, { mut c => c.handoffs.insert(key.clone(), Handoff { input: input.clone(), owner: owner.clone(), feed, flow: made.1.clone() }) })
+        core.Spawner.start("codex_account.sign_in", "$key\n${made.1}")
+        key
+    }
+    fn handoff_state(key: str) -> (contracts.ChatGptHandoffState, bool) fails { SetupError } {
+        let kept: Option<Handoff> = std.sync.Shared.with_mutex(st, { mut c => c.handoffs.get_cloned(key) })
+        let .Some(h) = kept else { fail setup_error("export", "Complete ChatGPT sign-in before transferring this connection.") }
+        let now: contracts.ProviderAuthState = std.sync.Shared.with_mutex(st, { mut c => on(mut c, key, "", { mut one => seen_by(one, h.owner) }) })
+        if now.phase is .Succeeded {
+            let profile = h.profile ?? fail setup_error("export", "Complete ChatGPT sign-in before transferring this connection.")
+            return (.Finished(contracts.ChatGptHandoffStateFinished { profile: profile.clone() }), true)
+        }
+        (.Auth(contracts.ChatGptHandoffStateAuth { state: now.clone() }), now.phase is .Failed | .Cancelled)
+    }
+    fn close_handoff(key: str) {
+        std.sync.Shared.with_mutex(st, { mut c =>
+            let _ = c.handoffs.remove(key)
+            let _ = c.by_key.remove(key)
+        })
+    }
+
+    fn run(key: str, flow_id: str) {
+        if !key.starts_with(HANDOFF) { return run_flow(st, local_target(key), flow_id) }
+        let kept: Option<Handoff> = std.sync.Shared.with_mutex(st, { mut c => c.handoffs.get_cloned(key) })
+        if kept is .Some(h) { run_handoff(st, key, h) }
+    }
+
+    fn read(instance: str) -> Option<Credentials> fails { SetupError } { read_sessions(instance)?.current() }
+    fn access(instance: str, expected: Option<str>) -> Credentials fails { SetupError } { renewed_access(st, local_target(instance), expected)? }
+
+    fn enter(instance: str) -> u64 fails { SetupError } {
+        let out: Result<u64, SetupError> = std.sync.Shared.with_mutex(st, { mut c => take_lease(mut c, instance) })
+        out?
+    }
+    fn revoked(lease: u64) -> bool { std.sync.Shared.with_mutex(st, { mut c => c.revoked.contains(lease) }) }
+    fn leave(lease: u64) { std.sync.Shared.with_mutex(st, { mut c => drop_lease(mut c, lease) }) }
+}
+
+priv fn local_target(instance: str) -> Target needs { core.Config, core.Identity } {
+    let info = core.Config.info()
+    let host: str = info.host ?? "127.0.0.1"
+    let origin: str = info.dev_url ?? "http://${if host == "0.0.0.0" || host == "::" { "127.0.0.1" } else { host }}:${info.port.to_u64()}"
+    let at = try parse_url(origin)
+    let home: str = match at { .Ok(u) => "${base_of(u)}/welcome", .Err(_) => "" }
+    Target { key: instance.clone(), instance: instance.clone(), dir: .Some(info.paths.secrets_dir.clone()), environment: core.Identity.environment_id(), home_url: home }
+}
+
+/// Puts the methods on offer in the state, or why they cannot be read.
+priv fn refresh_methods(st: std.sync.Shared<std.sync.Mutex<Controls>>, key: str, instance: str) needs { core.Secrets, core.Bus } {
+    let read = try sign_in_methods(instance)
+    std.sync.Shared.with_mutex(st, { mut c => on(mut c, key, instance, { mut one => put_methods(mut one, read) }) })
+    announce(key)
+}
+
+priv fn put_methods(mut c: Control, read: Result<Vec<contracts.ProviderAuthMethod>, SetupError>) {
+    match read {
+        .Ok(m) => c.shown.methods = .Some(m.clone())
+        .Err(e) => {
+            c.shown.methods = .Some(c.shown.methods.clone() ?? [])
+            c.shown.message = .Some(e.detail.clone())
+        }
+    }
+}
+
+priv fn current_state(st: std.sync.Shared<std.sync.Mutex<Controls>>, instance: str, owner: str) -> contracts.ProviderAuthState needs { core.Secrets, core.Bus } {
+    let fresh = std.sync.Shared.with_mutex(st, { mut c => on(mut c, instance, instance, { mut one => one.shown.methods.is_none() }) })
+    if fresh { refresh_methods(st, instance, instance) }
+    std.sync.Shared.with_mutex(st, { mut c => on(mut c, instance, instance, { mut one => seen_by(one, owner) }) })
+}
+
+/// The state and the new flow's id; `loop_name` runs it unless empty.
+priv fn start_flow(st: std.sync.Shared<std.sync.Mutex<Controls>>, key: str, instance: str, owner: str, ask: Start, loop_name: str) -> (contracts.ProviderAuthState, str) needs { core.Bus, core.Spawner, std.sys.Clock, std.sys.Random } fails { SetupError } {
+    let id = core.uuid()
+    let now = core.now_ms()
+    let begun: Result<(contracts.ProviderAuthState, bool), SetupError> = std.sync.Shared.with_mutex(st, { mut c => on(mut c, key, instance, { mut one => begin_flow(mut one, instance, owner, id, now, ask) }) })
+    let (shown, fresh) = begun?
+    if fresh {
+        announce(key)
+        if !loop_name.is_empty() { core.Spawner.start(loop_name, "$key\n$id") }
+    }
+    (shown, id)
+}
+
+priv fn cancel_and_wait(st: std.sync.Shared<std.sync.Mutex<Controls>>, key: str, owner: str, id: str) -> contracts.ProviderAuthState needs { core.Bus, std.sys.Clock } fails { SetupError } {
+    let now = core.now_ms()
+    let out: Result<contracts.ProviderAuthState, SetupError> = std.sync.Shared.with_mutex(st, { mut c => on(mut c, key, key, { mut one => cancel_flow(mut one, owner, id, now) }) })
+    let shown = out?
+    announce(key)
+    unwind(st, key)
+    std.sync.Shared.with_mutex(st, { mut c => on(mut c, key, key, { mut one => one.op = .Idle }) })
+    shown
+}
+
+/// Waits for the task of a cancelled flow, so its listener is closed and nothing more is written.
+priv fn unwind(st: std.sync.Shared<std.sync.Mutex<Controls>>, key: str) needs { std.sys.Clock } {
+    while std.sync.Shared.with_mutex(st, { mut c => on(mut c, key, key, { mut one => !one.running.is_empty() }) }) { std.sys.Clock.sleep(std.time.millis(10)) }
+}
+
+priv fn take_lease(mut c: Controls, instance: str) -> Result<u64, SetupError> {
+    let id = c.next_lease
+    c.next_lease += 1
+    let taken = on(mut c, instance, instance, { mut one => add_lease(mut one, id) })
+    if taken { .Ok(id) } else { .Err(setup_error("session", "Provider sign-in is changing. Try again after it finishes.")) }
+}
+
+priv fn add_lease(mut one: Control, id: u64) -> bool {
+    if !(one.op is .Idle) { return false }
+    one.leases.push(id)
+    true
+}
+
+priv fn drop_lease(mut c: Controls, id: u64) {
+    let _ = c.revoked.remove(id)
+    let all: [Control] = c.by_key.values_view_mut()
+    for i in 0..all.len() { without_lease(mut all[i].leases, id) }
+}
+
+priv fn without_lease(mut held: Vec<u64>, id: u64) { held.retain { l => l != id } }
+
+priv fn revoke_leases(mut c: Controls, key: str) -> Vec<u64> {
+    let held: Vec<u64> = on(mut c, key, key, { mut one => one.leases.clone() })
+    for id in held { let _ = c.revoked.insert(id) }
+    held
+}
+
+/// Stops every session of the account and waits for them.
+priv fn stop_sessions(st: std.sync.Shared<std.sync.Mutex<Controls>>, t: Target) needs { core.Bus, Sessions.Stopper, std.sys.Clock } fails { SetupError } {
+    if t.handoff.is_some() { return }
+    let stopped = try Sessions.Stopper.stop(t.instance)
+    let held: Vec<u64> = std.sync.Shared.with_mutex(st, { mut c => revoke_leases(mut c, t.key) })
+    for id in held { core.Bus.publish(core.Event { topic: lease_topic(id), json: "null" }) }
+    stopped?
+    let deadline = deadline_in(LEASE_WAIT_MS)
+    while std.sync.Shared.with_mutex(st, { mut c => on(mut c, t.key, t.instance, { mut one => !one.leases.is_empty() }) }) {
+        if left_ms(deadline) == 0 { fail setup_error("stopSessions", "Could not stop all sessions for this provider. Try again.") }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// One change to an account at a time in this process. `flow` gives up when that sign-in ends.
+priv fn hold_account(st: std.sync.Shared<std.sync.Mutex<Controls>>, t: Target, wait_ms: u64, flow: str) -> bool needs { std.sys.Clock } {
+    let deadline = deadline_in(wait_ms)
+    while !std.sync.Shared.with_mutex(st, { mut c => c.busy.insert(t.key.clone()) }) {
+        if left_ms(deadline) == 0 || (!flow.is_empty() && flow_gone(st, t.key, flow)) { return false }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    true
+}
+
+priv fn release_account(st: std.sync.Shared<std.sync.Mutex<Controls>>, t: Target) {
+    std.sync.Shared.with_mutex(st, { mut c =>
+        let _ = c.busy.remove(t.key)
+    })
+}
+
+priv fn flow_body_judged(st: std.sync.Shared<std.sync.Mutex<Controls>>, t: Target, f: Flow) -> Result<(), Failure> needs { core.Secrets, core.Bus, Wire, Issuer, Instances, Analytics, Sessions.Stopper, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    try { flow_body(st, t, f)? } catch { SetupError { operation, detail } => return .Err(.Setup(setup_error(operation, detail))), Stopped { .. } => return .Err(.Stopped) }
+    .Ok(())
+}
+
+priv fn sign_in_judged(st: std.sync.Shared<std.sync.Mutex<Controls>>, t: Target, f: Flow, method: str) -> Result<(), Failure> needs { core.Secrets, core.Bus, Wire, Issuer, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    try { sign_in(st, t, f, method)? } catch { SetupError { operation, detail } => return .Err(.Setup(setup_error(operation, detail))), Stopped { .. } => return .Err(.Stopped) }
+    .Ok(())
+}
+
+/// Runs flow `id` and records how it ended.
+priv fn run_flow(st: std.sync.Shared<std.sync.Mutex<Controls>>, t: Target, id: str) needs { core.Secrets, core.Bus, Wire, Issuer, Instances, Analytics, Sessions.Stopper, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let picked: Option<Flow> = std.sync.Shared.with_mutex(st, { mut c => on(mut c, t.key, t.instance, { mut one => pick_flow(mut one, id) }) })
+    let .Some(f) = picked else { return }
+    let out = flow_body_judged(st, t, f)
+    let why: Option<str> = match out { .Ok(_) => .None, .Err(.Setup(e)) => .Some(e.detail.clone()), .Err(.Stopped) => .Some("Sign-in failed. Start again.") }
+    let methods: Option<Vec<contracts.ProviderAuthMethod>> = (try sign_in_methods(t.instance)).ok()
+    std.sync.Shared.with_mutex(st, { mut c => on(mut c, t.key, t.instance, { mut one => end_flow(mut one, id, methods, why) }) })
+    announce(t.key)
+}
+
+priv fn flow_body(st: std.sync.Shared<std.sync.Mutex<Controls>>, t: Target, f: Flow) needs { core.Secrets, core.Bus, Wire, Issuer, Instances, Analytics, Sessions.Stopper, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { SetupError, Stopped } {
+    let methods = sign_in_methods(t.instance)?
+    let offered: Result<Vec<contracts.ProviderAuthMethod>, SetupError> = .Ok(methods.clone())
+    std.sync.Shared.with_mutex(st, { mut c => on(mut c, t.key, t.instance, { mut one => if is_active(one, f.id) { put_methods(mut one, offered) } }) })
+    announce(t.key)
+    let method: str = f.ask.method.clone() ?? methods[0].id.clone()
+    let known = false
+    for m in methods { if m.id == method { known = true } }
+    if !known { fail setup_error("start", "The provider did not advertise this sign-in method.") }
+    stop_sessions(st, t)?
+    let left = f.expires_ms - core.now_ms()
+    if !hold_account(st, t, if left > 0 { left.to_u64() } else { 0 }, f.id) {
+        if flow_gone(st, t.key, f.id) { fail Stopped {} }
+        fail setup_error("start", "Sign-in expired. Start again.")
+    }
+    defer release_account(st, t)
+    let props = auth_properties(t, f, method)
+    let began = core.now_ms()
+    Analytics.record("chatgpt.auth.started", props)
+    let out = sign_in_judged(st, t, f, method)
+    let ended = core.now_ms()
+    let (outcome, stage): (str, str) = match out {
+        .Ok(_) => ("succeeded", "")
+        .Err(.Setup(e)) => if ended >= f.expires_ms { ("expired", "") } else { ("failed", e.operation.clone()) }
+        .Err(.Stopped) => (if ended >= f.expires_ms { "expired" } else { "cancelled" }, "")
+    }
+    finish_record("chatgpt.auth.completed", props, outcome == "succeeded" && t.handoff.is_none(), t, outcome, stage, ended - began)
+    match out { .Ok(_) => {}, .Err(.Setup(e)) => fail e.clone(), .Err(.Stopped) => fail Stopped {} }
+}
+
+/// A hand-off signs in against secrets of its own and leaves nothing on this machine.
+priv fn run_handoff(st: std.sync.Shared<std.sync.Mutex<Controls>>, key: str, h: Handoff) needs { core.Bus, Wire, Issuer, Instances, Analytics, Sessions.Stopper, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    provide { Vault } {
+        let instance = h.input.instance_id.value.clone()
+        if h.input.profile is .Some(p) { let _ = try save_registration(instance, p) }
+        let t = Target {
+            key: key.clone(),
+            instance: instance.clone(),
+            dir: .None,
+            environment: h.input.environment_id.value.clone(),
+            reconnect: h.input.profile.clone(),
+            home_url: h.input.return_url.clone(),
+            handoff: .Some(h.feed),
+        }
+        // The account is ready before the state says so: whoever sees "succeeded" finds it.
+        let picked: Option<Flow> = std.sync.Shared.with_mutex(st, { mut c => on(mut c, key, instance, { mut one => pick_flow(mut one, h.flow) }) })
+        if picked is .Some(f) {
+            let out = flow_body_judged(st, t, f)
+            if out.is_ok() && (try exported(instance)) is .Ok(profile) {
+                std.sync.Shared.with_mutex(st, { mut c => keep_profile(mut c, key, profile) })
+            }
+            let why: Option<str> = match out { .Ok(_) => .None, .Err(.Setup(e)) => .Some(e.detail.clone()), .Err(.Stopped) => .Some("Sign-in failed. Start again.") }
+            let methods: Option<Vec<contracts.ProviderAuthMethod>> = (try sign_in_methods(instance)).ok()
+            std.sync.Shared.with_mutex(st, { mut c => on(mut c, key, instance, { mut one => end_flow(mut one, h.flow, methods, why) }) })
+            announce(key)
+        }
+    }
+}
+
+priv fn keep_profile(mut c: Controls, key: str, profile: contracts.ChatGptTransferredProfile) {
+    if c.handoffs.get_cloned(key) is .Some(h) {
+        let next = h.clone()
+        next.profile = .Some(profile.clone())
+        c.handoffs.insert(key.clone(), next)
+    }
+}
+
+priv fn exported(instance: str) -> contracts.ChatGptTransferredProfile needs { core.Secrets } fails { SetupError } {
+    let missing = setup_error("export", "Complete ChatGPT sign-in before transferring this connection.")
+    let c = read_sessions(instance)?.current() ?? fail missing
+    let registration = read_registrations(instance)?.find(c.client_id) ?? fail missing
+    let id_token = filled(c.id_token) ?? fail missing
+    let issuer = filled(c.issuer) ?? fail missing
+    contracts.ChatGptTransferredProfile {
+        registration,
+        credentials: contracts.ChatGptTransferredProfileCredentials {
+            client_id: c.client_id.clone(),
+            access_token: c.access_token.clone(),
+            refresh_token: c.refresh_token.clone(),
+            id_token,
+            issuer,
+            expires_at: c.expires_at,
+            earliest_refresh_at: c.earliest_refresh_at,
+            scopes: c.scopes.clone(),
+            subject: c.subject.clone(),
+            email: c.email.clone(),
+        },
+    }
+}
+
+/// The account's token, renewed three minutes before it ends. A refresh token is spent the moment it is
+/// sent, so its successor is saved before anything else can stop this.
+priv fn renewed_access(st: std.sync.Shared<std.sync.Mutex<Controls>>, t: Target, expected: Option<str>) -> Credentials needs { core.Secrets, Wire, Issuer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { SetupError } {
+    if !hold_account(st, t, COMMAND_TIMEOUT_MS, "") { fail not_renewed() }
+    defer release_account(st, t)
+    with_session_lock(t.dir, account_key(t.instance), { => try access_locked(st, t.instance, expected) })?
+}
+
+priv fn not_renewed() -> SetupError { setup_error("refresh", "Could not renew the ChatGPT connection. Retry, or sign in again.") }
+
+priv fn access_locked(st: std.sync.Shared<std.sync.Mutex<Controls>>, instance: str, expected: Option<str>) -> Credentials needs { core.Secrets, Wire, Issuer, std.sys.Clock } fails { SetupError } {
+    let have = read_sessions(instance)?.current() ?? fail setup_error("access", "Sign in with ChatGPT to use managed Codex.")
+    if expected is .Some(key) && profile_key(have) != key { fail setup_error("access", "The ChatGPT connection changed. Start a new session.") }
+    if !have.shares() { fail setup_error("sharing", "Token sharing is disabled. Sign in with ChatGPT and enable token sharing.") }
+    let now = core.now_ms().to_f64()
+    if have.expires_at - now > RENEWAL_MARGIN_MS.to_f64() { return have }
+    if have.earliest_refresh_at is .Some(from) && from > now {
+        if have.expires_at > now { return have }
+        fail setup_error("refresh", "ChatGPT cannot renew this connection yet. Try again shortly.")
+    }
+    let .Some(refresh_token) = filled(have.refresh_token) else {
+        if have.expires_at > now { return have }
+        remove_active(instance)?
+        fail setup_error("refresh", "Your ChatGPT connection expired. Sign in again.")
+    }
+    let form = Params { fields: [("grant_type", "refresh_token"), ("client_id", have.client_id.clone()), ("refresh_token", refresh_token), ("resource", Issuer.resource())] }
+    let traded = try exchange(st, form, deadline_in(EXCHANGE_MS))
+    let got = match traded {
+        .Ok(x) => x.clone()
+        .Err(.Transient { .. }) => {
+            // The old token still works for a while; Codex asks again within half a minute.
+            if have.expires_at > core.now_ms().to_f64() { return have }
+            fail not_renewed()
+        }
+        .Err(.Refused(e)) => {
+            if e.operation == "refresh" { remove_active(instance)? }
+            if e.operation == "client" { fail e.clone() }
+            fail not_renewed()
+        }
+    }
+    let .Some(next_refresh) = got.refresh else { fail setup_error("refresh", "ChatGPT returned an invalid renewal. Sign in again.") }
+    if std.text.ascii_lower_str(got.kind) != "bearer" { fail setup_error("refresh", "ChatGPT returned an invalid renewal. Sign in again.") }
+    let next = have.clone()
+    next.access_token = got.access.clone()
+    next.refresh_token = .Some(next_refresh.clone())
+    next.expires_at = now + got.expires_in_s * 1000.0
+    next.earliest_refresh_at = got.earliest_refresh_at
+    next.scopes = got.scopes.clone()
+    save_credentials(instance, next, true)?
+    if !next.shares() { fail setup_error("sharing", "ChatGPT token sharing is no longer enabled. Sign in again.") }
+    if next.expires_at <= core.now_ms().to_f64() { fail not_renewed() }
+    next
+}
+
+/// Ends a change begun with `hold_control` or `hold_for_logout`, telling every client how.
+priv fn settle_change(st: std.sync.Shared<std.sync.Mutex<Controls>>, t: Target, phase: contracts.ProviderAuthStatePhase, message: Option<str>) -> contracts.ProviderAuthState needs { core.Bus } {
+    let shown: contracts.ProviderAuthState = std.sync.Shared.with_mutex(st, { mut c => on(mut c, t.key, t.instance, { mut one => close_change(mut one, t.instance, phase, message) }) })
+    announce(t.key)
+    shown
+}
+
+priv fn close_change(mut one: Control, instance: str, phase: contracts.ProviderAuthStatePhase, message: Option<str>) -> contracts.ProviderAuthState {
+    settle_as(mut one, instance, phase, message)
+    one.op = .Idle
+    one.shown.clone()
+}
+
+priv fn sign_out(st: std.sync.Shared<std.sync.Mutex<Controls>>, t: Target) -> contracts.ProviderAuthState needs { core.Secrets, core.Bus, Wire, Issuer, Sessions.Stopper, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { SetupError } {
+    let held: Result<(), SetupError> = std.sync.Shared.with_mutex(st, { mut c => on(mut c, t.key, t.instance, { mut one => hold_for_logout(mut one) }) })
+    held?
+    unwind(st, t.key)
+    let out = try sign_out_held(st, t)
+    refresh_methods(st, t.key, t.instance)
+    let shown = match out { .Ok(note) => settle_change(st, t, .Idle, .Some(note.clone() ?? "Signed out.")), .Err(_) => settle_change(st, t, .Failed, .Some("Could not sign out. Try again.")) }
+    if out is .Err(e) { fail e.clone() }
+    shown
+}
+
+priv fn sign_out_held(st: std.sync.Shared<std.sync.Mutex<Controls>>, t: Target) -> Option<str> needs { core.Secrets, core.Bus, Wire, Issuer, Sessions.Stopper, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { SetupError } {
+    stop_sessions(st, t)?
+    if !hold_account(st, t, COMMAND_TIMEOUT_MS, "") { fail setup_error("logout", "Provider setup is already stopping.") }
+    defer release_account(st, t)
+    with_session_lock(t.dir, account_key(t.instance), { => try forget_account(st, t.instance) })?
+}
+
+/// Signs out here whatever OpenAI answers, and says when it did not confirm.
+priv fn forget_account(st: std.sync.Shared<std.sync.Mutex<Controls>>, instance: str) -> Option<str> needs { core.Secrets, Wire, Issuer, std.sys.Clock } fails { SetupError } {
+    let confirmed = true
+    if read_sessions(instance)?.current() is .Some(c) && filled(c.refresh_token) is .Some(token) { confirmed = revoke_remote(st, c.client_id, token) }
+    remove_active(instance)?
+    if confirmed { .None } else { .Some("Signed out locally. Remote revocation could not be confirmed. Disconnect the app in ChatGPT Settings.") }
+}
+
+priv fn forget_method(st: std.sync.Shared<std.sync.Mutex<Controls>>, t: Target, method_id: str) -> contracts.ProviderAuthState needs { core.Secrets, core.Bus, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { SetupError } {
+    let busy = setup_error("removeMethod", "Finish or cancel the existing sign-in first.")
+    let before: contracts.ProviderAuthState = std.sync.Shared.with_mutex(st, { mut c => on(mut c, t.key, t.instance, { mut one => one.shown.clone() }) })
+    let held: Result<(), SetupError> = std.sync.Shared.with_mutex(st, { mut c => on(mut c, t.key, t.instance, { mut one => hold_control(mut one, busy) }) })
+    held?
+    let out = try forget_method_held(st, t, method_id)
+    match out {
+        .Ok(_) => {
+            refresh_methods(st, t.key, t.instance)
+            settle_change(st, t, .Idle, .None)
+        }
+        .Err(e) => {
+            let _ = settle_change(st, t, before.phase, before.message)
+            fail e.clone()
+        }
+    }
+}
+
+priv fn forget_method_held(st: std.sync.Shared<std.sync.Mutex<Controls>>, t: Target, method_id: str) needs { core.Secrets, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { SetupError } {
+    if !hold_account(st, t, COMMAND_TIMEOUT_MS, "") { fail setup_error("removeMethod", "Finish or cancel the existing sign-in first.") }
+    defer release_account(st, t)
+    let client: str = if method_id.starts_with(PROFILE_PREFIX) { method_id[PROFILE_PREFIX.len()..method_id.len()].clone() } else { "" }
+    with_session_lock(t.dir, account_key(t.instance), { => try remove_profile(t.instance, client) })?
+}
+
+priv fn profile_for(instance: str, method_id: str) -> Option<contracts.ChatGptReconnectProfile> needs { core.Secrets } fails { SetupError } {
+    if method_id == CHANGE_ACCOUNT { return .None }
+    let saved = read_registrations(instance)?
+    let sessions = read_sessions(instance)?
+    let picked = method_id.starts_with(PROFILE_PREFIX)
+    let client: str = if picked { method_id[PROFILE_PREFIX.len()..method_id.len()].clone() } else if sessions.current() is .Some(c) { c.client_id.clone() } else { saved.last.clone() ?? "" }
+    let .Some(found) = saved.find(client) else {
+        if picked { fail setup_error("export", "This saved connection is no longer available.") }
+        return .None
+    }
+    let out = found.clone()
+    if sessions.find(client) is .Some(s) { out.id_token_hint = filled(s.id_token) }
+    .Some(out)
+}
+
+priv fn adopt(st: std.sync.Shared<std.sync.Mutex<Controls>>, t: Target, profile: contracts.ChatGptTransferredProfile) -> contracts.ProviderAuthState needs { core.Secrets, core.Bus, Wire, Issuer, Instances, Analytics, Sessions.Stopper, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { SetupError } {
+    if !hold_account(st, t, COMMAND_TIMEOUT_MS, "") { fail setup_error("import", "Finish or cancel the existing sign-in first.") }
+    defer release_account(st, t)
+    let props = std.json.object()
+    props.push("flow", text("primary_handoff"))
+    let fixed = props.finish()
+    let began = core.now_ms()
+    Analytics.record("chatgpt.transfer.started", fixed)
+    let out = try adopt_held(st, t, profile)
+    finish_record("chatgpt.transfer.completed", fixed, out.is_ok(), t, if out.is_ok() { "succeeded" } else { "failed" }, match out { .Err(e) => e.operation.clone(), .Ok(_) => "" }, core.now_ms() - began)
+    match out { .Ok(s) => s.clone(), .Err(e) => fail e.clone() }
+}
+
+priv fn adopt_held(st: std.sync.Shared<std.sync.Mutex<Controls>>, t: Target, profile: contracts.ChatGptTransferredProfile) -> contracts.ProviderAuthState needs { core.Secrets, core.Bus, Wire, Issuer, Sessions.Stopper, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { SetupError } {
+    check_transfer(st, profile)?
+    let busy = setup_error("import", "Finish or cancel the existing sign-in first.")
+    let held: Result<(), SetupError> = std.sync.Shared.with_mutex(st, { mut c => on(mut c, t.key, t.instance, { mut one => hold_control(mut one, busy) }) })
+    held?
+    let saved: Result<(), SetupError> = try {
+        stop_sessions(st, t)?
+        with_session_lock(t.dir, account_key(t.instance), { => try save_transfer(t.instance, profile) })?
+    }
+    if saved.is_ok() { refresh_methods(st, t.key, t.instance) }
+    let shown = match saved { .Ok(_) => settle_change(st, t, .Succeeded, .None), .Err(e) => settle_change(st, t, .Failed, .Some(e.detail.clone())) }
+    if saved is .Err(e) { fail e.clone() }
+    shown
+}
+
+/// A transferred account is checked like a new sign-in: the other machine only carried it.
+priv fn check_transfer(st: std.sync.Shared<std.sync.Mutex<Controls>>, p: contracts.ChatGptTransferredProfile) needs { Wire, Issuer, std.sys.Clock } fails { SetupError } {
+    let deadline = deadline_in(60_000)
+    let endpoints = discover(st, deadline) catch { x => fail x.setup("discover") }
+    let c = p.credentials.clone()
+    if c.client_id != p.registration.client_id || c.issuer != endpoints.issuer || !c.scopes.contains(REQUIRED_SCOPE) || c.expires_at <= core.now_ms().to_f64() {
+        fail setup_error("import", "The transferred ChatGPT connection is invalid or expired.")
+    }
+    let who = identify(st, c.id_token, c.client_id, deadline) catch { SetupError { .. } => fail setup_error("import", "The transferred ChatGPT identity could not be verified.") }
+    let same_email = match p.registration.email { .Some(e) => e == c.email, .None => true }
+    if who.sub != c.subject || p.registration.subject != .Some(c.subject.clone()) || who.email != c.email || !same_email {
+        fail setup_error("import", "The transferred ChatGPT identity does not match its profile.")
+    }
+}
+
+priv fn save_transfer(instance: str, p: contracts.ChatGptTransferredProfile) needs { core.Secrets } fails { SetupError } {
+    let c = p.credentials.clone()
+    if read_registrations(instance)?.find(p.registration.client_id) is .Some(known) && !(known.subject ?? "").is_empty() && known.subject != .Some(c.subject.clone()) {
+        fail setup_error("import", "The transferred identity conflicts with the saved ChatGPT connection.")
+    }
+    save_registration(instance, p.registration)?
+    save_credentials(instance, Credentials {
+        client_id: c.client_id.clone(),
+        access_token: c.access_token.clone(),
+        refresh_token: c.refresh_token.clone(),
+        expires_at: c.expires_at,
+        earliest_refresh_at: c.earliest_refresh_at,
+        scopes: c.scopes.clone(),
+        subject: c.subject.clone(),
+        email: c.email.clone(),
+        id_token: .Some(c.id_token.clone()),
+        issuer: .Some(c.issuer.clone()),
+    }, true)?
+}
+
+priv fn auth_properties(t: Target, f: Flow, method: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("flow", text(if t.handoff.is_some() { "primary_handoff" } else { "direct" }))
+    o.push("intent", text(if t.handoff.is_some() {
+        if t.reconnect.is_some() { "saved_profile" } else { "different_account" }
+    } else if method == CHANGE_ACCOUNT {
+        "different_account"
+    } else if method.starts_with(PROFILE_PREFIX) {
+        "saved_profile"
+    } else {
+        "default"
+    }))
+    o.push("callbackMode", text(if f.ask.client_callback { "client" } else { "server" }))
+    o.finish()
+}
+
+priv fn finish_record(event: str, props: std.json.Value, counted: bool, t: Target, outcome: str, stage: str, took_ms: i64) needs { core.Secrets, Instances, Analytics } {
+    let o = std.json.object()
+    if counted && (try account_counts(t.instance)) is .Ok(counts) { for c in counts { o.push(c.0, c.1.clone()) } }
+    for key in settings.keys(props) { o.push(key, settings.get(props, key)) }
+    o.push("outcome", text(outcome))
+    o.push("durationMs", std.json.Value.from_i64(std.num.max(took_ms, 0)))
+    if !stage.is_empty() { o.push("failureStage", text(stage)) }
+    Analytics.record(event, o.finish())
+}
+
+/// How many accounts and connections there are. Addresses only tell accounts apart here and are not
+/// passed on.
+priv fn account_counts(instance: str) -> Vec<(str, std.json.Value)> needs { core.Secrets, Instances } fails { SetupError } {
+    let ids: Vec<str> = [instance.clone()]
+    let listed_all = try Instances.all()
+    if listed_all is .Ok(all) { for one in all { if !ids.contains(one.id) { ids.push(one.id.clone()) } } }
+    let accounts: Set<str> = Set.new()
+    let connected: Set<str> = Set.new()
+    let saved: Set<str> = Set.new()
+    let unnamed: u64 = 0
+    for id in ids {
+        for p in read_registrations(id)?.profiles { let _ = saved.insert(p.client_id.clone()) }
+        for s in read_sessions(id)?.sessions {
+            if !s.shares() || !connected.insert(s.client_id.clone()) { continue }
+            let email = std.text.lower((s.email ?? "").trim())
+            if email.is_empty() { unnamed += 1 } else { let _ = accounts.insert(email) }
+        }
+    }
+    [
+        ("accountCountScope", text(if listed_all.is_ok() { "environment" } else { "provider_instance" })),
+        ("connectedAccountCount", std.json.Value.from_u64(accounts.len())),
+        ("connectedConnectionCount", std.json.Value.from_u64(connected.len())),
+        ("savedConnectionCount", std.json.Value.from_u64(saved.len())),
+        ("unidentifiedConnectedConnectionCount", std.json.Value.from_u64(unnamed)),
+    ]
+}

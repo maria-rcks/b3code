@@ -1,0 +1,363 @@
+/// One ChatGPT sign-in from the address the browser opens to the saved account
+/// (`CodexChatGptAuth.authenticate`): authorization code with PKCE, a one-shot listener on
+/// 127.0.0.1 or a pasted redirect, and an ID token checked before anything is stored.
+///
+/// Covers [[Target]], [[Stopped]].
+namespace codex_account
+
+/// Whose sign-in this is and where its secrets are.
+pub struct Target {
+    /// Names the control. The instance id, or a hand-off's own key.
+    pub key: str,
+    pub instance: str,
+    /// The folder shared with other servers, for the lock. `.None` for secrets in memory.
+    pub dir: Option<str>,
+    /// The environment the account is for, which OpenAI shows as the host.
+    pub environment: str,
+    /// A profile another machine asked this one to sign in to again.
+    pub reconnect: Option<contracts.ChatGptReconnectProfile> = .None,
+    /// Where the browser goes when the client named no page of its own.
+    pub home_url: str = "",
+    /// This machine only opens the browser for another one, which watches through this feed. The
+    /// sign-in ends when it stops watching.
+    pub handoff: Option<core.Feed> = .None,
+}
+
+/// The user cancelled, signed out, or the client that asked is gone.
+@derive(Copy, Eq, Show)
+pub struct Stopped {}
+
+pub const NEW_CLIENT: str = "dynamic_agent_client"
+pub const CHANGE_ACCOUNT: str = "chatgpt-change-account"
+pub const PROFILE_PREFIX: str = "chatgpt-profile:"
+const SCOPES: str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+
+priv fn b64url(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+priv fn random_token(size: u64) -> str needs { std.sys.Random } { b64url(core.random_bytes(size)) }
+
+/// The state of the listener, shared with the thread that serves it.
+priv struct Door {
+    port: Option<u16> = .None,
+    failed: bool = false,
+    /// The answer for the browser that brought the redirect, once the sign-in is decided.
+    answer: Option<str> = .None,
+    leave: bool = false,
+}
+
+priv fn plain(status: str, body: str) -> str { "HTTP/1.1 $status\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body" }
+
+const HEAD_MAX: u64 = 16_384
+const VISITORS_MAX: u64 = 16
+
+priv linear struct Visitor { fd: std.os.Fd, rx: std.bytes.Bytes, since: i64 }
+
+priv fn say_goodbye(move fd: std.os.Fd, answer: str) needs { std.sys.Net } {
+    let _ = try std.sys.Net.set_nonblocking(fd, false)
+    if !answer.is_empty() { let _ = try std.sys.Net.send(fd, answer) }
+    let _ = try std.sys.Net.shutdown_write(fd)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// The request target, once the head is complete.
+priv fn read_target(rx: std.bytes.Bytes) -> Option<(str, str)> {
+    let head = std.text.from_utf8_lossy(rx)
+    if !head.contains("\r\n\r\n") { return .None }
+    let first: str = head[0..head.find("\r\n") ?? 0].clone()
+    let line = first.split(" ")
+    if line.len() < 2 { return .Some(("", "")) }
+    .Some((line[0].clone(), line[1].clone()))
+}
+
+/// Judges one request. `.None` keeps the browser waiting for [[Door.answer]]: it brought the redirect.
+/// A stray or forged one is refused without ending the sign-in, so the real one still lands.
+priv fn judge(st: std.sync.Shared<std.sync.Mutex<Controls>>, key: str, id: str, state: str, method: str, target: str) -> Option<str> {
+    let base = "http://127.0.0.1/auth/callback"
+    let resolved = try std.url.resolve(base, target)
+    let path: str = match resolved { .Ok(u) => u.path.clone(), .Err(_) => "" }
+    if method != "GET" || path != "/auth/callback" { return .Some(plain("404 Not Found", "")) }
+    let href: str = match resolved { .Ok(u) => u.href(), .Err(_) => "" }
+    let used = std.sync.Shared.with_mutex(st, { mut c => on(mut c, key, "", { mut one => if one.flow is .Some(f) && f.id == id { f.used } else { true } }) })
+    if used { return .Some(plain("410 Gone", "Sign-in is no longer active.")) }
+    let read = try codex_callback(href, base, state)
+    let .Ok(params) = read else { return .Some(plain("400 Bad Request", "This response does not belong to the active sign-in.")) }
+    let mine = std.sync.Shared.with_mutex(st, { mut c => on(mut c, key, "", { mut one => claim_redirect(mut one, id, params) }) })
+    if mine { .None } else { .Some(plain("410 Gone", "Sign-in is no longer active.")) }
+}
+
+/// Listens on a free port of 127.0.0.1 until told to leave.
+priv fn serve_redirect(door: std.sync.Mutex<Door>, st: std.sync.Shared<std.sync.Mutex<Controls>>, key: str, id: str, state: str) needs { std.sys.Net, std.sys.Clock } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0)
+    let opened = try std.sys.Net.listen(addr, std.sys.ListenOptions {})
+    let listener = match move opened {
+        .Ok(fd) => fd
+        .Err(_) => {
+            std.sync.Mutex.with(door, { mut d => d.failed = true })
+            return
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let bound = try std.sys.Net.local_port(listener)
+    let quiet = try std.sys.Net.set_nonblocking(listener, true)
+    std.sync.Mutex.with(door, { mut d => if quiet.is_ok() && bound is .Ok(p) { d.port = .Some(p) } else { d.failed = true } })
+    let visitors: Vec<Visitor> = Vec.new_linear<Visitor>()
+    let guest: Option<std.os.Fd> = .None
+    loop {
+        let (answer, leave): (Option<str>, bool) = std.sync.Mutex.with(door, { mut d => (d.answer.clone(), d.leave) })
+        if leave {
+            if move guest is .Some(fd) { say_goodbye(move fd, answer ?? "") }
+            break
+        }
+        if visitors.len() < VISITORS_MAX {
+            let came = try std.sys.Net.accept_nonblocking(listener)
+            if move came is .Ok(fd) { visitors.push_linear(Visitor { fd, rx: std.bytes.Bytes.new(), since: core.now_ms() }) }
+        }
+        let waiting: Vec<Visitor> = Vec.new_linear<Visitor>()
+        while (try visitors.pop_linear()).ok() is .Some(one) {
+            let Visitor { fd, rx, since } = move one
+            let got = try std.sys.Net.recv_upto(fd, mut rx, 4096)
+            let gone = match got { .Ok(0) => true, .Ok(_) => false, .Err(e) => !(e.kind is .WouldBlock) }
+            if gone || rx.len() > HEAD_MAX || core.now_ms() - since > 10_000 {
+                std.sys.Net.close_quiet(move fd)
+            } else if read_target(rx) is .Some(ask) {
+                match judge(st, key, id, state, ask.0, ask.1) {
+                    .Some(answer) => say_goodbye(move fd, answer)
+                    .None => {
+                        let before = std.mem.replace(mut guest, .Some(move fd))
+                        if move before is .Some(old) { std.sys.Net.close_quiet(move old) }
+                    }
+                }
+            } else {
+                waiting.push_linear(Visitor { fd, rx, since })
+            }
+        }
+        Vec.drain_with(move visitors) { move v => drop_visitor(move v) }
+        visitors = move waiting
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    Vec.drain_with(move visitors) { move v => drop_visitor(move v) }
+}
+
+priv fn drop_visitor(move v: Visitor) needs { std.sys.Net } {
+    let Visitor { fd, rx: _, since: _ } = move v
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn flow_gone(st: std.sync.Shared<std.sync.Mutex<Controls>>, key: str, id: str) -> bool {
+    std.sync.Shared.with_mutex(st, { mut c => on(mut c, key, "", { mut one => !is_active(one, id) }) })
+}
+
+/// Fails once the flow is cancelled, to end the request it races with.
+priv fn until_stopped<T>(st: std.sync.Shared<std.sync.Mutex<Controls>>, key: str, id: str) -> T needs { std.tasks.Tasks } fails { Stopped } {
+    while !flow_gone(st, key, id) { if (try std.tasks.sleep(std.time.millis(50))).is_err() { fail Stopped {} } }
+    fail Stopped {}
+}
+
+priv fn wait_port(door: std.sync.Mutex<Door>) -> u16 needs { std.sys.Clock } fails { SetupError } {
+    for _i in 0..500u64 {
+        let (port, failed): (Option<u16>, bool) = std.sync.Mutex.with(door, { mut d => (d.port, d.failed) })
+        if port is .Some(p) { return p }
+        if failed { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail setup_error("callback", "Could not start the local sign-in callback. Try again.")
+}
+
+priv fn wait_redirect(st: std.sync.Shared<std.sync.Mutex<Controls>>, t: Target, f: Flow) -> Params needs { core.Bus, std.sys.Clock } fails { SetupError, Stopped } {
+    loop {
+        if flow_gone(st, t.key, f.id) { fail Stopped {} }
+        if t.handoff is .Some(feed) && core.Bus.is_cancelled(feed) { fail Stopped {} }
+        let got: Option<Params> = std.sync.Shared.with_mutex(st, { mut c => on(mut c, t.key, "", { mut one => if one.flow is .Some(now) { now.received.clone() } else { Option<Params>.None } }) })
+        if got is .Some(p) { return p.clone() }
+        if core.now_ms() >= f.expires_ms { fail setup_error("start", "Sign-in expired. Start again.") }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// Everything the browser is sent with, kept to check what comes back.
+priv struct Request {
+    client: Option<str>,
+    known: Option<contracts.ChatGptReconnectProfile>,
+    redirect_uri: str,
+    verifier: str,
+    nonce: str,
+}
+
+priv fn sign_in(st: std.sync.Shared<std.sync.Mutex<Controls>>, t: Target, f: Flow, method: str) needs { core.Secrets, core.Bus, Wire, Issuer, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { SetupError, Stopped } {
+    let door = std.sync.Mutex.new(Door {})
+    let state = random_token(32)
+    let page_nonce = random_token(24)
+    let out: Result<(), Failure> = if f.ask.client_callback {
+        // Only the port may vary between attempts, and nothing listens on this one: the client catches the
+        // redirect itself, or the user pastes it.
+        let drawn = core.random_bytes(2)
+        let port = 49_152 + (drawn[0].to_u64() * 256 + drawn[1].to_u64()) % 16_384
+        try_sign_in(st, t, f, method, state, port.to_u16())
+    } else {
+        scope {
+            let listener = fork { serve_redirect(door, st, t.key, f.id, state) }
+            let r: Result<(), Failure> = match (try wait_port(door)) {
+                .Ok(port) => try_sign_in(st, t, f, method, state, port)
+                .Err(e) => .Err(.Setup(e.clone()))
+            }
+            let asked = return_url(f.ask.return_url)
+            let to: Option<str> = if asked.is_some() { asked } else { return_url(t.home_url) }
+            let page = callback_page(r.is_ok(), to, page_nonce)
+            std.sync.Mutex.with(door, { mut d =>
+                d.answer = .Some("HTTP/1.1 200 OK\r\n${callback_headers(page_nonce)}Content-Length: ${page.len()}\r\nConnection: close\r\n\r\n$page")
+                d.leave = true
+            })
+            std.tasks.Task.join_ok(move listener)
+            r
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move door)
+    match out { .Ok(_) => {}, .Err(.Setup(e)) => fail e.clone(), .Err(.Stopped) => fail Stopped {} }
+}
+
+priv enum Failure { Setup(SetupError), Stopped }
+
+priv fn try_sign_in(st: std.sync.Shared<std.sync.Mutex<Controls>>, t: Target, f: Flow, method: str, state: str, port: u16) -> Result<(), Failure> needs { core.Secrets, core.Bus, Wire, Issuer, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    try { sign_in_with(st, t, f, method, state, port)? } catch { SetupError { operation, detail } => return .Err(.Setup(setup_error(operation, detail))), Stopped { .. } => return .Err(.Stopped) }
+    .Ok(())
+}
+
+priv fn sign_in_with(st: std.sync.Shared<std.sync.Mutex<Controls>>, t: Target, f: Flow, method: str, state: str, port: u16) needs { core.Secrets, core.Bus, Wire, Issuer, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { SetupError, Stopped } {
+    let deadline = deadline_in((f.expires_ms - core.now_ms()).to_u64())
+    let endpoints = discover(st, deadline) catch { x => fail x.setup("discover") }
+    let sessions = read_sessions(t.instance)?
+    let previous = sessions.current()
+    let saved = read_registrations(t.instance)?
+    let selected: Option<str> = if method.starts_with(PROFILE_PREFIX) {
+        .Some(method[PROFILE_PREFIX.len()..method.len()].clone())
+    } else if previous is .Some(p) {
+        .Some(p.client_id.clone())
+    } else {
+        saved.last.clone()
+    }
+    let known: Option<contracts.ChatGptReconnectProfile> = if method == CHANGE_ACCOUNT { .None } else { saved.find(selected ?? "") }
+    // Registrations on localhost cannot be used again; a new client on 127.0.0.1 replaces them.
+    let legacy = if known is .Some(k) { (k.redirect_uri ?? "").contains("//localhost:") } else { false }
+    let client: Option<str> = if !legacy && known is .Some(k) { .Some(k.client_id.clone()) } else { .None }
+    let tokens = sessions.find(selected ?? "")
+    let ask = Request { client, known, redirect_uri: "http://127.0.0.1:${port.to_u64()}/auth/callback", verifier: random_token(64), nonce: random_token(32) }
+
+    let q = Params { fields: [] }
+    q.add("client_id", ask.client ?? NEW_CLIENT)
+    if ask.client.is_some() {
+        if ask.known is .Some(k) && (k.email ?? .None) is .Some(email) && !email.is_empty() { q.add("login_hint", email) }
+        let hint: Option<str> = if tokens is .Some(s) && s.id_token.is_some() { s.id_token.clone() } else if t.reconnect is .Some(r) { r.id_token_hint.clone() } else { .None }
+        if hint is .Some(h) && !h.is_empty() { q.add("id_token_hint", h) }
+        let declined = if ask.known is .Some(k) { k.sharing_enabled == .Some(false) } else { false }
+        if declined || (tokens is .Some(s) && !s.shares()) { q.add("prompt", "consent") }
+    } else {
+        q.add("agent_name_hint", "T3 Code")
+    }
+    q.add("ext_agent_host_id", "urn:uuid:${t.environment}")
+    q.add("response_type", "code")
+    q.add("redirect_uri", ask.redirect_uri)
+    q.add("scope", SCOPES)
+    q.add("resource", Issuer.resource())
+    q.add("state", state)
+    q.add("nonce", ask.nonce)
+    q.add("code_challenge_method", "S256")
+    q.add("code_challenge", b64url(std.crypto.sha256(ask.verifier)))
+    let to = parse_url(endpoints.authorization) catch { NotThisSignIn { .. } => fail setup_error("discover", "Could not reach ChatGPT sign-in. Try again.") }
+    let url = "${base_of(to)}${to.path}?${q.encode()}"
+    std.sync.Shared.with_mutex(st, { mut c => on(mut c, t.key, t.instance, { mut one => show_browser(mut one, f.id, url, ask.redirect_uri, state) }) })
+    announce(t.key)
+
+    let back = wait_redirect(st, t, f)?
+    if back.get("error") is .Some(why) {
+        fail setup_error("callback", if why == "access_denied" { "ChatGPT sign-in was declined. Sign in again when you are ready." } else { "ChatGPT sign-in could not be completed. Start again." })
+    }
+    let code: str = back.get("code") ?? ""
+    let named = back.get("client_id")
+    let client_id: str = ask.client ?? (named ?? "")
+    if code.is_empty() || !client_id.starts_with("oaiapp_") || (ask.client.is_some() && named.is_some() && named != ask.client) {
+        fail setup_error("callback", "ChatGPT registration is incomplete. Start sign-in again.")
+    }
+    std.sync.Shared.with_mutex(st, { mut c => on(mut c, t.key, t.instance, { mut one => show_verifying(mut one, f.id) }) })
+    announce(t.key)
+
+    let issued = core.now_ms()
+    let form = Params { fields: [
+        ("grant_type", "authorization_code"), ("client_id", client_id.clone()), ("code", code.clone()),
+        ("code_verifier", ask.verifier.clone()), ("redirect_uri", ask.redirect_uri.clone()), ("resource", Issuer.resource()),
+    ] }
+    let traded: Result<Tokens, Trouble> = race { traded_code(st, form, deadline), until_stopped<Result<Tokens, Trouble>>(st, t.key, f.id)? }
+    let got = match traded {
+        .Ok(x) => x.clone()
+        .Err(why) => {
+            let e = why.setup("exchange")
+            if e.operation != "code-expired" { fail e }
+            // The registration is good even though the code is not: the next attempt reuses it.
+            if ask.client.is_none() { with_session_lock(t.dir, account_key(t.instance), { => try save_registration(t.instance, contracts.ChatGptReconnectProfile { client_id: client_id.clone(), redirect_uri: .Some(ask.redirect_uri.clone()) }) })? }
+            fail setup_error("exchange", "This sign-in code expired. Reconnect the saved ChatGPT profile to start a fresh sign-in.")
+        }
+    }
+    finish_sign_in(st, t, f, ask, endpoints, client_id, got, issued, previous, saved, deadline)?
+}
+
+priv fn traded_code(st: std.sync.Shared<std.sync.Mutex<Controls>>, form: Params, deadline: u64) -> Result<Tokens, Trouble> needs { Wire, Issuer, std.sys.Clock } { try exchange(st, form, deadline) }
+priv fn identified(st: std.sync.Shared<std.sync.Mutex<Controls>>, token: str, client: str, deadline: u64) -> Result<Claims, SetupError> needs { Wire, Issuer, std.sys.Clock } { try identify(st, token, client, deadline) }
+
+/// `http://127.0.0.1:1/auth/callback` and `:2` are one registration; another host or path is not.
+priv fn same_callback(a: str, b: str) -> bool {
+    match (try parse_url(a)) {
+        .Err(_) => false
+        .Ok(x) => match (try parse_url(b)) { .Ok(y) => x.scheme == y.scheme && x.host == y.host && x.path == y.path, .Err(_) => false }
+    }
+}
+
+/// Checks who signed in and saves the account. Nothing is written before every check passed.
+priv fn finish_sign_in(st: std.sync.Shared<std.sync.Mutex<Controls>>, t: Target, f: Flow, ask: Request, endpoints: Endpoints, client_id: str, got: Tokens, issued: i64, previous: Option<Credentials>, saved: Registrations, deadline: u64) needs { core.Secrets, Wire, Issuer, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { SetupError, Stopped } {
+    let id_token: str = got.id ?? ""
+    if id_token.is_empty() { fail setup_error("verify", "ChatGPT did not return a verified identity. Sign in again.") }
+    let checked: Result<Claims, SetupError> = race { identified(st, id_token, client_id, deadline), until_stopped<Result<Claims, SetupError>>(st, t.key, f.id)? }
+    let unverified = setup_error("verify", "ChatGPT sign-in could not be verified. Start again.")
+    let who = match checked { .Ok(c) => c.clone(), .Err(_) => fail unverified }
+    if who.nonce != .Some(ask.nonce.clone()) { fail unverified }
+    // Subjects compare only within one registration: OpenAI issues them per client.
+    let expected: Option<str> = if ask.known is .Some(k) && k.subject.is_some() {
+        k.subject.clone()
+    } else if previous is .Some(p) && ask.client == .Some(p.client_id.clone()) {
+        .Some(p.subject.clone())
+    } else {
+        .None
+    }
+    if ask.client.is_some() && expected is .Some(subject) && !subject.is_empty() && subject != who.sub {
+        fail setup_error("verify", "This sign-in returned a different ChatGPT account. Use the different-account sign-in option instead. Your saved connection is unchanged.")
+    }
+    if saved.find(client_id) is .Some(k) {
+        let moved = if k.redirect_uri is .Some(before) { !same_callback(before, ask.redirect_uri) } else { false }
+        if moved || (!(k.subject ?? "").is_empty() && k.subject != .Some(who.sub.clone())) {
+            fail setup_error("verify", "ChatGPT returned a conflicting account registration. Start again.")
+        }
+    }
+    if std.text.ascii_lower_str(got.kind) != "bearer" { fail setup_error("verify", "ChatGPT returned an unsupported connection. Sign in again.") }
+    let account = Credentials {
+        client_id: client_id.clone(),
+        access_token: got.access.clone(),
+        refresh_token: got.refresh.clone(),
+        expires_at: issued.to_f64() + got.expires_in_s * 1000.0,
+        earliest_refresh_at: got.earliest_refresh_at,
+        scopes: got.scopes.clone(),
+        subject: who.sub.clone(),
+        email: who.email.clone(),
+        id_token: .Some(id_token.clone()),
+        issuer: .Some(endpoints.issuer.clone()),
+    }
+    let profile = contracts.ChatGptReconnectProfile {
+        client_id: client_id.clone(),
+        redirect_uri: .Some(ask.redirect_uri.clone()),
+        sharing_enabled: .Some(account.shares()),
+        subject: .Some(who.sub.clone()),
+        email: .Some(who.email.clone()),
+    }
+    if flow_gone(st, t.key, f.id) { fail Stopped {} }
+    with_session_lock(t.dir, account_key(t.instance), { => try save_account(t.instance, profile, account) })?
+    if !account.shares() {
+        let other = if previous is .Some(p) { p.client_id != client_id } else { false }
+        fail setup_error("sharing", if other { "Token sharing was not enabled for the new account. Your existing ChatGPT connection is unchanged." } else { "Signed in with ChatGPT, but token sharing is disabled. Sign in again and enable token sharing, or use another provider." })
+    }
+}
