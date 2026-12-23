@@ -484,6 +484,9 @@ Gaps in what is ported:
 - **Usage limits.** A `limitsOnly` refresh runs the whole status check. The `/usage-limits` slash command
   (`withUsageLimitsCommands`), reset-time fallbacks from hubs and live updates from running turns are not ported.
 - **Model manifest.** Claude's adapter block is checked by its driver only, which falls back to the bundled copy.
+- **Known wire differences.** Codex status has no `auth.canLogout` (Codex sign-out is not ported), an invalid
+  settings patch dies with other wording than TypeScript's schema error, and Replay (dev) accepts an unknown model
+  where TypeScript fails to open the session.
 - **Workspace snapshots.** `refreshProviders` with a `cwd` scans Claude's skills and commands and Codex's skills.
   Missing: scans for the other drivers and managed Codex, per-folder models and options, `providerCatalogsOnDemand`
   (catalog digests), rescans a session asks for itself, the git-root scan directory, and dropping the entry from

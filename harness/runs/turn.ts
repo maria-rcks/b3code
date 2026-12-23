@@ -1,20 +1,33 @@
 // First complete turns through a server: launch a thread, let Claude answer from the fake API, send a
 // second message, and print what the server stored. Reads the database, so it needs no thread stream.
-//   [LAUNCH=1] node runs/turn.ts <server> [text] [text...]
+//   [LAUNCH=1] [REPLAY=showcase] node runs/turn.ts <server> [text] [text...]
+// REPLAY=<scenario> runs the turns on the free Replay (dev) provider instead of Claude.
 // Creates the thread with `thread.create`; LAUNCH=1 goes through `orchestration.launchThread`.
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { createProject, dispatch, launchThread, modelSelection, reportActivity, session, TERMINAL_RUN } from "../lib/client.ts";
+import { createProject, dispatch, launchThread, modelSelection as claude, reportActivity, session, TERMINAL_RUN } from "../lib/client.ts";
 import { sleep } from "../lib/clock.ts";
 import { startFakeApi } from "../lib/fakeApi.ts";
-import { removeRoot, start, target } from "../lib/server.ts";
+import { removeRoot, SERVER_DIR, start, target } from "../lib/server.ts";
 import { randomUUID } from "node:crypto";
 
+const replay = process.env.REPLAY;
+const modelSelection = replay ? { instanceId: "devReplay", model: replay } : claude;
+const agent = path.join(SERVER_DIR, "scripts/dev-replay-agent.ts");
+const settings = {
+  providerInstances: {
+    devReplay: {
+      driver: "acpRegistry",
+      displayName: "Replay (dev)",
+      config: { source: "local", commandPath: process.execPath, commandArgs: [agent] },
+    },
+  },
+};
 const [name = "blood", ...texts] = process.argv.slice(2);
 const messages = texts.length > 0 ? texts : ["hello", "and again"];
 const api = await startFakeApi();
-const server = await start(target(name), api.port);
+const server = await start(target(name), api.port, replay ? { settings } : {});
 let failed = false;
 try {
   const { rpc } = await session(server);
