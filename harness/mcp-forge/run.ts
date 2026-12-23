@@ -69,12 +69,12 @@ const normal = (text: string) => NORMAL.reduce((s, [from, to]) => s.replace(from
 
 interface Side { name: string; origin: string; tokens: Record<string, string>; sessions: Map<string, string>; id: number }
 
-const post = async (side: Side, who: string, method: string, params: object) => {
+const post = async (side: Side, who: string, method: string, params: object, extra: Record<string, string> = {}) => {
   const session = side.sessions.get(who);
   const response = await http(side.origin, "POST", "/mcp", {
     token: side.tokens[who]!,
     json: { jsonrpc: "2.0", id: ++side.id, method, params },
-    headers: { accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18", ...(session ? { "mcp-session-id": session } : {}) },
+    headers: { accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18", ...(session ? { "mcp-session-id": session } : {}), ...extra },
   });
   if (method === "initialize") side.sessions.set(who, response.headers["mcp-session-id"]!);
   return response;
@@ -226,12 +226,12 @@ try {
   const SYNCED = /\\?"state\\?":(null|\\?"\w+\\?"),\\?"title.*?\\?"stack\\?":(null|\{.*?\})|\\?"chains\\?":\[.*?\],/g;
   const counts = { same: 0, differ: 0 };
   const succeeded = new Map<string, number>();
-  const compare = async (label: string, who: string, method: string, params: any) => {
+  const compare = async (label: string, who: string, method: string, params: any, headers: Record<string, string> = {}) => {
     if (only && !label.includes(only)) return;
     await forge.log();
     const answers: Array<{ text: string; log: string; body: any }> = [];
     for (const side of sides) {
-      const response = await post(side, who, method, params);
+      const response = await post(side, who, method, params, headers);
       const { id: _, ...body } = typeof response.body === "object" ? response.body : { text: response.body };
       const shown = method === "tools/list" ? body.result?.tools?.map((t: any) => t.name) : body;
       const asked = await forge.log();
@@ -412,6 +412,12 @@ try {
   await call("unlink_issue", { key: "7" });
   await call("unlink_issue", { url: ISSUE }, "agent", "again");
   await call("list_thread_issues", {}, "agent", "after unlinking");
+
+  // A client that cannot defer tools itself asks T3 to.
+  const deferred = { "t3-tool-exposure": "deferred-proxy" };
+  await compare("tool_search", "agent", "tools/call", { name: "tool_search", arguments: { query: "theme" } }, deferred);
+  await compare("tool_call", "agent", "tools/call", { name: "tool_call", arguments: { name: "list_thread_pull_requests", arguments: {} } }, deferred);
+  await call("pull_request_create", { title: "Bench change 1", body: "A body." }, "agent", "on a branch that has one");
 
   console.log(`\n${counts.same} same, ${counts.differ} different`);
   console.log(`succeeded alike: ${[...succeeded].map(([name, n]) => `${name} ×${n}`).join(", ")}`);

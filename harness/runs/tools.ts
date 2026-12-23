@@ -29,10 +29,29 @@ const steps: Array<[string, object]> = [
   ["html_render", { html: "<!doctype html><h1>Chart</h1>", title: "Chart", height: 120 }],
   ["html_render", { title: "Chart", height: 120 }],
   ["device_list", {}],
+  ["preview_navigate", { url: page + "two" }],
+  ["preview_resize", { mode: "freeform", width: 800, height: 600 }],
+  ["preview_set_appearance", { colorScheme: "dark" }],
+  ["preview_evaluate", { expression: "setTimeout(() => confirm('go?'), 0), 1" }],
+  ["preview_dialog", { accept: true }],
+  ["preview_recording_start", {}],
+  ["preview_recording_stop", {}],
+  ["preview_wait_for", { text: "Hello" }],
+  ["html_preview", { html: "<!doctype html><h1>Look</h1>" }],
+  ["t3_preview_close", {}],
+  ["t3_worktree_status", {}],
+  ["t3_thread_launch", { title: "From a turn", message: "Say hello.", clientRequestId: "from-a-turn" }],
+  ["t3_workflow_stop", {}],
+  ["t3_environment_links", {}],
+  ["t3_worktree_handoff", { branchName: "moved", baseRef: "main" }],
 ];
 
 /** What differs from run to run, and what only one browser says. */
 const settle = (text: string) => text
+  .replace(/\/tmp\/t3h-[A-Za-z0-9]+/g, "<root>")
+  .replace(/[0-9a-f]{64}/g, "<hash>")
+  .replace(/sizeBytes(\\?"):\d+/g, "sizeBytes$1:<size>")
+  .replace(/"data":"[A-Za-z0-9+/=]{100,}"/g, '"data":"<image>"')
   .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<uuid>")
   .replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "<time>")
   .replace(/tab_[\w-]+(<uuid>)?/g, "<tab>")

@@ -102,14 +102,16 @@ class Client {
     const { origin } = this.server;
     const redirect = "http://127.0.0.1:9/callback";
     const post = (url: string, options: object) => http(origin, "POST", url, options);
-    const client = (await post("/oauth/mcp/register", { json: { client_name: `outside ${access}`, redirect_uris: [redirect] } })).body.client_id;
+    const link = access === ("link" as string);
+    const client = (await post("/oauth/mcp/register", { json: { client_name: `outside ${access}`, redirect_uris: [redirect], ...(link ? { software_id: "t3code-peer-link" } : {}) } })).body.client_id;
     const verifier = "mcp-work-verifier-0123456789abcdefghijklmnopq";
     const authorization = {
       response_type: "code", client_id: client, redirect_uri: redirect, code_challenge: createHash("sha256").update(verifier).digest("base64url"),
       code_challenge_method: "S256", state: "s1", resource: `${origin}/mcp`,
     };
-    const pairing = await post("/api/auth/pairing-token", { token: this.owner, json: { access } });
-    const decision = await post("/oauth/mcp/decision", { json: { authorization, decision: { _tag: "pairing-code", access, code: pairing.body.credential } } });
+    const granted = link ? "full-access" : access;
+    const pairing = await post("/api/auth/pairing-token", { token: this.owner, json: link ? { access: granted, purpose: "peer-link" } : { access } });
+    const decision = await post("/oauth/mcp/decision", { json: { authorization, decision: { _tag: "pairing-code", access: granted, code: pairing.body.credential } } });
     const code = new URL(decision.body.redirectTo).searchParams.get("code")!;
     const issued = await post("/oauth/mcp/token", { form: { grant_type: "authorization_code", code, redirect_uri: redirect, client_id: client, code_verifier: verifier, resource: `${origin}/mcp` } });
     const token = issued.body.access_token as string;
@@ -370,6 +372,33 @@ const script = async (c: Client) => {
   await flow("store");
   await flow("store_delete", { key: "a/1" });
   await flow("store", {}, "read-only");
+  // launching, running a task now, importing over a link, and a client that defers tools
+  const running = await save({ ...plan, title: "Run me", schedule: { type: "interval", everyMs: 3_600_000 } });
+  await c.call("run_scheduled_task_now", { taskId: running?.scheduledTaskId ?? "x" }, { label: "a task" });
+  await c.call("t3_thread_launch", { projectId: "seed-project", title: "Launched", modelSelection: model, message: "Say hello.", clientRequestId: "launch-1" }, { label: "with a message" });
+  await c.call("t3_thread_launch", { projectId: "seed-project", title: "Launched", modelSelection: model, message: "Say hello.", clientRequestId: "launch-1" }, { label: "again" });
+  await c.call("t3_thread_launch", { projectId: "seed-project", title: "Idle", modelSelection: model }, { label: "idle" });
+  await c.call("t3_thread_launch", { scratch: true, title: "Scratch", modelSelection: model }, { label: "scratch" });
+  await c.call("t3_thread_launch", { projectId: "nope", title: "x", modelSelection: model }, { label: "no project" });
+  await c.call("t3_thread_launch", { projectId: "seed-project", title: "x" }, { label: "no model" });
+  await c.call("t3_thread_launch", { projectId: "seed-project", title: "x", modelSelection: model, scratch: true }, { label: "scratch and a project" });
+  const imported = { source: { environmentId: "far", threadId: "t-1", handoffId: "h-1" }, projectId: "seed-project", title: "Moved", modelSelection: model, messages: [{ role: "user", text: "hi", createdAt: "2026-01-01T00:00:00.000Z" }, { role: "assistant", text: "hello", createdAt: "2026-01-01T00:00:01.000Z" }] };
+  await c.call("t3_thread_import", imported, { label: "not a link" });
+  const links = await Rpc.connect(c.server.origin, c.owner);
+  await links.call("server.updateSettings", { patch: { linkedEnvironmentsEnabled: true } });
+  links.close();
+  await c.call("t3_thread_import", imported, { label: "over a link", as: "link" as Access });
+  await c.call("t3_thread_import", imported, { label: "over a link again", as: "link" as Access });
+  const deferred = async (method: string, params: object, label: string) => {
+    const { token } = await c.signIn("full-access");
+    const headers = { accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18", "t3-tool-exposure": "deferred-proxy" };
+    const hello = await http(c.server.origin, "POST", "/mcp", { token, headers, json: { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "work", version: "1" } } } });
+    const answer = await http(c.server.origin, "POST", "/mcp", { token, headers: { ...headers, "mcp-session-id": hello.headers["mcp-session-id"]! }, json: { jsonrpc: "2.0", id: 2, method, params } });
+    const { id: _id, ...body } = answer.body ?? {};
+    c.steps.push({ label, result: body });
+  };
+  await deferred("tools/call", { name: "tool_search", arguments: { query: "theme" } }, "tool_search theme");
+  await deferred("tools/call", { name: "tool_call", arguments: { name: "t3_theme_read", arguments: {} } }, "tool_call t3_theme_read");
 };
 
 const record = async (name: string, apiPort: number) => {
@@ -398,6 +427,7 @@ const normalizer = (port: number) => {
       .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, (t) => (t.startsWith("20") && !t.startsWith("2026") ? t : "<time>"))
       .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, name("uuid"))
       .replace(new RegExp(`127\\.0\\.0\\.1:${port}`, "g"), "<server>")
+      .replace(/mcp(:|%3A)launch(:|%3A)[0-9a-f]{64}/g, "mcp$1launch$2<hash>")
       .replace(/client%3A[A-Za-z0-9_%-]+/g, "<client>");
 };
 
