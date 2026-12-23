@@ -1,5 +1,5 @@
 #!/bin/bash
-# record.sh <t3code checkout with dependencies>: rewrites golden.json from the TypeScript orchestrator.
+# record.sh <t3code checkout with dependencies>: rewrites golden.json and queue.json from the TypeScript orchestrator.
 # Adds three files to the checkout while it runs and removes them again.
 here=$(cd "$(dirname "$0")" && pwd)
 o2=$1/apps/server/src/orchestration-v2
@@ -23,4 +23,4 @@ s = s.replace(a, a.replace("Provided =", "Real ="), 1).replace(b, """  const lay
 """ + b, 1)
 open(sys.argv[2], "w").write(s)
 P
-cd "$1/apps/server" && GOLDEN=$here/golden.json vp test run src/orchestration-v2/decisions-record.test.ts
+cd "$1/apps/server" && GOLDEN=$here vp test run src/orchestration-v2/decisions-record.test.ts

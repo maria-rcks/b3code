@@ -1,4 +1,4 @@
-// Runs scenarios.mjs on the TypeScript orchestrator and writes what each command stored to golden.json.
+// Runs scenarios.mjs on the TypeScript orchestrator and writes what each command stored to golden.json and queue.json.
 // record.sh copies it into apps/server/src/orchestration-v2 of a T3 Code checkout first.
 import { it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -16,7 +16,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/DecisionsHarness.ts";
-import { instances, scenarios } from "./decisions-scenarios.mjs";
+import { instances, queue, scenarios } from "./decisions-scenarios.mjs";
 
 const plan = (target: { model: string }) =>
   target.model === "restart" ? { type: "restart_session" }
@@ -57,8 +57,8 @@ const normalizer = () => {
   return value;
 };
 
-const golden: Array<unknown> = [];
-for (const written of scenarios as Array<any>) {
+const golden = { golden: [] as Array<unknown>, queue: [] as Array<unknown> };
+for (const [file, written] of [...(scenarios as Array<any>).map((s) => ["golden", s] as const), ...(queue as Array<any>).map((s) => ["queue", s] as const)]) {
   const scenario = JSON.parse(JSON.stringify(written).replace(/"@(\w+)"/g, (_, id) => JSON.stringify(instances.find((x: any) => x.id === id)!.capabilities)).replace(/"x\*(\d+)"/g, (_, n) => `"${"x".repeat(Number(n))}"`));
   const database = SqlitePersistence.layerMemory;
   const live = new Map<string, any>();
@@ -95,8 +95,11 @@ for (const written of scenarios as Array<any>) {
           effects: effects.map((e: any) => ({ id: e.effect_id, command: e.command_id, thread: e.thread_id, request: JSON.parse(e.payload_json) })),
         }));
       }
-      golden.push({ ...written, results });
+      golden[file].push({ ...written, results });
     }).pipe(Effect.provide(layer as never), Effect.scoped) as never,
   );
 }
-it("writes the golden file", () => writeFileSync(process.env.GOLDEN!, `{"instances":${JSON.stringify(instances)},"scenarios":[\n${golden.map((g) => JSON.stringify(g)).join(",\n")}\n]}\n`));
+it("writes the golden files", () => {
+  for (const file of ["golden", "queue"] as const)
+    writeFileSync(`${process.env.GOLDEN!}/${file}.json`, `{"instances":${JSON.stringify(instances)},"scenarios":[\n${golden[file].map((g) => JSON.stringify(g)).join(",\n")}\n]}\n`);
+});
