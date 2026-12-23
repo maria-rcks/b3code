@@ -142,7 +142,7 @@ async function run(name: string, rowName: string, row: Row) {
       if (now !== seen) {
         seen = now;
         since = Date.now();
-      } else if (!row.patient && !stopped && current?.status === "running" && Date.now() - since > 2500) {
+      } else if (!row.patient && !stopped && current?.status === "running" && Date.now() - since > 5000) {
         stopped = true;
         await dispatch("run.interrupt", { threadId, runId: current.id });
         notes.push(`prompt ${at + 1} stopped`);
