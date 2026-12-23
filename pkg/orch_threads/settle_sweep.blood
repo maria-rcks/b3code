@@ -1,0 +1,413 @@
+/// One pass over the threads that could settle (`ThreadSettlementService.sweep`): read them, look up
+/// the pull requests that would decide, and send `thread.auto-settle`.
+///
+/// Covers [[SettleMemory]], [[settle_candidates]], [[settle_sweep]], [[select_rechecks]].
+namespace orch_threads
+
+const RECHECK_MIN_MS: i64 = 1_800_000
+const RECHECK_MAX_MS: i64 = 86_400_000
+const RECHECK_IDLE_DIVISOR: i64 = 12
+const RECHECKS_PER_SWEEP: u64 = 4
+const QUIET_AFTER_MS: i64 = 1_800_000
+const QUIET_SYNC_INTERVAL_MS: i64 = 300_000
+
+@derive(Copy, Eq, Show)
+pub struct BranchRead { pub at_ms: i64, pub found: bool }
+
+/// What sweeps remember between passes.
+pub struct Remembered {
+    /// Branch lookups, so their git work does not grow with the number of idle threads.
+    pub reads: Map<str, BranchRead>,
+    /// Quiet open pull requests and when they were read.
+    pub quiet: Map<str, i64>,
+    /// Threads whose agent merged or closed a pull request from its shell.
+    pub shell_closed: Set<str>,
+    /// The settlement whose script already ran, per thread.
+    pub ran: Map<str, i64>,
+}
+
+pub fn nothing_remembered() -> Remembered { Remembered { reads: Map.new(), quiet: Map.new(), shell_closed: Set.new(), ran: Map.new() } }
+
+pub shareable service SettleMemory {
+    fn shell_closed(thread_id: str)
+    /// Whether it was, forgetting it.
+    fn take_shell_closed(thread_id: str) -> bool
+    fn read(key: str) -> Option<BranchRead>
+    fn note(key: str, read: BranchRead)
+    fn retain_reads(keys: Set<str>)
+    fn quiet_at(key: str) -> Option<i64>
+    fn set_quiet(key: str, at_ms: Option<i64>)
+    fn ran(thread_id: str) -> Option<i64>
+    fn set_ran(thread_id: str, settled_ms: Option<i64>)
+}
+
+pub layer SettleMemory.Live: SettleMemory {
+    let held: std.sync.Shared<std.sync.Mutex<Remembered>> = std.sync.Shared.new_mutex<Remembered>(nothing_remembered())
+
+    fn shell_closed(thread_id: str) { std.sync.Shared.with_mutex(held, { mut m => { let _ = m.shell_closed.insert(thread_id.clone()) } }) }
+    fn take_shell_closed(thread_id: str) -> bool { std.sync.Shared.with_mutex(held, { mut m => m.shell_closed.remove(thread_id) }) }
+    fn read(key: str) -> Option<BranchRead> { std.sync.Shared.with_mutex(held, { mut m => m.reads.lookup(key) }) }
+    fn note(key: str, read: BranchRead) { std.sync.Shared.with_mutex(held, { mut m => m.reads.insert(key.clone(), read) }) }
+    fn retain_reads(keys: Set<str>) { std.sync.Shared.with_mutex(held, { mut m => forget_reads(mut m, keys) }) }
+    fn quiet_at(key: str) -> Option<i64> { std.sync.Shared.with_mutex(held, { mut m => m.quiet.lookup(key) }) }
+    fn set_quiet(key: str, at_ms: Option<i64>) { std.sync.Shared.with_mutex(held, { mut m => keep_or_drop(mut m.quiet, key, at_ms) }) }
+    fn ran(thread_id: str) -> Option<i64> { std.sync.Shared.with_mutex(held, { mut m => m.ran.lookup(thread_id) }) }
+    fn set_ran(thread_id: str, settled_ms: Option<i64>) { std.sync.Shared.with_mutex(held, { mut m => keep_or_drop(mut m.ran, thread_id, settled_ms) }) }
+}
+
+priv fn keep_or_drop(mut map: Map<str, i64>, key: str, value: Option<i64>) {
+    match value { .Some(v) => map.insert(key.clone(), v), .None => { let _ = map.remove(key) } }
+}
+
+priv fn forget_reads(mut m: Remembered, keys: Set<str>) {
+    for key in m.reads.keys() { if !keys.contains(key) { let _ = m.reads.remove(key) } }
+}
+
+/// The branches a scheduled pass looks up: every one that last had a pull request, and the few
+/// longest unread that had none and are due. `branches` are `(key, last activity)`.
+pub fn select_rechecks(branches: Vec<(str, i64)>, now_ms: i64) -> Set<str> needs { SettleMemory } {
+    let selected: Set<str> = Set.new()
+    let due: Vec<(str, i64, i64)> = []
+    for b in branches {
+        let seen = SettleMemory.read(b.0)
+        if seen is .Some(r) && r.found {
+            let _ = selected.insert(b.0.clone())
+            continue
+        }
+        let delay = std.num.min(std.num.max((now_ms - b.1) / RECHECK_IDLE_DIVISOR, RECHECK_MIN_MS), RECHECK_MAX_MS)
+        if seen is .Some(r) && now_ms - r.at_ms < delay { continue }
+        due.push((b.0.clone(), b.1, match seen { .Some(r) => r.at_ms, .None => std.i64.MIN }))
+    }
+    due.sort_by { a, b => if a.2 == b.2 { b.1.cmp(a.1) } else { a.2.cmp(b.2) } }
+    for i in 0..std.num.min(due.len(), RECHECKS_PER_SWEEP) {
+        // Stamped before the lookup, so one that keeps failing cannot hold a place in every pass.
+        let _ = selected.insert(due[i].0.clone())
+        SettleMemory.note(due[i].0, BranchRead { at_ms: now_ms, found: false })
+    }
+    selected
+}
+
+// ---- reading -----------------------------------------------------------------------------------
+
+priv fn idle_compaction(alias: str) -> str {
+    "($alias.role = 'user' AND lower(trim(json_extract($alias.payload_json, '$$.text'), char(9, 10, 11, 12, 13, 32, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288, 65279))) = '/compact' AND coalesce(json_array_length($alias.payload_json, '$$.attachments'), 0) = 0 AND (json_extract($alias.payload_json, '$$.idleCompaction') IS NOT NULL OR (json_extract($alias.payload_json, '$$.createdBy') = 'agent' AND json_extract($alias.payload_json, '$$.creationSource') = 'server')))"
+}
+
+/// A run that only shows as T3 Code's own idle compaction.
+priv fn silent_run(run: str) -> str {
+    "($run.status <> 'failed' AND EXISTS (SELECT 1 FROM orchestration_v2_projection_messages prompt WHERE prompt.message_id = json_extract($run.payload_json, '$$.userMessageId') AND ${idle_compaction("prompt")}) AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items compaction WHERE compaction.thread_id = $run.thread_id AND compaction.run_id = $run.run_id AND compaction.type = 'compaction' AND compaction.status = 'failed'))"
+}
+
+/// Which threads could settle by themselves (`getSettlementCandidates`).
+priv fn candidate_ids(mut d: db.Db, only: Option<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let one: str = if only.is_some() { " AND t.thread_id = ?" } else { "" }
+    let args: Vec<db.Value> = match only { .Some(id) => [db.text(id)], .None => [] }
+    let sql: str = "SELECT t.thread_id FROM orchestration_v2_projection_threads t LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = (SELECT latest.run_id FROM orchestration_v2_projection_runs latest WHERE latest.thread_id = t.thread_id AND NOT ${silent_run("latest")} ORDER BY latest.ordinal DESC, latest.run_id DESC LIMIT 1) WHERE t.deleted_at IS NULL$one AND json_extract(t.payload_json, '$$.archivedAt') IS NULL AND json_extract(t.payload_json, '$$.settledOverride') IS NULL AND json_extract(t.payload_json, '$$.pinnedAt') IS NULL AND json_extract(t.payload_json, '$$.autoSettleDisabledAt') IS NULL AND (json_extract(t.payload_json, '$$.lineage.relationshipToParent') IS NOT 'subagent' OR NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_threads parent WHERE parent.thread_id = json_extract(t.payload_json, '$$.lineage.parentThreadId') AND parent.deleted_at IS NULL AND json_extract(parent.payload_json, '$$.archivedAt') IS NULL AND json_extract(parent.payload_json, '$$.settledOverride') IS NOT 'settled') OR ((r.status IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back') OR (r.run_id IS NULL AND EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents task WHERE task.child_thread_id = t.thread_id))) AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents task WHERE task.child_thread_id = t.thread_id AND (task.status NOT IN ('completed', 'failed', 'cancelled', 'interrupted') OR task.completion_delivery_state IN ('pending', 'claimed'))))) AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs active WHERE active.thread_id = t.thread_id AND active.status IN ('preparing', 'starting', 'running', 'waiting')) AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests request WHERE request.thread_id = t.thread_id AND request.status = 'pending') AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items link INDEXED BY orchestration_v2_projection_turn_items_waiting_link_idx WHERE link.thread_id = t.thread_id AND link.type = 'link_request' AND link.status = 'waiting' AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs later WHERE later.thread_id = t.thread_id AND later.status = 'completed' AND later.requested_at > COALESCE(json_extract(link.payload_json, '$$.startedAt'), link.updated_at) AND NOT ${silent_run("later")}) AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages message WHERE message.thread_id = t.thread_id AND message.role = 'user' AND json_extract(message.payload_json, '$$.createdBy') = 'user' AND json_extract(message.payload_json, '$$.scheduledTaskId') IS NULL AND NOT ${idle_compaction("message")} AND message.updated_at > COALESCE(json_extract(link.payload_json, '$$.startedAt'), link.updated_at))) ORDER BY t.updated_at ASC, t.thread_id ASC"
+    let r = db.query(mut d, sql, args)?
+    [r.text(i, 0) for i in 0..r.len()]
+}
+
+priv struct SettleStored { thread: contracts.OrchestrationV2AppThread, resuming_ms: Option<i64> }
+
+priv fn read_stored_candidate(mut d: db.Db, id: str) -> Option<SettleStored> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let found = orch_core.find_thread(mut d, id)?
+    let .Some(thread) = found else { return .None }
+    let r = db.query(mut d, "SELECT message.updated_at FROM orchestration_v2_projection_messages message WHERE message.thread_id = ? AND message.role = 'user' AND NOT ${idle_compaction("message")} AND (json_extract(message.payload_json, '$$.createdBy') = 'user' OR (json_extract(message.payload_json, '$$.createdBy') = 'agent' AND json_extract(message.payload_json, '$$.creationSource') = 'mcp')) ORDER BY message.updated_at DESC, message.message_id DESC LIMIT 1", [db.text(id)])?
+    let at: Option<i64> = if r.is_empty() { .None } else { (try core.parse_iso(r.text(0, 0))).ok() }
+    .Some(SettleStored { thread, resuming_ms: at })
+}
+
+priv fn ms(x: Option<contracts.DateTime>) -> Option<i64> { match x { .Some(v) => .Some(v.epoch_ms), .None => .None } }
+priv fn nested_ms(x: Option<Option<contracts.DateTime>>) -> Option<i64> { match x { .Some(v) => ms(v), .None => .None } }
+
+priv fn candidate_of(shell: contracts.OrchestrationV2ThreadShell, stored: SettleStored) -> SettleThread {
+    let t = stored.thread.clone()
+    let question = match shell.pending_runtime_request { .Some(r) => orch_core.wire_name(r.kind) == "user_input", .None => false }
+    SettleThread {
+        id: t.id.value.clone(), project_id: t.project_id.value.clone(), branch: t.branch.clone(), worktree_path: t.worktree_path.clone(),
+        delegated: t.lineage.relationship_to_parent is .Some(.Subagent) || (match t.delegated_from { .Some(_) => true, .None => false }),
+        created_ms: t.created_at.epoch_ms, updated_at: t.updated_at,
+        archived: t.archived_at.is_some(), overridden: t.settled_override.is_some(), pinned: nested_ms(t.pinned_at).is_some(), auto_settle_disabled: nested_ms(t.auto_settle_disabled_at).is_some(),
+        pending_request: shell.pending_runtime_request.is_some(), pending_request_is_question: question,
+        pending_request_ms: match shell.pending_runtime_request { .Some(r) => r.created_at.epoch_ms, .None => 0 },
+        guest_messages: shell.pending_guest_message_count ?? 0, activity_run: false,
+        failed: shell.status is .Failed, latest_run: shell.latest_run_id.is_some(),
+        run_requested_ms: nested_ms(shell.latest_run_requested_at), run_started_ms: nested_ms(shell.latest_run_started_at), run_completed_ms: nested_ms(shell.latest_run_completed_at),
+        user_message_ms: ms(shell.latest_user_message_at), resuming_message_ms: stored.resuming_ms,
+        snoozed_until_ms: nested_ms(t.snoozed_until), snoozed_at_ms: nested_ms(t.snoozed_at), snooze_wake_ms: nested_ms(t.last_snooze_wake_at),
+        tasks: shell.pending_background_tasks.clone(), links: t.pull_requests.clone() ?? [],
+        linked: match t.linked_pull_request { .Some(v) => v.clone(), .None => .None },
+        branch_pull: match t.branch_pull_request { .Some(v) => v.clone(), .None => .None },
+    }
+}
+
+/// Where lookups and settle scripts stand.
+pub bundle SettleNeeds = { SettleMemory, orch_model.Orchestrator, settings.Settings, forge.Sources, forge.PullRequests, vcs.Lines, terminal.Mailbox, store.Store, core.Bus, std.Log, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+
+pub fn settle_candidates(only: Option<str>) -> Vec<SettleThread> needs { store.Store, std.Log, std.sys.Fs, std.sys.Clock } {
+    let found = try store.read { mut d => candidate_ids(mut d, only)? }
+    let .Ok(ids) = found else {
+        std.Log.warn("automatic thread settlement sweep failed", [std.log.Field.Str("cause", "the threads could not be read")])
+        return []
+    }
+    if ids.is_empty() { return [] }
+    let .Ok(listing) = try orch_shell.list_shells(.Ids(ids.clone())) else {
+        std.Log.warn("automatic thread settlement sweep failed", [std.log.Field.Str("cause", "the thread shells could not be read")])
+        return []
+    }
+    let shells: Map<str, u64> = Map.new()
+    for i in 0..listing.shells.len() { shells.insert(listing.shells[i].id.value.clone(), i) }
+    let out: Vec<SettleThread> = []
+    for id in ids {
+        let .Some(at) = shells.lookup(id) else { continue }
+        if (try store.read { mut d => read_stored_candidate(mut d, id)? }) is .Ok(.Some(s)) { out.push(candidate_of(listing.shells[at], s)) }
+    }
+    out
+}
+
+/// Projects that are not deleted, by id: `(folder, settle script configured)`.
+priv fn read_settle_roots(mut d: db.Db) -> Map<str, str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let out: Map<str, str> = Map.new()
+    for row in orch_core.project_rows(mut d, false)? { out.insert(row.shell.id.value.clone(), row.shell.workspace_root.clone()) }
+    out
+}
+
+priv fn project_roots() -> Map<str, str> needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    let .Ok(found) = try store.read { mut d => read_settle_roots(mut d)? } else { return Map.new() }
+    let out: Map<str, str> = Map.new()
+    for k in found.keys() { out.insert(k.clone(), found.lookup(k) ?? "") }
+    out
+}
+
+priv fn current_settings() -> std.json.Value needs { settings.Settings, std.Log } {
+    match (try settings.Settings.current()) {
+        .Ok(v) => v.clone()
+        .Err(e) => {
+            std.Log.warn("automatic thread settlement could not read settings", [std.log.Field.Str("cause", e.operation)])
+            .Null
+        }
+    }
+}
+
+/// Whether a shell of the thread that settling would leave open runs a program.
+priv fn has_active_subprocess(thread_id: str) -> bool needs { terminal.Mailbox, core.Bus, std.tasks.Tasks } {
+    let feed = core.Bus.feed()
+    terminal.Mailbox.post(terminal.Command { ask: .ActiveSubprocess, feed, payload: thread_id.clone() })
+    let said: Option<str> = .None
+    for _i in 0..2_000 {
+        if core.Bus.take(feed).ending is .Some(e) { said = .Some(e.clone()); break }
+        if (try std.tasks.sleep(std.time.millis(5))) is .Err(_) { break }
+    }
+    core.Bus.close(feed)
+    // An unanswered question keeps the thread: a later pass asks again.
+    said != .Some("false")
+}
+
+priv fn send_settle(t: SettleThread, settled_ms: Option<i64>) needs { SettleNeeds } {
+    let id = "server:auto-settle:${t.id}:${core.uuid()}"
+    let at: Option<contracts.DateTime> = match settled_ms { .Some(v) => .Some(contracts.DateTime { epoch_ms: v }), .None => .None }
+    let command: contracts.OrchestrationV2ServerCommand = .ThreadAutoSettle(contracts.OrchestrationV2CommandThreadAutoSettle {
+        command_id: contracts.CommandId { value: id }, thread_id: contracts.ThreadId { value: t.id.clone() }, snapshot_at: t.updated_at, settled_at: at,
+    })
+    if (try orch_model.Orchestrator.dispatch(command)) is .Err(e) { std.Log.warn("automatic thread settlement skipped", [std.log.Field.Str("threadId", t.id), std.log.Field.Str("cause", e.message)]) }
+}
+
+/// Decides one thread with `pull`. `false` when it stays a candidate for a lookup.
+priv fn settle_one(t: SettleThread, pull: Option<SettlePull>) -> bool needs { SettleNeeds } {
+    let now = core.now_ms()
+    if t.delegated {
+        // A delegated task settles once its own work is done; it runs no lookup of its own.
+        if is_snoozed(t, now) || has_active_subprocess(t.id) { return true }
+        send_settle(t, .None)
+        return true
+    }
+    let rules = settle_rules(current_settings(), t.project_id)
+    let .Some(settled) = auto_settle_at(t, pull.clone(), now, rules) else { return false }
+    // A terminal still running a program keeps its thread open; a later pass settles it.
+    if !has_active_subprocess(t.id) { send_settle(t, .Some(settled)) }
+    true
+}
+
+// ---- pull requests -----------------------------------------------------------------------------
+
+priv struct Looked { thread: u64, cwd: str, key: str, deferred: bool }
+
+priv fn pull_of_change(c: contracts.ChangeRequest) -> SettlePull {
+    let closed: Option<str> = match c.closed_at { .Some(v) => v.clone(), .None => .None }
+    let merged: Option<str> = match c.merged_at { .Some(v) => v.clone(), .None => .None }
+    SettlePull { state: orch_core.wire_name(c.state), closed_at: closed, merged_at: merged }
+}
+
+/// The newest change request of a branch. `.Err` when the host could not be asked.
+priv fn branch_pull(cwd: str, branch: str) -> Result<Option<contracts.ChangeRequest>, str> needs { forge.Sources, core.Bus, vcs.Lines, std.sys.Process, std.sys.Clock } {
+    let .Some(h) = git_actions.hosted(cwd, branch) else { return .Ok(.None) }
+    match (try git_actions.branch_change(h, branch, "all")) {
+        .Ok(found) => .Ok(found.clone())
+        .Err(e) => .Err("the pull request host could not be asked")
+    }
+}
+
+priv fn reference_key(r: contracts.ThreadLinkedPullRequest) -> str { "${r.project_id.value}\u{0}${std.text.lower(r.repository)}\u{0}${r.number}" }
+
+/// The pull request that decides a group of threads. `.None` leaves the group for a later pass,
+/// `.Some(.None)` says there is none.
+priv fn pull_for(threads: Vec<SettleThread>, group: Vec<Looked>, roots: Map<str, str>, owned: Set<str>, scheduled: Option<Set<str>>) -> Option<Option<SettlePull>> needs { SettleNeeds } {
+    let first = group[0].clone()
+    let t: view SettleThread = threads[first.thread]
+    let now = core.now_ms()
+    let refresh = false
+    for member in group { if SettleMemory.take_shell_closed(threads[member.thread].id) { refresh = true } }
+    let reference: Option<contracts.ThreadLinkedPullRequest> = if t.linked.is_some() { t.linked.clone() } else { t.branch_pull.clone() }
+    if reference is .Some(r) {
+        let legacy = forge.legacy_thread_key(r.repository, r.number, r.url)
+        if t.linked.is_none() && owned.contains(forge.thread_key_text(legacy.host, legacy.repository, legacy.number)) { return .None }
+        let .Some(root) = roots.lookup(r.project_id.value) else {
+            std.Log.warn("automatic thread settlement skipped", [std.log.Field.Str("threadId", t.id), std.log.Field.Str("cause", "linked pull request project not found")])
+            return .None
+        }
+        let quiet_key = reference_key(r)
+        if refresh {
+            SettleMemory.set_quiet(quiet_key, .None)
+        } else if SettleMemory.quiet_at(quiet_key) is .Some(at) && now - at < QUIET_SYNC_INTERVAL_MS {
+            return .Some(.Some(SettlePull { state: "open" }))
+        }
+        let .Some(h) = git_actions.hosted(root, "") else { return .None }
+        let repo = forge.Repo { kind: h.kind.clone(), cwd: root.clone(), repository: r.repository.clone(), host: h.repo.host.clone() }
+        let summary = match (try forge.PullRequests.summary(repo, r.number)) {
+            .Ok(s) => s.clone()
+            .Err(_) => {
+                std.Log.warn("automatic thread settlement skipped", [std.log.Field.Str("threadId", t.id), std.log.Field.Str("cause", "the pull request could not be read")])
+                return .None
+            }
+        }
+        let terminal_state = SettlePull { state: orch_core.wire_name(summary.state), closed_at: summary.closed_at.clone(), merged_at: summary.merged_at.clone() }
+        if terminal_state.state == "open" {
+            if (try core.parse_iso(summary.updated_at)) is .Ok(updated) && now - updated >= QUIET_AFTER_MS { SettleMemory.set_quiet(quiet_key, .Some(now)) }
+        } else if t.branch is .Some(branch) && !first.cwd.is_empty() {
+            let all = current_settings()
+            let would = group.any({ m => auto_settle_at(threads[m.thread], .Some(terminal_state.clone()), core.now_ms(), settle_rules(all, threads[m.thread].project_id)).is_some() })
+            if !would { return .None }
+            // A reused branch can have a new open pull request.
+            if branch_pull(first.cwd, branch) is .Ok(.Some(current)) && orch_core.wire_name(current.state) == "open" { return .Some(.Some(pull_of_change(current.clone()))) }
+        }
+        return .Some(.Some(terminal_state))
+    }
+    let .Some(branch) = t.branch else { return .Some(.None) }
+    if first.cwd.is_empty() {
+        std.Log.warn("automatic thread settlement skipped", [std.log.Field.Str("threadId", t.id), std.log.Field.Str("cause", "thread project not found")])
+        return .None
+    }
+    let deferred = group.any({ m => m.deferred })
+    if scheduled is .Some(keys) && !refresh && !deferred && !keys.contains(first.key) { return .None }
+    let found = match branch_pull(first.cwd, branch) {
+        .Ok(c) => c.clone()
+        .Err(why) => {
+            std.Log.warn("automatic thread settlement skipped", [std.log.Field.Str("threadId", t.id), std.log.Field.Str("cause", why)])
+            return .None
+        }
+    }
+    SettleMemory.note(first.key, BranchRead { at_ms: now, found: found.is_some() })
+    let .Some(change) = found else { return .Some(.None) }
+    // A thread with no link of its own does not settle from a pull request another thread links.
+    if !(orch_core.wire_name(change.state) == "open") && forge.parse_change_request_url(change.url) is .Some(link) && owned.contains(forge.thread_key_text(link.host, link.repository, link.number)) { return .None }
+    .Some(.Some(pull_of_change(change.clone())))
+}
+
+/// The pull requests threads link explicitly, archived threads included.
+priv fn read_linked_keys(mut d: db.Db) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let r = db.query(mut d, "SELECT payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND (CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$$.pullRequests[0]') END) IS NOT NULL", [])?
+    let threads: Vec<contracts.OrchestrationV2AppThread> = orch_core.decode_all(r, "thread")?
+    let out: Vec<str> = []
+    for t in threads {
+        for link in forge.visible_thread_pull_requests(t.pull_requests.clone() ?? []) { out.push(forge.thread_link_key(link)) }
+    }
+    out
+}
+
+/// One pass: every thread, or one (`only`).
+pub fn settle_sweep(only: Option<str>) needs { SettleNeeds } {
+    let all = current_settings()
+    let threads = settle_candidates(only)
+    if threads.is_empty() { return }
+    let now = core.now_ms()
+    let enabled = settlement_configured(all)
+    let roots = project_roots()
+    let looked: Vec<Looked> = []
+    for i in 0..threads.len() {
+        let t: view SettleThread = threads[i]
+        if !(enabled || t.delegated) || !is_settle_candidate(t, now) { continue }
+        if t.delegated {
+            let _ = settle_one(t, .None)
+            continue
+        }
+        let rules = settle_rules(all, t.project_id)
+        let deferred = false
+        if auto_settle_at(t, .None, now, rules).is_some() {
+            // Keeping threads with pull requests needs the branch lookup to see an open one.
+            if rules.keep_pull_requests && t.branch.is_some() && forge.visible_thread_pull_requests(t.links.clone()).is_empty() {
+                deferred = true
+            } else {
+                let _ = settle_one(t, .None)
+                continue
+            }
+        }
+        if !forge.visible_thread_pull_requests(t.links.clone()).is_empty() { continue }
+        if t.branch.is_none() && t.linked.is_none() && t.branch_pull.is_none() { continue }
+        let cwd: str = ""
+        if t.branch.is_some() && roots.lookup(t.project_id) is .Some(root) {
+            cwd = root.clone()
+            // A worktree folder can outlive its `.git`; git there would fail.
+            let worktree: str = t.worktree_path.clone() ?? ""
+            if !worktree.is_empty() && (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.path.join(worktree, ".git")))) is .Ok(_) { cwd = worktree }
+        }
+        let reference: Option<contracts.ThreadLinkedPullRequest> = if t.linked.is_some() { t.linked.clone() } else { t.branch_pull.clone() }
+        let branch: str = t.branch.clone() ?? ""
+        let key: str = match reference {
+            .Some(r) => "${if t.linked.is_some() { "linked" } else { "branch-reference" }}\u{0}${reference_key(r)}\u{0}$cwd\u{0}$branch"
+            .None => if t.branch.is_none() { "none\u{0}${t.id}" } else if cwd.is_empty() { "missing-project\u{0}${t.id}" } else { "branch\u{0}$cwd\u{0}$branch" }
+        }
+        looked.push(Looked { thread: i, cwd, key, deferred })
+    }
+    let groups: Map<str, Vec<u64>> = Map.new()
+    for i in 0..looked.len() {
+        let key = looked[i].key.clone()
+        let members: Vec<u64> = groups.get_cloned(key) ?? []
+        members.push(i)
+        groups.insert(key, members)
+    }
+    let owned: Set<str> = Set.new()
+    if !groups.keys().is_empty() {
+        if (try store.read { mut d => read_linked_keys(mut d)? }) is .Ok(keys) { for k in keys { let _ = owned.insert(k.clone()) } }
+    }
+    // One thread's own events read at once; only scheduled passes wait their turn.
+    let scheduled: Option<Set<str>> = .None
+    if only.is_none() {
+        let branches: Vec<(str, i64)> = []
+        for key in groups.keys() {
+            let members: Vec<u64> = groups.get_cloned(key) ?? []
+            if !key.starts_with("branch\u{0}") || members.any({ m => looked[m].deferred }) { continue }
+            let newest: i64 = 0
+            for m in members { newest = std.num.max(newest, activity_ms(threads[looked[m].thread])) }
+            branches.push((key.clone(), newest))
+        }
+        scheduled = .Some(select_rechecks(branches, now))
+    }
+    for key in groups.keys() {
+        let group: Vec<Looked> = [looked[m].clone() for m in groups.get_cloned(key) ?? []]
+        let pull = pull_for(threads, group, roots, owned, scheduled)
+        for member in group {
+            match pull {
+                .None => if member.deferred { let _ = settle_one(threads[member.thread], .None) }
+                .Some(found) => {
+                    let open = match found { .Some(p) => p.state == "open", .None => false }
+                    let _ = settle_one(threads[member.thread], if member.deferred && !open { .None } else { found.clone() })
+                }
+            }
+        }
+    }
+    if only.is_none() {
+        let keys: Set<str> = Set.new()
+        for k in groups.keys() { let _ = keys.insert(k.clone()) }
+        SettleMemory.retain_reads(keys)
+    }
+}

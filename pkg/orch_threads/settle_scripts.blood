@@ -1,0 +1,289 @@
+/// What follows a settlement: the thread's idle terminals close and the project's settle script
+/// runs, one at a time (`ThreadSettlementService`, `PendingSettleScripts`). The queue is the
+/// `pending_settle_scripts` table, which the settlement's own commit writes, so it survives a
+/// restart until the script's command reaches a shell.
+///
+/// Covers [[SettleQueue]], [[run_settle_script]], [[clean_up_settled]], [[settle_event]],
+/// [[Settlement.Loops]].
+namespace orch_threads
+
+const SETTLE_SCRIPT_SLOT_MS: i64 = 300_000
+const SWEEP_EVERY_MS: i64 = 60_000
+const SWEEP_LOOP: str = "settlement.sweep"
+const EVENT_LOOP: str = "settlement.events"
+const SCRIPT_LOOP: str = "settlement.scripts"
+const SCRIPT_TASK: str = "settlement.script"
+
+pub struct QueuedScript { pub thread_id: str, pub settled_ms: i64 }
+
+pub struct Scripts { pub waiting: Vec<QueuedScript>, pub finished: Set<str>, pub sweep_wanted: bool = true }
+
+pub fn no_scripts() -> Scripts { Scripts { waiting: [], finished: Set.new() } }
+
+pub shareable service SettleQueue {
+    fn push(script: QueuedScript)
+    fn pop() -> Option<QueuedScript>
+    fn finish(key: str)
+    fn take_finished(key: str) -> bool
+    fn want_sweep()
+    fn take_sweep() -> bool
+}
+
+pub layer SettleQueue.Live: SettleQueue {
+    let held: std.sync.Shared<std.sync.Mutex<Scripts>> = std.sync.Shared.new_mutex<Scripts>(no_scripts())
+
+    fn push(script: QueuedScript) { std.sync.Shared.with_mutex(held, { mut s => s.waiting.push(QueuedScript { thread_id: script.thread_id.clone(), settled_ms: script.settled_ms }) }) }
+    fn pop() -> Option<QueuedScript> { std.sync.Shared.with_mutex(held, { mut s => first_script(mut s) }) }
+    fn finish(key: str) { std.sync.Shared.with_mutex(held, { mut s => { let _ = s.finished.insert(key.clone()) } }) }
+    fn take_finished(key: str) -> bool { std.sync.Shared.with_mutex(held, { mut s => s.finished.remove(key) }) }
+    fn want_sweep() { std.sync.Shared.with_mutex(held, { mut s => s.sweep_wanted = true }) }
+    fn take_sweep() -> bool { std.sync.Shared.with_mutex(held, { mut s => std.mem.replace(mut s.sweep_wanted, false) }) }
+}
+
+priv fn first_script(mut s: Scripts) -> Option<QueuedScript> {
+    if s.waiting.is_empty() { return .None }
+    let first = s.waiting[0].clone()
+    let _ = try s.waiting.remove(0)
+    .Some(first)
+}
+
+// ---- the table ---------------------------------------------------------------------------------
+
+priv fn delete_pending(mut d: db.Db, thread_id: str, at: str) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let _ = db.run(mut d, "DELETE FROM pending_settle_scripts WHERE thread_id = ? AND settled_at = ?", [db.text(thread_id), db.text(at)])?
+}
+
+priv fn upsert_pending(mut d: db.Db, thread_id: str, at: str) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let _ = db.run(mut d, "INSERT INTO pending_settle_scripts (thread_id, settled_at) VALUES (?, ?) ON CONFLICT (thread_id) DO UPDATE SET settled_at = excluded.settled_at", [db.text(thread_id), db.text(at)])?
+}
+
+priv fn read_pending(mut d: db.Db) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let r = db.query(mut d, "SELECT thread_id, settled_at FROM pending_settle_scripts ORDER BY settled_at", [])?
+    [(r.text(i, 0), r.text(i, 1)) for i in 0..r.len()]
+}
+
+/// Only the settlement it was queued for: a later settlement of the thread stays queued.
+priv fn dequeue(q: QueuedScript) needs { store.Store, std.Log, std.sys.Fs, std.sys.Clock } {
+    let at = core.iso(q.settled_ms)
+    if (try store.write { mut d => delete_pending(mut d, q.thread_id, at)? }) is .Err(e) { std.Log.warn("could not clear a queued settle script", [std.log.Field.Str("cause", e.message)]) }
+}
+
+priv fn thread_of(id: str) -> Option<contracts.OrchestrationV2AppThread> needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    match (try store.read { mut d => orch_core.find_thread(mut d, id)? }) { .Ok(t) => t.clone(), .Err(_) => .None }
+}
+
+priv fn settled_thread(t: contracts.OrchestrationV2AppThread) -> bool {
+    t.deleted_at.is_none() && (match t.settled_override { .Some(o) => orch_core.wire_name(o) == "settled", .None => false })
+}
+
+priv fn settled_ms(t: contracts.OrchestrationV2AppThread) -> Option<i64> { match t.settled_at { .Some(at) => .Some(at.epoch_ms), .None => .None } }
+
+// ---- one script --------------------------------------------------------------------------------
+
+pub bundle ScriptNeeds = { SettleMemory, settings.Settings, projects.Projects, projects.Threads, projects.ScriptTerminal, store.Store, core.Bus, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+
+priv layer SettleWatch(move script: QueuedScript): projects.ScriptWatch needs { SettleMemory, store.Store, std.Log, std.sys.Fs, std.sys.Clock } {
+    fn line(_terminal_id: str, _line: str) {}
+    fn may_write(_thread_id: str) -> bool {
+        // The command is about to reach the shell; from here a restart must not run it again.
+        dequeue(script)
+        true
+    }
+}
+
+priv fn has_settle_script(project_id: str) -> bool needs { settings.Settings, projects.Projects } {
+    let .Ok(.Some(project)) = try projects.Projects.get(project_id, false) else { return false }
+    let .Ok(all) = try settings.Settings.current() else { return false }
+    projects.project_scripts(all, project_id, project.scripts).any({ s => s.run_on_settle ?? false })
+}
+
+/// Runs the queued script, unless the thread re-engaged, moved or went while it waited. Scripts in
+/// a shared checkout are skipped: other threads may still work there.
+pub fn run_settle_script(q: QueuedScript) needs { ScriptNeeds } {
+    let .Some(queued) = thread_of(q.thread_id) else { dequeue(q); return }
+    if !settled_thread(queued) { dequeue(q); return }
+    let .Some(worktree) = queued.worktree_path else { dequeue(q); return }
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(worktree))) is .Err(_) {
+        dequeue(q)
+        // A script that tears something down would otherwise be skipped with no trace.
+        if has_settle_script(queued.project_id.value) { std.Log.warn("settle script skipped: the thread's worktree no longer exists", [std.log.Field.Str("threadId", q.thread_id), std.log.Field.Str("worktreePath", worktree)]) }
+        return
+    }
+    // Look again after the disk: only live, settled threads may run scripts.
+    let .Some(thread) = thread_of(q.thread_id) else { dequeue(q); return }
+    if !settled_thread(thread) || thread.worktree_path != queued.worktree_path { dequeue(q); return }
+    let .Some(at) = settled_ms(thread) else { dequeue(q); return }
+    // The run that started this settlement's script dequeues it once its command is written.
+    if SettleMemory.ran(q.thread_id) == .Some(at) { return }
+    // The parent's worktree belongs to the parent.
+    if thread.lineage.parent_thread_id is .Some(parent_id) && thread_of(parent_id.value) is .Some(parent) && parent.worktree_path == thread.worktree_path { dequeue(q); return }
+    let begun = match (try projects.begin_script(projects.ScriptRun { thread_id: q.thread_id.clone(), project_id: thread.project_id.value.clone(), worktree_path: worktree.clone(), trigger: .Settle })) {
+        .Ok(b) => move b
+        .Err(e) => {
+            // It would fail again on every start.
+            std.Log.warn("running a settle script failed", [std.log.Field.Str("threadId", q.thread_id), std.log.Field.Str("cause", e.message)])
+            dequeue(q)
+            return
+        }
+    }
+    SettleMemory.set_ran(q.thread_id, .Some(at))
+    let current = QueuedScript { thread_id: q.thread_id.clone(), settled_ms: at }
+    if move begun is .Started(started) {
+        let done: projects.Completion = provide { SettleWatch(QueuedScript { thread_id: q.thread_id.clone(), settled_ms: at }) } { projects.finish_script(started, .None) }
+        // An unwritten command stays queued: a later settlement or a restart retries it.
+        if !done.written && !done.skipped && SettleMemory.ran(q.thread_id) == .Some(at) { SettleMemory.set_ran(q.thread_id, .None) }
+        if done.skipped { dequeue(current) }
+    } else {
+        dequeue(current)
+    }
+}
+
+// ---- after a settlement ------------------------------------------------------------------------
+
+/// Closes what the settled thread left open and queues its script.
+pub fn clean_up_settled(thread_id: str) needs { SettleQueue, SettleMemory, terminal.Terminals, store.Store, std.Log, std.sys.Fs, std.sys.Clock } {
+    let .Some(thread) = thread_of(thread_id) else { return }
+    if !settled_thread(thread) { return }
+    let at: Option<i64> = if thread.worktree_path.is_some() && SettleMemory.ran(thread_id) != settled_ms(thread) { settled_ms(thread) } else { .None }
+    if at is .Some(ms) {
+        let iso = core.iso(ms)
+        if (try store.write { mut d => upsert_pending(mut d, thread_id, iso)? }) is .Err(e) { std.Log.warn("could not queue a settle script", [std.log.Field.Str("cause", e.message)]) }
+    }
+    terminal.Terminals.close_on_settle(thread_id)
+    if at is .Some(ms) { SettleQueue.push(QueuedScript { thread_id: thread_id.clone(), settled_ms: ms }) }
+}
+
+// ---- events ------------------------------------------------------------------------------------
+
+/// What one committed event asks of settlement: sweep this thread, or nothing.
+pub fn settle_event(event: contracts.OrchestrationV2DomainEvent) -> Option<str> needs { SettleQueue, SettleMemory, terminal.Terminals, store.Store, std.Log, std.sys.Fs, std.sys.Clock } {
+    let id = orch_model.event_thread_id(event)
+    match event {
+        .ThreadArchived(e) => match e.type_ {
+            .ThreadSettled => {
+                clean_up_settled(id)
+                SettleQueue.want_sweep()
+                .None
+            }
+            .ThreadArchived | .ThreadDeleted => {
+                SettleQueue.want_sweep()
+                .None
+            }
+            .ThreadPullRequestSynced | .ThreadIssueSynced => .Some(id)
+            _ => .None
+        }
+        .ThreadPullRequestLinkUpdated(_) => .Some(id)
+        .ProviderSessionDetached(_) | .RunBackgroundWorkCancelled(_) => .Some(id)
+        // Only when the work can have ended: progress updates cannot settle anything.
+        .SubagentUpdated(e) => if orch_core.wire_name(e.payload.status) == "pending" || orch_core.wire_name(e.payload.status) == "running" || orch_core.wire_name(e.payload.status) == "waiting" { .None } else { .Some(id) }
+        .ProviderThreadUpdated(e) => if e.payload.pending_background_tasks.any({ t => orch_core.background_task_holds(t) }) { .None } else { .Some(id) }
+        .TurnItemUpdated(e) => {
+            if e.payload is .CommandExecution(c) && !orch_core.is_work_active(c.status) && forge.is_change_request_close_command(c.input) { SettleMemory.shell_closed(id) }
+            let ends = match e.payload {
+                .CommandExecution(x) => !orch_core.is_work_active(x.status)
+                .DynamicTool(x) => !orch_core.is_work_active(x.status)
+                .Subagent(x) => !orch_core.is_work_active(x.status)
+                _ => false
+            }
+            if ends { .Some(id) } else { .None }
+        }
+        .ProviderSessionAttached(_) => .None
+        .RunUpdated(e) => if e.payload.status is .Completed | .Interrupted | .Failed | .Cancelled | .RolledBack { .Some(id) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn pause(ms: i64) -> bool needs { std.tasks.Tasks } { (try std.tasks.sleep(std.time.millis(ms))) is .Ok(_) && !std.tasks.scope_cancelled() }
+
+priv fn settings_key() -> str needs { settings.Settings } {
+    match (try settings.Settings.current()) { .Ok(v) => settlement_key(v.clone()), .Err(_) => "" }
+}
+
+priv fn follow_events() needs { SettleQueue, SettleNeeds, terminal.Terminals, orch_model.Commits, orch_model.Records } {
+    let after = orch_model.Commits.latest()
+    let key = settings_key()
+    let version = settings.Settings.version()
+    // Settlements whose script had not started before the last stop.
+    if (try store.read { mut d => read_pending(mut d)? }) is .Ok(rows) {
+        for row in rows { if (try core.parse_iso(row.1)) is .Ok(ms) { SettleQueue.push(QueuedScript { thread_id: row.0.clone(), settled_ms: ms }) } }
+    }
+    while !std.tasks.scope_cancelled() {
+        let _ = orch_model.Commits.wait(after, 500)
+        let .Ok(events) = try orch_model.Records.events(.None, after, 500) else {
+            if !pause(500) { break }
+            continue
+        }
+        let threads: Vec<str> = []
+        for stored in events {
+            after = stored.sequence
+            if settle_event(stored.event) is .Some(id) && !threads.contains(id) { threads.push(id.clone()) }
+        }
+        for id in threads { settle_sweep(.Some(id.clone())) }
+        if settings.Settings.version() != version {
+            version = settings.Settings.version()
+            let next = settings_key()
+            if next != key { SettleQueue.want_sweep() }
+            key = next
+        }
+    }
+}
+
+priv fn sweep_forever() needs { SettleQueue, SettleNeeds } {
+    let last: i64 = 0
+    while !std.tasks.scope_cancelled() {
+        if SettleQueue.take_sweep() || core.now_ms() - last >= SWEEP_EVERY_MS {
+            last = core.now_ms()
+            settle_sweep(.None)
+        }
+        if !pause(200) { break }
+    }
+}
+
+/// Scripts run one at a time: a script may clean up across the repository, and a burst of
+/// settlements would otherwise start a shell per thread at once. One that never ends keeps running
+/// and stops holding the slot after five minutes.
+priv fn run_scripts() needs { SettleQueue, core.Spawner, std.sys.Clock, std.tasks.Tasks } {
+    while !std.tasks.scope_cancelled() {
+        let .Some(next) = SettleQueue.pop() else {
+            if !pause(200) { break }
+            continue
+        }
+        let key = "${next.settled_ms} ${next.thread_id}"
+        core.Spawner.start(SCRIPT_TASK, key)
+        let began = core.now_ms()
+        while !SettleQueue.take_finished(key) && core.now_ms() - began < SETTLE_SCRIPT_SLOT_MS {
+            if !pause(100) { return }
+        }
+    }
+}
+
+priv fn script_of(key: str) -> Option<QueuedScript> {
+    let .Ok(at) = try key.find(" ") else { return .None }
+    let parsed: Option<i64> = try std.num.parse_i64(key[0..at].clone())
+    let .Some(ms) = parsed else { return .None }
+    .Some(QueuedScript { thread_id: key[at + 1..].clone(), settled_ms: ms })
+}
+
+pub layer Settlement.Loops: core.Loops needs { core.Loops, core.Spawner, SettleQueue, SettleNeeds, ScriptNeeds, terminal.Terminals, orch_model.Commits, orch_model.Records } {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: SWEEP_LOOP })
+        out.push(core.Loop { name: EVENT_LOOP })
+        out.push(core.Loop { name: SCRIPT_LOOP })
+        out.push(core.Loop { name: SCRIPT_TASK, on_demand: true })
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) {
+        match name {
+            "settlement.sweep" => sweep_forever()
+            "settlement.events" => follow_events()
+            "settlement.scripts" => run_scripts()
+            "settlement.script" => {
+                if script_of(arg) is .Some(q) { run_settle_script(q) }
+                SettleQueue.finish(arg)
+            }
+            _ => core.Loops.run(name, arg)
+        }
+    }
+}
+
+pub bundle Settlement = { SettleMemory.Live, SettleQueue.Live, Settlement.Loops }

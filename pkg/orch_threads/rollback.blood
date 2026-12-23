@@ -1,0 +1,444 @@
+/// The `provider-thread.rollback` effect (`CheckpointRollbackService.ts`): put a missing worktree
+/// back, rewind the provider's conversation, restore the files, and record what was undone. Every
+/// refusal comes before a file is touched.
+///
+/// Covers [[ProviderRewind]], [[RollbackError]], [[roll_back]], [[Rollback.Effects]].
+namespace orch_threads
+
+/// What the provider said instead of rewinding. `said` is text a user may see, such as a policy
+/// ceiling; otherwise clients get the generic message.
+@derive(Eq, Show)
+pub struct RewindFailure { pub message: str, pub said: str = "" }
+
+/// What a rollback needs of the thread's provider session. Sessions are `orch_run`'s.
+pub shareable service ProviderRewind {
+    /// `checkCompatible`: fails for a provider that could not open this thread, so no file is
+    /// renamed for one.
+    fn check_compatible(thread: contracts.OrchestrationV2AppThread, provider_thread: contracts.OrchestrationV2ProviderThread) fails { RewindFailure }
+    /// `sessions.open` with the thread's runtime policy; answers the provider session id.
+    fn open(thread: contracts.OrchestrationV2AppThread, provider_thread: contracts.OrchestrationV2ProviderThread, resume_from: Option<contracts.OrchestrationV2ProviderSession>) -> str fails { RewindFailure }
+    fn rollback(provider_session_id: str, thread_id: str, provider_thread: contracts.OrchestrationV2ProviderThread, target: orch_model.RollbackTarget, turns: Vec<contracts.OrchestrationV2ProviderTurn>) -> contracts.OrchestrationV2ProviderThread fails { RewindFailure }
+}
+
+const NO_SESSIONS: str = "Provider sessions are not available on this server."
+
+/// Until `orch_run` is wired: every rollback fails and says so in its effect row.
+pub layer ProviderRewind.Unavailable: ProviderRewind {
+    fn check_compatible(_thread: contracts.OrchestrationV2AppThread, _provider_thread: contracts.OrchestrationV2ProviderThread) fails { RewindFailure } {
+        fail RewindFailure { message: NO_SESSIONS }
+    }
+    fn open(_thread: contracts.OrchestrationV2AppThread, _provider_thread: contracts.OrchestrationV2ProviderThread, _resume_from: Option<contracts.OrchestrationV2ProviderSession>) -> str fails { RewindFailure } {
+        fail RewindFailure { message: NO_SESSIONS }
+    }
+    fn rollback(_provider_session_id: str, _thread_id: str, _provider_thread: contracts.OrchestrationV2ProviderThread, _target: orch_model.RollbackTarget, _turns: Vec<contracts.OrchestrationV2ProviderTurn>) -> contracts.OrchestrationV2ProviderThread fails { RewindFailure } {
+        fail RewindFailure { message: NO_SESSIONS }
+    }
+}
+
+pub const ROLLBACK_FAILED_MESSAGE: str = "The provider could not roll back this conversation. Try again; if it keeps failing, check the provider and server logs."
+const INDEX_LOCKED: str = "Git's index is locked. Wait for other Git operations to finish, then try again."
+
+/// `message` goes to the effect row, `shown` to the thread.
+@derive(Eq, Show)
+pub struct RollbackError { pub message: str, pub shown: str }
+
+priv fn rollback_refused(message: str) -> RollbackError { RollbackError { message: message.clone(), shown: ROLLBACK_FAILED_MESSAGE } }
+
+priv fn rewind_failed(e: RewindFailure) -> RollbackError { RollbackError { message: e.message.clone(), shown: if e.said.is_empty() { ROLLBACK_FAILED_MESSAGE } else { e.said.clone() } } }
+
+priv fn git_failed(e: GitError) -> RollbackError {
+    // Only a held index lock gets its own explanation; other git output stays in the server.
+    let locked = e.detail.split("\n").any({ line => index_lock_line(line) })
+    RollbackError { message: "${e.operation}: ${e.detail}", shown: if locked { INDEX_LOCKED } else { ROLLBACK_FAILED_MESSAGE } }
+}
+
+priv fn index_lock_line(line: str) -> bool {
+    let l = std.text.ascii_lower_str(line.trim())
+    let said: str = if l.ends_with(".") { l[0..l.len() - 1].clone() } else { l }
+    let cut = said.ends_with("': file exists") || said.ends_with("\": file exists")
+    cut && said.starts_with("fatal: unable to create ") && (said.contains("/index.lock") || said.contains("\\index.lock"))
+}
+
+pub struct RollbackJob {
+    pub thread_id: str,
+    pub provider_thread_id: str,
+    pub checkpoint_id: str,
+    pub scope_id: str,
+    pub restore_files: bool = true,
+    /// The rewind command: names the request when repositories are reported as left unrestored.
+    pub request_id: str = "",
+}
+
+priv fn invalid_target(j: RollbackJob) -> RollbackError {
+    rollback_refused("Rollback target ${j.checkpoint_id} for provider thread ${j.provider_thread_id} on thread ${j.thread_id} is incomplete or invalid.")
+}
+
+priv fn shared_workspace(_j: RollbackJob) -> RollbackError { rollback_refused(orch_core.SHARED_WORKSPACE) }
+
+pub bundle RollbackNeeds = {
+    ProviderRewind, FolderLocks, orch_model.EventSink,
+    folders.Records, folders.Choices, folders.TaskFolderStore, folders.Turns, folders.Repos, folders.Approvals, folders.TaskFolders, policy.Policy,
+    vcs.Preferences, vcs.Lines,
+    store.Store, core.Config, core.Bus, std.Log, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks,
+}
+
+/// Runs one rewind, under the leases storage cleanup and turn start take too.
+pub fn roll_back(j: RollbackJob) needs { RollbackNeeds } fails { RollbackError } {
+    let thread = load_thread(j.thread_id)?
+    let .Some(worktree) = thread.worktree_path else {
+        roll_back_leased(j)?
+        return
+    }
+    let at = std.path.normalize(worktree)
+    try {
+        // A conversation-only rewind touches no file; reserving for it would stall turn starts on a
+        // slow provider rollback for nothing.
+        if j.restore_files {
+            folders.with_restore_reservation(at, .None, { => folders.with_lease(at, .None, { => roll_back_leased(j)? })? })?
+        } else {
+            folders.with_lease(at, .None, { => roll_back_leased(j)? })?
+        }
+    } catch {
+        folders.Withdrawn {} => fail rollback_refused("The rollback was cancelled.")
+        RollbackError { message, shown } => fail RollbackError { message: message.clone(), shown: shown.clone() }
+    }
+}
+
+priv fn roll_back_leased(j: RollbackJob) needs { RollbackNeeds } fails { RollbackError } {
+    let c = load_context(j)?
+    if c.thread.deleted_at.is_some() { return }
+    let aside: Vec<SetAside> = []
+    let done = try rewind_thread(j, c, mut aside)
+    // A folder set aside for a new checkout comes back unless the session opened.
+    for a in aside { put_back_folder(a) }
+    if done is .Err(e) { fail e.clone() }
+}
+
+priv fn rewind_thread(j: RollbackJob, c: RollbackContext, mut aside: Vec<SetAside>) needs { RollbackNeeds } fails { RollbackError } {
+    let (provider_thread, checkpoint, scope) = checked_target(j, c)?
+    let ordinal: i64 = checkpoint.app_run_ordinal ?? 0
+    let target = rollback_target(j, c, provider_thread, checkpoint, ordinal)?
+    let task_folder: Option<contracts.TaskFolder> = match c.thread.worktree_path { .Some(w) => find_task_folder(w)?, .None => .None }
+
+    recreate_workspace(j, c, provider_thread, scope, task_folder, mut aside)?
+    if j.restore_files && !isolated(c.thread, scope.cwd, task_folder)? { fail shared_workspace(j) }
+
+    // Before the provider conversation changes: a rewind with nothing to restore is refused.
+    let repositories = if j.restore_files && task_folder is .Some(_) { repository_scopes(scope, c.thread)? } else { [] }
+    let recorded = if repositories.is_empty() { [] } else { all_checkpoints(j.thread_id)? }
+    let restores: Vec<(contracts.OrchestrationV2CheckpointScope, contracts.OrchestrationV2Checkpoint)> = []
+    if checkpoint.status is .Ready { restores.push((scope.clone(), checkpoint.clone())) }
+    let unrestorable: Vec<contracts.OrchestrationV2CheckpointScope> = []
+    for repository in repositories {
+        let own = [x.clone() for x in recorded if x.scope_id == repository.id]
+        if orch_core.repository_rewind(own, ordinal) is .Some(t) {
+            restores.push((repository.clone(), t.clone()))
+        } else if own.any({ x => x.ordinal_within_scope > ordinal && (x.status is .Ready || x.run_id.is_some()) }) {
+            // Changed by a discarded run, with no snapshot of how it was before: left as it is.
+            unrestorable.push(repository.clone())
+        }
+    }
+    if !unrestorable.is_empty() {
+        std.Log.warn("Edit from here cannot restore repositories without a snapshot", [std.log.Field.Str("threadId", j.thread_id), std.log.Field.Str("repositories", std.text.join([r.cwd.clone() for r in unrestorable], ", "))])
+    }
+    if j.restore_files && restores.is_empty() { fail invalid_target(j) }
+
+    let session = c.provider_session.clone()
+    let session_id = match (try ProviderRewind.open(c.thread, provider_thread, session)) { .Ok(s) => s.clone(), .Err(e) => fail rewind_failed(e) }
+    for a in aside { drop_set_aside(a) }
+    aside.clear()
+
+    // Rolled-back turns remain in history but no longer exist in the provider conversation.
+    let turns: Vec<contracts.OrchestrationV2ProviderTurn> = []
+    for t in c.provider_turns {
+        let undone = match t.run_attempt_id { .Some(a) => c.rolled_back_attempts.contains(a.value), .None => false }
+        if t.provider_thread_id == provider_thread.id && !undone { turns.push(t.clone()) }
+    }
+    // A first prompt stopped before the provider started left no native conversation to rewind.
+    let never_started = native_id(provider_thread).is_none() && turns.is_empty()
+    let rewound: contracts.OrchestrationV2ProviderThread = if c.runs_to_roll_back.is_empty() || never_started {
+        provider_thread.clone()
+    } else {
+        match (try ProviderRewind.rollback(session_id, j.thread_id, provider_thread, target, turns)) { .Ok(t) => t.clone(), .Err(e) => fail rewind_failed(e) }
+    }
+    if j.restore_files { restore_folders(restores, scope, repositories)? }
+
+    commit_rollback(j, c, rewound, ordinal, unrestorable)?
+
+    // After the rewind commits: these wait on the folder's lock, which a turn-end capture can hold
+    // until its git timeout. Still before this effect ends, so the next turn's baseline is taken
+    // after them.
+    let stale = [x.ref.clone() for x in c.stale_checkpoints if x.scope_id == scope.id]
+    if !stale.is_empty() { delete_stale_refs(scope.cwd, stale) }
+    discard_repository_snapshots(scope, c.thread, [r.ordinal for r in c.runs_to_roll_back])
+}
+
+priv fn native_id(t: contracts.OrchestrationV2ProviderThread) -> Option<str> {
+    let .Some(r) = t.native_thread_ref else { return .None }
+    r.native_id.clone()
+}
+
+priv fn checked_target(j: RollbackJob, c: RollbackContext) -> (contracts.OrchestrationV2ProviderThread, contracts.OrchestrationV2Checkpoint, contracts.OrchestrationV2CheckpointScope) needs { RollbackNeeds } fails { RollbackError } {
+    let .Some(provider_thread) = c.provider_thread else { fail invalid_target(j) }
+    let .Some(checkpoint) = c.checkpoint else { fail invalid_target(j) }
+    let .Some(scope) = c.scope else { fail invalid_target(j) }
+    if provider_thread.provider_session_id.is_none() || scope.repository_path.is_some() || checkpoint.scope_id != scope.id { fail invalid_target(j) }
+    // Missing or failed snapshots support a conversation rewind; missing ones also restoring a task
+    // folder's repositories.
+    let allowed = match checkpoint.status {
+        .Ready => true
+        .Error => !j.restore_files
+        .Missing => !j.restore_files || linked_project_folder(c.thread)?
+        .Stale => false
+    }
+    if !allowed { fail invalid_target(j) }
+    let same_thread = match c.thread.active_provider_thread_id { .Some(a) => a == provider_thread.id, .None => false }
+    if !same_thread || provider_thread.provider_instance_id != c.thread.model_selection.instance_id {
+        fail rollback_refused("Active provider changed before rollback target ${j.checkpoint_id} could execute on thread ${j.thread_id}.")
+    }
+    (provider_thread.clone(), checkpoint.clone(), scope.clone())
+}
+
+/// A linked project folder is not a repository: it has no snapshot, by design.
+priv fn linked_project_folder(thread: contracts.OrchestrationV2AppThread) -> bool needs { RollbackNeeds } fails { RollbackError } {
+    let .Some(worktree) = thread.worktree_path else { return false }
+    match find_task_folder(worktree)? { .Some(f) => !f.project_is_worktree, .None => false }
+}
+
+priv fn find_task_folder(worktree: str) -> Option<contracts.TaskFolder> needs { RollbackNeeds } fails { RollbackError } {
+    match (try folders.TaskFolderStore.find(worktree)) { .Ok(f) => f.clone(), .Err(e) => fail rollback_refused(e.detail) }
+}
+
+priv fn rollback_target(j: RollbackJob, c: RollbackContext, provider_thread: contracts.OrchestrationV2ProviderThread, checkpoint: contracts.OrchestrationV2Checkpoint, ordinal: i64) -> orch_model.RollbackTarget needs { RollbackNeeds } fails { RollbackError } {
+    if ordinal == 0 { return .ThreadStart { checkpoint_id: checkpoint.id.value.clone() } }
+    let unavailable = rollback_refused("Provider turn for rollback target ${j.checkpoint_id} is unavailable on provider thread ${j.provider_thread_id}.")
+    let .Some(attempt) = c.target_attempt else { fail unavailable }
+    let turn = orch_core.latest_turn_for_attempt(c.provider_turns, .Some(contracts.RunAttemptId { value: attempt.0.clone() }))
+    if turn.is_none() {
+        for t in c.provider_turns { if turn.is_none() && attempt.1 == .Some(t.id.value.clone()) { turn = .Some(t.clone()) } }
+    }
+    let .Some(t) = turn else { fail unavailable }
+    if t.provider_thread_id != provider_thread.id { fail unavailable }
+    .ProviderTurn { checkpoint_id: checkpoint.id.value.clone(), app_run_ordinal: ordinal, provider_turn: t.clone(), message: c.target_message.clone() }
+}
+
+priv fn isolated(thread: contracts.OrchestrationV2AppThread, scope_cwd: str, task_folder: Option<contracts.TaskFolder>) -> bool needs { RollbackNeeds } fails { RollbackError } {
+    match (try store.read { mut d => orch_core.restore_isolated(mut d, thread, scope_cwd, task_folder)? }) {
+        .Ok(yes) => yes
+        .Err(e) => fail rollback_refused(e.message)
+    }
+}
+
+// ---- the workspace -----------------------------------------------------------------------------
+
+/// A folder moved away so a checkout could be made where it was.
+priv struct SetAside { worktree: str, holder: str }
+
+priv fn put_back_folder(a: SetAside) needs { std.sys.Fs, std.Log } {
+    let done = try {
+        std.sys.Fs.remove_tree(a.worktree)?
+        std.sys.Fs.rename(std.path.join(a.holder, "folder"), a.worktree)?
+        std.sys.Fs.remove_tree(a.holder)?
+    }
+    if done is .Err(e) { left_aside(a, e.kind.message()) }
+}
+
+priv fn drop_set_aside(a: SetAside) needs { std.sys.Fs, std.Log } {
+    if (try std.sys.Fs.remove_tree(a.holder)) is .Err(e) { left_aside(a, e.kind.message()) }
+}
+
+priv fn left_aside(a: SetAside, why: str) needs { std.Log } {
+    std.Log.warn("Edit from here left a worktree folder set aside", [std.log.Field.Str("worktreePath", a.worktree), std.log.Field.Str("setAside", std.path.join(a.holder, "folder")), std.log.Field.Str("cause", why)])
+}
+
+/// Whether something is at `path`, through links.
+priv fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(_) }
+
+/// Storage cleanup removes idle worktrees. A task folder gets back whatever it lost; a single
+/// worktree is made again only where the server would have made it.
+priv fn recreate_workspace(j: RollbackJob, c: RollbackContext, provider_thread: contracts.OrchestrationV2ProviderThread, scope: contracts.OrchestrationV2CheckpointScope, task_folder: Option<contracts.TaskFolder>, mut aside: Vec<SetAside>) needs { RollbackNeeds } fails { RollbackError } {
+    let .Some(worktree) = c.thread.worktree_path else { return }
+    let .Some(branch) = c.thread.branch else { return }
+    if task_folder is .Some(folder) {
+        can_open(c.thread, provider_thread)?
+        let asked = folders.commands_for_link(link_fenced(j.thread_id)?)
+        // Cleanup can remove any of the folder's checkouts; the linked project folder has none.
+        try {
+            folders.restore_folder(folder, branch, { => asked }, { checkout => check_out(checkout.repository_path, checkout.worktree_path, branch) })?
+        } catch {
+            folders.FolderError { detail, .. } => fail rollback_refused("Could not restore the thread's task folder: $detail")
+            e => fail rollback_refused(e.message())
+        }
+        return
+    }
+    // A failed removal can leave the folder without its checkout; only a file restore replaces it.
+    let leftover = j.restore_files && there(worktree) && !there(std.path.join(worktree, ".git"))
+    if !(leftover || !there(worktree)) || !folders.is_managed_worktree(worktree) { return }
+    can_open(c.thread, provider_thread)?
+    let .Some(root) = project_root(c.thread.project_id.value)? else { return }
+    if leftover {
+        if !isolated(c.thread, scope.cwd, task_folder)? { fail shared_workspace(j) }
+        // A new name, so nothing that already stands there is used.
+        let holder = std.path.join(std.path.parent(worktree) ?? "/", ".t3-replaced-${core.uuid()}")
+        if (try std.sys.Fs.make_dir_all(holder)) is .Err(_) { fail rollback_refused("Could not set the old worktree folder aside.") }
+        if (try std.sys.Fs.rename(worktree, std.path.join(holder, "folder"))) is .Err(_) {
+            let _ = try std.sys.Fs.remove_tree(holder)
+            fail rollback_refused("Could not set the old worktree folder aside.")
+        }
+        aside.push(SetAside { worktree: worktree.clone(), holder: holder.clone() })
+    }
+    if check_out(root, worktree, branch) is .Err(e) { fail rollback_refused(e.message()) }
+}
+
+
+priv fn can_open(thread: contracts.OrchestrationV2AppThread, provider_thread: contracts.OrchestrationV2ProviderThread) needs { ProviderRewind } fails { RollbackError } {
+    if (try ProviderRewind.check_compatible(thread, provider_thread)) is .Err(e) { fail rewind_failed(e) }
+}
+
+/// `git worktree prune`, then the branch checked out again with its index refreshed, since the
+/// restore that follows needs `index.lock`.
+priv fn check_out(repository: str, worktree: str, branch: str) -> Result<(), folders.RestoreError> needs { RollbackNeeds } {
+    let failed = folders.RestoreError.Failed { worktree_path: worktree.clone(), branch: branch.clone() }
+    if (try folders.Repos.prune(repository)) is .Err(_) { return .Err(failed) }
+    let ask = vcs.NewWorktree { cwd: repository.clone(), path: worktree.clone(), ref_name: branch.clone(), default_parent: core.Config.paths().worktrees_dir.clone(), home: core.Config.env("HOME") ?? "/" }
+    if (try vcs.create_worktree(ask, vcs.Preferences.read(repository))) is .Err(_) { return .Err(failed) }
+    let _ = try git("GitVcsDriver.createWorktree.refreshIndex", GitCmd { cwd: worktree.clone(), args: ["update-index", "-q", "--refresh"], allow_nonzero: true })
+    .Ok(())
+}
+
+priv fn link_fenced(thread_id: str) -> bool needs { folders.Records } fails { RollbackError } {
+    match (try folders.Records.thread(thread_id)) { .Ok(.Some(t)) => t.link_fenced, .Ok(.None) => false, .Err(e) => fail rollback_refused(e.message) }
+}
+
+// ---- repositories ------------------------------------------------------------------------------
+
+/// The scopes of the repositories the thread reaches (`repositoryScopesIfReadable`). Unreadable
+/// is not "none": the rewind would leave their changes unmentioned.
+priv fn repository_scopes(root: contracts.OrchestrationV2CheckpointScope, thread: contracts.OrchestrationV2AppThread) -> Vec<contracts.OrchestrationV2CheckpointScope> needs { RollbackNeeds } fails { RollbackError } {
+    let worktree = thread.worktree_path.clone()
+    let found = try folders.TaskFolders.for_thread(thread.project_id.value, worktree)
+    let .Ok(reached) = found else { fail RollbackError { message: "The thread's repositories could not be read.", shown: ROLLBACK_FAILED_MESSAGE } }
+    let all: Vec<folders.ThreadFolder> = [f.clone() for f in reached.folders if f.is_git_repository]
+    for s in folders.TaskFolders.submodules(thread.project_id.value, worktree, reached.folders.clone()) { all.push(s.clone()) }
+    let thread_id = root.thread_id.value
+    let out: Vec<contracts.OrchestrationV2CheckpointScope> = []
+    for f in all {
+        let repository: str = f.repository_path.clone() ?? f.path.clone()
+        out.push(contracts.OrchestrationV2CheckpointScope {
+            id: contracts.CheckpointScopeId { value: orch_model.checkpoint_scope_id(thread_id, "repository:$repository") },
+            thread_id: root.thread_id.clone(), run_id: root.run_id.clone(), node_id: root.node_id.clone(), parent_scope_id: .Some(root.id.clone()),
+            provider_thread_id: root.provider_thread_id.clone(), kind: .Manual, ordinal_within_parent: 1, advances_app_run_count: false,
+            cwd: f.path.clone(), label: .Some(f.name.clone()), repository_path: .Some(repository), created_at: root.created_at,
+        })
+    }
+    out
+}
+
+priv fn restore_folders(restores: Vec<(contracts.OrchestrationV2CheckpointScope, contracts.OrchestrationV2Checkpoint)>, scope: contracts.OrchestrationV2CheckpointScope, repositories: Vec<contracts.OrchestrationV2CheckpointScope>) needs { RollbackNeeds } fails { RollbackError } {
+    for r in restores { if !(r.1.status is .Ready) { fail rollback_refused("Checkpoint status is ${orch_core.wire_name(r.1.status)}.") } }
+    let targets = [Folder { scope_id: r.0.id.value.clone(), cwd: r.0.cwd.clone(), ref: r.1.ref.value.clone() } for r in restores]
+    let scopes: Vec<ScopeFolder> = [ScopeFolder { scope_id: scope.id.value.clone(), cwd: scope.cwd.clone() }]
+    for r in repositories { scopes.push(ScopeFolder { scope_id: r.id.value.clone(), cwd: r.cwd.clone() }) }
+    let held: Vec<str> = []
+    for t in targets { if !held.contains(t.cwd) { held.push(t.cwd.clone()) } }
+    // One order for every holder, so two rewinds cannot each hold what the other waits for.
+    held.sort()
+    for cwd in held { FolderLocks.acquire(cwd) }
+    let done = try rewind(targets, scopes)
+    for cwd in held { FolderLocks.release(cwd) }
+    if done is .Err(e) { fail git_failed(e) }
+}
+
+priv fn delete_stale_refs(cwd: str, refs: Vec<contracts.CheckpointRef>) needs { RollbackNeeds } {
+    FolderLocks.acquire(cwd)
+    let done = try delete_refs(cwd, [r.value.clone() for r in refs])
+    FolderLocks.release(cwd)
+    if done is .Err(e) { std.Log.warn("Edit from here kept stale checkpoint refs", [std.log.Field.Str("cause", e.detail)]) }
+}
+
+priv fn discard_repository_snapshots(root: contracts.OrchestrationV2CheckpointScope, thread: contracts.OrchestrationV2AppThread, ordinals: Vec<i64>) needs { RollbackNeeds } {
+    if ordinals.is_empty() { return }
+    let .Ok(scopes) = try repository_scopes(root, thread) else { return }
+    for s in scopes {
+        FolderLocks.acquire(s.cwd)
+        let done = try delete_refs(s.cwd, [checkpoint_ref(s.id.value, std.num.max(o, 0).to_u64()) for o in ordinals])
+        FolderLocks.release(s.cwd)
+        if done is .Err(e) { std.Log.warn("stale repository snapshots kept", [std.log.Field.Str("scopeId", s.id.value), std.log.Field.Str("cause", e.detail)]) }
+    }
+}
+
+// ---- the record --------------------------------------------------------------------------------
+
+priv fn commit_rollback(j: RollbackJob, c: RollbackContext, rewound: contracts.OrchestrationV2ProviderThread, ordinal: i64, unrestorable: Vec<contracts.OrchestrationV2CheckpointScope>) needs { RollbackNeeds } fails { RollbackError } {
+    let now = contracts.DateTime { epoch_ms: core.now_ms() }
+    let thread_id = contracts.ThreadId { value: j.thread_id.clone() }
+    let events: Vec<contracts.OrchestrationV2DomainEvent> = []
+    // First, so a client that sees the runs rolled back already knows what was left.
+    if !j.request_id.is_empty() && !unrestorable.is_empty() {
+        let thread = load_thread(j.thread_id)?
+        let labels: Vec<str> = [r.label.clone() ?? workspace.base_name(r.cwd) for r in unrestorable]
+        events.push(.ThreadArchived(contracts.OrchestrationV2DomainEventThreadArchived {
+            id: event_id(j.thread_id), thread_id: thread_id.clone(), provider_instance_id: .Some(thread.provider_instance_id.clone()), occurred_at: now, type_: .ThreadMetadataUpdated,
+            payload: contracts.OrchestrationV2AppThread { rollback_unrestored: .Some(.Some(contracts.OrchestrationV2AppThreadRollbackUnrestored { request_id: contracts.CommandId { value: j.request_id.clone() }, repositories: labels })), updated_at: now, ..thread.clone() },
+        }))
+    }
+    events.push(.ProviderThreadUpdated(contracts.OrchestrationV2DomainEventProviderThreadUpdated {
+        id: event_id(j.thread_id), thread_id: thread_id.clone(), driver: .Some(rewound.driver.clone()), provider_instance_id: .Some(rewound.provider_instance_id.clone()), occurred_at: now,
+        payload: contracts.OrchestrationV2ProviderThread { last_run_ordinal: if ordinal == 0 { .None } else { .Some(ordinal) }, updated_at: now, ..rewound.clone() },
+    }))
+    let instance = rewound.provider_instance_id.clone()
+    for x in c.stale_checkpoints {
+        events.push(.CheckpointCaptured(contracts.OrchestrationV2DomainEventCheckpointCaptured {
+            id: event_id(j.thread_id), thread_id: thread_id.clone(), run_id: x.run_id.clone(), node_id: .Some(x.node_id.clone()), provider_instance_id: .Some(instance.clone()), occurred_at: now,
+            payload: contracts.OrchestrationV2Checkpoint { status: .Stale, ..x.clone() },
+        }))
+    }
+    for run in c.runs_to_roll_back {
+        let root: Option<contracts.OrchestrationV2ExecutionNode> = .None
+        for n in c.root_nodes { if run.root_node_id is .Some(id) && n.id == id { root = .Some(n.clone()) } }
+        events.push(.RunUpdated(contracts.OrchestrationV2DomainEventRunUpdated {
+            id: event_id(j.thread_id), thread_id: thread_id.clone(), run_id: .Some(run.id.clone()), node_id: match root { .Some(n) => .Some(n.id.clone()), .None => .None }, provider_instance_id: .Some(run.provider_instance_id.clone()), occurred_at: now,
+            payload: contracts.OrchestrationV2Run { status: .RolledBack, completed_at: .Some(now), ..run.clone() },
+        }))
+        if root is .Some(n) {
+            events.push(.NodeUpdated(contracts.OrchestrationV2DomainEventNodeUpdated {
+                id: event_id(j.thread_id), thread_id: thread_id.clone(), run_id: .Some(run.id.clone()), node_id: .Some(n.id.clone()), provider_instance_id: .Some(run.provider_instance_id.clone()), occurred_at: now,
+                payload: contracts.OrchestrationV2ExecutionNode { status: .RolledBack, completed_at: .Some(now), ..n.clone() },
+            }))
+        }
+    }
+    if (try orch_model.EventSink.write(orch_model.Write { events })) is .Err(e) { fail rollback_refused(e.message) }
+}
+
+priv fn event_id(thread_id: str) -> contracts.EventId needs { std.sys.Random } { contracts.EventId { value: orch_model.new_event_id(thread_id, .None) } }
+
+// ---- the effect --------------------------------------------------------------------------------
+
+pub layer Rollback.Effects: orch_model.Effects needs { orch_model.Effects, orch_model.Orchestrator, RollbackNeeds } {
+    fn run(e: orch_model.Effect, will_retry: bool) -> orch_model.EffectEnd {
+        match e.request {
+            .ProviderThreadRollback(r) => {
+                let job = RollbackJob {
+                    thread_id: e.thread_id.clone(), provider_thread_id: r.provider_thread_id.value.clone(), checkpoint_id: r.checkpoint_id.value.clone(), scope_id: r.scope_id.value.clone(),
+                    restore_files: r.restore_files ?? true, request_id: e.command_id.clone(),
+                }
+                match (try roll_back(job)) {
+                    .Ok(_) => .Done
+                    .Err(failure) => {
+                        if !will_retry { report_rollback(e.thread_id, e.command_id, failure.shown) }
+                        .Failed { error: failure.message.clone() }
+                    }
+                }
+            }
+            _ => orch_model.Effects.run(e, will_retry)
+        }
+    }
+}
+
+priv fn report_rollback(thread_id: str, request_id: str, message: str) needs { orch_model.Orchestrator, std.Log } {
+    let command: contracts.OrchestrationV2ServerCommand = .CheckpointRollbackFail(contracts.OrchestrationV2InternalCommandCheckpointRollbackFail {
+        command_id: contracts.CommandId { value: "$request_id:rollback-failed" }, thread_id: contracts.ThreadId { value: thread_id.clone() },
+        request_id: contracts.CommandId { value: request_id.clone() }, message: message.clone(),
+    })
+    if (try orch_model.Orchestrator.dispatch(command)) is .Err(e) { std.Log.warn("Failed to record rollback failure", [std.log.Field.Str("cause", e.message)]) }
+}
