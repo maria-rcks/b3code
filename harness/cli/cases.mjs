@@ -54,7 +54,7 @@ const session = (context, name, steps) => async () => {
         results.push({ name: `${name}: ${step.note}`, result: { code: 0, stdout: step.value(vars), stderr: "" } });
         continue;
       }
-      const result = await context.run(step.by ?? side, step.argv.map(fill), { ...step, cwd: step.cwd && fill(step.cwd) });
+      const result = await context.run(step.by ?? side, step.argv.map(fill), { ...step, cwd: step.cwd && fill(step.cwd), env: step.pathOf ? { ...step.env, ...step.pathOf(vars) } : step.env });
       if (step.keep) step.keep(vars, result.stdout, result.stderr);
       results.push({ name: `${name}: ${quote(step.argv)}`, result });
     }
@@ -318,7 +318,130 @@ const rows = (base, query) => {
   return JSON.stringify(out, null, 1);
 };
 
+/** Programs a command finds on PATH, answering as the test needs. */
+const fake = (dir, programs) => {
+  fs.mkdirSync(dir, { recursive: true });
+  for (const [name, body] of Object.entries(programs)) fs.writeFileSync(path.join(dir, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+};
+
 export const groups = {
+  async feedback(context) {
+    const at = ["--base-dir", "<base>"];
+    const report = ["feedback", "--kind", "bug", "--subject", "t3 thread send", "--expected", "it \"works\"", "--actual", "it did not\nat all", ...at];
+    const mode = (value) => (vars) => {
+      fs.mkdirSync(path.join(vars.base, "userdata"), { recursive: true });
+      fs.writeFileSync(path.join(vars.base, "userdata/settings.json"), value);
+    };
+    const row = (id, more) => `INSERT INTO agent_feedback (id, thread_id, run_id, created_at, kind, subject, expected, actual, workaround, user_requested, trace, source, error_code, sent) VALUES ('${id}', ${more})`;
+    const trace = JSON.stringify({ turns: 1, textTurns: 1, truncated: false, entries: [{ turn: 1, type: "tool", name: "Bash", status: "completed" }] });
+    const lists = [step(["feedback", "list", ...at]), step(["feedback", "list", "--json", ...at])];
+    const offline = session(context, "feedback-offline", [
+      ...lists,
+      step(report),
+      mode('{"agentFeedback":{"mode":"automatic"}}'),
+      ...lists,
+      step(["auth", "session", "list", ...at]),
+      ...lists,
+      (vars) => sql(vars.base, [
+        row("f1", "NULL, NULL, '2026-01-01T00:00:00.000Z', 'bug', 'general', 'a', 'b', '', 0, NULL, 'cli', NULL, 1"),
+        row("f2", `'t1', 'r1', '2026-01-02T00:00:00.000Z', 'missing_capability', '', 'a', 'b', 'did c', 1, NULL, 'mcp', NULL, 0`),
+      ]),
+      ...lists,
+      (vars) => sql(vars.base, [`UPDATE agent_feedback SET trace = '${trace}' WHERE id = 'f2'`]),
+      ...lists,
+      (vars) => sql(vars.base, ["UPDATE agent_feedback SET trace = '{}' WHERE id = 'f2'"]),
+      ...lists,
+      mode('{"agentFeedback":{"mode":"off"}}'),
+      ...lists,
+      mode("not json"),
+      ...lists,
+    ])();
+    const against = (kind, port) => {
+      const s = server(context, kind, port);
+      return session(context, `feedback-${kind}`, [mode('{"agentFeedback":{"mode":"automatic"}}'), s.start, step(report), step([...report, "--workaround", "w"]), ...lists, s.stop, mode('{"agentFeedback":{"mode":"off"}}'), s.start, step(report), ...lists, s.stop])();
+    };
+    return (await Promise.all([offline, against("ts", 4944), against("blood", 4946)])).flat();
+  },
+
+  async ssh(context) {
+    const helper = (...argv) => step(["__ssh-helper", ...argv]);
+    const write = (name, value) => (vars) => fs.writeFileSync(path.join(vars.root, name), typeof value === "string" ? value : JSON.stringify(value));
+    const version = JSON.parse(fs.readFileSync(path.join(context.checkout, "apps/server/package.json"), "utf8")).version;
+    const listener = (port, status) => async (vars) => {
+      const { createServer } = await import("node:http");
+      vars.http = createServer((_, res) => (res.writeHead(status), res.end("ok")));
+      await new Promise((r) => vars.http.listen(vars.side === "ts" ? port : port + 1, "127.0.0.1", r));
+      vars.port = `${vars.side === "ts" ? port : port + 1}`;
+    };
+    const close = (vars) => (vars.http.closeAllConnections(), new Promise((r) => vars.http.close(r)));
+    const runtime = (value) => write("runtime.json", { pid: process.pid, port: 4000, origin: "http://127.0.0.1:4000", serverVersion: version, ...value });
+    const s = server(context, "ts", 4948);
+    const steps = [
+      helper("pick-port", "<root>/none", "4911", "3"),
+      write("port", "4913\n"),
+      helper("pick-port", "<root>/port", "4911", "3"),
+      write("port", "x"),
+      helper("pick-port", "<root>/port", "4911", "0"),
+      helper("pick-port", "<root>/port", "x", "0"),
+      helper("wait-ready", "4919", "250", "100"),
+      listener(4915, 200), helper("wait-ready", "<port>", "3000", "1000"), helper("pick-port", "<root>/none", "<port>", "1"), close,
+      listener(4915, 503), helper("wait-ready", "<port>", "300", "100"), close,
+      listener(4915, 302), helper("wait-ready", "<port>", "300", "100"), close,
+      helper("runtime-port", "<root>/none"),
+      ...[{}, { origin: "http://localhost:4000" }, { origin: "https://localhost:4000" }, { origin: "http://10.0.0.1:4000" }, { origin: 5 }, { pid: 0 }, { pid: 4194300 }, { pid: `${process.pid}`, port: "4000" }, { port: 1.5 }].flatMap((v) => [runtime(v), helper("runtime-port", "<root>/runtime.json")]),
+      ...[{}, { serverVersion: "0.0.1" }, { serverVersion: "999.0.0" }, { serverVersion: "999" }, { serverVersion: undefined }].flatMap((v) => [runtime(v), helper("keep-server", "<root>/runtime.json", `${process.pid}`)]),
+      helper("keep-server", "<root>/runtime.json", "1"),
+      helper("keep-server", "<root>/none", "1"),
+      helper("update-remaining", "<root>/none"),
+      write("marker", { startedAt: 0, expiresAt: 9e15 }), helper("update-remaining", "<root>/marker"),
+      write("marker", { startedAt: 9e14, expiresAt: 9e15 }), helper("update-remaining", "<root>/marker"),
+      write("marker", { startedAt: 0, expiresAt: 5 }), helper("update-remaining", "<root>/marker"),
+      write("marker", "{"), helper("update-remaining", "<root>/marker"),
+      helper("home-owned", "<base>"),
+      s.start, helper("home-owned", "<base>"), s.stop, helper("home-owned", "<base>"),
+      (vars) => {
+        fs.mkdirSync(path.join(vars.base, "runtime"), { recursive: true });
+        vars.lock = new DatabaseSync(path.join(vars.base, "runtime/service-serving.lock"));
+        vars.lock.exec("BEGIN EXCLUSIVE");
+      },
+      helper("home-owned", "<base>"),
+      (vars) => vars.lock.close(),
+      helper("home-owned", "<base>"),
+    ];
+    return session(context, "ssh", steps)();
+  },
+
+  async browser(context) {
+    const setup = (extra = [], env = {}) => step(["browser", "setup", ...extra], { env });
+    const at = ["--base-dir", "<root>/a home"];
+    const shell = (body) => (vars) => fake(path.join(vars.root, "a home/tools/chrome-headless-shell/linux/1"), { "chrome-headless-shell": body });
+    return session(context, "browser", [
+      setup(), setup(at), setup([], { T3CODE_HOME: "/tmp/x" }),
+      shell("echo 'Google Chrome 1'"), setup(at),
+      shell("echo 'chrome: error while loading shared libraries: libnope.so.1: cannot open shared object file' >&2; exit 127"), setup(at),
+    ])();
+  },
+
+  async triage(context) {
+    const at = ["--base-dir", "<base>"];
+    const rootPath = (vars) => path.join(vars.root, "bin");
+    const says = 'echo "$0" "$@"; pwd';
+    const env = (vars) => ({ PATH: `${rootPath(vars)}:/usr/bin:/bin` });
+    const read = (name) => ({ note: name, value: (vars) => {
+      const dir = path.join(vars.base, "userdata/triage");
+      const last = fs.readdirSync(dir).sort().at(-1);
+      return fs.readFileSync(path.join(dir, last, name), "utf8").replaceAll(last, "<session>").replace(/^- Node: .*$/m, "- Node: <node>");
+    } });
+    const t = (...argv) => step(["triage", ...at, ...argv], { pathOf: env });
+    return session(context, "triage", [
+      t(), read("context.md"), read("triage-playbook.md"), t("--agent", "codex"),
+      (vars) => fake(rootPath(vars), { codex: says }), t(), t("--model", "m x"),
+      (vars) => fake(rootPath(vars), { agy: says }), t(), t("--agent", "antigravity"), t("--agent", "claude"),
+      (vars) => fake(rootPath(vars), { claude: "exit 3" }), t("--agent", "claude"),
+      (vars) => fake(rootPath(vars), { claude: "kill -9 $$" }), t("--agent", "claude"),
+    ])();
+  },
+
   async project(context) {
     const against = (kind, port) => {
       const s = server(context, kind, port);

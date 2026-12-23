@@ -30,7 +30,7 @@ const root = process.env.CLI_TMP ?? fs.mkdtempSync(path.join(os.tmpdir(), "t3cli
 /** `t3` on PATH is the program itself, as an install leaves it. */
 const launchers = { ts: path.join(root, "bin-ts"), blood: path.join(root, "bin-blood") };
 for (const dir of Object.values(launchers)) fs.mkdirSync(dir, { recursive: true });
-fs.writeFileSync(path.join(launchers.ts, "t3"), `#!/bin/sh\nexec node ${checkout}/apps/server/src/bin.ts "$@"\n`, { mode: 0o755 });
+fs.writeFileSync(path.join(launchers.ts, "t3"), `#!/bin/sh\nexec ${process.execPath} ${checkout}/apps/server/src/bin.ts "$@"\n`, { mode: 0o755 });
 fs.rmSync(path.join(launchers.blood, "t3"), { force: true });
 fs.symlinkSync(fs.realpathSync(blood), path.join(launchers.blood, "t3"));
 
@@ -101,6 +101,7 @@ export function normalize(text) {
     .replace(/\n {2}\[cause\]:[\s\S]*?\n\}(?=\n|$)/g, "")
     .replace(/(\b|%3A)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, "$1<uuid>")
     .replace(/\b\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, "<date>")
+    .replace(/\b\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z/g, "<session>")
     .replace(/(\b|%3D)[23456789A-HJ-NP-Z]{12}\b/g, "$1<token>")
     .replace(/\beyJ[\w-]+\.[\w-]+(\.[\w-]+)?/g, "<bearer>")
     .replace(/^ +[█▀▄ ]+$/gm, (line) => (/[█▀▄]/.test(line) ? "<qr>" : line));
