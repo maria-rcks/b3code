@@ -12,9 +12,10 @@ import * as readline from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
-import { createProject, dispatch, modelSelection, reportActivity, session, TERMINAL_RUN } from "../lib/client.ts";
+import { CODEX, createProject, dispatch, modelSelection, reportActivity, session, TERMINAL_RUN } from "../lib/client.ts";
 import { sleep } from "../lib/clock.ts";
 import { startFakeApi } from "../lib/fakeApi.ts";
+import { startFakeResponses } from "../lib/fakeResponses.mjs";
 import { git, removeRoot, start, target } from "../lib/server.ts";
 
 const argv = process.argv.slice(2);
@@ -56,8 +57,10 @@ const observe = async (name: string) => {
   const claude = execFileSync("bash", ["-c", "command -v claude"], { encoding: "utf8" }).trim();
   // The server hands each session its MCP servers over stdin, credential included.
   fs.writeFileSync(path.join(scratch, "bin/claude"), `#!/bin/bash\ntee -a "${scratch}/claude.$$" | "${claude}" "$@"\n`, { mode: 0o755 });
+  const codexHome = path.join(scratch, "codex");
+  const responses = CODEX ? await startFakeResponses(codexHome) : undefined;
   const server = await start(target(name), api.port, {
-    env: { ...forge.env, PATH: `${path.join(scratch, "bin")}:${process.env.PATH}` },
+    env: { ...forge.env, PATH: `${path.join(scratch, "bin")}:${process.env.PATH}`, ...(CODEX ? { CODEX_HOME: codexHome } : {}) },
     settings: { textGenerationModelSelection: modelSelection, enableProviderUpdateChecks: false },
   });
   const hooked = path.join(scratch, "hooked");
@@ -116,7 +119,8 @@ const observe = async (name: string) => {
     const turn = async (threadId: string, word: string, answer: (card: any, request: any, index: number) => Promise<void>, more: object = {}) => {
       const before = rows("runs", threadId).length;
       const input = { title: `Change ${word}`, body: "A body.", ...more };
-      await dispatch(rpc, threadId, randomUUID(), `[[tool:mcp__t3-code__pull_request_create:${Buffer.from(JSON.stringify(input)).toString("base64url")}]]`);
+      const args = Buffer.from(JSON.stringify(input)).toString("base64url");
+      await dispatch(rpc, threadId, randomUUID(), CODEX ? `MCP[pull_request_create:${args}]` : `[[tool:mcp__t3-code__pull_request_create:${args}]]`);
       const cards: unknown[] = [];
       const answered = new Set<string>();
       for (let i = 0; i < 600; i++) {
@@ -125,7 +129,8 @@ const observe = async (name: string) => {
           const card = cardOf(threadId, request.id);
           if (card === undefined) continue;
           answered.add(request.id);
-          if (card.requestKind === "mcp-elicitation") {
+          // T3's own card is the push question; a provider may also ask before it runs the tool.
+          if (card.requestKind === "mcp-elicitation" && card.prompt.startsWith("Push ")) {
             cards.push({ prompt: card.prompt, appName: card.appName ?? null, pushHooks: card.pushHooks ?? null, options: (card.options ?? []).map((o: any) => o.decision) });
             await answer(card, request, cards.length - 1);
           } else {
@@ -206,6 +211,9 @@ const observe = async (name: string) => {
       branch("full");
       return turn(full, "full", decide(full, "decline"));
     });
+
+    // Against Codex only the cards: what follows drives Claude's credential and protocol by hand.
+    if (CODEX) return seen;
 
     // What else a new pull request takes. `writes` is what the fake GitHub was asked to change.
     for (const [label, more] of [
@@ -381,6 +389,7 @@ const observe = async (name: string) => {
     removeRoot(server);
     forge.stop();
     api.stop();
+    responses?.stop();
     fs.rmSync(scratch, { recursive: true, force: true });
   }
   return seen;

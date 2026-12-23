@@ -6,6 +6,7 @@
 //   BACKGROUND[command]  runs a command and answers before it ends
 //   SLOWLY           streams the reply over a second or so
 //   LIMIT            a usage limit, as HTTP 429
+//   MCP[tool:JSON]   calls the MCP tool of that name, its JSON arguments base64url
 // Anything else is echoed; a compaction request gets a summary.
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -47,7 +48,13 @@ export const startFakeResponses = async (codexHome) => {
       const command = user.includes("[[edit-files]]") ? PATCH : /(?:RUN|BACKGROUND)\[(.+?)\]/.exec(user)?.[1];
       const wait = user.includes("BACKGROUND[") ? { yield_time_ms: 250 } : {};
       const output = [];
-      if (!answered && command) {
+      const mcp = /MCP\[([\w]+):([\w-]+)\]/.exec(user);
+      // Codex offers a server's tools as one namespace.
+      const space = mcp && (body.tools ?? []).find((t) => t.tools?.some((inner) => inner.name === mcp[1]));
+      if (!answered && mcp) {
+        const flat = (body.tools ?? []).find((t) => t.name?.endsWith(`__${mcp[1]}`));
+        output.push({ type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, ...(space ? { namespace: space.name, name: mcp[1] } : { name: flat?.name ?? mcp[1] }), arguments: Buffer.from(mcp[2], "base64url").toString() });
+      } else if (!answered && command) {
         const shell = (body.tools ?? []).map((t) => t.name).find((name) => ["exec_command", "shell_command", "shell"].includes(name)) ?? "shell_command";
         const args = shell === "exec_command" ? { cmd: command, ...wait } : shell === "shell" ? { command: ["bash", "-lc", command] } : { command };
         output.push({ type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name: shell, arguments: JSON.stringify(args) });
