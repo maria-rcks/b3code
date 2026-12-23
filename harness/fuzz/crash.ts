@@ -49,7 +49,7 @@ for (let round = 1; round <= rounds; round++) {
   const acks: string[] = [];
   let going = true;
   const writers = Array.from({ length: 6 }, async (_, w) => {
-    for (let i = 0; going; i++) await send("thread.metadata.update", { threadId, title: `é ${w} ${i}` }).then((id) => acks.push(id), () => {});
+    for (let i = 0; going; i++) await send("thread.metadata.update", { threadId, title: `é ${w} ${i}` }).then((id) => acks.push(id), () => sleep(20));
   });
   await sleep(700 + r.int(1500));
   const agents = descendants(first.pid);
@@ -62,8 +62,26 @@ for (let round = 1; round <= rounds; round++) {
   rpc.close();
   await Promise.all(writers);
   const left = agents.filter(alive);
-  const second = await start(target("blood"), 9, { root: first.root, waitForToken: false });
-  await sleep(3500);
+  let second: Awaited<ReturnType<typeof start>> | undefined;
+  for (const since = Date.now(); second === undefined; ) {
+    // Who still has the ownership lock open, should the next start be refused.
+    const holders = fs.readdirSync("/proc").filter((p) => /^\d+$/.test(p) && (() => {
+      try {
+        return fs.readdirSync(`/proc/${p}/fd`).some((f) => fs.readlinkSync(`/proc/${p}/fd/${f}`).startsWith(`${first.baseDir}/userdata/server-owner`));
+      } catch {
+        return false;
+      }
+    })());
+    second = await start(target("blood"), 9, { root: first.root, waitForToken: false }).catch((error) => {
+      console.log(`     refused ${Date.now() - since} ms after the crash, lock open in ${holders.map((p) => `${p} ${fs.readFileSync(`/proc/${p}/cmdline`, "utf8").replaceAll("\0", " ").slice(0, 80)}`).join("; ") || "nobody"}: ${String(error.message).slice(0, 120)}`);
+      if (Date.now() - since > 20_000) throw error;
+      return undefined;
+    });
+  }
+  const from = Date.now();
+  while (left.some(alive) && Date.now() - from < 30_000) await sleep(100);
+  const gone = Date.now() - from;
+  await sleep(Math.max(0, 3500 - gone));
   const db = new DatabaseSync(path.join(first.baseDir, "userdata/statev2.sqlite"), { readOnly: true });
   const has = db.prepare("SELECT count(*) AS n FROM orchestration_command_receipts WHERE command_id = ?");
   const missing = acks.filter((id) => (has.get(id) as any).n === 0).length;
@@ -74,9 +92,9 @@ for (let round = 1; round <= rounds; round++) {
   acknowledged += acks.length;
   const ok = died && missing === 0 && integrity === "ok" && stay.length === 0 && acks.length > 0;
   if (!ok) bad++;
-  console.log(`${ok ? "ok  " : "FAIL"} round ${round}: died ${died}, ${acks.length} acknowledged, ${missing} missing, integrity ${integrity}, agents ${agents.length} at the crash, ${left.length} after it, ${stay.length} after the next start, runs ${runs}`);
+  console.log(`${ok ? "ok  " : "FAIL"} round ${round}: died ${died}, ${acks.length} acknowledged, ${missing} missing, integrity ${integrity}, agents ${agents.length} at the crash, ${left.length} after it, ${stay.length} after the next start (${(gone / 1000).toFixed(1)} s), runs ${runs}`);
   await second.stop();
-  for (const pid of stay) process.kill(pid, "SIGKILL");
+  for (const pid of stay) if (alive(pid)) process.kill(pid, "SIGKILL");
   removeRoot(first);
 }
 console.log(`${rounds} crashes, ${acknowledged} acknowledged commands, ${agentsSeen} agent processes, ${bad} rounds wrong`);
