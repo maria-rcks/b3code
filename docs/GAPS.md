@@ -216,6 +216,8 @@ method is registered for any of it, so clients get the "not available" defect:
   merged and closed pull requests, `shippedByMergedPr` and `refsRevision` are not ported.
 - **Checkpoint diffs** show every changed file; files a pull or merge only carried in are not left out
   (`listAuthoredPaths`).
+- **Background policy.** Remote refreshes run for every subscriber that wants them; the TypeScript server also waits
+  for a client to report activity (`BackgroundPolicy.shouldRunScopeWork`).
 - **Watching** polls each watched checkout's `HEAD` and index every 250 ms instead of using inotify.
 - **Ref lists** are read on every call; the TypeScript server caches them for up to two minutes.
 - **Worktree removal** is `git worktree remove` and its own refusals. Annexed worktrees and links git leaves behind are
