@@ -102,7 +102,7 @@ export const extraRest = (method: string, at: string, search: URLSearchParams, p
   if (/^actions\/runs\/77\/jobs/.test(rest)) return { total_count: 1, jobs: [checkRun] };
   if (/^actions\/runs\/77$/.test(rest)) return { id: 77, status: "completed", conclusion: "failure" };
   // 4 and 5 are a stack.
-  const layer = (n: number) => { const pr = pulls.find((p) => p.number === n)!; return { number: n, title: `Layer ${n}`, draft: false, state: "open", merged_at: null, head: { ref: pr.head, sha: pr.oid } }; };
+  const layer = (n: number) => { const pr = pulls.find((p) => p.number === n)!; return { number: n, title: `Layer ${n}`, draft: false, state: "open", merged_at: null, head: { ref: pr.head, sha: (globalThis as any).t3Oids?.[n] ?? pr.oid } }; };
   const stack = () => ({ id: 5, number: 4, html_url: `${URL_OF}/stacks/4`, url: `${URL_OF}/stacks/4`, base: { ref: "main" }, pull_requests: [layer(4), layer(5)] });
   if (rest === "stacks") return ["4", "5"].includes(search.get("pull_request") ?? "") ? [stack()] : [];
   if (rest === "stacks/4") return stack();
