@@ -441,8 +441,7 @@ Everything `packages/source-control-bitbucket` does is ported. What differs:
 ## orch_shell
 
 - A client that stops reading is not failed with "The live event buffer is full": its next pull coalesces what it missed.
-- A thread from before pull request lists, whose one link is on a forge with a port in its URL, gets that URL's plain host.
-  TypeScript asks the forge registry. Provider threads created in the same millisecond order by id bytes, not by ICU.
+- Provider threads created in the same millisecond order by id bytes, not by ICU.
 
 ## workflows
 
