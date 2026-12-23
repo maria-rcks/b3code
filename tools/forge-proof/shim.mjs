@@ -6,7 +6,9 @@ import * as path from "node:path";
 
 const program = path.basename(process.argv[1]);
 const argv = process.argv.slice(2);
-const stdin = process.stdin.isTTY ? "" : await new Promise((resolve) => {
+// The TypeScript server leaves an unused stdin open; these two read it only when told to.
+const unread = (program === "fj" || program === "gt") && !argv.includes("-");
+const stdin = unread || process.stdin.isTTY ? "" : await new Promise((resolve) => {
   const chunks = [];
   const done = () => resolve(Buffer.concat(chunks).toString("utf8"));
   process.stdin.on("data", (c) => chunks.push(c)).on("end", done).on("error", done);

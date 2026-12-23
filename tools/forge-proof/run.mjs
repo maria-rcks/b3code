@@ -24,8 +24,16 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), "forge-proof-"));
 const fake = await startFake(dir);
 const cases = JSON.parse(fs.readFileSync(casesFile, "utf8")).filter((c) => c.name.includes(only));
 
-const env = (extra, git) => {
-  const bins = [path.join(here, "bin")];
+// "bins": the only fake CLIs on PATH, for a case about one that is not installed.
+const onlyBins = (names) => {
+  const bin = path.join(dir, `bins-${names.join("-")}`);
+  fs.mkdirSync(bin, { recursive: true });
+  for (const name of names) if (!fs.existsSync(path.join(bin, name))) fs.symlinkSync(path.join(here, "shim.mjs"), path.join(bin, name));
+  return bin;
+};
+
+const env = (extra, git, names) => {
+  const bins = [names ? onlyBins(names) : path.join(here, "bin")];
   if (git) {
     const gitBin = path.join(dir, "gitbin");
     fs.mkdirSync(gitBin, { recursive: true });
@@ -42,9 +50,9 @@ const env = (extra, git) => {
 };
 
 // The TypeScript driver reads one case per line and answers one line; the Blood one runs once per case.
-const tsDriver = (extra, git) => {
+const tsDriver = (extra, git, bins) => {
   const script = path.join(checkout, "packages", PACKAGES[host], "forge-proof.ts");
-  const child = cp.spawn(process.execPath, [script], { env: env(extra, git), cwd: path.dirname(script), stdio: ["pipe", "pipe", "inherit"] });
+  const child = cp.spawn(process.execPath, [script], { env: env(extra, git, bins), cwd: path.dirname(script), stdio: ["pipe", "pipe", "inherit"] });
   const lines = readline.createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   return {
     async run(input) {
@@ -60,9 +68,9 @@ const tsDriver = (extra, git) => {
   };
 };
 
-const bloodRun = (input, extra, git) =>
+const bloodRun = (input, extra, git, bins) =>
   new Promise((resolve) => {
-    const child = cp.execFile(binary, [], { env: env(extra, git), timeout: 30_000, maxBuffer: 1 << 26 }, (error, stdout, stderr) => {
+    const child = cp.execFile(binary, [], { env: env(extra, git, bins), timeout: 30_000, maxBuffer: 1 << 26 }, (error, stdout, stderr) => {
       const line = stdout.split("\n").find((l) => l.startsWith("RESULT "));
       resolve(line ? JSON.parse(line.slice(7)) : { crashed: `${error?.message ?? ""}${stderr}`.slice(-2000) });
     });
@@ -95,7 +103,7 @@ let failed = 0;
 let n = 0;
 for (const c of cases) {
   const extra = c.env ?? {};
-  const key = JSON.stringify([extra, !!c.git]);
+  const key = JSON.stringify([extra, !!c.git, c.bins ?? null]);
   const sides = {};
   for (const side of binary ? ["ts", "blood"] : ["ts"]) {
     const base = path.join(dir, `case-${n++}`);
@@ -113,9 +121,9 @@ for (const c of cases) {
     fake.load(c.replies ?? []);
     let result;
     if (side === "ts") {
-      if (!drivers.has(key)) drivers.set(key, tsDriver(extra, c.git));
+      if (!drivers.has(key)) drivers.set(key, tsDriver(extra, c.git, c.bins));
       result = await drivers.get(key).run(input);
-    } else result = await bloodRun(input, extra, c.git);
+    } else result = await bloodRun(input, extra, c.git, c.bins);
     sides[side] = compared(ordered(canon(scrub({ result, requests: heard(fake.log(), c), ...(c.after ? { after: shell(c.after, cwd, extra) } : {}) }, cwd)), c), c);
   }
   if (!binary) {

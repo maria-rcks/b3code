@@ -624,3 +624,17 @@ The native resource monitor is replaced by reading `/proc` in the server.
   TypeScript interrupts them.
 - **Answer shapes** are checked against the operations' result schemas in a compact form: an actor or check named with a
   known `__typename` but missing that type's fields passes as another type, where the TypeScript refuses the answer.
+
+## forge_forgejo
+
+Every operation of `packages/source-control-forgejo` is ported and compared (`tools/forge-proof/run.sh forgejo`). What differs:
+
+- **Transport failure codes.** TypeScript puts Node's code in the text of an fj API failure. `forge.Net` keeps no code, so
+  an untrusted certificate always reads `UNABLE_TO_VERIFY_LEAF_SIGNATURE`, an unreachable server `ECONNREFUSED`, a failed
+  lookup `ENOTFOUND` and a cut connection `UND_ERR_SOCKET`. Only the last one is compared. A code on `forge.NetError` would fix it.
+- **Plain HTTP servers** are not compared end to end: Node tunnels `http://` through the proxy and the fake only speaks TLS in a tunnel.
+- **A CLI that is present but cannot start** reads as not installed, without TypeScript's advice for a binary built for
+  another CPU (macOS). `forge.CliError.Missing` does not tell the two apart.
+- **Windows** locations of fj's key file.
+- **Discovery** runs `fj version` before fj's sign-in check instead of beside it, and skips the check when the version fails.
+- **The server-wide limit of four host CLIs at once** (`VcsProcess`) does not exist in Blood; one call makes at most four reads at a time.
