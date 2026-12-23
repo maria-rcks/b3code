@@ -48,7 +48,7 @@ const session = (context, name, steps) => async () => {
       }
       const argv = step.argv.map((a) => a.replace(/<(\w+)>/g, (_, k) => vars[k] ?? `<${k}>`));
       const result = await context.run(step.by ?? side, argv, { ...step, cwd: step.cwd });
-      if (step.keep) step.keep(vars, result.stdout);
+      if (step.keep) step.keep(vars, result.stdout, result.stderr);
       results[side].push({ name: `${name}: ${quote(step.argv)}`, result });
     }
   }
@@ -120,8 +120,9 @@ const verification = (thumbprint) => {
   return `${code.slice(0, 4)}-${code.slice(4)}`.toLowerCase();
 };
 
-const id = (key, at = 0) => (vars, out) => (vars[key] = [...out.matchAll(/[0-9a-f]{8}-[0-9a-f-]{27}/g)][at]?.[0]);
-const replay = ["--provider", "replay", "--model", "replay"];
+const id = (key) => (vars, out) => (vars[key] = /(mcp:)?[0-9a-f]{8}-[0-9a-f-]{27}/.exec(out)?.[0]);
+const pause = (ms) => () => new Promise((resolve) => setTimeout(resolve, ms));
+const replay = ["--provider", "devReplay", "--model", "multi-turn"];
 
 /** Threads of the Replay (dev) provider, so no agent and no account is involved. */
 const threadSteps = (context) => {
@@ -154,7 +155,7 @@ const threadSteps = (context) => {
     step(["thread", "start", project, "  ", ...at]),
     step(["thread", "start", project, "-", ...at], { stdin: "" }),
     step(["thread", "start", project, "hi", "--branch", "b", ...at]),
-    step(["thread", "start", project, "hi", "--provider", "replay", ...at]),
+    step(["thread", "start", project, "hi", "--provider", "devReplay", ...at]),
     step(["thread", "start", project, "hi", "--option", "a=b", ...at]),
     step(["thread", "start", project, "hi", ...replay, "--option", "a", ...at]),
     step(["thread", "start", project, "hi", ...replay, "--option", "a=1", "--option", "a=2", ...at]),
@@ -166,6 +167,12 @@ const threadSteps = (context) => {
     step(["thread", "start", project, `${"word ".repeat(30)}\nsecond line`, ...replay, "--wait", ...at]),
     step(["thread", "start", ".", "-", ...replay, "--wait", "--json", ...at], { stdin: "from stdin", cwd: project }),
     step(["thread", "start", project, "in a tree", ...replay, "--worktree", "main", "--branch", "t3/made", "--title", "Tree", "--wait", ...at]),
+    step(["thread", "start", project, "ask me", "--provider", "devReplay", "--model", "question", "--wait", ...at], { keep: (vars, out, err) => id("asking")(vars, err) }),
+    step(["thread", "show", "<asking>", ...at]),
+    step(["thread", "start", project, "ask me", "--provider", "devReplay", "--model", "question", "--wait", "--json", ...at]),
+    step(["thread", "start", project, "/compact", ...replay, ...at]),
+    step(["thread", "start", project, "show it", "--provider", "devReplay", "--model", "showcase", "--generate-title", "--json", "--wait", ...at], { keep: id("shown") }),
+    step(["thread", "show", "<shown>", "--json", "--messages", "3", ...at]),
     step(["thread", "send", "<thread>", "again", "--wait", ...at]),
     step(["thread", "send", "<thread>", "again", "--wait", "--json", ...at]),
     step(["thread", "send", "<thread>", "", ...at]),
@@ -183,9 +190,9 @@ const threadSteps = (context) => {
 
 export const groups = {
   async thread(context) {
-    const s = server(context, "ts", 4930);
+    const s = server(context, "ts", 4930, ["--dev-url", "http://localhost:5733"]);
     const none = await session(context, "thread-none", [step(["thread", "list", "--base-dir", "<base>"]), step(["thread", "show", "x", "--json", "--base-dir", "<base>"])])();
-    return [...none, ...(await session(context, "thread-ts", [s.start, ...threadSteps(context), s.stop])())];
+    return [...none, ...(await session(context, "thread-ts", [s.start, pause(8_000), ...threadSteps(context), s.stop])())];
   },
 
   async pair(context) {

@@ -96,7 +96,7 @@ export function normalize(text) {
     .replace(/^ +at .*\n/gm, (line) => (/^ {2}at \["/.test(line) ? line : ""))
     .replace(/ \{\n {2}\[cause\]:[\s\S]*?\n\}(?=\n|$)/g, "")
     .replace(/\n {2}\[cause\]:[\s\S]*?\n\}(?=\n|$)/g, "")
-    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, "<uuid>")
+    .replace(/(\b|%3A)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, "$1<uuid>")
     .replace(/\b\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, "<date>")
     .replace(/(\b|%3D)[23456789A-HJ-NP-Z]{12}\b/g, "$1<token>")
     .replace(/\beyJ[\w-]+\.[\w-]+(\.[\w-]+)?/g, "<bearer>")
