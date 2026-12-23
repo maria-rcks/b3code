@@ -20,6 +20,7 @@ from it.
 | `server` | startup, shutdown, the registry |
 | `db` | one connection to `statev2.sqlite`, its migrations ([DB.md](DB.md)); the engine is `vendor/bsqlite/engine` |
 | `contracts` | the contract's types and codecs ([CONTRACTS.md](CONTRACTS.md)) |
+| `telemetry` | trace files, OTLP export, metrics, diagnostics, product analytics |
 | `example` | the template; not in the registry |
 
 Dependencies point one way: `core` <- `rpc` <- `web` <- `auth` <- `environment` <- `server`, and
@@ -174,6 +175,22 @@ Compiler rules that cost time:
   `rpc.run_workers` does.
 - `view str` in a `const` passes `blood check` and fails `blood build`. Use `str`.
 - `blood check` does not find everything `blood build server.main` does. Build before you push.
+
+## Telemetry
+
+`pkg/telemetry` traces every connection, request and HTTP route. Add to it with what you already have:
+
+```blood
+let s = std.Log.span("git.status", [.Str("git.cwd", cwd)])   // lands inside the request's span
+s.end()                                                       // or .end_with(.Error, [.Str("error", "GitError: no ref")])
+```
+
+A log line written during a request becomes an event of its span, which is what Settings > Diagnostics
+shows. A forked task is not part of its parent's span unless you pass it: `std.Log.span_at(.Info, "", .Some(c.mark.span), name)`.
+Metrics are `telemetry.count(.GitCommands, [.Str("operation", op)])` and `telemetry.observe`. Product events are
+`telemetry.record("feature.used", telemetry.Props.new().text(...))`: closed words and numbers only, never a path, an
+id or text a person wrote. Name the services you use in `needs`; in a test provide `telemetry.Hub.None`
+and `telemetry.Analytics.None`.
 
 ## 4. Database
 

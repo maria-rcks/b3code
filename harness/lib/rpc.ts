@@ -99,12 +99,12 @@ export class Rpc {
     this.ping = setInterval(() => this.write({ _tag: "Ping" }), 5_000);
   }
 
-  /** `url` overrides where the socket goes, e.g. a byte-counting proxy. */
-  static async connect(origin: string, token: string, url = origin): Promise<Rpc> {
+  /** `url` overrides where the socket goes, e.g. a byte-counting proxy; `query` is what a client says about itself. */
+  static async connect(origin: string, token: string, url = origin, query = ""): Promise<Rpc> {
     const ticket = await http(origin, "POST", "/api/auth/websocket-ticket", { token });
     if (!ticket.body?.ticket) throw new Error(`no ws ticket: ${ticket.status} ${JSON.stringify(ticket.body)}`);
     const socket = new WebSocket(
-      `${url.replace(/^http/, "ws")}/ws?orchestrationProtocol=${PROTOCOL}&wsTicket=${encodeURIComponent(ticket.body.ticket)}`,
+      `${url.replace(/^http/, "ws")}/ws?orchestrationProtocol=${PROTOCOL}&wsTicket=${encodeURIComponent(ticket.body.ticket)}${query}`,
     );
     await new Promise((resolve, reject) => {
       socket.addEventListener("open", resolve, { once: true });

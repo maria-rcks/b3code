@@ -1,0 +1,587 @@
+/// The one place spans, log records and metrics come together: what is still open, the bounded queues
+/// between the threads that work and the loops that write, the trace file and the OTLP exporters.
+///
+/// Recording never waits: it takes a lock for the time it needs to move a value into a queue. Encoding,
+/// file writes and the network belong to the loops in `server.blood`. A queue that is full drops what is
+/// new.
+///
+/// All of it is one [[HubState]] behind a handle that `main` opens and gives to the layers. The layers
+/// need next to nothing else on purpose: nearly every layer of the server needs `std.Log`, and Blood
+/// 0.0.19 writes out a layer's needs again at every use, so each one here would be paid thousands of
+/// times over in build time and memory.
+///
+/// Covers [[HubState]], [[open_hub]], [[Hub]], [[Hub.Of]], [[Hub.None]], [[MAX_WAITING]],
+/// [[write_traces]], [[export]], [[export_due]].
+namespace telemetry
+
+/// OTLP items one signal may hold (`OtlpExporter.ts` `maxQueueSize`), and how many go out at once.
+pub const MAX_WAITING: u64 = 2_048
+priv const BATCH: u64 = 1_000
+priv const DISABLED_MS: i64 = 60_000
+priv const MAX_OPEN_SPANS: u64 = 8_192
+priv const MAX_EVENTS: u64 = 128
+
+pub shareable service Hub default Hub.None {
+    fn options() -> Options
+    /// Whether anything is recorded at `level`.
+    fn wants(level: std.log.Level) -> bool
+    /// A new span. It is not kept: whoever ends it calls [[Hub.record]].
+    fn mint(name: str, kind: Kind, parent: Option<std.log.SpanContext>) -> Span
+    /// Lets log events land on this span until it is recorded.
+    fn listen(ctx: std.log.SpanContext)
+    fn record(move d: Done)
+    /// Makes a span this thread's current one, for work that is part of it.
+    fn enter(ctx: std.log.SpanContext)
+    fn leave()
+    fn here() -> Option<std.log.SpanContext>
+    /// Whether a metric recorded now goes anywhere.
+    fn measures() -> bool
+    /// Finished lines for the trace file, from a browser.
+    fn lines(move lines: Vec<str>)
+    fn count(m: Metric, labels: [std.log.Field], by: f64)
+    fn observe(m: Metric, labels: [std.log.Field], ms: f64)
+    fn gauge(m: Metric, value: f64)
+    /// Records waiting for the trace file, and dropped since it last kept up.
+    fn backlog() -> (u64, u64)
+    /// The state itself, for the loops. The caller releases it.
+    fn handle() -> Shared<Mutex<HubState>>
+}
+
+pub layer Hub.None: Hub {
+    fn options() -> Options { Options { trace_file: "" } }
+    fn wants(_level: std.log.Level) -> bool { false }
+    fn mint(name: str, kind: Kind, _parent: Option<std.log.SpanContext>) -> Span {
+        Span { ctx: std.log.SpanContext { trace_id: std.log.TraceId.zero(), span_id: std.log.SpanId.zero(), flags: 0 }, name: name.clone(), kind, start_ns: 0 }
+    }
+    fn listen(_ctx: std.log.SpanContext) {}
+    fn record(move _d: Done) {}
+    fn enter(_ctx: std.log.SpanContext) {}
+    fn leave() {}
+    fn here() -> Option<std.log.SpanContext> { .None }
+    fn measures() -> bool { false }
+    fn lines(move _lines: Vec<str>) {}
+    fn count(_m: Metric, _labels: [std.log.Field], _by: f64) {}
+    fn observe(_m: Metric, _labels: [std.log.Field], _ms: f64) {}
+    fn gauge(_m: Metric, _value: f64) {}
+    fn backlog() -> (u64, u64) { (0, 0) }
+    fn handle() -> Shared<Mutex<HubState>> { new_state(Setup { options: Options { trace_file: "" }, resource: "{}", start_ns: 0 }, 1) }
+}
+
+priv enum Item { Span(Done), Line(str) }
+
+priv struct Tracing {
+    /// SplitMix64's state; see [[next_id]].
+    ids: u64,
+    /// The current spans of each thread, innermost last.
+    current: Map<u64, Vec<std.log.SpanContext>>,
+    open: Map<u64, Span>,
+    /// Log events by the span they belong to. A span is in here from [[Hub.listen]] to its end.
+    events: Map<u64, Vec<Event>>,
+    queue: Vec<Item> = [],
+    bytes: u64 = 0,
+    dropped: u64 = 0,
+    writing: bool = false,
+    told: bool = false,
+}
+
+/// `since` is when the oldest waiting item came, in epoch milliseconds.
+priv struct Outbox { queue: Vec<str> = [], since: i64 = 0, sending: bool = false, disabled_until: i64 = 0, dropped: u64 = 0 }
+priv struct Outboxes { traces: Outbox = Outbox {}, logs: Outbox = Outbox {}, metrics: Outbox = Outbox {} }
+
+/// Fixed when the server starts.
+priv struct Setup { options: Options, resource: str, start_ns: i64 }
+
+pub struct HubState {
+    priv cfg: Setup,
+    priv tracing: Tracing,
+    priv outs: Outboxes = Outboxes {},
+    priv store: Store,
+    /// Opened by the first write, so a server that never records leaves no file. Whoever writes takes it
+    /// out, so nobody waits for the disk behind the lock.
+    priv file: Option<Rotating> = .None,
+}
+
+/// Reads the configuration and opens the state every telemetry layer shares. `allowed` is what a managed
+/// policy says about telemetry.
+pub fn open_hub(info: core.ServerInfo, env: Vec<str>, allowed: bool) -> Shared<Mutex<HubState>> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let text: Option<str> = try std.sys.Fs.read_text(info.paths.settings)
+    let options = provide { core.Config.Of(info.clone(), env.clone()) } { load_options(info.paths.server_trace, text ?? "") }
+    options.relay_tracing = options.relay_tracing && allowed
+    options.settings_file = info.paths.settings.clone()
+    options.address = "${info.host ?? "127.0.0.1"}:${info.port}"
+    let seed: u64 = std.sys.Clock.now()
+    for b in core.random_bytes(8) { seed = (seed << 8 | seed >> 56) ^ b.to_u64() }
+    let resource = resource_json(options.resource, info.mode)
+    new_state(Setup { resource, options, start_ns: std.sys.Clock.wall().ns }, seed)
+}
+
+priv fn new_state(move cfg: Setup, seed: u64) -> Shared<Mutex<HubState>> {
+    let tracing = Tracing { ids: seed, current: Map.new(), open: Map.new(), events: Map.new() }
+    std.sync.Shared.new_mutex<HubState>(HubState { cfg: move cfg, tracing, store: Store.new() })
+}
+
+/// Official release builds will set this; other builds say `dev`.
+pub const RELEASE_CHANNEL: str = "dev"
+
+priv fn operator(attrs: Vec<(str, str)>, key: str) -> Option<str> {
+    for a in attrs { if a.0 == key && !a.1.is_empty() { return .Some(a.1.clone()) } }
+    .None
+}
+
+/// `config.ts` `otlpResource` over `OTEL_RESOURCE_ATTRIBUTES`. The operator's values win for the
+/// instance, the host and the release.
+pub fn resource_json(given: Vec<(str, str)>, mode: core.Mode) -> str needs { std.sys.Fs, std.sys.Random } {
+    let attrs: Vec<Attr> = []
+    let put = [("telemetry.sdk.name", "t3-blood"), ("telemetry.sdk.language", "blood"), ("telemetry.sdk.version", core.SERVER_VERSION)]
+    for p in put { set(mut attrs, text_attr(p.0, p.1)) }
+    for a in given { if a.0 != "service.name" && a.0 != "service.version" { set(mut attrs, text_attr(a.0, a.1)) } }
+    set(mut attrs, text_attr("service.namespace", "t3code"))
+    set(mut attrs, text_attr("service.runtime", "t3-server"))
+    set(mut attrs, text_attr("t3code.server.managed_by", if mode is .Desktop { "desktop" } else { "standalone" }))
+    set(mut attrs, text_attr("service.instance.id", operator(given, "service.instance.id") ?? core.uuid()))
+    set(mut attrs, text_attr("t3code.release.channel", operator(given, "t3code.release.channel") ?? RELEASE_CHANNEL))
+    set(mut attrs, text_attr("deployment.environment.name", operator(given, "deployment.environment.name") ?? (if RELEASE_CHANNEL == "dev" { "development" } else { "production" })))
+    set(mut attrs, text_attr("host.name", operator(given, "host.name") ?? environment.hostname()))
+    set(mut attrs, text_attr("process.runtime.name", "blood"))
+    set(mut attrs, text_attr("process.runtime.version", "0.0.19"))
+    set(mut attrs, text_attr("process.runtime.description", "Blood native"))
+    set(mut attrs, text_attr("service.name", "t3code-server"))
+    set(mut attrs, text_attr("service.version", core.SERVER_VERSION))
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"attributes\":[")
+    put_key_values(mut out, attrs)
+    out.push_str("],\"droppedAttributesCount\":0}")
+    out.to_str() ?? ""
+}
+
+priv fn text_attr(key: str, value: str) -> Attr { Attr { key: key.clone(), value: .Str(value.clone()) } }
+
+pub layer Hub.Of(move st: Shared<Mutex<HubState>>): Hub needs { std.sys.Clock } {
+    fn options() -> Options { std.sync.Shared.with_mutex(st, { mut h => h.cfg.options.clone() }) }
+    fn wants(level: std.log.Level) -> bool { wants_level(st, level) }
+    fn mint(name: str, kind: Kind, parent: Option<std.log.SpanContext>) -> Span { mint_span(st, name, kind, parent, std.sys.Clock.wall().ns) }
+    fn listen(ctx: std.log.SpanContext) { std.sync.Shared.with_mutex(st, { mut h => listen_to(mut h.tracing, ctx) }) }
+    fn record(move d: Done) { std.sync.Shared.with_mutex(st, { mut h => enqueue(mut h, move d) }) }
+    fn enter(ctx: std.log.SpanContext) { std.sync.Shared.with_mutex(st, { mut h => push_current(mut h.tracing, ctx) }) }
+    fn leave() { std.sync.Shared.with_mutex(st, { mut h => pop_current(mut h.tracing) }) }
+    fn here() -> Option<std.log.SpanContext> { std.sync.Shared.with_mutex(st, { mut h => current(h.tracing) }) }
+    fn measures() -> bool { std.sync.Shared.with_mutex(st, { mut h => h.cfg.options.metrics.url.is_some() }) }
+    fn lines(move lines: Vec<str>) { std.sync.Shared.with_mutex(st, { mut h => put_lines(mut h, move lines) }) }
+    fn count(m: Metric, labels: [std.log.Field], by: f64) { count_in(st, m, labels, by) }
+    fn observe(m: Metric, labels: [std.log.Field], ms: f64) {
+        std.sync.Shared.with_mutex(st, { mut h => if h.cfg.options.metrics.url.is_some() { h.store.observe(m, labels, ms) } })
+    }
+    fn gauge(m: Metric, value: f64) {
+        std.sync.Shared.with_mutex(st, { mut h => if h.cfg.options.metrics.url.is_some() { h.store.gauge(m, value) } })
+    }
+    fn backlog() -> (u64, u64) { std.sync.Shared.with_mutex(st, { mut h => (h.tracing.queue.len(), h.tracing.dropped) }) }
+    fn handle() -> Shared<Mutex<HubState>> { st.share() }
+}
+
+priv fn count_in(st: Shared<Mutex<HubState>>, m: Metric, labels: [std.log.Field], by: f64) {
+    std.sync.Shared.with_mutex(st, { mut h => if h.cfg.options.metrics.url.is_some() { h.store.count(m, labels, by) } })
+}
+
+priv fn wants_level(st: Shared<Mutex<HubState>>, level: std.log.Level) -> bool {
+    std.sync.Shared.with_mutex(st, { mut h => level_of(level) >= h.cfg.options.trace_rank })
+}
+
+/// `now` counts only while timing is on.
+priv fn mint_span(st: Shared<Mutex<HubState>>, name: str, kind: Kind, parent: Option<std.log.SpanContext>, now: i64) -> Span {
+    let (trace, span, timed) = std.sync.Shared.with_mutex(st, { mut h =>
+        let ids = draw(mut h.tracing.ids, parent)
+        (ids.0, ids.1, h.cfg.options.trace_timing)
+    })
+    Span {
+        ctx: std.log.SpanContext { trace_id: trace, span_id: span, flags: 1 },
+        parent: match parent { .Some(p) => .Some(p.span_id), .None => .None },
+        name: name.clone(),
+        kind,
+        start_ns: if timed { now } else { 0 },
+    }
+}
+
+pub fn level_of(level: std.log.Level) -> u64 { match level { .Trace => 0, .Debug => 1, .Info => 2, .Warn => 3, .Error => 4 } }
+
+/// A new id, never zero. SplitMix64 visits every 64-bit value once before repeating, and ids need to be
+/// unique, not secret.
+@overflow(wrap)
+priv fn next_id(mut state: u64) -> u64 {
+    state = state + 0x9e37_79b9_7f4a_7c15
+    let z = (state ^ (state >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z = z ^ (z >> 31)
+    if z == 0 { 1 } else { z }
+}
+
+priv fn draw(mut ids: u64, parent: Option<std.log.SpanContext>) -> (std.log.TraceId, std.log.SpanId) {
+    let span = std.log.SpanId.from_u64(next_id(mut ids))
+    if parent is .Some(p) { return (p.trace_id, span) }
+    let high = next_id(mut ids)
+    (std.log.TraceId.from_u64s(high, next_id(mut ids)), span)
+}
+
+priv fn listen_to(mut t: Tracing, ctx: std.log.SpanContext) {
+    if t.events.len() < MAX_OPEN_SPANS { t.events.insert(ctx.span_id.as_u64(), []) }
+}
+
+priv fn push_current(mut t: Tracing, ctx: std.log.SpanContext) {
+    let tid = std.perf.thread_id()
+    if t.current.index_of_opt(tid) is .Some(i) {
+        let all: [Vec<std.log.SpanContext>] = t.current.values_view_mut()
+        all[i].push(ctx)
+    } else {
+        t.current.insert(tid, [ctx])
+    }
+}
+
+priv fn pop_current(mut t: Tracing) {
+    let tid = std.perf.thread_id()
+    let empty = false
+    if t.current.index_of_opt(tid) is .Some(i) {
+        let all: [Vec<std.log.SpanContext>] = t.current.values_view_mut()
+        let _ = try all[i].pop()
+        empty = all[i].is_empty()
+    }
+    if empty { let _ = t.current.remove(tid) }
+}
+
+priv fn current(t: Tracing) -> Option<std.log.SpanContext> {
+    let .Some(stack) = t.current.get_view(std.perf.thread_id()) else { return .None }
+    if stack.is_empty() { .None } else { .Some(stack[stack.len() - 1]) }
+}
+
+priv fn begin_span(mut t: Tracing, move s: Span) -> bool {
+    if t.open.len() >= MAX_OPEN_SPANS { return false }
+    let ctx = s.ctx
+    listen_to(mut t, ctx)
+    push_current(mut t, ctx)
+    t.open.insert(ctx.span_id.as_u64(), move s)
+    true
+}
+
+priv fn end_span(mut h: HubState, ctx: std.log.SpanContext, exit: Exit, fields: [std.log.Field], now: i64) {
+    pop_current(mut h.tracing)
+    let .Some(s) = h.tracing.open.remove(ctx.span_id.as_u64()) else { return }
+    let span = s.clone()
+    for f in fields { set(mut span.attrs, attr(f)) }
+    enqueue(mut h, Done { span, end_ns: if h.cfg.options.trace_timing { now } else { 0 }, exit: exit.clone() })
+}
+
+priv fn note(mut t: Tracing, ctx: std.log.SpanContext, level: std.log.Level, msg: str, fields: [std.log.Field], now: i64) {
+    let .Some(i) = t.events.index_of_opt(ctx.span_id.as_u64()) else { return }
+    let all: [Vec<Event>] = t.events.values_view_mut()
+    if all[i].len() >= MAX_EVENTS { return }
+    let attrs: Vec<Attr> = [attr(f) for f in fields]
+    set(mut attrs, Attr { key: "effect.logLevel", value: .Str(severity(level).to_owned()) })
+    all[i].push(Event { name: msg.clone(), time_ns: now, attrs })
+}
+
+priv fn severity(level: std.log.Level) -> view str { match level { .Trace => "TRACE", .Debug => "DEBUG", .Info => "INFO", .Warn => "WARN", .Error => "ERROR" } }
+
+priv fn weight(attrs: Vec<Attr>) -> u64 {
+    let n: u64 = 0
+    for a in attrs { n += a.key.len() + 8 + (match a.value { .Str(s) => s.len(), _ => 8 }) }
+    n
+}
+
+/// Bytes a record takes in the file, near enough to bound the queue.
+priv fn size_of_done(d: Done) -> u64 {
+    let n = 420 + d.span.name.len() + weight(d.span.attrs) + d.span.links.len() * 90
+    for e in d.events { n += 60 + e.name.len() + weight(e.attrs) }
+    n
+}
+
+/// The waiting records may take this many bytes, whatever the disk does.
+priv fn most_waiting(o: Options) -> u64 { std.num.max(o.trace_max_bytes, 4_194_304) }
+
+priv fn enqueue(mut h: HubState, move d: Done) {
+    let done = move d
+    if h.tracing.events.remove(done.span.ctx.span_id.as_u64()) is .Some(events) { for e in events { done.events.push(e.clone()) } }
+    let bytes = size_of_done(done)
+    put_item(mut h, bytes, .Span(move done))
+}
+
+priv fn put_item(mut h: HubState, bytes: u64, move item: Item) {
+    if h.tracing.bytes + bytes > most_waiting(h.cfg.options) {
+        h.tracing.dropped += 1
+        return
+    }
+    h.tracing.bytes += bytes
+    h.tracing.queue.push(move item)
+}
+
+priv fn put_lines(mut h: HubState, move lines: Vec<str>) {
+    for line in move lines { put_item(mut h, line.len(), .Line(line.clone())) }
+}
+
+priv fn put_out(mut o: Outbox, item: str, now_ms: i64) {
+    if o.queue.len() >= MAX_WAITING {
+        o.dropped += 1
+        return
+    }
+    if o.queue.is_empty() { o.since = now_ms }
+    o.queue.push(item.clone())
+}
+
+/// A log message: an OTLP record when logs are exported, else an event on the span it belongs to.
+priv fn log_to(st: Shared<Mutex<HubState>>, level: std.log.Level, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field], now: i64) {
+    let (exported, on) = std.sync.Shared.with_mutex(st, { mut h =>
+        (h.cfg.options.logs.url.is_some(), if ctx.is_some() { ctx } else { current(h.tracing) })
+    })
+    if exported {
+        let record = log_json(level, on, msg, fields, now)
+        std.sync.Shared.with_mutex(st, { mut h => put_out(mut h.outs.logs, record, now / 1_000_000) })
+    } else if on is .Some(c) {
+        std.sync.Shared.with_mutex(st, { mut h => note(mut h.tracing, c, level, msg, fields, now) })
+    }
+}
+
+/// An OTLP log record as `OtlpLogger.ts` writes it.
+priv fn log_json(level: std.log.Level, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field], now: i64) -> str {
+    let name: view str = match level { .Trace => "Trace", .Debug => "Debug", .Info => "Info", .Warn => "Warn", .Error => "Error" }
+    let out = std.bytes.Bytes.with_capacity(400)
+    out.push_str("{\"severityNumber\":${level.severity()},\"severityText\":\"$name\",\"timeUnixNano\":\"$now\",\"observedTimeUnixNano\":\"$now\",\"attributes\":[")
+    put_key_values(mut out, [attr(f) for f in fields])
+    out.push_str("],\"body\":{\"stringValue\":${std.json.encode<str>(msg)}},\"droppedAttributesCount\":0")
+    if ctx is .Some(c) { out.push_str(",\"traceId\":\"${c.trace_id.to_hex()}\",\"spanId\":\"${c.span_id.to_hex()}\"") }
+    out.push_byte('}')
+    redact_credentials(out.to_str() ?? "")
+}
+
+priv fn take_items(mut t: Tracing) -> Option<Vec<Item>> {
+    if t.queue.is_empty() { return .None }
+    t.bytes = 0
+    .Some(std.mem.take(mut t.queue))
+}
+
+/// Encodes and writes every record that waits, in chunks that fit one file. One caller at a time;
+/// another finds nothing to do. Returns what the log should say about it.
+pub fn write_traces() -> Vec<str> needs { Hub, std.sys.Fs, std.sys.Clock } {
+    let st = Hub.handle()
+    defer std.sync.Shared.release_mutex(move st)
+    write_all(st)
+}
+
+priv fn write_all(st: Shared<Mutex<HubState>>) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let mine: Option<Options> = std.sync.Shared.with_mutex(st, { mut h =>
+        if h.tracing.writing || h.tracing.queue.is_empty() {
+            Option<Options>.None
+        } else {
+            h.tracing.writing = true
+            .Some(h.cfg.options.clone())
+        }
+    })
+    let .Some(o) = mine else { return [] }
+    let lost: u64 = 0
+    while std.sync.Shared.with_mutex(st, { mut h => take_items(mut h.tracing) }) is .Some(items) { lost += write_items(st, o, items) }
+    let (told, dropped) = std.sync.Shared.with_mutex(st, { mut h =>
+        h.tracing.writing = false
+        h.tracing.dropped += lost
+        (h.tracing.told, h.tracing.dropped)
+    })
+    if dropped > 0 && !told {
+        std.sync.Shared.with_mutex(st, { mut h => h.tracing.told = true })
+        return ["Trace writer could not keep up, dropping records until it recovers"]
+    }
+    if told && lost == 0 {
+        std.sync.Shared.with_mutex(st, { mut h => h.tracing.told = false; h.tracing.dropped = 0 })
+        return ["Trace writes recovered"]
+    }
+    []
+}
+
+/// Returns how many records were lost to a failing disk.
+priv fn write_items(st: Shared<Mutex<HubState>>, o: Options, items: Vec<Item>) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let chunk = std.bytes.Bytes.with_capacity(65_536)
+    let held: u64 = 0
+    let lost: u64 = 0
+    let failing = false
+    let sampled = o.trace_timing && o.trace_rank >= 2
+    let now_ms = core.now_ms()
+    for i in 0..items.len() {
+        let line = ""
+        match items[i] {
+            .Line(text) => line = text.clone()
+            .Span(d) => {
+                if o.traces.url.is_some() {
+                    let span = otlp_span(d)
+                    std.sync.Shared.with_mutex(st, { mut h => put_out(mut h.outs.traces, span, now_ms) })
+                }
+                if sampled && is_routine(d) { continue }
+                line = trace_line(d)
+            }
+        }
+        if line.len() > o.trace_max_bytes { continue }
+        if chunk.len() > 0 && (chunk.len() + line.len() > o.trace_max_bytes || chunk.len() > 1_048_576) {
+            // After a failure the rest is dropped, or a full disk would build an ever-growing backlog.
+            if failing || !append(st, o, chunk) { lost += held; failing = true }
+            chunk.clear()
+            held = 0
+        }
+        chunk.push_str(line)
+        held += 1
+    }
+    if held > 0 && (failing || !append(st, o, chunk)) { lost += held }
+    lost
+}
+
+/// Only the one writer calls this.
+priv fn append(st: Shared<Mutex<HubState>>, o: Options, chunk: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let held = std.sync.Shared.with_mutex(st, { mut h => std.mem.replace(mut h.file, .None) })
+    if held.is_none() { held = try open_rotating(o.trace_file, o.trace_max_bytes, o.trace_max_files) }
+    let .Some(r) = move held else { return false }
+    let done = (try r.write(chunk)).is_ok()
+    std.sync.Shared.with_mutex(st, { mut h => h.file = .Some(move r) })
+    done
+}
+
+priv fn box_of(mut o: Outboxes, w: Which, f: (mut Outbox) -> ()) {
+    match w { .Traces => f(mut o.traces), .Logs => f(mut o.logs), .Metrics => f(mut o.metrics) }
+}
+
+/// `true` when this caller now owns the signal's exporter.
+priv fn claim(st: Shared<Mutex<HubState>>, w: Which) -> bool {
+    std.sync.Shared.with_mutex(st, { mut h =>
+        let mine = false
+        box_of(mut h.outs, w) { mut b =>
+            if !b.sending { b.sending = true; mine = true }
+        }
+        mine
+    })
+}
+
+/// The next request's body, or `.None` when nothing waits or the signal is switched off for now.
+priv fn next_body(st: Shared<Mutex<HubState>>, w: Which) -> Option<str> needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    std.sync.Shared.with_mutex(st, { mut h => body_from(mut h, w, now) })
+}
+
+priv fn body_from(mut h: HubState, w: Which, now: i64) -> Option<str> {
+    let batch: Vec<str> = []
+    let off = false
+    box_of(mut h.outs, w) { mut b =>
+        off = b.disabled_until > now / 1_000_000
+        if !off { batch = take_front(mut b.queue) }
+    }
+    if off { return .None }
+    if w is .Metrics { return .Some(metrics_json(h.store, h.cfg.resource, h.cfg.start_ns, now)) }
+    if batch.is_empty() { return .None }
+    let joined = std.text.join(batch, ",")
+    let scope = "{\"name\":\"t3-blood\",\"version\":\"${core.SERVER_VERSION}\"}"
+    .Some(if w is .Traces {
+        "{\"resourceSpans\":[{\"resource\":${h.cfg.resource},\"scopeSpans\":[{\"scope\":$scope,\"spans\":[$joined]}]}]}"
+    } else {
+        "{\"resourceLogs\":[{\"resource\":${h.cfg.resource},\"scopeLogs\":[{\"scope\":$scope,\"logRecords\":[$joined]}]}]}"
+    })
+}
+
+priv fn take_front(mut queue: Vec<str>) -> Vec<str> {
+    if queue.len() <= BATCH { return std.mem.take(mut queue) }
+    let rest: Vec<str> = queue.slice(BATCH, queue.len())
+    queue.truncate(BATCH)
+    std.mem.replace(mut queue, rest)
+}
+
+/// Sends what waits for one signal. `until` is a deadline in epoch milliseconds for the last export of
+/// all: each batch gets a single attempt then. Returns what the log should say about it.
+pub fn export(w: Which, until: Option<i64> = .None) -> Vec<str> needs { Hub, Wire, std.sys.Clock } {
+    let st = Hub.handle()
+    defer std.sync.Shared.release_mutex(move st)
+    drain(st, w, until)
+}
+
+/// The export interval starts with the first item that waits; a whole batch goes out at once.
+pub fn export_due(w: Which) -> Vec<str> needs { Hub, Wire, std.sys.Clock } {
+    let st = Hub.handle()
+    defer std.sync.Shared.release_mutex(move st)
+    let now = core.now_ms()
+    let due = std.sync.Shared.with_mutex(st, { mut h =>
+        let ready = false
+        let wait = h.cfg.options.export_ms.to_i64()
+        box_of(mut h.outs, w) { mut b => ready = b.queue.len() >= BATCH || (!b.queue.is_empty() && now - b.since >= wait) }
+        ready
+    })
+    if due { drain(st, w, .None) } else { [] }
+}
+
+/// A batch that fails for good switches the signal off for a minute and drops what waits, so a dead
+/// collector costs one request a minute.
+priv fn drain(st: Shared<Mutex<HubState>>, w: Which, until: Option<i64>) -> Vec<str> needs { Wire, std.sys.Clock } {
+    let signal = std.sync.Shared.with_mutex(st, { mut h => h.cfg.options.signal(w) })
+    let .Some(url) = signal.url else { return [] }
+    if !claim(st, w) { return [] }
+    let said: Vec<str> = []
+    while next_body(st, w) is .Some(body) {
+        let request = export_request(signal, w, url, body)
+        if !deliver(st, mut request, w, until) {
+            let from = core.now_ms() + DISABLED_MS
+            std.sync.Shared.with_mutex(st, { mut h => box_of(mut h.outs, w) { mut b => b.queue.clear(); b.disabled_until = from } })
+            said.push("Disabling exporter for 60 seconds")
+            break
+        }
+        // One snapshot per run; the other signals go on until nothing waits.
+        if w is .Metrics { break }
+    }
+    std.sync.Shared.with_mutex(st, { mut h => box_of(mut h.outs, w) { mut b => b.sending = false } })
+    said
+}
+
+priv fn export_request(signal: Signal, w: Which, url: str, body: str) -> Post {
+    let label = match w { .Traces => "OtlpTracer", .Metrics => "OtlpMetrics", .Logs => "OtlpLogger" }
+    let agent = "OTel-OTLP-Exporter-t3-blood-$label/${core.SERVER_VERSION}"
+    let headers: Vec<(str, str)> = []
+    let named = false
+    for h in signal.headers {
+        if lower(h.0) == "user-agent" { headers.push((h.0.clone(), "${h.1} $agent")); named = true } else { headers.push(h.clone()) }
+    }
+    if !named { headers.push(("user-agent", agent)) }
+    Post {
+        url: url.clone(),
+        headers,
+        content_type: if signal.protobuf { "application/x-protobuf" } else { "application/json" },
+        body: if signal.protobuf { to_protobuf(w, body) ?? [] } else { std.bytes.of_str(body) },
+        timeout_ms: 30_000,
+    }
+}
+
+priv fn may_retry(status: u16) -> bool { status == 408 || status == 429 || status == 500 || (status >= 502 && status <= 504) }
+
+/// One request, tried again up to three times while the failure looks temporary.
+priv fn deliver(st: Shared<Mutex<HubState>>, mut request: Post, w: Which, until: Option<i64>) -> bool needs { Wire, std.sys.Clock } {
+    let tries: u64 = if until.is_some() { 1 } else { 4 }
+    for i in 0..tries {
+        let wait: u64 = 1_000
+        let again = true
+        let reason = "transport"
+        if until is .Some(at) {
+            let left = at - std.sys.Clock.wall().ns / 1_000_000
+            if left <= 0 { return false }
+            request.timeout_ms = left.to_u64()
+        }
+        match (try Wire.post(request)) {
+            .Ok(r) => {
+                if r.status >= 200 && r.status < 300 { return true }
+                reason = "status_${r.status}"
+                again = may_retry(r.status)
+                if r.status == 429 { wait = r.retry_after_ms ?? 5_000 }
+            }
+            .Err(_) => {}
+        }
+        count_in(st, .ExportFailures, [.Str("signal", w.name()), .Str("reason", reason)], 1.0)
+        if !again || i + 1 == tries || !nap(wait) { return false }
+    }
+    false
+}
+
+/// Sleeps in short steps; `false` when the server is stopping.
+priv fn nap(ms: u64) -> bool needs { std.sys.Clock } {
+    let left = ms
+    while left > 0 {
+        if std.tasks.scope_cancelled() { return false }
+        let step = std.num.min(left, 50)
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        left -= step
+    }
+    !std.tasks.scope_cancelled()
+}

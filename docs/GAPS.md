@@ -16,7 +16,7 @@
 - **`serve` output.** `serve` prints the pairing URL but no QR code or app link. The flags are parsed into
   `core.ServerInfo`; what each one does is the server's part.
 - **Startup.** No older-service check, legacy-owner check, expired-upload sweep, no-copy-on-write
-  mark, tracing, OTLP export, analytics or `anonymous-id`. The lock file is not watched for being replaced.
+  mark. The lock file is not watched for being replaced.
 - **Machine kind and label** are detected on Linux only.
 
 ## t3cli (the command line)
@@ -911,3 +911,33 @@ TypeScript testkit to run. What is missing:
 - **After sign-out** the limits disappear at once. TypeScript shows the old account's until its next health check.
 - **Sorting** subagents with the same start by name compares digits as numbers and letters by code point, not by locale.
 - **Times without an offset** in the agent's records count as unreadable; JavaScript reads them as local time.
+## telemetry
+
+`harness/telemetry/compare.ts` proves the formats against the TypeScript server. What differs or is missing:
+
+- **Analytics is off unless `T3CODE_TELEMETRY_HOST` is set**, on purpose: this is a development build, and the TypeScript
+  dev build would send to the public ingest from every machine it runs on. A release build sets
+  `telemetry.RELEASE_CHANNEL`, and then the TypeScript rules apply unchanged.
+- **Who records what.** Requests, connections, HTTP routes, `server.boot.heartbeat`, `install.owner_observed`,
+  `client.thread.started`, `client.turn.requested` and `feature.used` are recorded. Provider turns, runs, delegated tasks
+  and tool calls are not: `telemetry.TurnAnalytics` and `telemetry.tool_call_props` build their events and wait for their
+  callers in `orch_run` and `mcp`. So do the `Metric`s for commands, effects, provider turns, runs, git, terminals,
+  webhooks and secrets.
+- **A command sent again after a restart** counts twice. The TypeScript server knows it was a replay; here only the ids
+  seen since the start are known, because the answer on the wire does not say.
+- **SQL spans.** The TypeScript server traces every statement and samples the fast ones. `db` has no hook for it.
+- **Spans inside a request** exist only where a package opens one with `std.Log.span`; the TypeScript server has one per
+  service call.
+- **The WebSocket's span** has no user agent, and no HTTP span has `client.address`: `pkg/http` does not say who connected.
+  Requests refused before a route runs (failed upgrades, 404s from the router, bodies over the limit) have no span.
+- **Event loop monitor, heap attribution, heap snapshots.** They watch Node's one loop and V8's heap. There is no
+  counterpart for the socket reactor, so `eventLoopStall` is never reported to a client that reconnects.
+- **`service.name` stays, the SDK's own names do not:** resources say `telemetry.sdk.name` `t3-blood` and
+  `process.runtime.name` `blood`, and the instrumentation scope is `t3-blood`, not `effect`.
+- **Invalid values** of `T3CODE_OTLP_HEADERS` and the number variables are logged and ignored; the TypeScript server
+  refuses to start.
+- **The desktop's late consent.** With `T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING=1` analytics stays off for the life of the
+  process, because nothing here reads the login shell's answer later.
+- **Memory and CPU gauges** read `/proc`, so they are Linux only.
+- **Model names** come from a copy of the bundled manifest in `pkg/telemetry/models.blood`; regenerate it when
+  `model-manifest.json` changes.

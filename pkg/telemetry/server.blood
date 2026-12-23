@@ -1,0 +1,424 @@
+/// How telemetry joins the server: it watches every connection, request and HTTP route, answers the two
+/// diagnostics methods and the browser's trace endpoint, fills the observability part of the server
+/// config, and runs the loops that write and send.
+///
+/// `main` opens the state (`open_hub`, `open_analytics`, `open_reports`) and provides `Tap`, `Hub.Of`,
+/// `Analytics.Of` and `TurnAnalytics.Of` over it; everything else is in [[Live]].
+///
+/// Covers [[Watch]], [[Telemetry.Rpc]], [[Telemetry.Http]], [[Telemetry.Contrib]], [[run]],
+/// [[HttpSpan]], [[open_http]], [[finish]], [[Live]].
+namespace telemetry
+
+priv fn zero(c: std.log.SpanContext) -> bool { !c.is_valid() }
+
+/// Reading the diagnostics must not add to them.
+priv fn is_traced(m: contracts.RpcMethod) -> bool {
+    match m { .ServerGetTraceDiagnostics | .ServerGetProcessDiagnostics | .ServerGetProcessResourceHistory | .ServerSignalProcess => false, _ => true }
+}
+
+priv const OK_EXIT: str = "{\"_tag\":\"Success\""
+/// Room for an error worth reading; a bigger failure is cut to its kind.
+priv const MAX_CAUSE: u64 = 65_536
+
+/// What a request's answer says about how it ended. A cause is `Tag: message`.
+pub fn exit_of(answer: str) -> Exit {
+    if answer.starts_with(OK_EXIT) { return .Success }
+    let failed: Exit = .Failure { cause: "Error: The request failed." }
+    if answer.len() > MAX_CAUSE { return failed }
+    let read = try std.json.Value.parse(answer)
+    let .Ok(v) = read else { return failed }
+    let .Some(causes) = v.get_view("cause") else { return failed }
+    let .Some(first) = causes.at_view(0) else { return failed }
+    let one = first.to_owned()
+    match str_in(one, "_tag") {
+        "Interrupt" => .Interrupted { cause: "InterruptError: All fibers interrupted without error" }
+        "Fail" => {
+            let .Some(error) = one.get_view("error") else { return failed }
+            let e = error.to_owned()
+            let tag = str_in(e, "_tag")
+            let message = str_in(e, "message")
+            if tag.is_empty() { tag = "Error" }
+            .Failure { cause: if message.is_empty() { tag } else { "$tag: $message" } }
+        }
+        "Die" => .Failure { cause: "Error: ${str_in(one, "defect")}" }
+        _ => failed
+    }
+}
+
+pub fn outcome(e: Exit) -> str { match e { .Success => "success", .Interrupted { .. } => "interrupt", .Failure { .. } => "failure" } }
+
+pub layer Watch: rpc.Observer needs { Hub, Analytics, TurnAnalytics, std.sys.Clock, std.Log } {
+    fn connected(_session: core.Session, query: str) -> rpc.Mark {
+        Analytics.owners(client_owners(query), "client")
+        mark(Hub.mint("GET", .Server, .None))
+    }
+    fn disconnected(conn: rpc.Mark, query: str) {
+        let attrs: Vec<Attr> = [text_attr("http.route", "/ws"), text_attr("http.request.method", "GET")]
+        put_url(mut attrs, "http", Hub.options().address, "/ws", query)
+        attrs.push(Attr { key: "http.response.status_code", value: .Int(101) })
+        let end_ns = std.sys.Clock.wall().ns
+        if conn.at_ns > 0 { Hub.record(Done { span: Span { ctx: conn.span, name: "GET", kind: .Server, start_ns: conn.at_ns, attrs }, end_ns }) }
+    }
+    fn began(_conn: rpc.Mark, method: contracts.RpcMethod) -> rpc.Mark {
+        if !is_traced(method) || !Hub.wants(.Info) { return rpc.Mark { at_ns: std.sys.Clock.wall().ns } }
+        let m = mark(Hub.mint("", .Internal, .None))
+        Hub.listen(m.span)
+        m
+    }
+    fn ended(conn: rpc.Mark, request: rpc.Mark, method: contracts.RpcMethod, exit: str) {
+        let end_ns = std.sys.Clock.wall().ns
+        let how = exit_of(exit)
+        if exit.contains("\"_tag\":\"Die\"") && how is .Failure { cause } {
+            std.Log.log(.Error, "", "Unhandled defect", [.Str("rpc.method", method.name()), .Str("cause", cause)], if zero(request.span) { .None } else { .Some(request.span) })
+        }
+        if Hub.measures() {
+            // A clock set back must not make a request take less than nothing.
+            Hub.observe(.RpcDuration, [.Str("method", method.name())], std.num.max(end_ns - request.at_ns, 0).to_f64() / 1_000_000.0)
+            Hub.count(.RpcRequests, [.Str("method", method.name()), .Str("outcome", outcome(how))], 1.0)
+        }
+        if zero(request.span) { return }
+        let attrs: Vec<Attr> = [text_attr("rpc.transport", "websocket"), text_attr("rpc.system", "effect-rpc"), text_attr("rpc.method", method.name()), text_attr("rpc.aggregate", aggregate(method))]
+        // Its own trace, linked to the connection's: one trace for a whole connection outgrows what
+        // collectors take.
+        let links: Vec<std.log.SpanContext> = if zero(conn.span) { [] } else { [conn.span] }
+        Hub.record(Done { span: Span { ctx: request.span, name: "ws.rpc.${method.name()}", start_ns: request.at_ns, attrs, links }, end_ns, exit: how })
+    }
+    fn accepted(method: contracts.RpcMethod, payload: str, query: str, exit: str) {
+        let launch = method == .OrchestrationLaunchThread
+        if !(launch || method == .OrchestrationDispatchCommand) || !Analytics.on() { return }
+        // A resumed launch retries one already counted. The flag is the answer's last field but one.
+        if launch && exit[exit.floor_char_boundary(exit.len().saturating_sub(64))..exit.len()].contains("\"resumed\":true") { return }
+        TurnAnalytics.accepted(method, payload, query)
+    }
+    fn running(c: rpc.Call, first: bool) {
+        if !zero(c.mark.span) { Hub.enter(c.mark.span) }
+        if first && Analytics.on() && method_feature(c.method, c.payload) is .Some(f) { feature_used(f, c.query) }
+    }
+    fn ran(c: rpc.Call) { if !zero(c.mark.span) { Hub.leave() } }
+}
+
+priv fn mark(s: Span) -> rpc.Mark { rpc.Mark { span: s.ctx, at_ns: s.start_ns } }
+
+/// Query values that are credentials, under any spelling Effect or T3 Code redacts.
+priv fn is_secret_name(name: str) -> bool {
+    match lower(name) {
+        "x-amz-signature" | "x-amz-credential" | "x-amz-security-token" | "awsaccesskeyid" | "signature" | "sig" | "x-goog-signature" | "wsticket" | "dpop" | "token"
+            | "pairingurl" | "code" | "state" | "challenge" | "access_token" | "api_key" | "apikey" | "key" | "x-goog-credential" => true,
+        _ => false,
+    }
+}
+
+pub fn redact_query(query: str) -> str {
+    let out: Vec<str> = []
+    for part in query.split("&") {
+        let cut: Option<u64> = try part.find("=")
+        match cut {
+            .Some(eq) => {
+                let name = ""
+                std.enc.push_percent_decode_form_lossy(mut name, part[0..eq])
+                if is_secret_name(name) { out.push("${part[0..eq + 1]}REDACTED") } else { out.push(part.clone()) }
+            }
+            .None => out.push(part.clone())
+        }
+    }
+    std.text.join(out, "&")
+}
+
+/// `url.*` and `server.*` as Effect's HTTP tracer names them.
+priv fn put_url(mut attrs: Vec<Attr>, scheme: str, host: str, path: str, query: str) {
+    let q = redact_query(query)
+    attrs.push(text_attr("url.full", "$scheme://$host$path${if q.is_empty() { "" } else { "?$q" }}"))
+    attrs.push(text_attr("url.path", path))
+    if !q.is_empty() { attrs.push(text_attr("url.query", q)) }
+    attrs.push(text_attr("url.scheme", scheme))
+    let name = host.clone()
+    let port: Option<i64> = .None
+    if (try std.text.rfind(host, ":")) is .Ok(at) && !host.ends_with("]") {
+        name = host[0..at].clone()
+        port = try std.num.parse_i64(host[at + 1..host.len()])
+    }
+    attrs.push(text_attr("server.address", name))
+    if port is .Some(n) { attrs.push(Attr { key: "server.port", value: .Int(n) }) }
+}
+
+/// The span of one HTTP request, on the thread that answers it.
+pub struct HttpSpan { span: Option<Span> }
+
+/// The endpoint a browser posts its spans to. It is not traced: it would add more than it brings.
+pub const TRACES_PATH: str = "/api/observability/v1/traces"
+
+/// Opens the span of a request to `route`, under the caller's trace when it sent one.
+pub fn open_http(req: http.Request, route: str) -> HttpSpan needs { Hub } {
+    if route == TRACES_PATH || !Hub.wants(.Info) { return HttpSpan { span: .None } }
+    let parent: Option<std.log.SpanContext> = match req.header("traceparent") { .Some(h) => std.log.parse_traceparent(h.trim()), .None => .None }
+    let method = http.method_name(req.method())
+    let span = Hub.mint(method, .Server, parent)
+    let attrs: Vec<Attr> = [text_attr("http.route", route), text_attr("http.request.method", method)]
+    put_url(mut attrs, "http", req.header("host") ?? "localhost", std.bytes.to_str(req.path()) ?? "", std.bytes.to_str(req.query()) ?? "")
+    if req.header("user-agent") is .Some(agent) { attrs.push(text_attr("user_agent.original", agent)) }
+    span.attrs = attrs
+    Hub.listen(span.ctx)
+    Hub.enter(span.ctx)
+    HttpSpan { span: .Some(span) }
+}
+
+/// Ends it. `status` is the answer's; a stream counts as answered when it opens.
+pub fn HttpSpan.close(move s: HttpSpan, status: u16) needs { Hub, std.sys.Clock } {
+    let .Some(span) = s.span else { return }
+    Hub.leave()
+    let done = Done { span: span.clone(), end_ns: std.sys.Clock.wall().ns }
+    done.span.attrs.push(Attr { key: "http.response.status_code", value: .Int(status.to_i64()) })
+    if status >= 500 { done.exit = .Failure { cause: "HttpServerError: The request was answered with $status." } }
+    Hub.record(move done)
+}
+
+/// An endpoint as settings.json has it, credentials included. Read from the file: the settings service
+/// would be one more thing every layer above this one needs.
+priv fn saved_endpoint(w: Which) -> str needs { Hub, std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(Hub.options().settings_file)
+    saved_url(text ?? "", w)
+}
+
+/// `server.getTraceDiagnostics` and `server.checkOtlpEndpoint`.
+pub layer Telemetry.Rpc: rpc.Methods needs { rpc.Methods, Hub, Wire, std.sys.Fs, std.sys.Clock, std.Log } {
+    fn list(mut out: rpc.Table) {
+        out.add(.ServerGetTraceDiagnostics, .Slow)
+        out.add(.ServerCheckOtlpEndpoint, .Slow)
+        rpc.Methods.list(mut out)
+    }
+    fn call(c: rpc.Call) -> rpc.Exit {
+        match c.method {
+            .ServerGetTraceDiagnostics => {
+                // What still waits for its window belongs in the answer.
+                tell(write_traces())
+                rpc.Exit.ok(diagnose(Hub.options(), core.now_ms()))
+            }
+            .ServerCheckOtlpEndpoint => match (try c.input<contracts.OtlpEndpointCheckInput>()) {
+                .Err(bad) => bad.exit()
+                .Ok(input) => {
+                    let w: Which = match input.signal { .Traces => .Traces, .Metrics => .Metrics, .Logs => .Logs }
+                    rpc.Exit.ok(check_endpoint(Hub.options(), w, input.url, saved_endpoint(w)))
+                }
+            }
+            _ => rpc.Methods.call(c)
+        }
+    }
+    fn open(c: rpc.Call) -> rpc.Exit { rpc.Methods.open(c) }
+    fn pull(c: rpc.Call) -> rpc.Exit { rpc.Methods.pull(c) }
+}
+
+/// Browsers' batches a slow collector may hold at once; the HTTP workers are few.
+priv const MAX_FORWARDS: u64 = 2
+priv fn no_forwards() -> Shared<Mutex<u64>> { std.sync.Shared.new_mutex<u64>(0) }
+
+pub layer Telemetry.Http: web.Routes needs { web.Routes, auth.Auth, Hub, Wire, std.sys.Random, std.Log } {
+    let busy: Shared<Mutex<u64>> = no_forwards()
+    fn list(mut out: web.Table) {
+        out.add(.Post, "/api/observability/v1/traces", "telemetry.traces", 16_777_216)
+        web.Routes.list(mut out)
+    }
+    fn handle(name: str, mut req: http.Request) -> http.Outcome {
+        match name {
+            "telemetry.traces" => .Reply(browser_traces(req, busy))
+            _ => web.Routes.handle(name, mut req)
+        }
+    }
+}
+
+priv fn browser_traces(req: http.Request, busy: Shared<Mutex<u64>>) -> http.Response needs { auth.Auth, Hub, Wire, std.sys.Random, std.Log } {
+    if (try auth.require(req, "orchestration:operate")) is .Err(refused) { return refused.answer }
+    let text = std.bytes.to_str(req.body_bytes()) ?? ""
+    let read = try std.json.Value.parse(text)
+    let .Ok(body) = read else { return http.Response.empty(400) }
+    match (try browser_lines(body)) {
+        .Ok(lines) => Hub.lines(lines)
+        .Err(_) => std.Log.warn("Failed to decode browser OTLP traces")
+    }
+    let signal = Hub.options().traces
+    let .Some(url) = signal.url else { return http.Response.empty(204) }
+    let mine = std.sync.Shared.with_mutex(busy, { mut n =>
+        let free = n < MAX_FORWARDS
+        if free { n += 1 }
+        free
+    })
+    if !mine { return http.Response.text(502, "Trace export failed.") }
+    let sent = try Wire.post(Post {
+        url: url.clone(),
+        headers: signal.headers.clone(),
+        content_type: if signal.protobuf { "application/x-protobuf" } else { "application/json" },
+        body: if signal.protobuf { to_protobuf(.Traces, text) ?? [] } else { std.bytes.of_str(text) },
+        timeout_ms: 10_000,
+    })
+    std.sync.Shared.with_mutex(busy, { mut n => n -= 1 })
+    let why = match sent {
+        .Ok(r) => if r.status >= 200 && r.status < 300 { "" } else { "status ${r.status}" },
+        .Err(.TimedOut) => "timed out",
+        .Err(.Failed { why }) => why.clone(),
+    }
+    if why.is_empty() { return http.Response.empty(204) }
+    let shown = settings.redact_url(url)
+    std.Log.warn("Failed to export browser OTLP traces", [.Str("cause", why), .Str("otlpTracesUrl", shown)])
+    http.Response.text(502, "Trace export failed.")
+}
+
+/// The background work, until `stop` is set: one thread writes trace files, and one each sends exports
+/// and events when there is somewhere to send them. A task of the server and not a `core.Loops` layer:
+/// what a layer in that chain needs is paid again by every layer above it, and this needs a lot.
+pub fn run(stop: std.sync.WaitFlag) needs { Hub, Analytics, TurnAnalytics, Providers, Wire, store.Store, core.Secrets, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+    let o = Hub.options()
+    for w in o.warnings { std.Log.warn(w) }
+    let exports = o.traces.url.is_some() || o.logs.url.is_some() || o.metrics.url.is_some()
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push_linear(fork { keep_writing() })
+        if exports { tasks.push_linear(fork { keep_exporting() }) }
+        if Analytics.on() { tasks.push_linear(fork { keep_reporting() }) }
+        let _ = stop.wait_cancel(.None)
+        std.tasks.scope_token().cancel()
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Sleeps; `false` when the server is stopping.
+priv fn rest(ms: u64) -> bool needs { std.tasks.Tasks } { (try std.tasks.sleep(std.time.millis(ms.to_i64()))).is_ok() }
+
+/// Records at one look that make the writer hurry (`FLUSH_BUFFER_THRESHOLD`).
+priv const BUSY: u64 = 256
+
+priv fn keep_writing() needs { Hub, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let window = Hub.options().trace_window_ms
+    let waited: u64 = 0
+    let step = std.num.min(window, 250)
+    while rest(step) {
+        // A flood fills the queue within one window, so a busy writer does not wait for its end.
+        let busy = Hub.backlog().0 >= BUSY
+        waited += step
+        if !busy && waited < window { continue }
+        waited = 0
+        step = if busy { std.num.min(window, 50) } else { std.num.min(window, 250) }
+        tell(write_traces())
+    }
+}
+
+priv fn keep_exporting() needs { Hub, Wire, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let o = Hub.options()
+    let measured = o.metrics.url.is_some()
+    let last: i64 = core.now_ms()
+    let usage = Sampled {}
+    while rest(250) {
+        tell(export_due(.Traces))
+        tell(export_due(.Logs))
+        if !measured || core.now_ms() - last < o.export_ms.to_i64() { continue }
+        last = core.now_ms()
+        sample_gauges(mut usage)
+        tell(export(.Metrics))
+    }
+}
+
+priv fn keep_reporting() needs { Hub, Analytics, TurnAnalytics, Providers, Wire, store.Store, core.Secrets, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+    boot()
+    while rest(10_000) {
+        settle_reports()
+        tell(flush())
+    }
+}
+
+priv fn tell(said: Vec<str>) needs { std.Log } {
+    for s in said { if s == "Trace writes recovered" { std.Log.info(s) } else { std.Log.warn(s) } }
+}
+
+/// The last writes, once every loop and connection has ended: three seconds for the exports, one for
+/// the events.
+pub fn finish() needs { Hub, Analytics, TurnAnalytics, Providers, Wire, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let _ = write_traces()
+    let until = core.now_ms() + 3_000
+    for w in [Which.Traces, .Logs, .Metrics] { let _ = export(w, .Some(until)) }
+    settle_reports()
+    let _ = flush(.Some(core.now_ms() + 1_000))
+}
+
+/// `server.boot.heartbeat`, one per start, and the account this server is linked to.
+priv fn boot() needs { Analytics, store.Store, core.Secrets, std.sys.Fs, std.sys.Clock, std.Log } {
+    let threads = count_rows("SELECT COUNT(*) FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL")
+    let projects = count_rows("SELECT COUNT(*) FROM projection_projects WHERE deleted_at IS NULL")
+    record("server.boot.heartbeat", Props.new().int("threadCount", threads).int("projectCount", projects))
+    let secret: Option<Option<Vec<u8>>> = try core.Secrets.get("cloud-linked-user-id")
+    if secret is .Some(.Some(bytes)) {
+        let user = std.bytes.to_str(bytes) ?? ""
+        if !user.trim().is_empty() { Analytics.owners([Owner { source: "connect", id: hash_id(user) }], "server") }
+    }
+}
+
+priv fn count_rows(sql: str) -> i64 needs { store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    match (try store.read { mut d => first_count(mut d, sql)? }) {
+        .Ok(n) => n
+        .Err(e) => {
+            std.Log.warn("failed to gather V2 startup counts for telemetry", [.Int("code", e.code)])
+            0
+        }
+    }
+}
+
+priv fn first_count(mut d: db.Db, sql: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, sql, [])?
+    if rows.len() == 0 { 0 } else { rows.int(0, 0) }
+}
+
+/// CPU time and the clock when the gauges were last read.
+priv struct Sampled { ticks: i64 = 0, at_ns: u64 = 0 }
+
+/// Memory now, and CPU since the last look.
+priv fn sample_gauges(mut last: Sampled) needs { Hub, std.sys.Fs, std.sys.Clock } {
+    let statm: Option<str> = try std.sys.Fs.read_text("/proc/self/statm")
+    let words = (statm ?? "").split(" ")
+    if words.len() > 1 { Hub.gauge(.ResidentBytes, (std.num.parse_u64(words[1]) ?? 0).to_f64() * 4096.0) }
+    let now = Sampled { ticks: cpu_ticks(), at_ns: std.sys.Clock.now() }
+    // `/proc` counts in hundredths of a second.
+    if last.at_ns > 0 && now.at_ns > last.at_ns {
+        Hub.gauge(.CpuUtilization, (now.ticks - last.ticks).to_f64() / 100.0 / ((now.at_ns - last.at_ns).to_f64() / 1_000_000_000.0))
+    }
+    last = now
+}
+
+/// User and system time of this process.
+priv fn cpu_ticks() -> i64 needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text("/proc/self/stat")
+    let text = read ?? ""
+    let end: u64 = std.text.rfind(text, ")") ?? 0
+    let words = text[end..text.len()].clone().split(" ")
+    if words.len() < 14 { return 0 }
+    (std.num.parse_i64(words[12]) ?? 0) + (std.num.parse_i64(words[13]) ?? 0)
+}
+
+pub layer Telemetry.Contrib: environment.Contrib needs { environment.Contrib, Hub } {
+    fn config(ask: environment.ConfigAsk, mut out: contracts.ServerConfig) {
+        environment.Contrib.config(ask, mut out)
+        observability(mut out.observability)
+    }
+    fn topics(ask: environment.ConfigAsk, mut out: Vec<str>) { environment.Contrib.topics(ask, mut out) }
+    fn capabilities(mut out: contracts.ExecutionEnvironmentCapabilities) { environment.Contrib.capabilities(mut out) }
+}
+
+priv fn shown_url(s: Signal) -> Option<str> { match s.url { .Some(u) => .Some(settings.redact_url(u)), .None => .None } }
+
+priv fn observability(mut out: contracts.ServerObservability) needs { Hub } {
+    let o = Hub.options()
+    out.local_tracing_enabled = true
+    out.otlp_traces_url = shown_url(o.traces)
+    out.otlp_traces_source = o.traces.source
+    out.otlp_traces_variable = o.traces.variable.clone()
+    out.otlp_traces_enabled = o.traces.url.is_some()
+    out.otlp_metrics_url = shown_url(o.metrics)
+    out.otlp_metrics_source = o.metrics.source
+    out.otlp_metrics_variable = o.metrics.variable.clone()
+    out.otlp_metrics_enabled = o.metrics.url.is_some()
+    out.otlp_logs_url = shown_url(o.logs)
+    out.otlp_logs_source = o.logs.source
+    out.otlp_logs_variable = o.logs.variable.clone()
+    out.otlp_logs_enabled = o.logs.url.is_some()
+    out.relay_tracing_allowed = .Some(o.relay_tracing)
+}
+
+/// What a server lists to include this package. [[Providers]] comes from the server, which knows who
+/// keeps them.
+pub bundle Live = { Wire.Live, Watch, Telemetry.Rpc, Telemetry.Http, Telemetry.Contrib }

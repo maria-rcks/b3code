@@ -21,7 +21,9 @@ export const serverGroups: Group[] = [
       await t.call("server.getProviderRuntimeModeLimits", { instanceId: "claudeAgent", cwd: t.project });
       await t.call("server.getHostResources", {}, { shape: true });
       await t.call("server.getProcessDiagnostics", {}, { shape: true });
-      await t.call("server.getTraceDiagnostics", {}, { shape: true });
+      // What was logged and what failed before this differs per server; telemetry/compare.ts has both read
+      // the same files and compares these values exactly.
+      await t.call("server.getTraceDiagnostics", {}, { shape: true, ignore: ["logLevelCounts", "latestWarningAndErrorLogs", "latestFailures", "commonFailures"] });
       await t.call("server.getProcessResourceHistory", { windowMs: 60_000, bucketMs: 5_000 }, { shape: true });
       await t.call("server.getResourceTelemetryHistory", { windowMs: 60_000, bucketMs: 5_000 }, { shape: true });
       await t.call("server.retryResourceTelemetry", {}, { shape: true });

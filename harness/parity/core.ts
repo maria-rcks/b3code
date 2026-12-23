@@ -331,7 +331,7 @@ export class Side {
         return shapes.map((s) => JSON.parse(s));
       }
       if (v !== null && typeof v === "object")
-        return Object.fromEntries(Object.entries(v).filter(([k]) => k !== "cause" && k !== "stack").map(([k, x]) => [text(k), shapeOf(x)]));
+        return Object.fromEntries(Object.entries(v).filter(([k]) => k !== "cause" && k !== "stack").map(([k, x]) => [text(k), options.ignore?.includes(k) ? "<ignored>" : shapeOf(x)]));
       return v === null ? "null" : typeof v;
     };
     const walk = (v: any, key: string): unknown => {
