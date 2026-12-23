@@ -1,0 +1,440 @@
+/// The preview tunnel (`PreviewTunnel.ts`): a remote desktop's preview traffic to this machine's
+/// loopback ports, one TCP connection per WebSocket. Raw bytes, so pages keep their own origin,
+/// sockets and TLS. A tunnel is raw TCP into the host: it needs `terminal:operate`, and closes when
+/// its session is revoked or expires, or the tunnel is switched off.
+///
+/// One loop carries every tunnel. A side that falls [[HIGH_WATER]] behind stops the other from
+/// being read.
+///
+/// Covers [[Tunnels]], [[Tunnels.Live]], [[Tunnel.Sockets]], [[Tunnel.Loops]], [[tunnel_port]],
+/// [[PORT_REFUSED_HEADER]], [[DISABLED_HEADER]].
+namespace preview
+
+pub const PORT_REFUSED_HEADER: str = "x-t3-tunnel-port-refused"
+pub const DISABLED_HEADER: str = "x-t3-tunnel-disabled"
+const HIGH_WATER: u64 = 1_048_576
+const READ_BYTES: u64 = 65_536
+const MAX_FRAME: u64 = 16_777_216
+const MAX_WAITING: u64 = 32
+const CHECK_NS: u64 = 1_000_000_000
+const LOOP: str = "preview.tunnel"
+
+pub struct Arrival {
+    pub client: i32,
+    pub upstream: i32,
+    pub session: str,
+    pub rx: std.bytes.Bytes,
+}
+
+pub shareable service Tunnels {
+    /// Keeps a connected upstream until its WebSocket arrives.
+    fn hold(upstream: i32, session: str) -> u64
+    fn arrive(ticket: u64, client: i32, move rx: std.bytes.Bytes)
+    /// The loop: carries bytes until no tunnel is left.
+    fn carry()
+}
+
+priv struct Waiting { next: u64 = 1, held: Map<u64, (i32, str)>, arrived: Vec<Arrival>, running: bool = false }
+
+priv struct Pipe {
+    client: i32,
+    upstream: i32,
+    session: str,
+    /// Client bytes not yet decoded.
+    rx: std.bytes.Bytes,
+    up: std.bytes.Bytes,
+    up_sent: u64 = 0,
+    down: std.bytes.Bytes,
+    down_sent: u64 = 0,
+    /// A side ended: flush what is queued, then close both.
+    client_done: bool = false,
+    upstream_done: bool = false,
+    dead: bool = false,
+}
+
+priv fn no_waiting() -> std.sync.Shared<std.sync.Mutex<Waiting>> { std.sync.Shared.new_mutex<Waiting>(Waiting { held: Map.new(), arrived: [] }) }
+priv fn no_bell() -> std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>> { std.sync.Shared.new_mutex<Option<std.sys.Waker>>(.None) }
+
+priv fn shut(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn keep(mut w: Waiting, upstream: i32, session: str) -> (u64, Option<i32>) {
+    let dropped: Option<i32> = .None
+    // An upgrade that never came leaves its connection here.
+    if w.held.len() >= MAX_WAITING {
+        let oldest = w.held.keys()[0]
+        if w.held.shift_remove(oldest) is .Some(old) { dropped = .Some(old.0) }
+    }
+    let id = w.next
+    w.next += 1
+    w.held.insert(id, (upstream, session.clone()))
+    (id, dropped)
+}
+
+priv fn bell_free(move bell: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>) {
+    std.sync.Shared.release_mutex_with(move bell, { move left => if move left is .Some(w) { w.release() } })
+}
+
+priv fn ring(bell: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>) {
+    let mine: Option<std.sys.Waker> = std.sync.Shared.with_mutex(bell, { mut b =>
+        match b { .Some(w) => .Some(w.share()), .None => .None }
+    })
+    if move mine is .Some(w) {
+        w.wake()
+        w.release()
+    }
+}
+
+priv fn set_bell(bell: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>, move to: Option<std.sys.Waker>) {
+    let old = std.sync.Shared.with_mutex(bell, { mut b => std.mem.replace(mut b, move to) })
+    if move old is .Some(w) { w.release() }
+}
+
+pub layer Tunnels.Live: Tunnels needs { core.Spawner, TunnelRules, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
+    let state: std.sync.Shared<std.sync.Mutex<Waiting>> = no_waiting()
+    let bell: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>> = no_bell()
+    defer bell_free(move bell)
+
+    fn hold(upstream: i32, session: str) -> u64 {
+        let kept = std.sync.Shared.with_mutex(state, { mut w => keep(mut w, upstream, session) })
+        if kept.1 is .Some(fd) { shut(fd) }
+        kept.0
+    }
+
+    fn arrive(ticket: u64, client: i32, move rx: std.bytes.Bytes) {
+        let found = std.sync.Shared.with_mutex(state, { mut w => w.held.remove(ticket) })
+        let .Some(held) = found else { return shut(client) }
+        let start = std.sync.Shared.with_mutex(state, { mut w =>
+            w.arrived.push(Arrival { client, upstream: held.0, session: held.1.clone(), rx: move rx })
+            let was = w.running
+            w.running = true
+            !was
+        })
+        if start { core.Spawner.start(LOOP, "") } else { ring(bell) }
+    }
+
+    fn carry() {
+        if (try carry_all(state, bell)) is .Err(e) {
+            let why = e.kind.message()
+            std.Log.error("the preview tunnel stopped", [std.log.Field.Str("error", why)])
+            std.sync.Shared.with_mutex(state, { mut w => w.running = false })
+        }
+    }
+}
+
+priv fn interest(read: bool, write: bool) -> std.sys.Interest {
+    let bits = std.sys.Interest.empty()
+    if read { bits = bits.with(.Readable) }
+    if write { bits = bits.with(.Writable) }
+    // An empty interest is refused; errors and hangups arrive either way.
+    if bits.is_empty() { bits = bits.with(.Writable).with(.Edge) }
+    bits
+}
+
+priv fn client_interest(p: Pipe) -> std.sys.Interest { interest(!p.client_done && p.up.len() - p.up_sent < HIGH_WATER, p.down_sent < p.down.len()) }
+priv fn upstream_interest(p: Pipe) -> std.sys.Interest { interest(!p.upstream_done && p.down.len() - p.down_sent < HIGH_WATER, p.up_sent < p.up.len()) }
+
+priv fn blocked(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .WouldBlock => true
+        .Other { code } => code == std.os.EINTR || code == std.os.EAGAIN
+        _ => false
+    }
+}
+
+/// Sends what is queued and keeps the rest.
+priv fn drain(fd: i32, mut buf: std.bytes.Bytes, mut sent: u64) -> bool needs { std.sys.Net } {
+    while sent < buf.len() {
+        let f = std.os.from_raw(fd)
+        let put = try std.sys.Net.send_from(f, buf, sent)
+        let _ = std.os.into_raw(move f)
+        match put {
+            .Ok(n) => sent += n
+            .Err(e) => return blocked(e)
+        }
+    }
+    buf.clear()
+    sent = 0
+    true
+}
+
+/// One read. `false` at end of stream or on an error.
+priv fn pull_in(fd: i32, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got = try std.sys.Net.recv_upto(f, mut into, READ_BYTES)
+    let _ = std.os.into_raw(move f)
+    match got {
+        .Ok(n) => n > 0
+        .Err(e) => blocked(e)
+    }
+}
+
+/// Client frames to upstream bytes.
+priv fn decode(mut p: Pipe) {
+    let at: u64 = 0
+    while !p.client_done && at < p.rx.len() {
+        match http.ws_decode_frame(p.rx.view_range(at, p.rx.len()), MAX_FRAME) {
+            .Incomplete => break
+            .TooLarge { .. } => p.client_done = true
+            .Malformed => p.client_done = true
+            .Frame { frame, consumed } => {
+                at += consumed
+                if !frame.masked { p.client_done = true } else {
+                    match frame.opcode {
+                        0 | 1 | 2 => p.up.push_bytes(frame.payload)
+                        8 => p.client_done = true
+                        9 => http.ws_encode_frame_into(mut p.down, true, http.WS_OPCODE_PONG, frame.payload, .None)
+                        10 => {}
+                        _ => p.client_done = true
+                    }
+                }
+            }
+        }
+    }
+    if at > 0 { p.rx.consume(at) }
+}
+
+priv fn serve_client(mut p: Pipe, readable: bool) needs { std.sys.Net } {
+    if readable && !p.client_done && p.up.len() - p.up_sent < HIGH_WATER {
+        if !pull_in(p.client, mut p.rx) { p.client_done = true }
+        decode(mut p)
+    }
+}
+
+priv fn serve_upstream(mut p: Pipe, readable: bool) needs { std.sys.Net } {
+    if readable && !p.upstream_done && p.down.len() - p.down_sent < HIGH_WATER {
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        let open = pull_in(p.upstream, mut got)
+        if got.len() > 0 { http.ws_encode_frame_into(mut p.down, true, http.WS_OPCODE_BINARY, got.view_of(), .None) }
+        if !open {
+            p.upstream_done = true
+            close_frame(mut p, 1000)
+        }
+    }
+}
+
+priv fn close_frame(mut p: Pipe, code: u16) {
+    let body: Vec<u8> = [(code >> 8).to_u8(), (code & 255).to_u8()]
+    http.ws_encode_frame_into(mut p.down, true, http.WS_OPCODE_CLOSE, body.view_of(), .None)
+}
+
+priv fn flush_pipe(mut p: Pipe) needs { std.sys.Net } {
+    if !drain(p.upstream, mut p.up, mut p.up_sent) { p.dead = true }
+    if !drain(p.client, mut p.down, mut p.down_sent) { p.dead = true }
+    if p.client_done && p.up_sent >= p.up.len() {
+        if !p.upstream_done {
+            close_frame(mut p, 1000)
+            let _ = drain(p.client, mut p.down, mut p.down_sent)
+        }
+        p.dead = true
+    }
+    if p.upstream_done && p.down_sent >= p.down.len() { p.dead = true }
+}
+
+priv fn with_pipe(mut pipes: Map<u64, Pipe>, id: u64, f: (mut Pipe) -> ()) {
+    if pipes.index_of_opt(id) is .Some(at) {
+        let all: [Pipe] = pipes.values_view_mut()
+        f(mut all[at])
+    }
+}
+
+/// Flushes one pipe and tells the poller what it now waits for.
+priv fn settle(mut poll: std.sys.Poller, mut pipes: Map<u64, Pipe>, id: u64) needs { std.sys.Net, std.sys.Poll } {
+    let dead = false
+    let client: i32 = -1
+    let upstream: i32 = -1
+    let wants = std.sys.Interest.empty()
+    let other = std.sys.Interest.empty()
+    with_pipe(mut pipes, id, { mut p =>
+        flush_pipe(mut p)
+        dead = p.dead
+        client = p.client
+        upstream = p.upstream
+        wants = client_interest(p)
+        other = upstream_interest(p)
+    })
+    if client < 0 { return }
+    if !dead {
+        let a = try std.sys.Poll.modify(mut poll, client, std.sys.Token { raw: id * 2 }, wants)
+        let b = try std.sys.Poll.modify(mut poll, upstream, std.sys.Token { raw: id * 2 + 1 }, other)
+        if a.is_ok() && b.is_ok() { return }
+    }
+    let _ = try std.sys.Poll.deregister(mut poll, client)
+    let _ = try std.sys.Poll.deregister(mut poll, upstream)
+    shut(client)
+    shut(upstream)
+    let _ = pipes.remove(id)
+}
+
+priv fn take_arrivals(mut w: Waiting) -> Vec<Arrival> { std.mem.take(mut w.arrived) }
+
+/// Stops the loop when nothing is left, so that the next arrival starts another.
+priv fn retire(mut w: Waiting) -> bool {
+    if !w.arrived.is_empty() { return false }
+    w.running = false
+    true
+}
+
+priv fn admit(mut poll: std.sys.Poller, mut pipes: Map<u64, Pipe>, move arrivals: Vec<Arrival>, mut next: u64) needs { std.sys.Net, std.sys.Poll } {
+    for a in move arrivals {
+        let Arrival { client, upstream, session, rx } = move a
+        let id = next
+        next += 1
+        let one = try std.sys.Poll.register(mut poll, client, std.sys.Token { raw: id * 2 }, std.sys.Interest.of(.Readable))
+        let two = try std.sys.Poll.register(mut poll, upstream, std.sys.Token { raw: id * 2 + 1 }, std.sys.Interest.of(.Readable))
+        if one.is_err() || two.is_err() {
+            shut(client)
+            shut(upstream)
+            continue
+        }
+        let p = Pipe { client, upstream, session: move session, rx: move rx, up: std.bytes.Bytes.new(), down: std.bytes.Bytes.new() }
+        // The first bytes often arrive with the upgrade.
+        decode(mut p)
+        pipes.insert(id, p)
+        settle(mut poll, mut pipes, id)
+    }
+}
+
+priv fn carry_all(state: std.sync.Shared<std.sync.Mutex<Waiting>>, bell: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>) needs { TunnelRules, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    set_bell(bell, .Some(poll.waker(std.sys.WAKE_TOKEN)?))
+    let pipes: Map<u64, Pipe> = Map.new()
+    let next: u64 = 1
+    let checked: u64 = std.sys.Clock.now()
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        admit(mut poll, mut pipes, std.sync.Shared.with_mutex(state, { mut w => take_arrivals(mut w) }), mut next)
+        if pipes.is_empty() && std.sync.Shared.with_mutex(state, { mut w => retire(mut w) }) { break }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(CHECK_NS))?
+        for ev in events {
+            if ev.token.raw == std.sys.WAKE_TOKEN.raw { continue }
+            let id = ev.token.raw / 2
+            let readable = ev.readable || ev.hangup
+            if ev.token.raw % 2 == 0 {
+                with_pipe(mut pipes, id, { mut p => serve_client(mut p, readable) })
+            } else {
+                with_pipe(mut pipes, id, { mut p => serve_upstream(mut p, readable) })
+            }
+            settle(mut poll, mut pipes, id)
+        }
+        if std.sys.Clock.now() - checked >= CHECK_NS {
+            checked = std.sys.Clock.now()
+            let on = TunnelRules.enabled()
+            for id in pipes.keys() {
+                let session: str = match (pipes.get_view(id)) { .Some(p) => p.session.clone(), .None => "" }
+                if !on || !TunnelRules.session_live(session) {
+                    with_pipe(mut pipes, id, { mut p =>
+                        p.client_done = true
+                        p.up.clear()
+                        p.up_sent = 0
+                    })
+                    settle(mut poll, mut pipes, id)
+                }
+            }
+        }
+    }
+    set_bell(bell, .None)
+    std.sys.Poll.close(mut poll)?
+}
+
+/// What may close a tunnel after it opened.
+pub shareable service TunnelRules {
+    fn enabled() -> bool
+    fn session_live(session_id: str) -> bool
+}
+
+priv fn switched_on() -> bool needs { settings.Settings, policy.Policy } {
+    if policy.Policy.summary() is .Some(s) && s.limits is .Some(l) && l.preview_tunnel == .Some(false) { return false }
+    // Unreadable settings fail closed.
+    let .Ok(current) = try settings.Settings.current() else { return false }
+    match (current.get_view("enablePreviewTunnel")) { .Some(v) => v.as_bool() ?? true, .None => true }
+}
+
+priv fn select_session(mut d: db.Db, id: str, now: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    !db.query(mut d, "SELECT 1 FROM auth_sessions WHERE session_id = ? AND revoked_at IS NULL AND expires_at > ?", [db.text(id), db.text(now)])?.is_empty()
+}
+
+priv fn live(id: str) -> bool needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    let now = core.now_iso()
+    let found = try store.read { mut d => select_session(mut d, id, now)? }
+    match found { .Ok(yes) => yes, .Err(_) => false }
+}
+
+pub layer TunnelRules.Live: TunnelRules needs { settings.Settings, policy.Policy, store.Store, std.sys.Fs, std.sys.Clock } {
+    fn enabled() -> bool { switched_on() }
+    fn session_live(session_id: str) -> bool { live(session_id) }
+}
+
+/// The `port` query parameter: 1 to 65535.
+pub fn tunnel_port(text: str) -> Option<u16> {
+    let found: Option<u64> = try std.num.parse_u64(text)
+    match found { .Some(n) => if n >= 1 && n <= 65535 { .Some(n.to_u16()) } else { .None }, .None => .None }
+}
+
+priv fn refused(status: u16, message: str, header: str) -> web.Verdict {
+    .Refused(http.Response.text(status, message.clone()).with_content_type("text/plain").with_header(header, "1"))
+}
+
+/// Loopback answers at once, so this is safe on the reactor.
+priv fn dial_address(addr: std.sys.SocketAddr) -> Option<i32> needs { std.sys.Net } {
+    let .Ok(fd) = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0, nsec: 250_000_000 })) else { return .None }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    .Some(std.os.into_raw(move fd))
+}
+
+priv fn dial(port: u16) -> Option<i32> needs { std.sys.Net } {
+    let four: Option<std.sys.Ipv4Addr> = try std.sys.Ipv4Addr.parse("127.0.0.1")
+    if four is .Some(ip) && dial_address(std.sys.SocketAddr.v4(ip, port)) is .Some(fd) { return .Some(fd) }
+    let six: Option<std.sys.Ipv6Addr> = try std.sys.Ipv6Addr.parse("::1")
+    match six { .Some(ip) => dial_address(.V6 { ip, port }), .None => .None }
+}
+
+priv fn open_tunnel(req: http.Request) -> web.Verdict needs { Tunnels, TunnelRules, auth.Auth, core.Config, std.sys.Net, std.sys.Random, std.Log } {
+    let port: Option<u16> = match (web.query(req, "port")) { .Some(t) => tunnel_port(t), .None => .None }
+    let upgrade = std.text.eq_ignore_ascii_case(req.header("upgrade") ?? "", "websocket")
+    let .Some(p) = port else { return .Refused(http.Response.text(400, "Bad Request").with_content_type("text/plain")) }
+    if !upgrade { return .Refused(http.Response.text(400, "Bad Request").with_content_type("text/plain")) }
+    let session: core.Session = match (try auth.authenticate_upgrade(req, "media")) {
+        .Ok(s) => s.clone()
+        .Err(e) => return .Refused(auth.refusal(e, .InternalError))
+    }
+    if !session.has("terminal:operate") { return .Refused(web.scope_required("terminal:operate")) }
+    if !TunnelRules.enabled() { return refused(403, "The preview tunnel is turned off on this T3 Code server.", DISABLED_HEADER) }
+    // A tunnel to this server would hand the page an unauthenticated loopback client.
+    if p.to_u64() == core.Config.info().port.to_u64() { return refused(403, "Port $p is this T3 Code server's own port.", PORT_REFUSED_HEADER) }
+    // Dialled before the upgrade, so a dead port fails the handshake. Not 403 or 502: intrusion
+    // filters block on the first and Cloudflare replaces the second.
+    let .Some(fd) = dial(p) else { return refused(404, "Nothing accepted a connection on loopback port $p.", PORT_REFUSED_HEADER) }
+    .Accepted(Tunnels.hold(fd, session.id))
+}
+
+const SOCKET: str = "preview.tunnel"
+
+pub layer Tunnel.Sockets: web.Sockets needs { web.Sockets, Tunnels, TunnelRules, auth.Auth, core.Config, std.sys.Net, std.sys.Random, std.Log } {
+    fn list(mut out: web.SocketTable) {
+        out.add("/api/preview/tunnel", SOCKET)
+        web.Sockets.list(mut out)
+    }
+    fn open(name: str, req: http.Request) -> web.Verdict {
+        if name == SOCKET { open_tunnel(req) } else { web.Sockets.open(name, req) }
+    }
+    fn take(name: str, ticket: u64, fd: i32, move rx: std.bytes.Bytes) {
+        if name == SOCKET { Tunnels.arrive(ticket, fd, move rx) } else { web.Sockets.take(name, ticket, fd, move rx) }
+    }
+}
+
+pub layer Tunnel.Loops: core.Loops needs { core.Loops, Tunnels } {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: LOOP, every_ms: 0, on_demand: true })
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) {
+        match name {
+            "preview.tunnel" => Tunnels.carry()
+            _ => core.Loops.run(name, arg)
+        }
+    }
+}

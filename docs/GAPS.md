@@ -249,8 +249,6 @@ Gaps in what is ported:
 - **No server-side browser** (`ServerBrowser`, `ServerBrowserPage`, contexts, streams, recordings, downloads, about
   9,000 lines over Chrome's DevTools protocol). A `runtime: "server"` tab opens and reports `LoadFailed`;
   `/api/preview-stream/*` is not registered; browser profiles are not kept. Desktop-runtime tabs work.
-- **Preview tunnel** (`/api/preview/tunnel`) is not ported: it needs a WebSocket upgrade route for packages (only `/ws`
-  upgrades today) and one poll loop that pumps both sockets.
 - **Automation routing** to the desktop or web client (`DesktopBrowserChannel`, `PreviewAutomationBroker`) is not ported;
   it is reached through the MCP preview tools.
 - **Terminal attribution** of local servers needs the terminal package to call `preview.Ports.register_terminal`.
