@@ -275,11 +275,13 @@ const scenarios: Record<string, (w: World) => Promise<string>> = {
     while (alive(w.server.pid) && Date.now() - from < 20_000) await sleep(10);
     const ms = Date.now() - from;
     if (alive(w.server.pid)) throw new Error("it still runs 20 s after SIGTERM");
-    await sleep(300);
-    const left = kids.filter((k) => alive(k.pid) && born(k.pid) === k.born);
-    if (left.length > 0) throw new Error(`stopped in ${ms} ms, but left ${JSON.stringify(left)}`);
+    // An agent's guard process outlives the server by up to five seconds, to kill what ignored SIGTERM.
+    const left = () => kids.filter((k) => alive(k.pid) && born(k.pid) === k.born);
+    while (left().length > 0 && Date.now() - from - ms < 6_000) await sleep(50);
+    if (left().length > 0) throw new Error(`stopped in ${ms} ms, but left ${JSON.stringify(left())}`);
+    const cleared = Date.now() - from;
     if (ms > 5_000) throw new Error(`it took ${ms} ms to stop`);
-    return `stopped in ${ms} ms, ${kids.length} children gone`;
+    return `stopped in ${ms} ms, ${kids.length} children gone after ${cleared} ms`;
   },
   async restartQueued(w) {
     const t = await w.thread();
