@@ -1,4 +1,5 @@
 import type { Side } from "../core.ts";
+import { assetGroups } from "./assets.ts";
 import { forgeGroups } from "./forge.ts";
 import { httpGroups } from "./http.ts";
 import { serverGroups } from "./server.ts";
@@ -13,6 +14,7 @@ export interface Group {
 // `auth` ends other sessions and so runs last.
 export const groups: Group[] = [
   ...serverGroups,
+  ...assetGroups,
   ...workspaceGroups,
   ...forgeGroups,
   ...threadGroups,

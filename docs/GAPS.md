@@ -118,3 +118,15 @@ method is registered for any of it, so clients get the "not available" defect:
 - Diff file order follows the root collation for ASCII only; other letters sort by code point.
 - Turn diff parity is blocked until `projects.mutate` and thread creation exist; it is covered by
   `pkg/orch_threads/diff_query_tests.blood` against the real schema.
+## assets
+
+- **Bodies over 32 MiB are chunked.** `pkg/http` buffers a `Response` or streams it with `Transfer-Encoding: chunked` and
+  `Connection: close`; it has no streamed body with a `Content-Length`. Smaller files match TypeScript. A `HEAD` of a
+  larger file answers without its length. Fixing it needs a sized pull outcome in `pkg/http`.
+- **416 answers carry `content-length: 0`** and a `%2F` in an asset path is refused with 400 by the router (TypeScript
+  decodes it). No client builds such a URL: names are one `encodeURIComponent` segment or plain relative paths.
+- **Document text extraction** (`DocumentText`: the `.txt` beside an uploaded PDF or office file) is not ported.
+- **Source control media** (`github-media`) answers "not a media URL", on which clients load the original URL.
+  It needs `fetchMedia` from the forge packages.
+- **Native app icons** (macOS) resolve to 404.
+- **Project favicons** are looked up each time (no cache), and only the common HTML character references are decoded.
