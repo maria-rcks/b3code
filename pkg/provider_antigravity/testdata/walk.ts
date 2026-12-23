@@ -89,7 +89,7 @@ const walk = async (name: string) => {
       return seen.at(-1);
     };
 
-    for (const id of ["antigravity", "work", "key", "old", "gone"]) await settled(`status of ${id} at start`, id, (p) => p.message !== undefined && !/^Checking/.test(p.message));
+    for (const id of ["antigravity", "work", "key", "old", "gone"]) await settled(`status of ${id} at start`, id, (p) => p.message !== undefined && !/^Checking/.test(p.message) && (id === "key" || id === "gone" || p.usageLimits));
     for (const id of ["antigravity", "work"]) for (const [c, who] of [[rpc, "me"], [other, "them"]] as const) await follow(c, who, id);
 
     // By code.
@@ -102,7 +102,7 @@ const walk = async (name: string) => {
     await attempt("a code from another client", other, "provider.auth.respond", respond("4/good"));
     await attempt("the code", rpc, "provider.auth.respond", respond("4/good"));
     await phase("me", "antigravity", "succeeded");
-    await settled("signed in", "antigravity", (p) => p.models.length > 0 && p.usageLimits !== undefined);
+    await settled("signed in", "antigravity", (p) => p.slashCommands.length > 0 && p.usageLimits);
 
     // By redirect.
     let delivered = "";
@@ -148,7 +148,8 @@ const walk = async (name: string) => {
       const lines = seen.map((v) => JSON.stringify(clean(v)));
       note(`what ${who} saw`, lines.filter((l, i) => l !== lines[i - 1]));
     }
-    note("agent log", fs.readFileSync(log, "utf8").split("\n"));
+    // Limits are read beside the model list, so their order differs from run to run.
+    note("agent log", fs.readFileSync(log, "utf8").split("\n").sort());
     note("on disk", tree(path.join(server.baseDir, "userdata/providers")));
     rpc.close();
     other.close();
