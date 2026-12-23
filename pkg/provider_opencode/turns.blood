@@ -1,0 +1,951 @@
+/// Turn control: starting, steering and stopping turns, admitting prompts, and the wakes OpenCode
+/// starts by itself.
+namespace provider_opencode;
+
+pub const STOP_CONFIRM_MS: u64 = 10_000
+const WAIT_MS: u64 = 10_000
+const RECONCILE_EVERY_MS: u64 = 250
+
+fn turn_live(a: Adapter, state: u64, turn: u64) -> bool {
+    a.states[state].turn == .Some(turn) && !a.turns[turn].finalized && !a.turns[turn].interrupted
+}
+
+fn is_continuation(input: std.json.Value) -> bool {
+    text(get(input, "message"), "createdBy") == "agent" && text(get(input, "message"), "creationSource") == "provider"
+}
+
+fn session_ended() -> Failure {
+    protocol_error("OpenCode event stream has ended; reconnect the provider session before starting another turn.")
+}
+
+fn bad_model(slug: str) -> Failure { protocol_error("OpenCode model '$slug' must use provider/model format") }
+
+/// Resumes a task later, unless it was resumed by something else first.
+fn Adapter.within(mut a: Adapter, me: Wait, ms: u64) { a.after_ms(ms, .Task(me)) }
+
+/// Starts waiting for a turn's admission request to end. False when it already has.
+fn Adapter.await_settled(mut a: Adapter, turn: u64, me: Wait) -> bool {
+    if a.turns[turn].settled { return false }
+    a.turns[turn].settle_waiters.push(me)
+    true
+}
+
+fn Adapter.settle_admission(mut a: Adapter, turn: u64) {
+    if a.turns[turn].settled { return }
+    a.turns[turn].settled = true
+    let waiters = std.mem.replace(mut a.turns[turn].settle_waiters, [])
+    a.fire_all(move waiters)
+}
+
+fn Adapter.new_controller(mut a: Adapter) -> u64 { a.fresh() }
+
+/// Stops every native command still running for a session.
+fn Adapter.abort_commands(mut a: Adapter, session: str) {
+    let hit: Vec<u64> = []
+    a.commands.for_each { _, c => if c.session == session { hit.push(c.controller) } }
+    for controller in hit { a.abort(controller) }
+}
+
+// Starting a turn.
+
+fn Adapter.step_start(mut a: Adapter, me: Wait, mut t: Task, r: Resume) -> bool {
+    match t.step {
+        .Begin => {
+            let given = get(t.input, "providerThread")
+            let session: str = native_thread_id(given)
+            t.session = session.clone()
+            t.flag = is_continuation(t.input)
+            if a.state_of(session) is .Some(s) { if t.flag { t.wake = a.states[s].wake } }
+            if a.closing || !a.broken.is_null() { return a.start_failed(me, mut t, session_ended()) }
+            if session.is_empty() { return a.start_failed(me, mut t, no_native_id(given)) }
+            let .Some(state) = a.state_of(session) else { return a.start_failed(me, mut t, protocol_error("OpenCode session $session is not registered")) }
+            t.state = state
+            if a.states[state].turn.is_some() { return a.start_failed(me, mut t, turn_active_error(text(given, "id"))) }
+            let slug: str = text(get(t.input, "modelSelection"), "model")
+            if parse_model(slug).is_none() { return a.start_failed(me, mut t, bad_model(slug)) }
+            t.step = .Ruled
+            let _ = a.spawn(Task { kind: .Permissions, parent: .Some(me), input: t.input.clone(), state })
+            false
+        }
+        .Ruled => {
+            if r is .Failed(f) { return a.start_failed(me, mut t, f) }
+            let message = get(t.input, "message")
+            // A continuation admits a wake OpenCode is already running, so it sends no prompt.
+            t.compaction = !t.flag && text(message, "text").trim() == "/compact" && items(get(message, "attachments")).is_empty()
+            if !t.compaction && !t.flag && !flag(t.input, "resume") {
+                t.data = prompt_parts(text(message, "text"), t.attachments)
+                if t.data.len() == 0 { return a.start_failed(me, mut t, protocol_error("OpenCode turns require text or at least one valid attachment")) }
+            } else { t.data = list([]) }
+            t.turn = a.new_turn(t)
+            t.step = .Lifecycle
+            if !a.lock_life(t.state, me) { return false }
+            a.start_locked(me, mut t)
+        }
+        .Lifecycle => a.start_locked(me, mut t),
+        .WakeAdmission => {
+            if r is .TimedOut { if a.states[t.state].wake == t.wake { a.states[t.state].wake = .None } }
+            t.wake = .None
+            a.start_ordered(me, mut t)
+        }
+        .EventLock => a.install(me, mut t),
+        .Replay => {
+            if r is .Failed(f) {
+                t.failure = .Some(f.clone())
+                if a.states[t.state].turn != .Some(t.turn) { return a.start_unlocked(me, mut t) }
+                // The held output is lost, so the session cannot be trusted any more.
+                let why = provider_failure(.Some("OpenCode buffered replay failed; reconnect the provider session."), "", "transport_error")
+                a.broken = why.clone()
+                a.abort(a.turns[t.turn].controller)
+                a.settle_admission(t.turn)
+                a.update_session("error", get(why, "message"))
+                t.step = .ReplayCleanup
+                let _ = a.spawn(Task { kind: .Cleanup, parent: .Some(me), session: t.session.clone(), flag: true })
+                return false
+            }
+            a.start_unlocked(me, mut t)
+        }
+        .ReplayCleanup => {
+            let _ = a.finalize(t.state, t.turn, "failed", a.broken.clone(), true, .Nothing)
+            a.start_unlocked(me, mut t)
+        }
+        .PriorWake => a.start_native(me, mut t),
+        .Summarized => {
+            let ended: str = if a.turns[t.turn].interrupted { "interrupted" } else { "completed" }
+            t.failure = match r {
+                .Failed(f) => .Some(f.clone()),
+                .TimedOut => .Some(timeout_error("session.summarize")),
+                _ => .None,
+            }
+            if t.failure.is_some() {
+                let failed: str = if a.turns[t.turn].interrupted { "interrupted" } else { "failed" }
+                let _ = a.finalize(t.state, t.turn, failed, provider_failure(.None, "", "provider_error"), false, .Nothing)
+                return a.compacted(me, mut t)
+            }
+            if !a.turns[t.turn].interrupted && !a.turns[t.turn].finalized && a.turns[t.turn].overflow.is_null() && a.broken.is_null() { a.emit_compaction(t.state, t.turn) }
+            t.step = .SummaryFinal
+            if !a.finalize(t.state, t.turn, ended, .Null, false, .Fire(me)) { return false }
+            a.compacted(me, mut t)
+        }
+        .SummaryFinal => a.compacted(me, mut t),
+        .Submitted => {
+            let failed: Option<Failure> = match r {
+                .Failed(f) => .Some(f.clone()),
+                _ => .None,
+            }
+            let stopped = a.aborted.contains(t.controller)
+            if failed.is_some() && !stopped {
+                let _ = a.finalize(t.state, t.turn, "failed", provider_failure(.None, "", "provider_error"), false, .Nothing)
+            }
+            a.end_admission(t.turn, t.controller)
+            if failed is .Some(f) { if !stopped { return a.start_failed(me, mut t, f) } }
+            if turn_live(a, t.state, t.turn) && a.turns[t.turn].admission.advance(.Accepted) == .ReconcileIdle { a.reconcile(t.state, t.turn) }
+            a.finish(t, .Null)
+        }
+        .StoppedWake => {
+            let f = t.failure.clone() ?? session_ended()
+            a.fail(t, f)
+        }
+        _ => a.finish(t, .Null),
+    }
+}
+
+/// A continuation that cannot start gives its wake up, or OpenCode would run on unseen.
+fn Adapter.start_failed(mut a: Adapter, me: Wait, mut t: Task, f: Failure) -> bool {
+    if t.wake is .Some(wake) {
+        if t.flag {
+            t.failure = .Some(f.clone())
+            t.step = .StoppedWake
+            let _ = a.spawn(Task { kind: .StopWake, parent: .Some(me), state: a.wakes[wake].state, wake: .Some(wake) })
+            return false
+        }
+    }
+    a.fail(t, f)
+}
+
+fn Adapter.new_turn(mut a: Adapter, t: Task) -> u64 {
+    let now = a.iso()
+    let input = t.input.clone()
+    let thread: str = text(get(input, "providerThread"), "id")
+    let attempt: str = text(input, "attemptId")
+    let native = "${t.session}:attempt:$attempt"
+    let id = provider_turn_id(native)
+    let ordinal = number_at(input, "providerTurnOrdinal") ?? 1
+    let record = obj()
+    record.s("id", id)
+    record.s("providerThreadId", thread)
+    record.v("nodeId", get(input, "rootNodeId"))
+    record.v("runAttemptId", get(input, "attemptId"))
+    record.v("nativeTurnRef", native_ref(native, "weak"))
+    record.v("ordinal", get(input, "providerTurnOrdinal"))
+    record.s("status", "running")
+    record.s("startedAt", now)
+    record.null("completedAt")
+    let message: str = if t.flag { "" } else { a.ids.next(a.now, mut a.random) }
+    let generation = a.states[t.state].next_generation
+    a.states[t.state].next_generation = generation + 1
+    let quiet = t.compaction || t.flag
+    let turn = Turn {
+        is_root: true
+        thread_id: text(input, "threadId")
+        run_id: text(input, "runId")
+        root_node: text(input, "rootNodeId")
+        app_thread: get(input, "appThread")
+        selection: get(input, "modelSelection")
+        policy: get(input, "runtimePolicy")
+        feedback: string_at(input, "agentFeedback") ?? "off"
+        id
+        provider_thread_id: thread
+        run_ordinal: get(input, "runOrdinal")
+        started: now
+        record: done(move record)
+        next_ordinal: ordinal * 100 + 1
+        unsent_prompt: if t.compaction { "" } else { message.clone() }
+        admission_message: message.clone()
+        admission: Admission { accepted: quiet, pending: !quiet }
+        generation
+        controller: if t.flag { 0 } else { a.new_controller() }
+    }
+    if !message.is_empty() { let _ = turn.usage.prompts.insert(message) }
+    a.turns.push(move turn)
+    a.turns.len() - 1
+}
+
+/// The thread's lifecycle is this task's: nothing else starts, stops or drops a wake meanwhile.
+fn Adapter.start_locked(mut a: Adapter, me: Wait, mut t: Task) -> bool {
+    if !t.flag {
+        if a.states[t.state].wake is .Some(wake) {
+            if !a.wakes[wake].offered && a.wakes[wake].admission.is_none() {
+                // A saved user message may never run; OpenCode queues a prompt behind a loop that
+                // did start, so the prompt is sent either way.
+                t.wake = .Some(wake)
+                t.step = .WakeAdmission
+                a.wakes[wake].waiters.push(me)
+                a.within(me, WAIT_MS)
+                return false
+            }
+        }
+    }
+    a.start_ordered(me, mut t)
+}
+
+fn Adapter.start_ordered(mut a: Adapter, me: Wait, mut t: Task) -> bool {
+    t.step = .EventLock
+    if !a.lock_events(me) { return false }
+    a.install(me, mut t)
+}
+
+/// Makes the turn the active one and replays what OpenCode did before it, in order with later events.
+fn Adapter.install(mut a: Adapter, me: Wait, mut t: Task) -> bool {
+    let state = t.state
+    let turn = t.turn
+    let refused: Option<Failure> = if a.closing || !a.broken.is_null() { .Some(session_ended()) } else if a.states[state].turn.is_some() { .Some(turn_active_error(a.turns[turn].provider_thread_id)) } else { .None }
+    if refused.is_some() {
+        t.failure = refused
+        return a.start_unlocked(me, mut t)
+    }
+    let wake = a.states[state].wake
+    let held: Vec<std.json.Value> = []
+    if wake is .Some(w) {
+        if !t.flag { a.turns[turn].prior = if a.wakes[w].settled { .Done } else { .Waiting } }
+        held = std.mem.replace(mut a.wakes[w].events, [])
+    }
+    a.states[state].wake = .None
+    a.states[state].app_thread = get(t.input, "appThread")
+    a.states[state].turn = .Some(turn)
+    a.emit_turn(state, turn, "running", "", false)
+    let patch = obj()
+    patch.s("status", "active")
+    let first = get(a.states[state].thread, "firstRunOrdinal")
+    let run = get(t.input, "runOrdinal")
+    patch.v("firstRunOrdinal", if first.is_null() { run.clone() } else { first })
+    patch.v("lastRunOrdinal", run)
+    a.update_thread(state, done(move patch))
+    a.update_session("running", .Null)
+    if !t.flag {
+        for event in held {
+            if is_user_message(event) && text(props(event), "sessionID") == t.session { let _ = a.turns[turn].prior_prompts.insert(message_of(event)) }
+        }
+    }
+    t.step = .Replay
+    if wake.is_none() {
+        // Stop or a newer turn took the wake first: nothing is left to run.
+        if t.flag { if !a.finalize(state, turn, "completed", .Null, false, .Fire(me)) { return false } }
+        return a.start_unlocked(me, mut t)
+    }
+    a.replaying = .Some(Replaying { wait: me, state, turn, events: move held, continuation: t.flag })
+    a.replay_next()
+    false
+}
+
+/// Handles the next held event; the replay holds the event lock throughout.
+fn Adapter.replay_next(mut a: Adapter) {
+    loop {
+        let .Some(playing) = std.mem.take(mut a.replaying) else { return }
+        let now = playing
+        now.round += 1
+        if now.at >= now.events.len() {
+            a.fire(now.wait, .Fired)
+            return
+        }
+        let event = now.events[now.at].clone()
+        now.at += 1
+        let state = now.state
+        let turn = now.turn
+        let continuation = now.continuation
+        a.after_ms(WAIT_MS, .ReplayEvent(now.round))
+        a.replaying = .Some(move now)
+        // Work held after this turn settles is a later result; it starts its own wake.
+        let session: str = if continuation { "" } else { a.states[state].session.clone() }
+        let finished = if a.states[state].turn == .Some(turn) { a.route(event, session) } else { a.accept(event) }
+        if !finished { return }
+    }
+}
+
+fn Adapter.replay_failed(mut a: Adapter, f: Failure) {
+    let .Some(playing) = std.mem.take(mut a.replaying) else { return }
+    a.fire(playing.wait, .Failed(f.clone()))
+}
+
+fn Adapter.replay_expired(mut a: Adapter, round: u64) {
+    let late = false
+    if a.replaying is .Some(playing) { late = playing.round == round }
+    if !late { return }
+    a.event_wait = .Nothing
+    a.replay_failed(timeout_error("OpenCode buffered replay"))
+}
+
+/// The turn is installed, or was refused with `failure`: lets events and other calls go on.
+fn Adapter.start_unlocked(mut a: Adapter, me: Wait, mut t: Task) -> bool {
+    a.release_events()
+    a.release_life(t.state)
+    if t.failure.is_some() {
+        let f = t.failure.clone() ?? session_ended()
+        return a.start_failed(me, mut t, f)
+    }
+    if t.flag { return a.finish(t, .Null) }
+    if a.turns[t.turn].prior == .Waiting {
+        t.step = .PriorWake
+        a.turns[t.turn].prior_waiters.push(me)
+        return false
+    }
+    a.start_native(me, mut t)
+}
+
+fn Adapter.start_native(mut a: Adapter, me: Wait, mut t: Task) -> bool {
+    let turn = t.turn
+    if a.turns[turn].prior != .None {
+        a.turns[turn].prior = .None
+        if !turn_live(a, t.state, turn) {
+            a.settle_admission(turn)
+            return a.finish(t, .Null)
+        }
+    }
+    t.controller = a.turns[turn].controller
+    if t.compaction {
+        let slug = parse_model(text(a.turns[turn].selection, "model")) ?? ModelSlug { provider: "", model: "" }
+        let o = obj()
+        o.s("sessionID", t.session)
+        o.s("providerID", slug.provider)
+        o.s("modelID", slug.model)
+        o.b("auto", false)
+        t.step = .Summarized
+        let _ = a.request("session.summarize", done(move o), 0, t.controller, .Task(me))
+        return false
+    }
+    t.step = .Submitted
+    let words: str = text(get(t.input, "message"), "text")
+    a.submit(me, t.state, turn, t.session, a.turns[turn].admission_message.clone(), t.controller, t.data, words)
+    false
+}
+
+fn Adapter.compacted(mut a: Adapter, me: Wait, mut t: Task) -> bool {
+    a.settle_admission(t.turn)
+    if t.failure is .Some(f) {
+        let why = f.clone()
+        return a.start_failed(me, mut t, why)
+    }
+    a.finish(t, .Null)
+}
+
+fn Adapter.end_admission(mut a: Adapter, turn: u64, controller: u64) {
+    if a.turns[turn].controller == controller { a.turns[turn].controller = 0 }
+    a.settle_admission(turn)
+    let running = false
+    a.commands.for_each { _, c => if c.controller == controller { running = true } }
+    if !running { let _ = a.aborted.remove(controller) }
+}
+
+// Sending a prompt.
+
+fn option_of(selection: std.json.Value, id: str) -> str {
+    for option in items(get(selection, "options")) { if text(option, "id") == id { return text(option, "value") } }
+    ""
+}
+
+/// `t3:default` stands for no variant.
+fn variant_of(selection: std.json.Value) -> str {
+    let variant = option_of(selection, "variant")
+    if variant == "t3:default" { "" } else { variant }
+}
+
+/// OpenCode runs each step with the agent and system prompt of the latest user message, so every
+/// prompt of a turn repeats them, steers included.
+fn Adapter.submit(mut a: Adapter, me: Wait, state: u64, turn: u64, session: str, message: str, controller: u64, parts: std.json.Value, words: str) {
+    let selection = a.turns[turn].selection.clone()
+    let slug = parse_model(text(selection, "model")) ?? ModelSlug { provider: "", model: "" }
+    let model = obj()
+    model.s("providerID", slug.provider)
+    model.s("modelID", slug.model)
+    let agent = option_of(selection, "agent")
+    if agent.is_empty() && text(a.turns[turn].policy, "interactionMode") == "plan" { agent = "plan" }
+    let has_mcp = a.has_t3_mcp()
+    let devices = false
+    if a.config.mcp is .Some(mcp) { devices = mcp.device_tools }
+    let system = orchestration_prompt(has_mcp, devices)
+    if !system.is_empty() { system.push("\n\n") }
+    let feedback: str = if has_mcp { a.turns[turn].feedback.clone() } else { "off" }
+    system.push(runtime_instructions("OpenCode", text(selection, "model"), feedback, a.turns[turn].policy))
+    let o = obj()
+    o.s("sessionID", session)
+    o.s("messageID", message)
+    o.v("model", done(move model))
+    if !agent.is_empty() { o.s("agent", agent) }
+    o.s("system", system)
+    o.v("parts", parts.clone())
+    let _ = a.spawn(Task {
+        kind: .Submit, parent: .Some(me), state, turn, session: session.clone(), data: done(move o), controller
+        words: words.trim(), generation: a.turns[turn].generation, extra: jstr_or_null(variant_of(selection))
+    })
+}
+
+/// `/name rest`, when the message is one.
+fn command_words(message: str) -> Option<(str, str)> {
+    if !message.starts_with("/") || message.len() < 2 || is_space(message.byte(1)) { return .None }
+    let end: u64 = 1
+    while end < message.len() && !is_space(message.byte(end)) { end += 1 }
+    let from = skip_space(message, end)
+    .Some((message[1..end].clone(), message[from..message.len()].clone()))
+}
+
+fn Adapter.remember_model(mut a: Adapter, slug: str, providers: std.json.Value) {
+    let key = slug.trim()
+    let .Some(wanted) = parse_model(key) else { return }
+    if a.catalog.contains(key) { return }
+    let found: Option<CatalogModel> = .None
+    let all = get(providers, "all")
+    if !all.is_array() { return }
+    for provider in items(all) {
+        if text(provider, "id") != wanted.provider || found.is_some() { continue }
+        let models = get(provider, "models")
+        if !has(models, wanted.model) { continue }
+        let model = get(models, wanted.model)
+        let variants: Set<str> = Set.new()
+        for name in keys_of(get(model, "variants")) { let _ = variants.insert(name.clone()) }
+        let limit = get(model, "limit")
+        found = .Some(CatalogModel { variants, window: if get(limit, "input").is_null() { get(limit, "context") } else { get(limit, "input") } })
+    }
+    a.catalog.insert(key, move found)
+}
+
+fn Adapter.step_submit(mut a: Adapter, me: Wait, mut t: Task, r: Resume) -> bool {
+    if t.step == .Begin {
+        let variant: str = t.extra.as_str() ?? ""
+        let slug: str = text(a.turns[t.turn].selection, "model").trim()
+        t.step = .Variant
+        if !variant.is_empty() && !a.catalog.contains(slug) && !a.aborted.contains(t.controller) {
+            let _ = a.request("provider.list", done(obj()), WAIT_MS, t.controller, .Task(me))
+            return false
+        }
+        return a.submit_variant(me, mut t)
+    }
+    if t.step == .Variant {
+        if r is .Ok(v) { a.remember_model(text(a.turns[t.turn].selection, "model"), v) }
+        return a.submit_variant(me, mut t)
+    }
+    if t.step == .Commands {
+        let name: str = ""
+        if command_words(t.words) is .Some(words) {
+            for command in items(value_of(r)) { if text(command, "name") == words.0 { name = words.0.clone() } }
+        }
+        if name.is_empty() { return a.submit_prompt(me, mut t) }
+        return a.submit_command(me, mut t)
+    }
+    if t.step == .Prompted {
+        return match r {
+            .Failed(f) => a.fail(t, f),
+            .TimedOut => a.fail(t, timeout_error("session.promptAsync")),
+            _ => a.finish(t, .Null),
+        }
+    }
+    // A command: its user message arrived, its request ended, or neither in time.
+    match r {
+        .Failed(f) => a.fail(t, f),
+        .TimedOut => {
+            a.abort(t.controller)
+            let f = runtime_error("session.command", "OpenCode command admission did not complete within 10 seconds.")
+            let _ = a.finalize(t.state, t.turn, "failed", provider_failure(.None, "", "provider_error"), false, .Nothing)
+            // A failed admission is reported even though it was aborted here.
+            let _ = a.aborted.remove(t.controller)
+            a.fail(t, f)
+        }
+        _ => a.finish(t, .Null),
+    }
+}
+
+/// Only a catalog that lists the model without the variant invalidates a stored selection.
+fn Adapter.submit_variant(mut a: Adapter, me: Wait, mut t: Task) -> bool {
+    let variant: str = t.extra.as_str() ?? ""
+    if !variant.is_empty() {
+        if a.catalog.get_view(text(a.turns[t.turn].selection, "model").trim()) is .Some(entry) {
+            if entry is .Some(m) { if !m.variants.contains(variant) { variant = "" } }
+        }
+        if !variant.is_empty() { t.data = with(t.data, "variant", jstr(variant)) }
+    }
+    if command_words(t.words).is_some() && !a.aborted.contains(t.controller) {
+        t.step = .Commands
+        let _ = a.request("command.list", done(obj()), WAIT_MS, t.controller, .Task(me))
+        return false
+    }
+    a.submit_prompt(me, mut t)
+}
+
+/// False when the turn was stopped before anything was sent; OpenCode then never sees the prompt.
+fn Adapter.may_send(mut a: Adapter, t: Task) -> bool {
+    if a.aborted.contains(t.controller) || !turn_live(a, t.state, t.turn) { return false }
+    if a.turns[t.turn].unsent_prompt == text(t.data, "messageID") { a.turns[t.turn].unsent_prompt = "" }
+    true
+}
+
+fn Adapter.submit_prompt(mut a: Adapter, me: Wait, mut t: Task) -> bool {
+    if !a.may_send(t) { return a.finish(t, .Null) }
+    t.step = .Prompted
+    let _ = a.request("session.promptAsync", t.data.clone(), 0, t.controller, .Task(me))
+    false
+}
+
+/// Native commands answer when generation ends; the user message they save admits them.
+fn Adapter.submit_command(mut a: Adapter, me: Wait, mut t: Task) -> bool {
+    if !a.may_send(t) { return a.finish(t, .Null) }
+    let words = command_words(t.words) ?? ("", "")
+    let o = obj()
+    o.s("sessionID", t.session)
+    o.v("messageID", get(t.data, "messageID"))
+    o.s("command", words.0)
+    o.s("arguments", words.1)
+    let model = get(t.data, "model")
+    o.s("model", "${text(model, "providerID")}/${text(model, "modelID")}")
+    if has(t.data, "agent") { o.v("agent", get(t.data, "agent")) }
+    if has(t.data, "variant") { o.v("variant", get(t.data, "variant")) }
+    let files: Vec<std.json.Value> = []
+    for part in items(get(t.data, "parts")) { if text(part, "type") == "file" { files.push(part.clone()) } }
+    o.v("parts", list(move files))
+    let id = a.fresh()
+    a.commands.insert(id, Command {
+        message: text(t.data, "messageID"), session: t.session.clone(), state: t.state, turn: t.turn
+        generation: t.generation, controller: t.controller, wait: me
+    })
+    t.step = .Receipt
+    a.within(me, WAIT_MS)
+    let _ = a.request("session.command", done(move o), 0, t.controller, .Command(id))
+    false
+}
+
+fn Adapter.command_received(mut a: Adapter, message: str) {
+    let hit: Vec<u64> = []
+    a.commands.for_each { id, c => if c.message == message && !c.received { hit.push(id) } }
+    for id in hit {
+        if a.commands.get_cloned(id) is .Some(c) {
+            a.fire(c.wait, .Fired)
+            a.commands.insert(id, Command { received: true, ..c })
+        }
+    }
+}
+
+fn Adapter.command_reply(mut a: Adapter, id: u64, reply: Reply) {
+    let .Some(c) = a.commands.remove(id) else { return }
+    match reply {
+        .Ok(_) => a.fire(c.wait, .Fired),
+        .Failed(f) => {
+            // Once admitted, the event stream owns the outcome.
+            let stale = c.received || a.aborted.contains(c.controller) || a.turns[c.turn].finalized || a.turns[c.turn].generation != c.generation
+            if !stale { let _ = a.finalize(c.state, c.turn, "failed", provider_failure(.None, "", "provider_error"), false, .Nothing) }
+            a.fire(c.wait, .Failed(f.clone()))
+        }
+    }
+    if a.turns[c.turn].controller != c.controller { let _ = a.aborted.remove(c.controller) }
+}
+
+// Steering.
+
+fn Adapter.step_steer(mut a: Adapter, me: Wait, mut t: Task, r: Resume) -> bool {
+    let id: str = text(t.input, "providerTurnId")
+    if t.step == .Begin {
+        let given = get(t.input, "providerThread")
+        t.session = native_thread_id(given)
+        if t.session.is_empty() { return a.fail(t, no_native_id(given)) }
+        let found: Option<u64> = .None
+        if a.state_of(t.session) is .Some(state) {
+            t.state = state
+            if a.states[state].turn is .Some(turn) { if a.turns[turn].id == id && !a.turns[turn].interrupted { found = .Some(turn) } }
+        }
+        let .Some(turn) = found else { return a.fail(t, protocol_error("OpenCode turn $id is not active")) }
+        t.turn = turn
+        let slug: str = text(a.turns[turn].selection, "model")
+        if parse_model(slug).is_none() { return a.fail(t, bad_model(slug)) }
+        if a.turns[turn].finalized { return a.fail(t, protocol_error("OpenCode turn $id is not active")) }
+        t.data = prompt_parts(text(get(t.input, "message"), "text"), t.attachments)
+        if t.data.len() == 0 { return a.fail(t, protocol_error("OpenCode steering requires text or an attachment")) }
+        t.extra = jstr(a.ids.next(a.now, mut a.random))
+        t.step = .Settled
+        t.count = std.u64.MAX
+        return a.steer_turn(me, mut t)
+    }
+    if t.step == .Settled { return a.steer_turn(me, mut t) }
+    // Submitted.
+    let failed: Option<Failure> = match r {
+        .Failed(f) => .Some(f.clone()),
+        _ => .None,
+    }
+    if failed is .Some(f) {
+        let current = turn_live(a, t.state, t.turn) && a.turns[t.turn].admission.pending && a.turns[t.turn].generation == t.generation
+        if current {
+            if f.prompt_rejected() && !a.turns[t.turn].uncertain {
+                a.reconcile(t.state, t.turn)
+            } else {
+                // OpenCode may have taken this or an earlier attempt: wait for its output or a Stop.
+                a.turns[t.turn].uncertain = true
+                a.accept_admission(t.state, t.turn)
+            }
+        }
+    }
+    a.end_admission(t.turn, t.controller)
+    if failed is .Some(f) { return a.fail(t, f) }
+    a.accept_admission(t.state, t.turn)
+    a.finish(t, .Null)
+}
+
+fn Adapter.accept_admission(mut a: Adapter, state: u64, turn: u64) {
+    if turn_live(a, state, turn) && a.turns[turn].admission.advance(.Accepted) == .ReconcileIdle { a.reconcile(state, turn) }
+}
+
+/// Waits for the prompt before this one to be sent, then sends it.
+fn Adapter.steer_turn(mut a: Adapter, me: Wait, mut t: Task) -> bool {
+    let turn = t.turn
+    // Another waiting steer may have claimed admission first.
+    if a.turns[turn].controller != 0 && t.count != a.turns[turn].settle_round {
+        t.count = a.turns[turn].settle_round
+        if a.await_settled(turn, me) { return false }
+    }
+    if !turn_live(a, t.state, turn) { return a.fail(t, protocol_error("OpenCode turn ${text(t.input, "providerTurnId")} is not active")) }
+    let message: str = t.extra.as_str() ?? ""
+    // A retry of a steer whose earlier attempt may have reached OpenCode stays uncertain.
+    if !a.turns[turn].admission.pending { a.turns[turn].uncertain = false }
+    let generation = a.states[t.state].next_generation
+    a.states[t.state].next_generation = generation + 1
+    let controller = a.new_controller()
+    a.turns[turn].generation = generation
+    a.turns[turn].admission_message = message.clone()
+    a.turns[turn].admission = Admission { pending: true }
+    a.turns[turn].settled = false
+    a.turns[turn].settle_round += 1
+    a.turns[turn].controller = controller
+    let _ = a.turns[turn].usage.prompts.insert(message.clone())
+    t.generation = generation
+    t.controller = controller
+    t.step = .Submitted
+    a.submit(me, t.state, turn, t.session, message, controller, t.data, text(get(t.input, "message"), "text"))
+    false
+}
+
+// Reconciling an idle that arrived before the prompt's message.
+
+fn Adapter.reconcile(mut a: Adapter, state: u64, turn: u64) {
+    let generation = a.turns[turn].generation
+    if !turn_live(a, state, turn) || !a.turns[turn].admission.pending || a.turns[turn].reconciling == generation { return }
+    a.turns[turn].reconciling = generation
+    let _ = a.spawn(Task { kind: .Reconcile, state, turn, generation })
+}
+
+fn Adapter.step_reconcile(mut a: Adapter, me: Wait, mut t: Task, r: Resume) -> bool {
+    let turn = t.turn
+    let same = a.turns[turn].generation == t.generation
+    if t.step == .Status {
+        let status: str = "unknown"
+        if r is .Ok(v) {
+            if v.is_object() {
+                let session = a.states[t.state].session.clone()
+                let kind: str = text(get(v, session), "type")
+                status = if kind.is_empty() || kind == "idle" { "idle" } else { "busy" }
+            }
+        }
+        if !same || !a.turns[turn].admission.pending || !turn_live(a, t.state, turn) { return a.reconciled(t) }
+        if a.turns[turn].status_sequence == t.count {
+            if status == "idle" {
+                a.turns[turn].admission.pending = false
+                let _ = a.finalize(t.state, turn, "completed", .Null, false, .Nothing)
+                return a.reconciled(t)
+            }
+            if status == "busy" {
+                a.turns[turn].admission.pending = false
+                return a.reconciled(t)
+            }
+            t.step = .Slept
+            a.within(me, RECONCILE_EVERY_MS)
+            return false
+        }
+        // OpenCode's state changed while it was asked: ask again.
+    }
+    if !same || !a.turns[turn].admission.pending || !turn_live(a, t.state, turn) { return a.reconciled(t) }
+    t.count = a.turns[turn].status_sequence
+    t.step = .Status
+    let _ = a.request("session.status", done(obj()), WAIT_MS, 0, .Task(me))
+    false
+}
+
+fn Adapter.reconciled(mut a: Adapter, t: Task) -> bool {
+    if a.turns[t.turn].reconciling == t.generation { a.turns[t.turn].reconciling = 0 }
+    a.finish(t, .Null)
+}
+
+// Stopping.
+
+fn Adapter.step_interrupt(mut a: Adapter, me: Wait, mut t: Task, r: Resume) -> bool {
+    let restart = flag(t.input, "requestRuntimeRestart")
+    match t.step {
+        .Begin => {
+            let given = get(t.input, "providerThread")
+            t.session = native_thread_id(given)
+            if t.session.is_empty() { return a.fail(t, no_native_id(given)) }
+            let .Some(state) = a.state_of(t.session) else {
+                if !restart { return a.fail(t, protocol_error("OpenCode session ${t.session} is not registered")) }
+                a.abort_commands(t.session)
+                t.step = .Cancelled
+                let _ = a.spawn(Task { kind: .Cleanup, parent: .Some(me), session: t.session.clone() })
+                return false
+            }
+            t.state = state
+            t.step = .Lifecycle
+            if !a.lock_life(state, me) { return false }
+            a.interrupt_locked(me, mut t)
+        }
+        .Lifecycle => a.interrupt_locked(me, mut t),
+        .Settled => a.interrupt_native(me, mut t),
+        .Cancelled => match r {
+            .Failed(f) => a.fail(t, f),
+            _ => a.finish(t, .Null),
+        },
+        _ => {
+            a.release_life(t.state)
+            match r {
+                .Failed(f) => a.fail(t, f),
+                _ => a.finish(t, .Null),
+            }
+        }
+    }
+}
+
+fn Adapter.interrupt_locked(mut a: Adapter, me: Wait, mut t: Task) -> bool {
+    let id: str = text(t.input, "providerTurnId")
+    let active = a.states[t.state].turn
+    if active.is_none() && flag(t.input, "requestRuntimeRestart") {
+        a.abort_commands(t.session)
+        t.step = .Cleaned
+        if a.states[t.state].wake is .Some(wake) {
+            let _ = a.spawn(Task { kind: .CancelWake, parent: .Some(me), state: t.state, wake: .Some(wake) })
+        } else {
+            let _ = a.spawn(Task { kind: .Cleanup, parent: .Some(me), session: t.session.clone() })
+        }
+        return false
+    }
+    let turn: u64 = active ?? 0
+    if active.is_none() || a.turns[turn].id != id {
+        a.release_life(t.state)
+        return a.fail(t, protocol_error("OpenCode turn $id is not active"))
+    }
+    t.turn = turn
+    a.turns[turn].interrupted = true
+    a.abort_commands(t.session)
+    let pending = a.turns[turn].admission.pending
+    a.turns[turn].generation = a.states[t.state].next_generation
+    a.states[t.state].next_generation += 1
+    a.turns[turn].admission.pending = false
+    a.abort(a.turns[turn].controller)
+    a.settle_prior(turn)
+    t.step = .Settled
+    if pending && a.await_settled(turn, me) {
+        // A request that will not end here must not keep OpenCode from being told to stop.
+        a.within(me, WAIT_MS)
+        return false
+    }
+    a.interrupt_native(me, mut t)
+}
+
+fn Adapter.interrupt_native(mut a: Adapter, me: Wait, mut t: Task) -> bool {
+    t.step = .Cleaned
+    let _ = a.spawn(Task { kind: .Cleanup, parent: .Some(me), session: t.session.clone(), state: t.state, turn: t.turn, flag: true, interrupting: true })
+    false
+}
+
+/// Native aborts target a whole session, so a new prompt waits until all of this is done.
+fn Adapter.step_cleanup(mut a: Adapter, me: Wait, mut t: Task, r: Resume) -> bool {
+    if t.step == .Begin {
+        t.step = .RootAbort
+        if t.flag {
+            let _ = a.request("session.abort", session_input(t.session), t.abort_ms, 0, .Task(me))
+            return false
+        }
+    } else if t.step == .RootAbort {
+        t.failure = match r {
+            .Failed(f) => .Some(f.clone()),
+            .TimedOut => .Some(Failure { tag: if t.interrupting { "ProviderAdapterInterruptTimeoutError" } else { "TimeoutError" }, operation: "session.abort", detail: "OpenCode did not confirm the stop in time" }),
+            _ => .None,
+        }
+        if t.interrupting && t.failure.is_some() {
+            if a.turns[t.turn].finalized { t.failure = .None } else { a.turns[t.turn].interrupted = false }
+        }
+    }
+    if t.step == .RootAbort {
+        t.step = .Swept
+        a.sweep(me, t.session, t.sweep_ms)
+        return false
+    }
+    if !t.quiet { a.interrupt_launched(t.session) }
+    let swept: Option<Failure> = match r {
+        .Failed(f) => .Some(f.clone()),
+        _ => .None,
+    }
+    if t.failure is .Some(f) {
+        let why = f.clone()
+        return a.fail(t, why)
+    }
+    if swept is .Some(f) { return a.fail(t, f) }
+    a.finish(t, .Null)
+}
+
+/// Aborts every session below `root`, eight requests at a time.
+fn Adapter.sweep(mut a: Adapter, me: Wait, root: str, timeout_ms: u64) {
+    let id = a.fresh()
+    let visited: Set<str> = Set.new()
+    let _ = visited.insert(root.clone())
+    a.sweeps.insert(id, Sweep { wait: me, visited, queue: [(root.clone(), false)] })
+    a.after_ms(timeout_ms, .Sweep(id))
+    a.sweep_on(id)
+}
+
+fn Adapter.sweep_on(mut a: Adapter, id: u64) {
+    let .Some(s) = a.sweeps.remove(id) else { return }
+    let sweep = s
+    while sweep.active.len() < 8 && !sweep.queue.is_empty() {
+        let .Some(next) = sweep.queue.try_remove(0) else { break }
+        let op: str = if next.1 { "session.abort" } else { "session.children" }
+        let request = a.request(op, session_input(next.0), 0, 0, .Sweep { sweep: id, session: next.0.clone(), abort: next.1 })
+        sweep.active.push(request)
+    }
+    if sweep.active.is_empty() {
+        let failed = sweep.failure.clone()
+        if failed is .Some(f) { a.fire(sweep.wait, .Failed(f.clone())) } else { a.fire(sweep.wait, .Fired) }
+        return
+    }
+    a.sweeps.insert(id, move sweep)
+}
+
+fn Adapter.sweep_reply(mut a: Adapter, id: u64, request: u64, session: str, abort: bool, reply: Reply) {
+    let .Some(s) = a.sweeps.remove(id) else { return }
+    let sweep = s
+    sweep.active.retain { r => r != request }
+    let failed = false
+    if reply is .Failed(f) {
+        // A session that is gone needs no stopping.
+        if !f.not_found() {
+            failed = true
+            if sweep.failure.is_none() { sweep.failure = .Some(f.clone()) }
+        }
+    }
+    if abort {
+        sweep.queue.push((session.clone(), false))
+    } else if !failed {
+        if reply is .Ok(v) {
+            for child in items(v) {
+                let name: str = text(child, "id")
+                if !name.is_empty() && sweep.visited.insert(name.clone()) { sweep.queue.push((name, true)) }
+            }
+        }
+    }
+    a.sweeps.insert(id, move sweep)
+    a.sweep_on(id)
+}
+
+fn Adapter.sweep_expired(mut a: Adapter, id: u64) {
+    let .Some(sweep) = a.sweeps.remove(id) else { return }
+    for request in sweep.active {
+        let _ = a.flights.remove(request)
+        a.out.cancelled.push(request)
+    }
+    a.fire(sweep.wait, .Failed(timeout_error("session.children")))
+}
+
+// Wakes nobody will take.
+
+/// Callers hold the thread's lifecycle.
+fn Adapter.step_cancel_wake(mut a: Adapter, me: Wait, mut t: Task, r: Resume) -> bool {
+    let wake: u64 = t.wake ?? 0
+    match t.step {
+        .Begin => {
+            if a.closing || !a.broken.is_null() || a.states[t.state].wake != t.wake { return a.wake_cancelled(t, .None) }
+            a.wakes[wake].cancelling = true
+            // OpenCode publishes a user message before it registers a runner that can be stopped.
+            t.flag = true
+            if !a.wakes[wake].offered {
+                if a.wakes[wake].admission is .Some(runs) { t.flag = runs } else {
+                    t.step = .Admission
+                    a.wakes[wake].waiters.push(me)
+                    a.within(me, WAIT_MS)
+                    return false
+                }
+            }
+            a.cancel_native(me, mut t)
+        }
+        .Admission => {
+            t.flag = a.wakes[wake].admission ?? true
+            a.cancel_native(me, mut t)
+        }
+        _ => {
+            if r is .Failed(f) {
+                if !a.wakes[wake].settled {
+                    let why = provider_failure(.Some("OpenCode cancellation failed before native idle; reconnect the provider session."), "", "transport_error")
+                    a.broken = why.clone()
+                    a.update_session("error", get(why, "message"))
+                }
+                return a.wake_cancelled(t, .Some(f.clone()))
+            }
+            a.wake_cancelled(t, .None)
+        }
+    }
+}
+
+fn Adapter.cancel_native(mut a: Adapter, me: Wait, mut t: Task) -> bool {
+    t.step = .Cleaned
+    let session = a.states[t.state].session.clone()
+    let _ = a.spawn(Task { kind: .Cleanup, parent: .Some(me), session, flag: t.flag })
+    false
+}
+
+fn Adapter.wake_cancelled(mut a: Adapter, t: Task, move failure: Option<Failure>) -> bool {
+    if a.states[t.state].wake == t.wake { a.states[t.state].wake = .None }
+    if failure is .Some(f) { a.fail(t, f) } else { a.finish(t, .Null) }
+}
+
+fn Adapter.step_stop_wake(mut a: Adapter, me: Wait, mut t: Task, r: Resume) -> bool {
+    if t.step == .Begin {
+        t.step = .Lifecycle
+        if !a.lock_life(t.state, me) { return false }
+    }
+    if t.step == .Lifecycle {
+        t.step = .Cancelled
+        let _ = a.spawn(Task { kind: .CancelWake, parent: .Some(me), state: t.state, wake: t.wake })
+        return false
+    }
+    a.release_life(t.state)
+    if r is .Failed(f) { a.out.warnings.push("Could not stop OpenCode's own work: ${redact(f.detail)}") }
+    a.finish(t, .Null)
+}

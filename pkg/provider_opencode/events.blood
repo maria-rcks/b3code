@@ -1,0 +1,845 @@
+/// Routes OpenCode's event stream. One event is handled at a time, in order; a handler that has to
+/// ask OpenCode something returns false and `event_done` runs once the answer is in.
+namespace provider_opencode;
+
+fn event_type(event: std.json.Value) -> str { text(event, "type") }
+fn props(event: std.json.Value) -> std.json.Value { get(event, "properties") }
+
+/// The session an event's work belongs to; "" for events that only update bookkeeping.
+fn work_session(event: std.json.Value) -> str {
+    match event_type(event) {
+        "message.part.updated" => text(get(props(event), "part"), "sessionID"),
+        "message.updated" | "message.part.delta" | "todo.updated" | "session.compacted" | "session.status"
+            | "session.idle" | "session.error" | "permission.asked" | "question.asked" => text(props(event), "sessionID"),
+        _ => "",
+    }
+}
+
+fn is_user_message(event: std.json.Value) -> bool {
+    event_type(event) == "message.updated" && text(get(props(event), "info"), "role") == "user"
+}
+
+fn message_of(event: std.json.Value) -> str { text(get(props(event), "info"), "id") }
+
+/// The handler of the current event finished.
+fn Adapter.event_done(mut a: Adapter) {
+    a.event_wait = .Nothing
+    if a.replaying.is_some() { a.replay_next() } else { a.release_events() }
+}
+
+/// The handler of the current event failed: the stream cannot be trusted any more.
+fn Adapter.event_failed(mut a: Adapter, f: Failure) {
+    a.event_wait = .Nothing
+    if a.replaying.is_some() {
+        a.replay_failed(f)
+        return
+    }
+    a.release_events()
+    a.queue.clear()
+    a.stream_end = .Some(f.detail.clone())
+}
+
+fn Adapter.state_of(a: Adapter, session: str) -> Option<u64> { a.threads.get_cloned(session) }
+
+fn Adapter.owner_state(a: Adapter, session: str) -> Option<u64> {
+    if a.threads.get_cloned(session) is .Some(s) { return .Some(s) }
+    a.related.lookup(session.clone())
+}
+
+/// Callers hold the event lock. A root user message with no T3 turn starts a wake; its work stays
+/// held, with that of children no turn has claimed yet, until `startTurn` takes it.
+fn Adapter.accept(mut a: Adapter, event: std.json.Value) -> bool {
+    let session = work_session(event)
+    let found: Option<u64> = if session.is_empty() { .None } else { a.owner_state(session) }
+    let .Some(owner) = found else { return a.route(event, "") }
+    let kind: str = event_type(event)
+    let is_root = session == a.states[owner].session
+    let status: str = if is_root && kind == "session.status" { text(get(props(event), "status"), "type") } else { "" }
+    let busy = status == "busy" || status == "retry"
+    let idle = is_root && (status == "idle" || kind == "session.idle")
+    if a.states[owner].wake is .Some(w) {
+        // A later execution buffered into the same wake is unsettled until its own idle. Its new
+        // user message comes before busy, while OpenCode may still be registering it.
+        let fresh = is_root && is_user_message(event)
+        if fresh {
+            for held in a.wakes[w].events { if is_user_message(held) && message_of(held) == message_of(event) { fresh = false } }
+        }
+        if (busy || fresh) && a.wakes[w].settled { a.wakes[w].settled = false }
+        if a.wakes[w].cancelling {
+            if !is_root { return a.route(event, "") }
+            a.wakes[w].events.push(event.clone())
+            // OpenCode stays busy and compacts by itself after an overflow.
+            let error = kind == "session.error" && text(get(props(event), "error"), "name") != "ContextOverflowError"
+            if busy {
+                a.wakes[w].offered = true
+                a.decide_wake(w, true)
+            } else if idle || error {
+                a.decide_wake(w, false)
+                a.wakes[w].settled = true
+            }
+            return true
+        }
+        if idle { a.wakes[w].settled = true }
+        if !a.wakes[w].offered && (idle || (is_root && kind == "session.error")) {
+            // Idle before busy: nothing ran, so the held user message was only an update.
+            a.decide_wake(w, false)
+            a.states[owner].wake = .None
+        } else if a.wakes[w].offered || is_root {
+            a.wakes[w].events.push(event.clone())
+            if !a.wakes[w].offered && busy {
+                a.wakes[w].offered = true
+                a.decide_wake(w, true)
+                let thread: str = text(a.states[owner].thread, "appThreadId")
+                if !thread.is_empty() {
+                    a.out.wakes.push(WakeOffer { wake: w, thread_id: thread, provider_thread_id: a.thread_id_of(owner) })
+                }
+            }
+            return true
+        }
+    }
+    if is_root && is_user_message(event) && a.states[owner].parent.is_none() && a.states[owner].turn.is_none()
+        && !text(a.states[owner].thread, "appThreadId").is_empty() && !a.states[owner].user_messages.contains(message_of(event))
+        && !a.closing && a.broken.is_null() {
+        let _ = a.states[owner].user_messages.insert(message_of(event))
+        a.wakes.push(Wake { state: owner, events: [event.clone()] })
+        a.states[owner].wake = .Some(a.wakes.len() - 1)
+        return true
+    }
+    a.route(event, "")
+}
+
+/// Tells whoever waits whether the wake's root loop really runs.
+fn Adapter.decide_wake(mut a: Adapter, wake: u64, runs: bool) {
+    if a.wakes[wake].admission.is_some() { return }
+    a.wakes[wake].admission = .Some(runs)
+    let waiters = std.mem.replace(mut a.wakes[wake].waiters, [])
+    a.fire_all(move waiters)
+}
+
+fn Adapter.settle_prior(mut a: Adapter, turn: u64) {
+    if a.turns[turn].prior != .Waiting { return }
+    a.turns[turn].prior = .Done
+    let waiters = std.mem.replace(mut a.turns[turn].prior_waiters, [])
+    a.fire_all(move waiters)
+}
+
+/// Handles one event. `historical` is the root session whose held output a new prompt inherits: its
+/// status says nothing about the prompt, which has not been sent yet.
+fn Adapter.route(mut a: Adapter, event: std.json.Value, historical: str) -> bool {
+    let kind: str = event_type(event)
+    let old = !historical.is_empty() && work_session(event) == historical
+    if old && (kind == "session.status" || kind == "session.idle" || kind == "session.error") { return true }
+    let p = props(event)
+    let session: str = text(p, "sessionID")
+    let turn: Option<u64> = match a.state_of(session) {
+        .Some(s) => a.states[s].turn,
+        .None => .None,
+    }
+    match kind {
+        "server.connected" => {
+            if a.connected {
+                for i in 0..a.states.len() { if a.states[i].turn is .Some(t) { a.turns[t].usage.complete = false } }
+            }
+            a.connected = true
+            true
+        }
+        "message.updated" => {
+            if !a.message_updated(event) { return false }
+            a.assistant_completed(event, !old)
+            true
+        }
+        "session.compacted" => {
+            if turn is .Some(t) {
+                a.turns[t].overflow = .Null
+                a.emit_compaction(a.state_of(session) ?? 0, t)
+            }
+            true
+        }
+        "message.part.updated" => a.part_updated(get(p, "part")),
+        "message.part.delta" => {
+            a.part_delta(p)
+            true
+        }
+        "todo.updated" => {
+            if turn is .Some(t) { a.emit_todo(a.state_of(session) ?? 0, t, items(get(p, "todos"))) }
+            true
+        }
+        "permission.asked" => a.request_asked(p, false),
+        "question.asked" => a.request_asked(p, true),
+        "permission.replied" | "question.replied" => {
+            a.request_settled(text(p, "requestID"), "resolved")
+            true
+        }
+        "question.rejected" => {
+            a.request_settled(text(p, "requestID"), "cancelled")
+            true
+        }
+        "session.created" | "session.updated" => {
+            let info = get(p, "info")
+            let id: str = text(info, "id")
+            let parent: str = text(info, "parentID")
+            if parent.is_empty() { return true }
+            if kind == "session.created" { let _ = a.unstarted.insert(id.clone()) }
+            if a.state_of(id).is_none() { if a.owner_state(parent) is .Some(owner) { a.related.insert(id, owner) } }
+            true
+        }
+        "session.deleted" => {
+            let id: str = text(get(p, "info"), "id")
+            let _ = a.related.remove(id)
+            let _ = a.busy.remove(id)
+            let _ = a.unstarted.remove(id)
+            a.settle_launched(id, "interrupted")
+            true
+        }
+        "session.status" => a.session_status(session, text(get(p, "status"), "type")),
+        "session.idle" => {
+            let _ = a.busy.remove(session)
+            let _ = a.unstarted.remove(session)
+            a.session_idle(session, true)
+        }
+        "session.error" => {
+            a.session_error(event)
+            true
+        }
+        _ => true,
+    }
+}
+
+fn Adapter.session_status(mut a: Adapter, session: str, status: str) -> bool {
+    let _ = a.unstarted.remove(session)
+    if status == "busy" || status == "retry" {
+        if a.owner_state(session).is_some() { let _ = a.busy.insert(session.clone()) }
+    } else if status == "idle" { let _ = a.busy.remove(session) }
+    let .Some(state) = a.state_of(session) else { return true }
+    if a.states[state].turn is .Some(t) { if a.turns[t].admission.pending { a.turns[t].status_sequence += 1 } }
+    if status == "busy" {
+        a.set_thread_status(state, "active")
+        return true
+    }
+    if status == "idle" { a.session_idle(session, false) } else { true }
+}
+
+/// A session stopped: its turn is over unless its prompt was never seen.
+fn Adapter.session_idle(mut a: Adapter, session: str, counts: bool) -> bool {
+    if a.state_of(session) is .Some(state) {
+        if a.states[state].turn is .Some(t) {
+            if a.turns[t].prior != .None {
+                if !a.turns[t].overflow.is_null() {
+                    let _ = a.finalize(state, t, "completed", .Null, false, .Nothing)
+                } else { a.settle_prior(t) }
+                return true
+            }
+            if a.turns[t].admission.pending {
+                if counts { a.turns[t].status_sequence += 1 }
+                let _ = a.turns[t].admission.advance(.Idle)
+                return true
+            }
+            let ended: str = if a.turns[t].interrupted { "interrupted" } else { "completed" }
+            if !a.finalize(state, t, ended, .Null, false, .Settle(session.clone())) { return false }
+        }
+    }
+    a.settle_launched(session, "")
+    true
+}
+
+fn error_message(error: std.json.Value) -> str {
+    if error.is_null() { return "OpenCode session failed without an error payload." }
+    let data = get(error, "data")
+    let body: str = record_string(data, ["responseBody"]) ?? ""
+    readable_error_message(record_string(data, ["message"]) ?? "", number_at(data, "statusCode"), body) ?? text(error, "name")
+}
+
+fn Adapter.session_error(mut a: Adapter, event: std.json.Value) {
+    let p = props(event)
+    let error = get(p, "error")
+    let name: str = text(error, "name")
+    let session: str = text(p, "sessionID")
+    let everywhere = !has(p, "sessionID")
+    let state: Option<u64> = if everywhere { .None } else { a.state_of(session) }
+    if name == "ContextOverflowError" && state is .Some(s) {
+        if a.states[s].turn is .Some(t) {
+            // OpenCode stays busy and compacts by itself; the turn fails only if it idles uncompacted.
+            a.turns[t].overflow = provider_failure(.Some(error_message(error)), name, "provider_error")
+            return
+        }
+    }
+    let aborted = name == "MessageAbortedError"
+    if !everywhere { a.error_outcomes.insert(session, if aborted { "interrupted" } else { "failed" }) }
+    let hit: Vec<u64> = []
+    if everywhere {
+        for s in a.threads.values() { if a.states[s].turn.is_some() { hit.push(s) } }
+    } else if state is .Some(s) { hit.push(s) }
+    let limited = name == "APIError" && number_at(get(error, "data"), "statusCode") == .Some(429)
+    let failure = provider_failure(.Some(error_message(error)), name, if limited { "usage_limit" } else { "provider_error" })
+    let on_root = everywhere
+    for s in hit { if a.states[s].parent.is_none() { on_root = true } }
+    if !aborted && on_root { a.update_session("error", get(failure, "message")) }
+    for s in hit {
+        if a.states[s].turn is .Some(t) {
+            let ended: str = if aborted || a.turns[t].interrupted { "interrupted" } else { "failed" }
+            let _ = a.finalize(s, t, ended, failure, everywhere, .Nothing)
+        }
+    }
+}
+
+// Messages and parts.
+
+fn Adapter.message_updated(mut a: Adapter, event: std.json.Value) -> bool {
+    let .Some(state) = a.state_of(text(props(event), "sessionID")) else { return true }
+    let info = get(props(event), "info")
+    let id: str = text(info, "id")
+    let user = text(info, "role") == "user"
+    a.states[state].roles.insert(id.clone(), user)
+    if !user {
+        if text(info, "role") != "assistant" { return true }
+        if a.states[state].turn is .Some(t) { a.turns[t].usage.assistant(id, text(info, "parentID")) }
+        return true
+    }
+    a.command_received(id)
+    let fresh = a.states[state].user_messages.insert(id.clone())
+    if fresh && a.states[state].turn.is_none() && a.states[state].parent.is_some() && !a.states[state].app_thread.is_null() {
+        if a.states[state].next_ordinal == 0 {
+            // A child turn's ordinal never exceeds its user message's position in the session, and
+            // that position survives restarts, so it stays above every ordinal given before.
+            a.event_wait = .ChildOrdinal { state, event: event.clone() }
+            let o = obj()
+            o.s("sessionID", a.states[state].session)
+            let _ = a.request("session.messages", done(move o), 0, 0, .Event)
+            return false
+        }
+        let next = a.states[state].next_ordinal
+        a.open_child_turn(state, info, next)
+    }
+    a.prompt_seen(state, id)
+    true
+}
+
+/// A user message reached OpenCode: it admits the prompt that carries its id.
+fn Adapter.prompt_seen(mut a: Adapter, state: u64, id: str) {
+    let .Some(t) = a.states[state].turn else { return }
+    let expected = a.turns[t].admission_message.clone()
+    if !expected.is_empty() && expected != id { return }
+    let _ = a.turns[t].usage.prompts.insert(id.clone())
+    if a.turns[t].user_message.is_empty() {
+        a.turns[t].user_message = id.clone()
+        a.emit_turn(state, t, "running", "", false)
+    }
+    if a.turns[t].admission.pending && a.turns[t].admission.advance(.UserMessage) == .ReconcileIdle { a.reconcile(state, t) }
+}
+
+fn Adapter.open_child_turn(mut a: Adapter, state: u64, info: std.json.Value, ordinal: u64) {
+    let .Some(sub) = a.states[state].parent else { return }
+    a.states[state].next_ordinal = ordinal + 1
+    let id: str = text(info, "id")
+    let session = a.states[state].session.clone()
+    let now = a.iso()
+    let started = time_or(number_at(get(info, "time"), "created"), now)
+    let root = node_id("$session:root:$id")
+    let turn_id = provider_turn_id(id)
+    let r = obj()
+    r.s("id", turn_id)
+    r.s("providerThreadId", a.thread_id_of(state))
+    r.s("nodeId", root)
+    r.null("runAttemptId")
+    r.v("nativeTurnRef", native_ref(id, "weak"))
+    r.n("ordinal", ordinal)
+    r.s("status", "running")
+    r.s("startedAt", started)
+    r.null("completedAt")
+    let parent = a.subs[sub].parent_turn
+    let app = a.states[state].app_thread.clone()
+    let turn = Turn {
+        is_root: false
+        thread_id: text(app, "id")
+        run_id: ""
+        root_node: root.clone()
+        selection: get(app, "modelSelection")
+        app_thread: move app
+        policy: a.turns[parent].policy.clone()
+        feedback: a.turns[parent].feedback.clone()
+        id: turn_id
+        provider_thread_id: a.thread_id_of(state)
+        run_ordinal: a.turns[parent].run_ordinal.clone()
+        started: started.clone()
+        record: done(move r)
+        next_ordinal: 1
+        user_message: id.clone()
+        admission: Admission { accepted: true, observed: true }
+        settled: true
+    }
+    a.turns.push(move turn)
+    let t = a.turns.len() - 1
+    a.states[state].turn = .Some(t)
+    a.emit_node(state, t, Node { id: root, kind: "root_turn", status: "running", native: native_ref(id, "weak"), started })
+    a.emit_turn(state, t, "running", "", false)
+}
+
+/// Versions may ignore supplied message ids, so a finished reply also admits the prompt.
+fn Adapter.assistant_completed(mut a: Adapter, event: std.json.Value, admits: bool) {
+    let info = get(props(event), "info")
+    if text(info, "role") != "assistant" || number_at(get(info, "time"), "completed").is_none() { return }
+    let .Some(state) = a.state_of(text(info, "sessionID")) else { return }
+    let .Some(t) = a.states[state].turn else { return }
+    if admits && !a.turns[t].prior_prompts.contains(text(info, "parentID")) { let _ = a.turns[t].admission.advance(.AssistantCompleted) }
+    for id in a.turns[t].parts_by_message.lookup(text(info, "id")) ?? [] {
+        if a.turns[t].part_at.lookup(id.clone()) is .Some(at) { a.emit_part(state, t, at, true) }
+    }
+}
+
+fn Adapter.part_updated(mut a: Adapter, part: std.json.Value) -> bool {
+    let .Some(state) = a.state_of(text(part, "sessionID")) else { return true }
+    let .Some(t) = a.states[state].turn else { return true }
+    if a.turns[t].finalized { return true }
+    let kind: str = text(part, "type")
+    let message: str = text(part, "messageID")
+    let role = a.states[state].roles.lookup(message.clone())
+    if kind == "text" && role == .Some(true) {
+        if !a.turns[t].is_root { a.emit_child_prompt(state, t, part) }
+        return true
+    }
+    if kind == "step-finish" {
+        a.turns[t].usage.step(message, usage_step(part), role.is_some())
+        return true
+    }
+    if kind == "tool" {
+        a.turns[t].tools_by_call.insert(text(part, "callID"), text(part, "tool"))
+        return a.tool_updated(state, t, part)
+    }
+    let id: str = text(part, "id")
+    let time = get(part, "time")
+    let next = Part {
+        id: id.clone()
+        kind: kind.clone()
+        text: text(part, "text")
+        start: number_at(time, "start")
+        end: number_at(time, "end")
+        hidden: kind == "text" && (flag(part, "ignored") || flag(part, "synthetic"))
+    }
+    let at: u64 = 0
+    if a.turns[t].part_at.lookup(id.clone()) is .Some(found) {
+        at = found
+        a.turns[t].parts[found] = move next
+    } else {
+        at = a.turns[t].parts.len()
+        a.turns[t].parts.push(move next)
+        a.turns[t].part_at.insert(id.clone(), at)
+    }
+    let known = a.turns[t].parts_by_message.remove(message) ?? []
+    if !known.contains(id) { known.push(id) }
+    a.turns[t].parts_by_message.insert(message, move known)
+    a.emit_part(state, t, at, false)
+    true
+}
+
+fn Adapter.part_delta(mut a: Adapter, p: std.json.Value) {
+    if text(p, "field") != "text" { return }
+    let .Some(state) = a.state_of(text(p, "sessionID")) else { return }
+    let .Some(t) = a.states[state].turn else { return }
+    let .Some(at) = a.turns[t].part_at.lookup(text(p, "partID")) else { return }
+    let kind = a.turns[t].parts[at].kind.clone()
+    if kind != "text" && kind != "reasoning" { return }
+    a.turns[t].parts[at].text.push(text(p, "delta"))
+    a.emit_part(state, t, at, false)
+}
+
+fn Adapter.tool_updated(mut a: Adapter, state: u64, turn: u64, part: std.json.Value) -> bool {
+    let tool: str = text(part, "tool")
+    let low = tool.ascii_lower_str()
+    if low == "task" { return a.task_updated(state, turn, part) }
+    if low == "question" { return true }
+    if !is_native_tool(tool) && tool.contains("_") && a.turns[turn].mcp_servers.is_none() {
+        a.event_wait = .McpServers { state, turn, part: part.clone() }
+        let _ = a.request("mcp.status", done(obj()), 1000, 0, .Event)
+        return false
+    }
+    a.emit_tool(state, turn, part)
+    true
+}
+
+/// A `task` call: OpenCode's subagents. The first sight of its child session gives the child a
+/// thread and the parent's rules.
+fn Adapter.task_updated(mut a: Adapter, state: u64, turn: u64, part: std.json.Value) -> bool {
+    let id: str = text(part, "id")
+    let now = a.iso()
+    a.turns[turn].usage.has_subagents = true
+    let sub: u64 = 0
+    if a.sub_by_item.lookup(id.clone()) is .Some(found) { sub = found } else {
+        a.subs.push(Sub {
+            item: id.clone()
+            node: node_id(id)
+            parent_state: state
+            parent_turn: turn
+            started: tool_started(part, now)
+        })
+        sub = a.subs.len() - 1
+        a.sub_by_item.insert(id, sub)
+    }
+    let model = tool_model(part)
+    if !model.is_null() { a.subs[sub].model = model }
+    let child = task_session(part)
+    if child.is_empty() || !a.subs[sub].child.is_empty() {
+        a.emit_subagent(sub, part, "")
+        return true
+    }
+    let legacy = legacy_subagent_thread_id(child)
+    a.subs[sub].child_thread = if a.config.legacy_threads.contains(legacy) { legacy } else { subagent_thread_id(child) }
+    a.subs[sub].child_provider_thread = provider_thread_id(child)
+    a.subs[sub].child = child.clone()
+    a.sub_by_child.insert(child.clone(), sub)
+    a.related.insert(child.clone(), state)
+    a.event_wait = .ChildSession { state, turn, sub, part: part.clone() }
+    let o = obj()
+    o.s("sessionID", child)
+    let _ = a.request("session.get", done(move o), 0, 0, .Event)
+    false
+}
+
+/// The answer the current event waited for.
+fn Adapter.event_reply(mut a: Adapter, reply: Reply) {
+    let waited = std.mem.replace(mut a.event_wait, .Nothing)
+    match waited {
+        .Nothing => {}
+        .McpServers { state, turn, part } => {
+            if reply is .Ok(v) { if v.is_object() { a.turns[turn].mcp_servers = .Some(keys_of(v)) } }
+            a.emit_tool(state, turn, part)
+            a.event_done()
+        }
+        .ChildOrdinal { state, event } => {
+            match reply {
+                .Failed(f) => a.event_failed(f),
+                .Ok(v) => {
+                    let info = get(props(event), "info")
+                    let id: str = text(info, "id")
+                    let position: u64 = 0
+                    let users: u64 = 0
+                    for entry in items(v) {
+                        if text(get(entry, "info"), "role") != "user" { continue }
+                        users += 1
+                        if position == 0 && text(get(entry, "info"), "id") == id { position = users }
+                    }
+                    a.open_child_turn(state, info, if position == 0 { users + 1 } else { position })
+                    a.prompt_seen(state, id)
+                    a.event_done()
+                }
+            }
+        }
+        .ChildSession { state, turn, sub, part } => {
+            match reply {
+                .Failed(f) => a.event_failed(f),
+                .Ok(v) => a.child_session_read(state, turn, sub, part, v),
+            }
+        }
+        .ChildRules { state, turn, sub, part, rules, parent_rules, resumed, unknown } => {
+            match reply {
+                .Failed(f) => a.event_failed(f),
+                .Ok(_) => {
+                    a.open_child_thread(state, turn, sub, part, rules, parent_rules, resumed, unknown)
+                    a.emit_subagent(sub, part, "")
+                    a.event_done()
+                }
+            }
+        }
+    }
+}
+
+fn Adapter.child_session_read(mut a: Adapter, state: u64, turn: u64, sub: u64, part: std.json.Value, session: std.json.Value) {
+    let child = a.subs[sub].child.clone()
+    let parent_rules = a.parent_rules(state, a.turns[turn].policy)
+    let resumed: Option<u64> = .None
+    if a.state_of(child) is .Some(known) { if a.states[known].parent.is_some() { resumed = .Some(known) } }
+    let unknown = resumed.is_none() && text(get(tool_state(part), "input"), "task_id") == child
+    // A child written before the marker existed holds parent rules T3 no longer knows.
+    let previous: Vec<Rule> = if resumed is .Some(r) { a.states[r].inherited.clone() } else if unknown { policy_denies() } else { [] }
+    let rules = child_rules(parent_rules, rules_from(get(session, "permission")), previous)
+    let o = obj()
+    o.s("sessionID", child)
+    o.v("permission", rules_json(rules))
+    a.event_wait = .ChildRules { state, turn, sub, part: part.clone(), rules, parent_rules, resumed, unknown }
+    let _ = a.request("session.update", done(move o), 0, 0, .Event)
+}
+
+fn Adapter.open_child_thread(mut a: Adapter, state: u64, turn: u64, sub: u64, part: std.json.Value, rules: Vec<Rule>, parent_rules: Vec<Rule>, resumed: Option<u64>, unknown: bool) {
+    let now = a.iso()
+    let child = a.subs[sub].child.clone()
+    let node = a.subs[sub].node.clone()
+    let provider_thread = a.subs[sub].child_provider_thread.clone()
+    let instance = a.config.instance_id.clone()
+    let selection = obj()
+    selection.s("instanceId", instance)
+    let model = a.subs[sub].model.clone()
+    selection.v("model", if model.is_null() { get(a.turns[turn].selection, "model") } else { model })
+    let app = a.turns[turn].app_thread.clone()
+    let ordinal = a.item_ordinal(turn, text(part, "id"))
+    let named = tool_title(part)
+    let input = get(tool_state(part), "input")
+    if named.is_null() { if record_string(input, ["description"]) is .Some(d) { named = jstr(d) } }
+    let title = child_title(text(app, "title"), named, record_string(input, ["prompt"]) ?? "", ordinal)
+    let child_app = child_app_thread(app, a.subs[sub].child_thread, node, provider_thread, instance, done(move selection), title, now)
+    let t = obj()
+    t.s("id", provider_thread)
+    t.s("driver", "opencode")
+    t.s("providerInstanceId", instance)
+    t.v("providerSessionId", get(a.session, "id"))
+    t.s("appThreadId", a.subs[sub].child_thread)
+    t.s("ownerNodeId", node)
+    t.v("nativeThreadRef", native_ref(child, "strong"))
+    t.null("nativeConversationHeadRef")
+    t.s("status", "active")
+    t.null("firstRunOrdinal")
+    t.null("lastRunOrdinal")
+    t.v("handoffIds", list([]))
+    t.null("forkedFrom")
+    t.s("createdAt", now)
+    t.s("updatedAt", now)
+    let thread = done(move t)
+    let next = State {
+        session: child.clone()
+        thread: thread.clone()
+        app_thread: child_app.clone()
+        parent: .Some(sub)
+        permission: rules.clone()
+        inherited: parent_rules.clone()
+    }
+    // A Task call with task_id resumes the child, whose earlier turns already hold ordinals.
+    if resumed is .Some(r) {
+        next.roles = a.states[r].roles.clone()
+        next.user_messages = a.states[r].user_messages.clone()
+        next.next_ordinal = a.states[r].next_ordinal
+    } else if unknown { next.next_ordinal = 0 }
+    a.states.push(move next)
+    a.threads.insert(child, a.states.len() - 1)
+    a.emit("app_thread.created", "appThread", child_app)
+    a.emit("provider_thread.updated", "providerThread", move thread)
+}
+
+// Approvals and questions of a session and its children.
+
+fn Adapter.request_settled(mut a: Adapter, native: str, status: str) {
+    if a.settled_requests.len() >= 2048 { a.settled_requests = Set.new() }
+    let _ = a.settled_requests.insert(native.clone())
+    a.close_request(native, status)
+}
+
+fn Adapter.request_asked(mut a: Adapter, value: std.json.Value, question: bool) -> bool {
+    let native: str = text(value, "id")
+    if a.routing.contains(native) { return true }
+    let session: str = text(value, "sessionID")
+    let id = a.fresh()
+    a.routes.insert(id, Route { native, session: session.clone(), question, value: value.clone(), cursor: session })
+    a.route_request(id)
+}
+
+/// True when the request was shown, dropped or left to a retry.
+fn Adapter.route_request(mut a: Adapter, id: u64) -> bool {
+    let .Some(route) = a.routes.get_cloned(id) else { return true }
+    let known = a.settled_requests.contains(route.native)
+    for p in a.pending { if p.native == route.native { known = true } }
+    if known {
+        a.end_route(id, route.native)
+        return true
+    }
+    if a.owner_state(route.cursor) is .Some(owner) {
+        for hop in route.hops { a.related.insert(hop.clone(), owner) }
+        return a.route_to(id, owner)
+    }
+    if route.hops.len() >= 5 { return a.route_missed(id) }
+    let o = obj()
+    o.s("sessionID", route.cursor)
+    let _ = a.request("session.get", done(move o), 0, 0, .Route(id))
+    false
+}
+
+fn Adapter.route_to(mut a: Adapter, id: u64, owner: u64) -> bool {
+    let .Some(route) = a.routes.get_cloned(id) else { return true }
+    let state = owner
+    let sub: Option<u64> = .None
+    while a.states[state].parent is .Some(s) {
+        sub = .Some(s)
+        state = a.subs[s].parent_state
+    }
+    let .Some(turn) = a.states[state].turn else { return a.route_missed(id) }
+    a.open_request(state, turn, sub, route.native, route.session, route.question, route.value)
+    a.end_route(id, route.native)
+    true
+}
+
+fn Adapter.end_route(mut a: Adapter, id: u64, native: str) {
+    let _ = a.routes.remove(id)
+    let _ = a.routing.remove(native)
+}
+
+/// Nobody owns the session yet: look again a few times, in case its parent is still being read.
+fn Adapter.route_missed(mut a: Adapter, id: u64) -> bool {
+    let .Some(route) = a.routes.get_cloned(id) else { return true }
+    if route.retry >= 5 {
+        a.end_route(id, route.native)
+        return true
+    }
+    let wait: u64 = std.num.min<u64>(200 << route.retry, 2000)
+    let _ = a.routing.insert(route.native.clone())
+    a.routes.insert(id, Route { retry: route.retry + 1, in_event: false, cursor: route.session.clone(), hops: [], ..route })
+    a.after_ms(wait, .Route(id))
+    true
+}
+
+fn Adapter.retry_route(mut a: Adapter, id: u64) {
+    if !a.closing { let _ = a.route_request(id) }
+}
+
+fn Adapter.route_reply(mut a: Adapter, id: u64, reply: Reply) {
+    let .Some(route) = a.routes.get_cloned(id) else { return }
+    let parent: str = match reply {
+        .Ok(v) => text(v, "parentID"),
+        .Failed(_) => "",
+    }
+    let finished = if parent.is_empty() { a.route_missed(id) } else {
+        let hops = route.hops.clone()
+        hops.push(route.cursor.clone())
+        a.routes.insert(id, Route { cursor: parent, hops, ..route.clone() })
+        a.route_request(id)
+    }
+    if finished && route.in_event { a.event_done() }
+}
+
+// The end of a turn.
+
+/// Settles a turn. False while it reads the model's context window: `after` then runs once it is
+/// settled; when this returns true the caller goes on itself.
+fn Adapter.finalize(mut a: Adapter, state: u64, turn: u64, status: str, failure: std.json.Value, broken: bool, move after: After) -> bool {
+    if a.turns[turn].finalized { return true }
+    let ended: str = status.clone()
+    let why = failure.clone()
+    let bad = broken
+    if !a.broken.is_null() {
+        ended = "failed"
+        why = a.broken.clone()
+        bad = true
+    }
+    let last_error = a.last_error()
+    if ended == "completed" && !a.turns[turn].overflow.is_null() {
+        ended = "failed"
+        why = a.turns[turn].overflow.clone()
+        bad = false
+        last_error = get(why, "message")
+    }
+    a.turns[turn].finalized = true
+    a.settle_prior(turn)
+    let completed = a.iso()
+    a.emit_all_parts(state, turn)
+    let turn_id = a.turns[turn].id.clone()
+    let session = a.states[state].session.clone()
+    let open: Vec<str> = []
+    for p in a.pending { if a.turns[p.turn].id == turn_id || p.session == session { open.push(p.native.clone()) } }
+    for native in open { a.close_request(native, "cancelled") }
+    let final = Final { state, turn, status: ended.clone(), failure: why, broken: bad, last_error, completed, after: move after }
+    // Prompts read the catalog only for variants; a completed turn needs its context window.
+    let model = text(a.turns[turn].selection, "model").trim()
+    if ended == "completed" && a.turns[turn].usage.last.is_some() && parse_model(model).is_some() && !a.catalog.contains(model) {
+        let id = a.fresh()
+        a.finals.insert(id, move final)
+        let _ = a.request("provider.list", done(obj()), 10_000, 0, .Final(id))
+        return false
+    }
+    a.publish_final(final)
+    true
+}
+
+fn Adapter.final_reply(mut a: Adapter, id: u64, reply: Reply) {
+    let .Some(final) = a.finals.remove(id) else { return }
+    if reply is .Ok(v) { a.remember_model(text(a.turns[final.turn].selection, "model"), v) }
+    a.publish_final(final)
+    match final.after {
+        .Nothing => {}
+        .Settle(session) => {
+            a.settle_launched(session, "")
+            a.event_done()
+        }
+        .Fire(w) => a.fire(w, .Fired),
+    }
+}
+
+fn Adapter.publish_final(mut a: Adapter, f: Final) {
+    let turn = f.turn
+    let state = f.state
+    // OpenCode can save a submitted prompt after acknowledging Stop.
+    let dropped = f.status == "interrupted" && !a.turns[turn].unsent_prompt.is_empty()
+    a.emit_turn(state, turn, f.status, f.completed, dropped)
+    let is_root = a.turns[turn].is_root
+    let patch = obj()
+    patch.s("status", if is_root { "active" } else if f.broken { "error" } else { "idle" })
+    let user = a.turns[turn].user_message.clone()
+    if !user.is_empty() { patch.v("nativeConversationHeadRef", native_ref(user, "weak")) }
+    a.update_thread(state, done(move patch))
+    if a.states[state].turn == .Some(turn) { a.states[state].turn = .None }
+    a.turns[turn].parts = []
+    a.turns[turn].part_at = Map.new()
+    a.turns[turn].parts_by_message = Map.new()
+    if !is_root {
+        a.emit_node(state, turn, Node {
+            id: a.turns[turn].root_node.clone()
+            kind: "root_turn"
+            status: f.status.clone()
+            native: native_ref(a.states[state].session, "strong")
+            started: a.turns[turn].started.clone()
+            completed: f.completed.clone()
+        })
+        return
+    }
+    let other = false
+    for s in a.states { if s.turn is .Some(t) { if a.turns[t].is_root { other = true } } }
+    let failed = f.status == "failed"
+    a.update_session(if other { "running" } else if failed { "error" } else { "ready" }, if failed { f.last_error.clone() } else { .Null })
+    let turn_id = a.turns[turn].id.clone()
+    let o = obj()
+    o.s("type", "turn.terminal")
+    o.s("driver", "opencode")
+    o.s("providerThreadId", a.turns[turn].provider_thread_id)
+    o.s("providerTurnId", turn_id)
+    o.v("runOrdinal", a.turns[turn].run_ordinal.clone())
+    if failed { o.n("failureItemOrdinal", a.item_ordinal(turn, "terminal-failure:$turn_id")) }
+    o.s("status", f.status)
+    if failed {
+        let why = f.failure.clone()
+        if why.is_null() { why = provider_failure(a.last_error().as_str(), "", "provider_error") }
+        o.v("failure", why)
+    } else {
+        o.null("failure")
+        if dropped { o.b("promptDropped", true) }
+    }
+    o.s("threadDisposition", if f.broken { "broken" } else { "reusable" })
+    a.out.events.push(done(move o))
+}
+
+/// The event stream is over: nothing running can finish.
+fn Adapter.stream_over(mut a: Adapter, detail: str) {
+    a.busy = Set.new()
+    a.unstarted = Set.new()
+    a.error_outcomes = Map.new()
+    a.ended = true
+    if a.closing { return }
+    let failure = a.break_session(detail)
+    for s in a.threads.values() {
+        a.fail_thread(s, failure)
+        let session = a.states[s].session.clone()
+        a.settle_launched(session, "failed")
+    }
+}
+
+fn Adapter.server_gone(mut a: Adapter, detail: str) {
+    let failure = a.break_session(detail)
+    for s in a.threads.values() { a.fail_thread(s, failure) }
+}
+
+/// Marks the session unusable until it is reopened.
+fn Adapter.break_session(mut a: Adapter, detail: str) -> std.json.Value {
+    let failure = provider_failure(.Some(detail.clone()), "", "transport_error")
+    a.broken = failure.clone()
+    a.update_session("error", jstr(detail))
+    failure
+}
+
+fn Adapter.fail_thread(mut a: Adapter, state: u64, failure: std.json.Value) {
+    // No continuation can admit a wake this stream will never finish.
+    a.states[state].wake = .None
+    if a.states[state].turn is .Some(t) { let _ = a.finalize(state, t, "failed", failure, true, .Nothing) }
+}

@@ -1,0 +1,902 @@
+/// `OpenCodeAdapterV2` as a state machine without a process or a socket.
+///
+/// The host feeds it OpenCode's events, the answers to its requests, the orchestrator's calls and
+/// the clock; it answers with provider events, native requests, call results and wake offers. What
+/// the TypeScript writes as fibers sharing locks is a `Task` here: a task waits for one thing at a
+/// time, and `run` resumes tasks and events in the order they became ready.
+namespace provider_opencode;
+
+/// One call to OpenCode. `op` is the SDK's name for it (`session.promptAsync`); see `route_of`.
+pub struct Request {
+    id: u64
+    op: str
+    input: std.json.Value
+}
+
+pub enum Reply {
+    Ok(std.json.Value)
+    Failed(Failure)
+}
+
+/// The end of a call the host made with `Adapter.call`.
+pub struct CallResult {
+    call: u64
+    ok: bool
+    /// The method's value, or the error as JSON.
+    value: std.json.Value
+}
+
+/// OpenCode started root work with no T3 turn: the orchestrator should start a continuation run.
+pub struct WakeOffer {
+    wake: u64
+    thread_id: str
+    provider_thread_id: str
+}
+
+pub struct Out {
+    events: Vec<std.json.Value> = []
+    requests: Vec<Request> = []
+    /// Requests nobody waits for any more; close their connections.
+    cancelled: Vec<u64> = []
+    results: Vec<CallResult> = []
+    wakes: Vec<WakeOffer> = []
+    warnings: Vec<str> = []
+}
+
+/// T3's MCP server for this session, and the user's.
+pub struct McpSession {
+    endpoint: str
+    authorization: str
+    device_tools: bool = false
+    /// The user's servers, as `{name, transport}`.
+    servers: Vec<std.json.Value> = []
+}
+
+pub struct Config {
+    instance_id: str = "opencode"
+    /// A server the user runs, which other clients share.
+    external: bool = false
+    /// Where the session runs, from its runtime policy or the server's own directory.
+    cwd: str = ""
+    mcp: Option<McpSession> = .None
+    /// Seeds message and request ids; the host draws it at random.
+    seed: u64 = 0
+    /// Subagent threads stored before their ids were hashed.
+    legacy_threads: Vec<str> = []
+}
+
+/// An attachment of a message, resolved by the host before the call.
+pub struct ResolvedAttachment {
+    attachment: std.json.Value
+    /// "" when no saved file was found.
+    path: str = ""
+    extracted_text_path: str = ""
+    /// The image type its first bytes show, or "".
+    sniffed_mime: str = ""
+}
+
+// Prompt admission.
+
+@derive(Copy, Eq)
+pub enum Signal { Accepted, AssistantCompleted, Busy, Idle, UserMessage }
+
+@derive(Copy, Eq)
+pub enum Action { Hold, ReconcileIdle, Release }
+
+/// Whether OpenCode took a prompt: an idle that arrives before its message says nothing about it.
+@derive(Copy)
+pub struct Admission {
+    accepted: bool = false
+    observed: bool = false
+    pending: bool = false
+    idle: bool = false
+}
+
+pub fn Admission.advance(mut a: Admission, signal: Signal) -> Action {
+    if !a.pending { return .Release }
+    if signal == .AssistantCompleted {
+        a.accepted = true
+        a.observed = true
+        a.pending = false
+        return .Release
+    }
+    if signal == .Idle {
+        a.idle = true
+        return .Hold
+    }
+    if signal == .Accepted { a.accepted = true }
+    if signal == .Busy || signal == .UserMessage { a.observed = true }
+    if !a.accepted || !a.observed { return .Hold }
+    if a.idle { return .ReconcileIdle }
+    a.pending = false
+    .Release
+}
+
+// Tasks.
+
+/// A task waiting for something; a later wait of the same task has another token.
+@derive(Copy, Eq)
+struct Wait {
+    task: u64
+    token: u64
+}
+
+enum Resume {
+    Start
+    Ok(std.json.Value)
+    Failed(Failure)
+    /// A lock was granted, or what was waited for happened.
+    Fired
+    TimedOut
+}
+
+@derive(Copy, Eq)
+enum Kind {
+    Open, Ensure, Resume, Snapshot, Rollback, Fork, Respond, Close
+    Start, Steer, Interrupt, Submit, Reconcile, Permissions, Cleanup, CancelWake, StopWake
+}
+
+@derive(Copy, Eq)
+enum Step {
+    Begin
+    // Threads.
+    McpServers, Subscribed, Created, Got, Paths, Moved, Ruled, Messages, Forked, Retained, ForkRuled, Resumed
+    // Turns.
+    Lifecycle, WakeAdmission, EventLock, Replay, ReplayCleanup, Replayed, PriorWake, Summarized, SummaryFinal, Submitted, StoppedWake
+    Settled, Cleaned, Cancelled
+    // Submit.
+    Variant, Commands, Prompted, Receipt
+    // Reconcile.
+    Status, Slept
+    // Cleanup and wakes.
+    RootAbort, Swept, Admission
+}
+
+struct Task {
+    kind: Kind
+    step: Step = .Begin
+    token: u64 = 0
+    /// The host's call id, or 0.
+    call: u64 = 0
+    parent: Option<Wait> = .None
+    input: std.json.Value = .Null
+    state: u64 = 0
+    turn: u64 = 0
+    wake: Option<u64> = .None
+    session: str = ""
+    attachments: Vec<ResolvedAttachment> = []
+    /// The value being built: a prompt payload, a provider thread, a session.
+    data: std.json.Value = .Null
+    extra: std.json.Value = .Null
+    words: str = ""
+    failure: Option<Failure> = .None
+    rules: Vec<Rule> = []
+    todo: Vec<u64> = []
+    controller: u64 = 0
+    generation: u64 = 0
+    /// Turn work: a wake OpenCode is running already. Cleanup: abort the root too.
+    flag: bool = false
+    compaction: bool = false
+    /// Cleanup: the interrupted turn, whose Stop fails when the abort does.
+    interrupting: bool = false
+    quiet: bool = false
+    abort_ms: u64 = 10_000
+    sweep_ms: u64 = 15_000
+    count: u64 = 0
+}
+
+enum Cont {
+    Task(Wait)
+    /// The event being handled.
+    Event
+    /// Who owns a child session's request.
+    Route(u64)
+    /// A turn's settlement, reading its model's context window.
+    Final(u64)
+    Sweep { sweep: u64, session: str, abort: bool }
+    /// A native command, which answers only when generation ends.
+    Command(u64)
+}
+
+struct Flight {
+    op: str
+    cont: Cont
+    deadline: u64
+    controller: u64
+}
+
+@derive(Copy)
+enum TimerFor {
+    Task(Wait)
+    Route(u64)
+    Sweep(u64)
+    ReplayEvent(u64)
+}
+
+@derive(Copy)
+struct Timer {
+    at: u64
+    what: TimerFor
+}
+
+struct Lock {
+    held: bool = false
+    waiters: Vec<Wait> = []
+}
+
+// Conversation state.
+
+@derive(Copy, Eq)
+enum Prior { None, Waiting, Done }
+
+struct Part {
+    id: str
+    /// `text`, `reasoning`, or something this adapter only remembers.
+    kind: str
+    text: str
+    start: Option<u64>
+    end: Option<u64>
+    /// Text OpenCode wrote for the model, not the user.
+    hidden: bool
+}
+
+struct Turn {
+    is_root: bool
+    thread_id: str
+    /// "" for a child's turn.
+    run_id: str
+    root_node: str
+    app_thread: std.json.Value
+    selection: std.json.Value
+    policy: std.json.Value
+    feedback: str
+    id: str
+    provider_thread_id: str
+    run_ordinal: std.json.Value
+    started: str
+    record: std.json.Value
+    next_ordinal: u64
+    ordinals: Map<str, u64> = Map.new()
+    parts: Vec<Part> = []
+    part_at: Map<str, u64> = Map.new()
+    parts_by_message: Map<str, Vec<str>> = Map.new()
+    tools_by_call: Map<str, str> = Map.new()
+    mcp_servers: Option<Vec<str>> = .None
+    usage: Usage = Usage {}
+    user_message: str = ""
+    /// The prompt OpenCode has not been sent yet; a Stop before that drops it.
+    unsent_prompt: str = ""
+    admission_message: str = ""
+    admission: Admission = Admission {}
+    generation: u64 = 0
+    reconciling: u64 = 0
+    uncertain: bool = false
+    status_sequence: u64 = 0
+    settled: bool = false
+    settle_round: u64 = 0
+    settle_waiters: Vec<Wait> = []
+    controller: u64 = 0
+    prior_prompts: Set<str> = Set.new()
+    prior: Prior = .None
+    prior_waiters: Vec<Wait> = []
+    interrupted: bool = false
+    finalized: bool = false
+    overflow: std.json.Value = .Null
+    plan: str = ""
+}
+
+struct Sub {
+    item: str
+    node: str
+    parent_state: u64
+    parent_turn: u64
+    started: str
+    child: str = ""
+    child_thread: str = ""
+    child_provider_thread: str = ""
+    model: std.json.Value = .Null
+    result: std.json.Value = .Null
+    /// A background task call returns at launch; held here until its child session stops.
+    launch: std.json.Value = .Null
+}
+
+/// Root work OpenCode began with no T3 turn, such as a background task's result; held until a run
+/// admits it.
+struct Wake {
+    state: u64
+    events: Vec<std.json.Value>
+    /// A user message alone can be a late update; only a busy root is work worth a run.
+    offered: bool = false
+    cancelling: bool = false
+    admission: Option<bool> = .None
+    settled: bool = false
+    waiters: Vec<Wait> = []
+}
+
+struct State {
+    session: str
+    thread: std.json.Value
+    app_thread: std.json.Value = .Null
+    turn: Option<u64> = .None
+    last_turn_status: str = ""
+    requests: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+    /// Message id to whether the user wrote it.
+    roles: Map<str, bool> = Map.new()
+    user_messages: Set<str> = Set.new()
+    /// The subagent this session belongs to.
+    parent: Option<u64> = .None
+    /// 0: a child resumed after a restart, whose next ordinal is recovered from OpenCode.
+    next_ordinal: u64 = 1
+    next_generation: u64 = 1
+    wake: Option<u64> = .None
+    life: Lock = Lock {}
+    permission: Vec<Rule> = []
+    /// Parent rules last written into this child's `permission`.
+    inherited: Vec<Rule> = []
+}
+
+struct Pending {
+    id: str
+    native: str
+    session: str
+    turn: u64
+    state: u64
+    node: str
+    parent_node: str
+    item: str
+    kind: str
+    created: str
+    question: bool
+    value: std.json.Value
+}
+
+struct Route {
+    native: str
+    session: str
+    question: bool
+    value: std.json.Value
+    in_event: bool = true
+    retry: u64 = 0
+    cursor: str = ""
+    hops: Vec<str> = []
+}
+
+enum After {
+    Nothing
+    /// Settle the session's launched subagents, then go on to the next event.
+    Settle(str)
+    Fire(Wait)
+}
+
+struct Final {
+    state: u64
+    turn: u64
+    status: str
+    failure: std.json.Value
+    broken: bool
+    last_error: std.json.Value
+    completed: str
+    after: After
+}
+
+struct Sweep {
+    wait: Wait
+    visited: Set<str> = Set.new()
+    queue: Vec<(str, bool)> = []
+    active: Vec<u64> = []
+    failure: Option<Failure> = .None
+}
+
+struct Command {
+    message: str
+    session: str
+    state: u64
+    turn: u64
+    generation: u64
+    controller: u64
+    received: bool = false
+    wait: Wait
+}
+
+struct Replaying {
+    wait: Wait
+    state: u64
+    turn: u64
+    events: Vec<std.json.Value>
+    at: u64 = 0
+    continuation: bool
+    round: u64 = 0
+}
+
+/// What the event being handled waits for.
+enum EventWait {
+    Nothing
+    ChildSession { state: u64, turn: u64, sub: u64, part: std.json.Value }
+    ChildRules { state: u64, turn: u64, sub: u64, part: std.json.Value, rules: Vec<Rule>, parent_rules: Vec<Rule>, resumed: Option<u64>, unknown: bool }
+    McpServers { state: u64, turn: u64, part: std.json.Value }
+    ChildOrdinal { state: u64, event: std.json.Value }
+}
+
+pub struct CatalogModel {
+    variants: Set<str>
+    window: std.json.Value
+}
+
+pub struct Adapter {
+    priv config: Config
+    priv input: std.json.Value
+    pub out: Out = Out {}
+    now: u64
+    random: std.rand.Rng
+    ids: MessageIds = MessageIds {}
+    session: std.json.Value
+    states: Vec<State> = []
+    threads: std.OrderedMap<str, u64> = std.OrderedMap.new()
+    turns: Vec<Turn> = []
+    subs: Vec<Sub> = []
+    sub_by_item: Map<str, u64> = Map.new()
+    sub_by_child: Map<str, u64> = Map.new()
+    /// Child sessions with no projected thread, to the state that owns them.
+    related: Map<str, u64> = Map.new()
+    /// Busy children outlive their parent's turn; the server stays up for them.
+    busy: Set<str> = Set.new()
+    /// A background task returns before its new child session reports busy.
+    unstarted: Set<str> = Set.new()
+    /// A child can fail before any turn of it is projected; its next idle settles the launch.
+    error_outcomes: Map<str, str> = Map.new()
+    pending: Vec<Pending> = []
+    /// Requests already answered, so a routing retry cannot bring one back.
+    settled_requests: Set<str> = Set.new()
+    routing: Set<str> = Set.new()
+    routes: Map<u64, Route> = Map.new()
+    wakes: Vec<Wake> = []
+    catalog: Map<str, Option<CatalogModel>> = Map.new()
+    disabled_skills: Map<str, Vec<str>> = Map.new()
+    /// Why the event stream is over, or null.
+    broken: std.json.Value = .Null
+    closing: bool = false
+    connected: bool = false
+    ended: bool = false
+    // The scheduler.
+    queue: std.VecDeque<std.json.Value> = std.VecDeque.new()
+    stream_end: Option<str> = .None
+    events_lock: Lock = Lock {}
+    event_wait: EventWait = .Nothing
+    replaying: Option<Replaying> = .None
+    next_id: u64 = 0
+    tasks: Map<u64, Task> = Map.new()
+    ready: std.VecDeque<(Wait, Resume)> = std.VecDeque.new()
+    flights: std.OrderedMap<u64, Flight> = std.OrderedMap.new()
+    timers: Vec<Timer> = []
+    finals: Map<u64, Final> = Map.new()
+    sweeps: Map<u64, Sweep> = Map.new()
+    commands: std.OrderedMap<u64, Command> = std.OrderedMap.new()
+    aborted: Set<u64> = Set.new()
+}
+
+/// `input` is the orchestrator's `openSession` input. `Adapter.call(id, "openSession", ..)` starts it.
+pub fn Adapter.new(input: std.json.Value, move config: Config, now_ms: u64) -> Adapter {
+    let now = iso_from_millis(now_ms)
+    let o = obj()
+    o.v("id", get(input, "providerSessionId"))
+    o.s("driver", "opencode")
+    o.s("providerInstanceId", config.instance_id)
+    o.s("status", "ready")
+    o.s("cwd", config.cwd)
+    o.v("model", get(get(input, "modelSelection"), "model"))
+    o.v("capabilities", capabilities())
+    o.s("createdAt", now)
+    o.s("updatedAt", now)
+    o.null("lastError")
+    let random = std.rand.seeded(config.seed)
+    Adapter { config: move config, input: input.clone(), now: now_ms, random, session: done(move o) }
+}
+
+/// Everything produced since the last call.
+pub fn Adapter.take(mut a: Adapter) -> Out { std.mem.replace(mut a.out, Out {}) }
+
+/// Skills the user switched off for a thread; applied when its rules are next written.
+pub fn Adapter.set_disabled_skills(mut a: Adapter, thread_id: str, move skills: Vec<str>) {
+    a.disabled_skills.insert(thread_id.clone(), move skills)
+}
+
+/// Starts one of the orchestrator's calls; its `CallResult` carries `id`. `attachments` are the
+/// message's, resolved. Methods: openSession, ensureThread, resumeThread, startTurn, compactThread,
+/// resumeTurn, steerTurn, interruptTurn, respondToRuntimeRequest, readThreadSnapshot,
+/// rollbackThread, forkThread, closeSession.
+pub fn Adapter.call(mut a: Adapter, id: u64, method: str, input: std.json.Value, move attachments: Vec<ResolvedAttachment>, now_ms: u64) {
+    a.now = now_ms
+    let given = input.clone()
+    let kind: Option<Kind> = match method {
+        "openSession" => .Some(.Open),
+        "ensureThread" => .Some(.Ensure),
+        "resumeThread" => .Some(.Resume),
+        "startTurn" => .Some(.Start),
+        "compactThread" => {
+            given = with(given, "message", with(get(given, "message"), "text", jstr("/compact")))
+            .Some(.Start)
+        }
+        "resumeTurn" => {
+            given = resume_turn_input(given)
+            .Some(.Start)
+        }
+        "steerTurn" => .Some(.Steer),
+        "interruptTurn" => .Some(.Interrupt),
+        "respondToRuntimeRequest" => .Some(.Respond),
+        "readThreadSnapshot" => .Some(.Snapshot),
+        "rollbackThread" => .Some(.Rollback),
+        "forkThread" => .Some(.Fork),
+        "closeSession" => .Some(.Close),
+        _ => .None,
+    }
+    let .Some(k) = kind else {
+        a.out.results.push(CallResult { call: id, ok: false, value: protocol_error("OpenCode has no method $method").json() })
+        return
+    }
+    let _ = a.spawn(Task { kind: k, call: id, input: given, attachments: move attachments })
+    a.run()
+}
+
+fn resume_turn_input(input: std.json.Value) -> std.json.Value {
+    let message = obj()
+    message.v("messageId", get(input, "messageId"))
+    message.s("text", "")
+    message.v("attachments", list([]))
+    message.s("createdBy", "user")
+    message.s("creationSource", "server")
+    let turn = with(without(input, "messageId"), "resume", jbool(true))
+    with(turn, "message", done(move message))
+}
+
+/// One event of OpenCode's stream.
+pub fn Adapter.event(mut a: Adapter, event: std.json.Value, now_ms: u64) {
+    a.now = now_ms
+    if a.stream_end.is_some() { return }
+    a.queue.push_back(event.clone())
+    a.run()
+}
+
+/// Events waiting for a native call to finish; stop reading the stream while this is large.
+pub fn Adapter.backlog(a: Adapter) -> u64 { a.queue.len() }
+
+/// The answer to `Request.id`. Answers to cancelled requests are ignored.
+pub fn Adapter.reply(mut a: Adapter, id: u64, move reply: Reply, now_ms: u64) {
+    a.now = now_ms
+    a.answer(id, move reply)
+    a.run()
+}
+
+/// The event stream closed: `detail` says why, "" when it simply ended.
+pub fn Adapter.stream_ended(mut a: Adapter, detail: str, now_ms: u64) {
+    a.now = now_ms
+    if a.stream_end.is_some() { return }
+    a.stream_end = .Some(if detail.is_empty() { "OpenCode event stream ended unexpectedly." } else { detail.clone() })
+    a.run()
+}
+
+/// The OpenCode server T3 started exited.
+pub fn Adapter.server_exited(mut a: Adapter, code: i64, now_ms: u64) {
+    a.now = now_ms
+    if a.closing { return }
+    a.server_gone("OpenCode server exited unexpectedly ($code).")
+    a.run()
+}
+
+/// Runs what is due and returns when to call again.
+pub fn Adapter.tick(mut a: Adapter, now_ms: u64) -> Option<u64> {
+    a.now = now_ms
+    let due: Vec<Timer> = []
+    let later: Vec<Timer> = []
+    for t in a.timers { if t.at <= now_ms { due.push(t) } else { later.push(t) } }
+    a.timers = move later
+    for t in due { a.timer(t.what) }
+    let expired: Vec<u64> = []
+    a.flights.for_each { id, f => if f.deadline != 0 && f.deadline <= now_ms { expired.push(id) } }
+    for id in expired {
+        a.out.cancelled.push(id)
+        let op: str = if a.flights.get_view(id) is .Some(f) { f.op.clone() } else { "" }
+        a.answer(id, .Failed(timeout_error(op)))
+    }
+    a.run()
+    a.next_deadline()
+}
+
+pub fn Adapter.next_deadline(a: Adapter) -> Option<u64> {
+    let next: u64 = 0
+    for t in a.timers { if next == 0 || t.at < next { next = t.at } }
+    a.flights.for_each { _, f => if f.deadline != 0 && (next == 0 || f.deadline < next) { next = f.deadline } }
+    if next == 0 { .None } else { .Some(next) }
+}
+
+/// Children still working, or a wake nobody admitted: the server must stay up.
+pub fn Adapter.has_background_work(a: Adapter) -> bool {
+    if a.busy.len() > 0 { return true }
+    for i in 0..a.states.len() {
+        if a.states[i].wake is .Some(w) { if a.wakes[w].offered { return true } }
+    }
+    false
+}
+
+/// Whether a continuation run for this wake would find it. Check right before dispatching the run.
+pub fn Adapter.wake_is_current(a: Adapter, wake: u64) -> bool {
+    if wake >= a.wakes.len() { return false }
+    let w = a.wakes[wake].state
+    a.states[w].wake == .Some(wake) && !a.wakes[wake].cancelling && !a.closing && a.broken.is_null()
+}
+
+/// Gives a wake up: no run will take it, so its native work is stopped.
+pub fn Adapter.stop_wake(mut a: Adapter, wake: u64, now_ms: u64) {
+    a.now = now_ms
+    if wake >= a.wakes.len() { return }
+    let state = a.wakes[wake].state
+    let _ = a.spawn(Task { kind: .StopWake, state, wake: .Some(wake) })
+    a.run()
+}
+
+/// The event stream is over: no more events will come.
+pub fn Adapter.is_ended(a: Adapter) -> bool { a.ended }
+
+pub fn Adapter.is_broken(a: Adapter) -> bool { !a.broken.is_null() }
+
+pub fn Adapter.provider_session(a: Adapter) -> std.json.Value { a.session.clone() }
+
+// The scheduler.
+
+fn Adapter.iso(a: Adapter) -> str { iso_from_millis(a.now) }
+
+fn Adapter.fresh(mut a: Adapter) -> u64 {
+    a.next_id += 1
+    a.next_id
+}
+
+fn Adapter.spawn(mut a: Adapter, move t: Task) -> u64 {
+    let id = a.fresh()
+    a.tasks.insert(id, move t)
+    a.ready.push_back((Wait { task: id, token: 0 }, .Start))
+    id
+}
+
+fn Adapter.fire(mut a: Adapter, w: Wait, move r: Resume) { a.ready.push_back((w, move r)) }
+
+fn Adapter.fire_all(mut a: Adapter, move waiters: Vec<Wait>) {
+    for w in waiters { a.fire(w, .Fired) }
+}
+
+/// Sends a request. `timeout_ms` 0 waits as long as the connection lasts.
+fn Adapter.request(mut a: Adapter, op: str, move input: std.json.Value, timeout_ms: u64, controller: u64, move cont: Cont) -> u64 {
+    let id = a.fresh()
+    let deadline: u64 = if timeout_ms == 0 { 0 } else { a.now + timeout_ms }
+    a.flights.insert(id, Flight { op: op.clone(), cont: move cont, deadline, controller })
+    a.out.requests.push(Request { id, op: op.clone(), input: move input })
+    id
+}
+
+fn Adapter.after_ms(mut a: Adapter, ms: u64, what: TimerFor) { a.timers.push(Timer { at: a.now + ms, what }) }
+
+fn Adapter.answer(mut a: Adapter, id: u64, move reply: Reply) {
+    let .Some(flight) = a.flights.remove(id) else { return }
+    match flight.cont {
+        .Task(w) => {
+            match reply {
+                .Ok(v) => a.fire(w, .Ok(v.clone())),
+                .Failed(f) => a.fire(w, if f.tag == "TimeoutError" { .TimedOut } else { .Failed(f.clone()) }),
+            }
+        }
+        .Event => a.event_reply(reply),
+        .Route(route) => a.route_reply(route, reply),
+        .Final(final) => a.final_reply(final, reply),
+        .Sweep { sweep, session, abort } => a.sweep_reply(sweep, id, session, abort, reply),
+        .Command(command) => a.command_reply(command, reply),
+    }
+}
+
+/// Aborts every request made under a controller, as `AbortController.abort()` does.
+fn Adapter.abort(mut a: Adapter, controller: u64) {
+    if controller == 0 { return }
+    let _ = a.aborted.insert(controller)
+    let hit: Vec<u64> = []
+    a.flights.for_each { id, f => if f.controller == controller { hit.push(id) } }
+    for id in hit {
+        a.out.cancelled.push(id)
+        let op: str = if a.flights.get_view(id) is .Some(f) { f.op.clone() } else { "" }
+        a.answer(id, .Failed(runtime_error(op, "This operation was aborted")))
+    }
+}
+
+fn Adapter.timer(mut a: Adapter, what: TimerFor) {
+    match what {
+        .Task(w) => a.fire(w, .TimedOut),
+        .Route(id) => a.retry_route(id),
+        .Sweep(id) => a.sweep_expired(id),
+        .ReplayEvent(round) => a.replay_expired(round),
+    }
+}
+
+/// Resumes ready tasks and takes queued events until everything waits.
+fn Adapter.run(mut a: Adapter) {
+    loop {
+        if a.ready.pop_front() is .Some(entry) {
+            a.resume(entry.0, entry.1)
+            continue
+        }
+        if a.events_lock.held { break }
+        if a.queue.pop_front() is .Some(event) {
+            a.events_lock.held = true
+            if a.accept(event) { a.release_events() }
+            continue
+        }
+        if a.stream_end is .Some(detail) {
+            if !detail.is_empty() {
+                let why = detail.clone()
+                a.stream_end = .Some("")
+                a.stream_over(why)
+                continue
+            }
+        }
+        break
+    }
+}
+
+fn Adapter.resume(mut a: Adapter, w: Wait, r: Resume) {
+    let .Some(t) = a.tasks.remove(w.task) else { return }
+    let task = t
+    if task.token != w.token {
+        a.tasks.insert(w.task, move task)
+        return
+    }
+    task.token += 1
+    let me = Wait { task: w.task, token: task.token }
+    let finished = match task.kind {
+        .Open => a.step_open(me, mut task, r),
+        .Ensure => a.step_ensure(me, mut task, r),
+        .Resume => a.step_resume(me, mut task, r),
+        .Snapshot => a.step_snapshot(me, mut task, r),
+        .Rollback => a.step_rollback(me, mut task, r),
+        .Fork => a.step_fork(me, mut task, r),
+        .Respond => a.step_respond(me, mut task, r),
+        .Close => a.step_close(me, mut task, r),
+        .Permissions => a.step_permissions(me, mut task, r),
+        .Start => a.step_start(me, mut task, r),
+        .Steer => a.step_steer(me, mut task, r),
+        .Interrupt => a.step_interrupt(me, mut task, r),
+        .Submit => a.step_submit(me, mut task, r),
+        .Reconcile => a.step_reconcile(me, mut task, r),
+        .Cleanup => a.step_cleanup(me, mut task, r),
+        .CancelWake => a.step_cancel_wake(me, mut task, r),
+        .StopWake => a.step_stop_wake(me, mut task, r),
+    }
+    if !finished { a.tasks.insert(w.task, move task) }
+}
+
+/// Ends a task with its value: to the host for a call, to the parent for a part of one.
+fn Adapter.finish(mut a: Adapter, t: Task, move value: std.json.Value) -> bool {
+    if t.parent is .Some(w) { a.fire(w, .Ok(move value)) } else if t.call != 0 {
+        a.out.results.push(CallResult { call: t.call, ok: true, value: move value })
+    }
+    true
+}
+
+fn Adapter.fail(mut a: Adapter, t: Task, f: Failure) -> bool {
+    if t.parent is .Some(w) { a.fire(w, .Failed(f.clone())) } else if t.call != 0 {
+        a.out.results.push(CallResult { call: t.call, ok: false, value: call_error(t.kind, t.input, a.session, f) })
+    } else {
+        a.out.warnings.push("${f.operation} failed: ${f.detail}")
+    }
+    true
+}
+
+/// The adapter error a failed method ends with, its cause inside.
+fn call_error(kind: Kind, input: std.json.Value, session: std.json.Value, f: Failure) -> std.json.Value {
+    let o = obj()
+    let thread: std.json.Value = get(input, "threadId")
+    let provider_thread: str = text(get(input, "providerThread"), "id")
+    let tag: str = ""
+    let message: str = ""
+    if kind == .Interrupt && f.tag == "ProviderAdapterInterruptTimeoutError" {
+        o.s("_tag", f.tag)
+        o.s("driver", "opencode")
+        o.s("providerThreadId", provider_thread)
+        o.v("providerTurnId", get(input, "providerTurnId"))
+        o.n("timeoutMs", STOP_CONFIRM_MS)
+        o.s("message", "The opencode provider did not confirm stopping turn ${text(input, "providerTurnId")} within $STOP_CONFIRM_MS ms.")
+        return done(move o)
+    }
+    match kind {
+        .Open => {
+            tag = "ProviderAdapterOpenSessionError"
+            o.v("providerSessionId", get(session, "id"))
+            message = "Failed to open opencode provider session ${text(session, "id")}."
+        }
+        .Ensure => {
+            tag = "ProviderAdapterEnsureThreadError"
+            o.v("threadId", thread)
+            message = "Failed to ensure opencode provider thread for app thread ${text(input, "threadId")}."
+        }
+        .Resume => {
+            tag = "ProviderAdapterResumeThreadError"
+            o.v("providerSessionId", get(session, "id"))
+            o.s("providerThreadId", provider_thread)
+            message = "Failed to resume opencode provider thread $provider_thread."
+        }
+        .Snapshot => {
+            tag = "ProviderAdapterReadThreadSnapshotError"
+            o.s("providerThreadId", provider_thread)
+            message = "Failed to read opencode provider thread snapshot $provider_thread."
+        }
+        .Rollback => {
+            tag = "ProviderAdapterRollbackThreadError"
+            o.s("providerThreadId", provider_thread)
+            o.v("checkpointId", get(get(input, "target"), "checkpointId"))
+            message = "Failed to roll back opencode provider thread $provider_thread."
+        }
+        .Fork => {
+            tag = "ProviderAdapterForkThreadError"
+            let source = text(get(input, "sourceProviderThread"), "id")
+            o.s("providerThreadId", source)
+            message = "Failed to fork opencode provider thread $source."
+        }
+        .Start => {
+            tag = "ProviderAdapterTurnStartError"
+            o.v("threadId", thread)
+            o.s("providerThreadId", provider_thread)
+            o.v("runId", get(input, "runId"))
+            message = "Failed to start run ${text(input, "runId")} on opencode provider thread $provider_thread."
+        }
+        .Steer => {
+            tag = "ProviderAdapterSteerRunError"
+            o.s("providerThreadId", provider_thread)
+            o.v("providerTurnId", get(input, "providerTurnId"))
+            message = "Failed to steer active run ${text(input, "providerTurnId")} on opencode provider thread $provider_thread."
+        }
+        .Interrupt => {
+            tag = "ProviderAdapterInterruptError"
+            o.s("providerThreadId", provider_thread)
+            o.v("providerTurnId", get(input, "providerTurnId"))
+            message = "Failed to interrupt opencode provider turn ${text(input, "providerTurnId")}."
+        }
+        .Respond => {
+            tag = "ProviderAdapterRuntimeRequestResponseError"
+            o.v("requestId", get(input, "requestId"))
+            message = "Failed to respond to opencode runtime request ${text(input, "requestId")}."
+        }
+        _ => {
+            tag = "ProviderAdapterCloseSessionError"
+            o.v("providerSessionId", get(session, "id"))
+            message = "Failed to close opencode provider session ${text(session, "id")}."
+        }
+    }
+    o.s("_tag", tag)
+    o.s("driver", "opencode")
+    o.v("cause", f.json())
+    o.s("message", message)
+    done(move o)
+}
+
+// Locks.
+
+/// True when the lock is the task's now; otherwise it is resumed with `Fired` once it is.
+fn Adapter.lock_events(mut a: Adapter, w: Wait) -> bool {
+    if a.events_lock.held {
+        a.events_lock.waiters.push(w)
+        return false
+    }
+    a.events_lock.held = true
+    true
+}
+
+fn Adapter.release_events(mut a: Adapter) {
+    if a.events_lock.waiters.try_remove(0) is .Some(next) { a.fire(next, .Fired) } else { a.events_lock.held = false }
+}
+
+fn Adapter.lock_life(mut a: Adapter, state: u64, w: Wait) -> bool {
+    if a.states[state].life.held {
+        a.states[state].life.waiters.push(w)
+        return false
+    }
+    a.states[state].life.held = true
+    true
+}
+
+fn Adapter.release_life(mut a: Adapter, state: u64) {
+    if a.states[state].life.waiters.try_remove(0) is .Some(next) { a.fire(next, .Fired) } else { a.states[state].life.held = false }
+}
