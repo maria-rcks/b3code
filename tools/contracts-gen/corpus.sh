@@ -10,7 +10,14 @@ work="$t3/packages/contracts/.gen"
 out="$work/corpus"
 mkdir -p "$out"
 rm -f "$out"/shard-*.json
-cp "$repo"/tools/contracts-gen/corpus.ts "$repo"/tools/contracts-gen/hook.mjs "$work"/
+cp "$repo"/tools/contracts-gen/corpus.ts "$repo"/tools/contracts-gen/hook.mjs "$repo"/tools/contracts-gen/fixtures.ts "$repo"/tools/contracts-gen/capture.setup.ts "$work"/
+# Every value the contracts tests decode, captured by running them.
+config="$work/../capture.config.ts"
+printf 'import { defineConfig } from "vite-plus/test/config";\nexport default defineConfig({ test: { setupFiles: ["./.gen/capture.setup.ts"], include: ["src/**/*.test.ts"] } });\n' >"$config"
+rm -f "$work/fixtures.ndjson"
+(cd "$work/.." && PATH="$HOME/.local/share/vite-plus/bin:$PATH" vp test run --config capture.config.ts --dir . >"$out/capture.log" 2>&1) || echo "contracts tests failed: $out/capture.log" >&2
+rm -f "$config"
+node "$work/fixtures.ts" "$work/fixtures.ndjson" "$work/fixtures.json"
 i=0
 while [ "$i" -lt "$shards" ]; do
   node --import "$work/hook.mjs" "$work/corpus.ts" "$t3" "$repo" "$binary" "$i" "$shards" "$work/fixtures.json" >"$out/shard-$i.json" &
@@ -31,4 +38,5 @@ for (const f of fs.readdirSync(out).filter((f) => f.startsWith("shard-"))) {
 fs.writeFileSync(`${out}/report.json`, JSON.stringify({ sum, unsampled, counts, failures }, null, 1));
 console.log(JSON.stringify(sum));
 console.log("unsampled", unsampled.length, "mismatching (schema, kind)", counts.length);
+if (sum.mismatches) process.exitCode = 1;
 ' "$out"

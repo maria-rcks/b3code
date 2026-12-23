@@ -93,6 +93,7 @@ const names: string[] = [];
 const types: string[] = [];
 const unsampled: string[] = [];
 const rpcs = (index.WsRpcGroup as any).requests;
+const emptyStruct = new Set<string>();
 const isStream = (s: any) => s.success !== undefined && s.error !== undefined;
 
 for (let i = shard; i < manifest.length; i += shards) {
@@ -110,6 +111,8 @@ for (let i = shard; i < manifest.length; i += shards) {
         : rpc.errorSchema;
   }
   const codec = Schema.toCodecJson(schema);
+  const shape: any = codec.ast;
+  if (shape._tag === "Objects" && shape.propertySignatures.length === 0 && shape.indexSignatures.length === 0) emptyStruct.add(entry.type);
   const decode = Schema.decodeUnknownSync(codec);
   const encode = Schema.encodeSync(codec);
   const oracle = (input: string): string | undefined => {
@@ -140,8 +143,13 @@ for (let i = shard; i < manifest.length; i += shards) {
     }
   }
   for (const input of inputs) add("valid", input);
+  for (const fixture of fixtures[entry.key] ?? []) {
+    const input = wellFormed(JSON.stringify(fixture) ?? "null");
+    add("fixture", input);
+    // Fixtures also seed mutations, which is all some schemas have.
+    inputs.push(input);
+  }
   for (let k = 0; k < MUTATED && inputs.length; k++) add("mutated", wellFormed(mutate(inputs[random(inputs.length)]!)));
-  for (const fixture of fixtures[entry.key] ?? []) add("fixture", wellFormed(JSON.stringify(fixture) ?? "null"));
 }
 
 const dir = fs.mkdtempSync("/tmp/corpus-");
@@ -155,7 +163,7 @@ try {
 const answers = crashed ? [] : fs.readFileSync(`${dir}/out`, "utf8").split("\n");
 fs.rmSync(dir, { recursive: true });
 
-const totals = { schemas: names.length, valid: 0, mutated: 0, fixture: 0, accepted: 0, rejected: 0, same: 0, nullVsAbsent: 0, mismatches: 0, crashed: crashed ? 1 : 0 };
+const totals = { schemas: names.length, valid: 0, mutated: 0, fixture: 0, accepted: 0, rejected: 0, same: 0, nullVsAbsent: 0, emptyStruct: 0, mismatches: 0, crashed: crashed ? 1 : 0 };
 const failures: { schema: string; type: string; what: string; input: string; expected?: string; got: string }[] = [];
 const perSchema = new Map<string, number>();
 cases.forEach((c, i) => {
@@ -179,6 +187,8 @@ cases.forEach((c, i) => {
       totals.accepted++;
       if (canonical(got) === c.expected) totals.same++;
       else if (canonical(dropNulls(got)) === canonical(dropNulls(JSON.parse(c.expected)))) totals.nullVsAbsent++;
+      // `Schema.Struct({})` hands any value back; Blood writes `{}`.
+      else if (body === "{}" && emptyStruct.has(types[c.schema]!)) totals.emptyStruct++;
       else what = "different value";
     }
   }

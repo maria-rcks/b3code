@@ -84,7 +84,7 @@ export function signature(ir: IR, stack: IR[] = []): string {
       body = [sub(d.inner), d.def, d.lenient, d.omitNull];
       break;
     case "rewrite":
-      body = [sub(d.inner), d.dec, d.enc];
+      body = [sub(d.inner), d.dec, d.enc, d.wire && sub(d.wire)];
       break;
     default:
       body = d;
@@ -528,7 +528,8 @@ export class Emitter {
           "    at = std.json.skip_ws(s, at)",
           "    let start: u64 = at",
           "    contracts.skip(s, mut at)",
-          `    if contracts.${d.dec}(s[start..at]) is .Some(text) ${this.sub("text", d.inner, hint)} else ${this.sub("s[start..at]", d.inner, hint)}`,
+          ...this.stored(d, hint),
+          `    if contracts.${d.dec}(${d.wire ? "stored.view_of()" : "s[start..at]"}) is .Some(text) ${this.sub("text", d.inner, hint)} else ${this.sub(d.wire ? "stored.view_of()" : "s[start..at]", d.inner, hint)}`,
         );
         break;
       default:
@@ -659,7 +660,10 @@ export class Emitter {
                 "        at = std.json.skip_ws(s, at)",
                 "        let start: u64 = at",
                 "        contracts.skip(s, mut at)",
-                `        if contracts.${d.dec}(s[start..at]) is .Some(text) { contracts.validate(text)?\n        let sub_at: u64 = 0\n        ${plainRead}(text, mut sub_at)? } else { let sub_at: u64 = start\n        ${plainRead}(s, mut sub_at)? }`,
+                ...this.stored(d, `${t.name}`).map((l) => "    " + l),
+                `        if contracts.${d.dec}(${d.wire ? "stored.view_of()" : "s[start..at]"}) is .Some(text) { contracts.validate(text)?\n        let sub_at: u64 = 0\n        ${plainRead}(text, mut sub_at)? } else ${
+                  d.wire ? `{ let sub_at: u64 = 0\n        ${plainRead}(stored.view_of(), mut sub_at)? }` : `{ let sub_at: u64 = start\n        ${plainRead}(s, mut sub_at)? }`
+                }`,
               ].join("\n"),
               d.enc
                 ? [
@@ -723,6 +727,19 @@ export class Emitter {
       default:
         return false;
     }
+  }
+
+  /** Decodes the stored shape and writes it to `stored`, for rewrites that read it back. */
+  private stored(d: Extract<IR, { k: "rewrite" }>, hint: string): string[] {
+    if (!d.wire) return [];
+    const wireHint = `${hint} Stored`;
+    const call = this.plain(d.wire) ? `contracts.rd<${this.typeOf(d.wire, wireHint)}>` : this.helper(d.wire, wireHint, "r");
+    return [
+      "    let stored_at: u64 = start",
+      `    let was: ${this.typeOf(d.wire, wireHint)} = ${call}(s, mut stored_at)?`,
+      "    let stored = std.bytes.Bytes.new()",
+      `    ${this.write(d.wire, "was", wireHint).replace("mut out", "mut stored")}`,
+    ];
   }
 
   private emitStruct(t: Named, d: Extract<IR, { k: "struct" }>, impl: (r: string, w: string) => string): string {
@@ -1001,6 +1018,7 @@ export class Emitter {
       else if (t.ir.k === "rewrite") {
         const inner = deref(t.ir.inner) as Extract<IR, { k: "struct" }>;
         for (const f of inner.fields) this.collectEdges(t, f.ir, `${t.name} ${f.wire}`, true, new Set());
+        if (t.ir.wire) this.collectEdges(t, t.ir.wire, `${t.name} Stored`, false, new Set());
       }
     }
     this.components();

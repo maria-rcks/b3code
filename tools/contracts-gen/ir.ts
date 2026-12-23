@@ -47,7 +47,8 @@ export type IR =
   | { k: "union"; members: IR[]; checks: Check[] }
   | { k: "jsonString"; inner: IR }
   /** Hand-written JSON-to-JSON step around a generated codec (legacy wire shapes). */
-  | { k: "rewrite"; inner: IR; dec?: string; enc?: string }
+  /** `wire` is decoded and written again first, when the rewrite's output is read by the decoded type. */
+  | { k: "rewrite"; inner: IR; dec?: string; enc?: string; wire?: IR }
   /** Recursion: filled with the finished node. */
   | { k: "ref"; to?: IR };
 
@@ -195,10 +196,26 @@ function buildNode(ast: any, path: string): IR {
 function decodeLinks(cur: IR, ast: any, path: string): IR {
   const links = ast.encoding;
   for (let i = links.length - 1; i >= 0; i--) {
-    if (i < links.length - 1 && links[i].to.encoding) cur = decodeLinks(cur, links[i].to, path);
+    if (i < links.length - 1) {
+      // An untyped earlier stage (`Schema.Unknown`, or an array of it) takes the next stage's
+      // shape, keeping its own checks.
+      if (untyped(cur)) cur = keepChecks(build(links[i].to, path), cur);
+      else if (links[i].to.encoding) cur = decodeLinks(cur, links[i].to, path);
+    }
     cur = apply(links[i].transformation, cur, i > 0 ? links[i - 1].to : strip(ast), path);
   }
   return cur;
+}
+
+function untyped(ir: IR): boolean {
+  const d = deref(ir);
+  return d.k === "array" && !d.drop && deref(d.elem).k === "raw";
+}
+
+function keepChecks(next: IR, earlier: IR): IR {
+  const from = deref(earlier) as Extract<IR, { k: "array" }>;
+  const to = deref(next);
+  return to.k === "array" ? { ...to, checks: [...from.checks, ...to.checks] } : next;
 }
 
 const getterSource = (g: any): string =>
@@ -225,7 +242,11 @@ function apply(t: any, cur: IR, target: any, path: string): IR {
   const own = () => buildBase(target, path);
   if (t._tag === "Middleware") {
     const dec = String(t.decode).replace(/\s+/g, " ");
-    if (dec.startsWith("a => a") || dec === "identity") return withChecks(cur, target, path);
+    if (dec.startsWith("a => a") || dec === "identity") {
+      // The value goes on through the target, whose members may check more than the wire did.
+      if (target._tag === "Union" && hasNestedEncoding(target)) return buildBase(target, path);
+      return withChecks(cur, target, path);
+    }
     return { k: "lenientNull", inner: own() };
   }
   const d = getterSource(t.decode).replace(/\s+/g, " ");
@@ -233,6 +254,11 @@ function apply(t: any, cur: IR, target: any, path: string): IR {
   const c = deref(cur);
   const tag = typeTag(target);
   const has = (s: string) => d.includes(s);
+
+  // A later step over a defaulted value keeps the default.
+  if (c.k === "maybe" && !has("Predicate.isNotUndefined") && !has("decodeValue(raw.value)") && d !== "Transform() => undefined" && d !== "Passthrough") {
+    return { ...c, inner: apply(t, c.inner, target, path) };
+  }
 
   // `undefined` travels as `null`, and `Schema.Number` spells non-finite values as strings.
   if (d === "Transform() => undefined") return { k: "undef" };
@@ -254,7 +280,11 @@ function apply(t: any, cur: IR, target: any, path: string): IR {
     // The default is an encoded value; decode applies the rest of the chain to it.
     const effect = runGetter(t.decode, noneOption());
     const value = effectValue(effect);
-    const def = JSON.stringify(value === undefined ? null : value);
+    // `withDecodingDefaultType` hands back the decoded value, so a `Duration` is written as millis.
+    const def = JSON.stringify(value === undefined ? null : value, function (this: any, key, v) {
+      const raw = this[key];
+      return raw?._id === "Duration" ? Number(raw.toString().replace(/[^0-9]/g, "")) : v;
+    });
     // `decodeTo(self)` runs after the default, so the target's members keep their own transforms.
     let inner: IR;
     // Either side may carry the field's own transforms.
@@ -299,12 +329,12 @@ function apply(t: any, cur: IR, target: any, path: string): IR {
   if (has("instanceIdSource")) return { k: "rewrite", inner: build(target, path), dec: "rw_model_selection" };
   if (has("coerceLegacyOptionsObjectToArray")) return { k: "rewrite", inner: own(), dec: "rw_legacy_options" };
   if (has("Object.entries(record).map")) return { k: "rewrite", inner: own(), dec: "rw_options_record" };
-  if (has("icon.monogramText ?? icon.monogram")) return { k: "rewrite", inner: own(), dec: "rw_monogram_icon" };
+  if (has("icon.monogramText ?? icon.monogram")) return { k: "rewrite", inner: own(), dec: "rw_monogram_icon", wire: cur };
   if (has("isUnknownUnionMember(icon) ? null")) return { k: "rewrite", inner: own(), dec: "rw_received_icon" };
-  if (has("secret === undefined ? variable")) return { k: "rewrite", inner: own(), dec: "rw_env_variable", enc: "ew_env_variable" };
-  if (has("easHosts, simlockHosts")) return { k: "rewrite", inner: own(), dec: "rw_device_state", enc: "ew_device_state" };
-  if (has("cpuSecondsPer30s")) return { k: "rewrite", inner: own(), dec: "rw_speech_benchmark", enc: "ew_speech_benchmark" };
-  if (has("status.benchmarkTier ??")) return { k: "rewrite", inner: own(), dec: "rw_speech_status" };
+  if (has("secret === undefined ? variable")) return { k: "rewrite", inner: own(), dec: "rw_env_variable", enc: "ew_env_variable", wire: cur };
+  if (has("easHosts, simlockHosts")) return { k: "rewrite", inner: own(), dec: "rw_device_state", enc: "ew_device_state", wire: cur };
+  if (has("cpuSecondsPer30s")) return { k: "rewrite", inner: own(), dec: "rw_speech_benchmark", enc: "ew_speech_benchmark", wire: cur };
+  if (has("status.benchmarkTier ??")) return { k: "rewrite", inner: own(), dec: "rw_speech_status", wire: cur };
   if (has("JSON.parse")) return { k: "jsonString", inner: own() };
   if (has("new UnknownUnionMember")) return { k: "never" };
   if (has('"unknown-event"')) return { k: "rewrite", inner: own(), dec: "rw_unknown_event" };
