@@ -3,6 +3,7 @@
 // reads.
 import * as Context from "effect/Context";
 import * as Schema from "effect/Schema";
+import * as SchemaAST from "effect/SchemaAST";
 import { McpSchema } from "effect/ai";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -14,13 +15,34 @@ const predicates = new Map<unknown, string>(
     .map(([name, fn]) => [fn, name]),
 );
 
-const checksOf = (ast: any) => {
+// Filters written as functions cannot be read back from the schema, so each is named here by where
+// it sits. A new one stops the generator until `validate.blood` implements it.
+const RULES: Record<string, string> = {
+  "t3_mcp_server_update .name": "reservedName",
+  "schedule_task .schedule.runAt": "isoWithOffset",
+  "schedule_task .schedule.dedupe.replayKey": "dedupeTemplate",
+  "schedule_task .schedule.dedupe.coalesceKey": "dedupeTemplate",
+  "request_secret .fields": "uniqueNames",
+  "t3_thread_update ": "rename",
+  "preview_open ": "openTab",
+  "preview_navigate ": "oneDestination",
+  "preview_resize ": "resize",
+  "preview_wait_for ": "waitCondition",
+};
+
+const checksOf = (ast: any, at: string) => {
   const out: Array<Array<unknown>> = [];
   const add = (check: any) => {
     if (check._tag === "FilterGroup") return check.checks.forEach(add);
     const expected: string | undefined = check.annotations?.expected;
     const meta = check.annotations?.representation;
-    if (expected === undefined) return;
+    if (expected === undefined) {
+      // `clientRequestId` checks paired surrogates, which UTF-8 text always has.
+      if (at.endsWith(".clientRequestId")) return;
+      const rule = RULES[at];
+      if (rule === undefined) throw new Error(`no rule for the filter at ${at}`);
+      return out.push(["!", rule]);
+    }
     const kind = meta?.id?.replace("effect/schema/is", "") ?? expected;
     out.push([kind, meta?.payload ?? null, expected]);
   };
@@ -28,21 +50,59 @@ const checksOf = (ast: any) => {
   return out;
 };
 
-const compile = (ast: any): any => {
+const expectedOf = (ast: any): string => {
+  const annotations = ast.checks ? ast.checks[ast.checks.length - 1].annotations : ast.annotations;
+  return annotations?.identifier ?? ast.getExpected(expectedOf);
+};
+
+/** `getCandidateTypes`: the runtime types a union member can decode. */
+const candidateTypes = (ast: any): Array<string> => {
+  switch (ast._tag) {
+    case "Null": return ["null"];
+    case "Undefined": return ["undefined"];
+    case "String": return ["string"];
+    case "Number": return ["number"];
+    case "Boolean": return ["boolean"];
+    case "Arrays": return ["array"];
+    case "Objects":
+      return ast.propertySignatures.length || ast.indexSignatures.length
+        ? ["object"]
+        : ["string", "number", "boolean", "object", "array"];
+    case "Literal": return [typeof ast.literal];
+    case "Union": return Array.from(new Set(ast.types.flatMap(candidateTypes)));
+    default: return ["null", "string", "number", "boolean", "object", "array"];
+  }
+};
+
+/** The node without its wire encoding; a spread would lose the class. */
+const decoded = (ast: any) =>
+  Object.assign(Object.create(Object.getPrototypeOf(ast)), ast, { encoding: undefined });
+
+const compile = (ast: any, at: string): any => {
   if (ast.encoding) {
     const wire = ast.encoding[ast.encoding.length - 1].to;
     // A string that holds JSON for the value.
     if (wire.annotations?.expected === "a string that will be decoded as JSON")
-      return ["j", compile({ ...ast, encoding: undefined })];
+      return ["j", compile(decoded(ast), at)];
     if (wire._tag === "Null" && ast._tag === "Undefined") return ["z"];
-    if (ast._tag === "String") return ["s", 1, checksOf(ast)];
+    if (ast._tag === "String") return ["s", 1, checksOf(ast, at)];
     if (ast._tag === "Unknown") return ["?"];
+    // Records of provider options may stand in for the array of selections.
+    if (ast._tag === "Arrays" && wire._tag === "Objects")
+      return ["t", ["o", [], ["?"], []], compile(decoded(ast), at), "options"];
+    // `ModelSelection` still takes the old `provider` in place of `instanceId`.
+    if (
+      ast._tag === "Objects" &&
+      wire._tag === "Objects" &&
+      wire.propertySignatures.some((p: any) => p.name === "provider")
+    )
+      return ["t", compile(wire, at), compile(decoded(ast), at), "model"];
   }
   switch (ast._tag) {
     case "String":
-      return ["s", 0, checksOf(ast)];
+      return ["s", 0, checksOf(ast, at)];
     case "Number":
-      return ["n", checksOf(ast)];
+      return ["n", checksOf(ast, at)];
     case "Boolean":
       return ["b"];
     case "Literal":
@@ -58,26 +118,31 @@ const compile = (ast: any): any => {
     case "Objects": {
       const props = ast.propertySignatures.map((p: any) => [
         p.name,
-        p.type.context?.isOptional ? 1 : 0,
-        compile(p.type),
+        // Optional on the wire, even when a default fills it in.
+        p.type.context?.isOptional || (SchemaAST.toEncoded(p.type) as any).context?.isOptional ? 1 : 0,
+        compile(p.type, `${at.endsWith(" ") ? `${at}` : at}.${p.name}`),
       ]);
       const index = ast.indexSignatures[0];
-      return ["o", props, index ? compile(index.type) : null];
+      return ["o", props, index ? compile(index.type, at) : null, checksOf(ast, at)];
     }
     case "Arrays":
       if (ast.elements.length) throw new Error("tuple parameters are not compiled");
-      return ["a", compile(ast.rest[0]), checksOf(ast)];
+      return ["a", compile(ast.rest[0], at), checksOf(ast, at)];
     case "Union": {
-      const members: Array<any> = [];
-      for (const type of ast.types) {
-        const node = compile(type);
-        if (node[0] === "|") members.push(...node[1]);
-        else if (node[0] !== "x") members.push(node);
-      }
-      return members.length === 1 ? members[0] : ["|", members];
+      const members = ast.types.flatMap((type: any) => {
+        const node = compile(type, at);
+        if (node[0] === "x") return [];
+        const encoded: any = SchemaAST.toEncoded(type);
+        return [[
+          node,
+          candidateTypes(encoded).join(" "),
+          SchemaAST.collectSentinels(encoded).map((s: any) => [s.key, s.literal]),
+        ]];
+      });
+      return members.length === 1 ? members[0][0] : ["|", members, expectedOf(ast)];
     }
     case "Suspend":
-      return compile(ast.thunk());
+      return compile(ast.thunk(), at);
     default:
       throw new Error(`cannot compile ${ast._tag}`);
   }
@@ -110,10 +175,10 @@ for (const dir of toolkits) {
         shown: enabled ? (predicates.get(enabled) ?? "unknown") : "",
         access: access[tool.name] ?? "",
         returnsFailures: tool.failureMode === "return",
-        schema: compile(Schema.toCodecJson(tool.parametersSchema).ast),
+        schema: compile(Schema.toCodecJson(tool.parametersSchema).ast, `${tool.name} `),
       };
     }
   }
 }
-out.tool_call = { shown: "hiddenFromOutsideClients", access: "", returnsFailures: false, schema: ["o", [], ["?"]] };
+out.tool_call = { shown: "hiddenFromOutsideClients", access: "", returnsFailures: false, schema: ["o", [], ["?"], []] };
 console.log(JSON.stringify(out));

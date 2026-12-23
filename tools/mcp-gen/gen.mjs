@@ -1,7 +1,7 @@
 // Asks the TypeScript server (rig.ts) what it lists to every kind of caller and writes the Blood
 // catalog from its bytes: gen.mjs <rig url> <meta.json> <out directory>
 import * as fs from "node:fs";
-import { open, post, rpc, rawArray, token } from "./client.mjs";
+import { open, post, rpc, rawArray, token, INIT } from "./client.mjs";
 import { combos, label } from "./combos.mjs";
 
 const [url, metaPath, outDir] = process.argv.slice(2);
@@ -38,6 +38,53 @@ for (const spec of combos()) {
     if (!tools.has(name)) tools.set(name, text);
   }
   lists.push({ spec: undefined, names });
+}
+
+// A deferring session that has searched shows where `tool_search` sits among the rest.
+{
+  const { headers } = await open(url, token({ thread: "gen-search" }), { "t3-tool-exposure": "deferred" });
+  for (const name of [...tools.keys()]) {
+    await post(url, rpc(3, "tools/call", { name: "tool_search", arguments: { query: name } }), headers);
+  }
+  const response = await post(url, rpc(2, "tools/list"), headers);
+  lists.push({ spec: undefined, names: rawArray(response.text, "tools").map((t) => JSON.parse(t).name) });
+}
+
+// The 2026-07-28 revision also advertises each tool's output schema.
+const outputs = new Map();
+{
+  const meta = {
+    _meta: {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientInfo": INIT.clientInfo,
+      "io.modelcontextprotocol/clientCapabilities": {},
+    },
+  };
+  const everything = { linkedEnvironments: true, agentFeedback: "ask", workflows: true, capabilities: ["orchestration", "worktree", "pull-requests", "issues", "background-wait"] };
+  for (const [spec, exposure] of [
+    [everything, undefined],
+    [{ client: { linked: true }, linkedEnvironments: true, agentFeedback: "ask", workflows: true }, undefined],
+    [{}, "deferred-proxy"],
+  ]) {
+    const response = await post(url, rpc(1, "tools/list", meta), {
+      authorization: `Bearer ${token(spec)}`,
+      "mcp-protocol-version": "2026-07-28",
+      "mcp-method": "tools/list",
+      ...(exposure ? { "t3-tool-exposure": exposure } : {}),
+    });
+    for (const text of rawArray(response.text, "tools")) {
+      const name = JSON.parse(text).name;
+      const base = tools.get(name);
+      // Everything but the output schema must be the same bytes.
+      const at = base.indexOf(',"annotations":{');
+      const head = base.slice(0, at);
+      const tail = base.slice(at);
+      if (!text.startsWith(head) || !text.endsWith(tail)) throw new Error(`${name} differs in 2026-07-28`);
+      outputs.set(name, text.slice(head.length, text.length - tail.length));
+    }
+  }
+  const missing = [...tools.keys()].filter((name) => !outputs.has(name));
+  if (missing.length) console.error(`no 2026-07-28 listing for: ${missing.join(", ")}`);
 }
 
 // One registration order that every list is a subsequence of.
@@ -118,6 +165,8 @@ pub struct Tool {
     pub returns_failures: bool,
     /// The bytes of the tool's entry in \`tools/list\`.
     pub json: str,
+    /// The \`,"outputSchema":…\` the 2026-07-28 listing adds before \`annotations\`.
+    pub output: str,
     /// The parameter schema as \`validate.blood\` reads it.
     pub schema: str,
 }
@@ -135,7 +184,7 @@ for (let i = 0; i < order.length; i += CHUNK) {
     const shown = PREDICATES[predicate];
     const access = ACCESS[rule];
     if (shown === undefined || access === undefined) throw new Error(`unknown rule for ${name}: ${predicate} ${rule}`);
-    blood += `    out.push(Tool { name: "${name}", shown: .${shown}, access: .${access}, returns_failures: ${returnsFailures}, json: ${literal(tools.get(name))}, schema: ${literal(JSON.stringify(schema))} })\n`;
+    blood += `    out.push(Tool { name: "${name}", shown: .${shown}, access: .${access}, returns_failures: ${returnsFailures}, json: ${literal(tools.get(name))}, output: ${literal(outputs.get(name) ?? "")}, schema: ${literal(JSON.stringify(schema))} })\n`;
   }
   blood += "}\n";
 }

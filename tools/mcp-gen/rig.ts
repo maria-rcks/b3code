@@ -113,7 +113,10 @@ const scopeOf = (token: string): any => {
           linked: client.linked === true,
         }
       : undefined,
-    capabilities: new Set(spec.capabilities ?? ["orchestration", "worktree", "pull-requests", "issues"]),
+    // An outside client gets what `McpOAuth.layerMcpClientAuthenticator` grants: no issues.
+    capabilities: new Set(
+      spec.capabilities ?? ["orchestration", "worktree", "pull-requests", ...(client ? [] : ["issues"])],
+    ),
     issuedAt: 1,
   };
 };
