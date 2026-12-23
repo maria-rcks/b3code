@@ -548,6 +548,15 @@ const scenarios: Scenario[] = [
     },
   },
   {
+    name: "a provider that cannot compact refuses to",
+    run: async (c) => {
+      const threadId = c.state.threads.shared!;
+      await say(c, threadId, "first on the replay provider", replay);
+      await say(c, threadId, "/compact", replay);
+      return "refused";
+    },
+  },
+  {
     name: "a command as the first message",
     run: async (c) => {
       await fresh(c, "quiet-thread");
