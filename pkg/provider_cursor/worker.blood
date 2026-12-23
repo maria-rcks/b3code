@@ -1,0 +1,333 @@
+/// The Cursor SDK worker: one child process that hosts `@cursor/sdk` for every Cursor session and
+/// speaks newline-delimited JSON (`CursorAgentSdkWorkerProtocol.ts`). Requests carry an id and get
+/// one `response`; a send also yields `delta`, `startupPhase` and `runDone` messages, and an agent's
+/// background shells are reported for as long as its session is open.
+namespace provider_cursor;
+
+const CLOSE_TIMEOUT_MS: u64 = 3000
+
+pub struct Launch {
+    pub program: str
+    pub args: Vec<str> = []
+    pub env: Vec<str>
+    /// Where the child is recorded, so a later server can stop it. See `agentproc.Spec`.
+    pub state_dir: str = ""
+}
+
+/// The worker command from `T3CODE_CURSOR_SDK_WORKER`, a JSON array of program and arguments. The
+/// SDK is a Node package this server does not carry, so without one Cursor cannot run.
+pub fn worker_launch(env: agentproc.Env, state_dir: str) -> Option<Launch> {
+    let raw = env.get("T3CODE_CURSOR_SDK_WORKER") ?? ""
+    let argv = try { items(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => return .None }
+    let words: Vec<str> = []
+    for a in argv { if a.as_str() is .Some(s) { words.push(s) } }
+    if words.is_empty() { return .None }
+    let child = env.clone()
+    child.set("ELECTRON_RUN_AS_NODE", "1")
+    .Some(Launch { program: words[0].clone(), args: words.slice(1, words.len()), env: agentproc.Env.into_entries(move child), state_dir: state_dir.clone() })
+}
+
+/// What a request was for. `owner` names the session, or the generation, that gets the reply.
+struct Request {
+    owner: str
+    op: u64
+    kind: str
+    method: str
+    /// The worker's id of the session it ran on.
+    session: u64
+    deadline_ms: u64 = 0
+}
+
+struct ActiveRun {
+    owner: str
+    op: u64
+    session: u64
+}
+
+struct LiveShell {
+    owner: str
+    session: u64
+    id: str
+    pid: std.json.Value
+    command: str
+}
+
+/// Something the worker said, for the session or generation `owner`. `op` is the owner's own id.
+pub enum Said {
+    Reply { owner: str, op: u64, reply: Reply }
+    Delta { owner: str, op: u64, update: std.json.Value }
+    Phase { owner: str, op: u64, phase: str }
+    Shell { owner: str, op: u64, event: std.json.Value }
+    RunDone { owner: str, op: u64, reply: Reply }
+    /// The session `op` can take no more requests.
+    Ended { owner: str, op: u64 }
+}
+
+pub struct Worker {
+    proc: agentproc.Proc
+    next_id: u64 = 0
+    requests: Map<u64, Request> = Map.new()
+    runs: Map<u64, ActiveRun> = Map.new()
+    /// Owners and their `open` operation, by the worker's session id.
+    sessions: Map<u64, (str, u64)> = Map.new()
+    shells: Vec<LiveShell> = []
+    /// Open sessions and generations. At zero the worker is asked to close.
+    users: u64 = 0
+    closing: bool = false
+    dead: bool = false
+}
+
+pub fn Worker.spawn(launch: Launch) -> Worker needs { agentproc.Os } fails { agentproc.SpawnError } {
+    let spec = agentproc.Spec.new(launch.program)
+    spec.args = launch.args.clone()
+    spec.env = launch.env.clone()
+    spec.state_dir = launch.state_dir.clone()
+    spec.limits.stderr_tail = 8192
+    spec.limits.kill_grace_ms = 2000
+    Worker { proc: agentproc.spawn(spec)? }
+}
+
+pub fn Worker.is_alive(w: Worker) -> bool { !w.dead && !w.closing }
+
+/// Whether the process is gone and everything it said was read.
+pub fn Worker.is_over(w: Worker) -> bool { w.dead && w.proc.finished().is_some() }
+
+fn Worker.write(mut w: Worker, id: u64, kind: str, body: std.json.Value, move request: Request, mut out: Vec<Said>) needs { agentproc.Os } {
+    let o = obj()
+    o.n("id", id)
+    o.s("type", kind)
+    for m in members(body) { o.v(m.0, m.1) }
+    let owner = request.owner.clone()
+    let op = request.op
+    let method = request.method.clone()
+    w.requests.insert(id, move request)
+    let line = encode(o.done())
+    try { w.proc.send(line)? } catch {
+        // The exit itself is reported by `pump`; a full pipe means the worker hangs.
+        agentproc.SendError.Full | agentproc.SendError.Closed => {
+            let _ = w.requests.shift_remove(id)
+            out.push(.Reply { owner, op, reply: .Err(runner_error(method, "Error", "The Cursor SDK worker does not take requests.")) })
+        }
+    }
+}
+
+fn Worker.fresh_id(mut w: Worker) -> u64 {
+    w.next_id += 1
+    w.next_id
+}
+
+/// The worker's id of `owner`'s session `op`, or 0.
+fn Worker.session_id(w: Worker, owner: str, op: u64) -> u64 {
+    let id: u64 = 0
+    w.sessions.for_each { k, v => if v.0 == owner && v.1 == op { id = k } }
+    id
+}
+
+fn Worker.run_id(w: Worker, owner: str, op: u64) -> u64 {
+    let id: u64 = 0
+    w.runs.for_each { k, v => if v.owner == owner && v.op == op { id = k } }
+    id
+}
+
+fn method_of(op: Op) -> str {
+    match op.kind {
+        "open" => "agent.${text(op.input, "operation")}",
+        "send" => if flag(op.input, "resume") { "run.resume" } else { "run.start" },
+        "steer" => "run.steer",
+        "cancel" => "run.cancel",
+        "listMessages" => "agent.messages.list",
+        "readContextUsage" => "agent.checkpoint.load",
+        "runCheckpointed" => "agent.run.get",
+        "rewindAfterRun" => "agent.rewind",
+        "stopShell" => "shell.stop",
+        _ => "agent.close",
+    }
+}
+
+/// Sends one adapter operation.
+pub fn Worker.perform(mut w: Worker, owner: str, op: Op, now_ms: u64, mut out: Vec<Said>) needs { agentproc.Os } {
+    let method = method_of(op)
+    let session = if op.kind == "open" { 0 } else { w.session_id(owner, op.session) }
+    let request = Request { owner: owner.clone(), op: op.id, kind: op.kind.clone(), method: method.clone(), session }
+    if op.kind != "open" && session == 0 {
+        // Closing what is already gone succeeds.
+        let gone = op.kind == "close" || op.kind == "stopShell"
+        out.push(.Reply { owner: owner.clone(), op: op.id, reply: if gone { .Ok(null()) } else { .Err(runner_error(method, "Error", "Cursor SDK session is not open.")) } })
+        return
+    }
+    let id = w.fresh_id()
+    let body = op.input.clone()
+    let kind = op.kind.clone()
+    match op.kind {
+        "open" => {
+            w.sessions.insert(id, (owner.clone(), op.id))
+            w.users += 1
+        }
+        "send" => {
+            body = with(with(body, "sessionId", jnum(session)), "listenBackgroundShells", jbool(true))
+            w.runs.insert(id, ActiveRun { owner: owner.clone(), op: op.id, session })
+        }
+        "steer" | "cancel" => body = with(body, "sendId", jnum(w.run_id(owner, number_at(body, "sendId") ?? 0))),
+        "stopShell" => {
+            kind = "stopBackgroundShell"
+            body = with(body, "sessionId", jnum(session))
+        }
+        "close" => {
+            kind = "closeSession"
+            body = with(obj().done(), "sessionId", jnum(session))
+            request.deadline_ms = now_ms + CLOSE_TIMEOUT_MS
+        }
+        _ => body = with(if body.is_object() { body } else { obj().done() }, "sessionId", jnum(session)),
+    }
+    w.write(id, kind, body, move request, mut out)
+}
+
+/// Runs `{ prompt, apiKey, model, cwd, stateRoot }` once, outside any session.
+pub fn Worker.generate(mut w: Worker, owner: str, input: std.json.Value, mut out: Vec<Said>) needs { agentproc.Os } {
+    let id = w.fresh_id()
+    w.users += 1
+    w.write(id, "textGenerate", input, Request { owner: owner.clone(), op: 0, kind: "textGenerate", method: "textGenerate", session: 0 }, mut out)
+}
+
+pub fn Worker.cancel_generate(mut w: Worker, owner: str, mut out: Vec<Said>) needs { agentproc.Os } {
+    let target: u64 = 0
+    w.requests.for_each { k, v => if v.owner == owner && v.kind == "textGenerate" { target = k } }
+    if target == 0 { return }
+    let o = obj()
+    o.n("textGenerateId", target)
+    let id = w.fresh_id()
+    w.write(id, "cancelTextGenerate", o.done(), Request { owner: "", op: 0, kind: "cancelTextGenerate", method: "textGenerate", session: 0 }, mut out)
+}
+
+/// Ends the runs of a closed session and forgets it.
+fn Worker.forget_session(mut w: Worker, session: u64, mut out: Vec<Said>) {
+    let ended: Vec<u64> = []
+    w.runs.for_each { k, v => if v.session == session { ended.push(k) } }
+    for id in ended {
+        if w.runs.shift_remove(id) is .Some(r) { out.push(.RunDone { owner: r.owner, op: r.op, reply: .Err(runner_error("run.wait", "Error", "Cursor SDK session was closed.")) }) }
+    }
+    w.shells.retain { s => s.session != session }
+    if w.sessions.shift_remove(session) is .Some(s) {
+        if w.users > 0 { w.users -= 1 }
+        out.push(.Ended { owner: s.0, op: s.1 })
+    }
+}
+
+fn Worker.answered(mut w: Worker, message: std.json.Value, mut out: Vec<Said>) {
+    let id = number_at(message, "id") ?? 0
+    let .Some(r) = w.requests.shift_remove(id) else { return }
+    let ok = flag(message, "ok")
+    let reply: Reply = if ok { .Ok(get(message, "result")) } else { .Err(get(message, "error")) }
+    match r.kind {
+        "open" => if !ok {
+            let _ = w.sessions.shift_remove(id)
+            if w.users > 0 { w.users -= 1 }
+        },
+        "send" => if !ok { let _ = w.runs.shift_remove(id) },
+        "close" => w.forget_session(r.session, mut out),
+        "textGenerate" => if w.users > 0 { w.users -= 1 },
+        _ => {}
+    }
+    if !r.owner.is_empty() { out.push(.Reply { owner: r.owner, op: r.op, reply }) }
+}
+
+fn Worker.shell_said(mut w: Worker, message: std.json.Value, mut out: Vec<Said>) {
+    let session = number_at(message, "sessionId") ?? 0
+    let .Some(owner) = w.sessions.lookup(session) else { return }
+    let event = get(message, "event")
+    let id = text(event, "id")
+    if text(event, "type") == "started" {
+        w.shells.push(LiveShell { owner: owner.0.clone(), session, id, pid: get(event, "pid"), command: text(event, "command") })
+    } else {
+        w.shells.retain { s => !(s.session == session && s.id == id) }
+    }
+    out.push(.Shell { owner: owner.0, op: owner.1, event })
+}
+
+/// One line from the worker. Anything that is not a message of the protocol is skipped.
+fn Worker.heard(mut w: Worker, line: str, mut out: Vec<Said>) {
+    let message = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => return }
+    let send = number_at(message, "sendId") ?? 0
+    match text(message, "type") {
+        "response" => w.answered(message, mut out),
+        "delta" => if w.runs.lookup(send) is .Some(r) { out.push(.Delta { owner: r.owner, op: r.op, update: get(message, "update") }) },
+        "startupPhase" => if w.runs.lookup(send) is .Some(r) { out.push(.Phase { owner: r.owner, op: r.op, phase: text(message, "phase") }) },
+        "runDone" => if w.runs.shift_remove(send) is .Some(r) {
+            out.push(.RunDone { owner: r.owner, op: r.op, reply: if flag(message, "ok") { .Ok(get(message, "result")) } else { .Err(get(message, "error")) } })
+        },
+        "backgroundShell" => w.shell_said(message, mut out),
+        _ => {}
+    }
+}
+
+fn Worker.exit_error(mut w: Worker, method: str) -> std.json.Value {
+    let code = if w.proc.finished() is .Some(e) { if e.code is .Some(c) { " (code $c)" } else { "" } } else { "" }
+    let error = runner_error(method, "Error", "Cursor SDK worker exited unexpectedly$code.")
+    let tail = js_trim(w.proc.stderr_tail())
+    if tail.is_empty() { return error }
+    let inner = obj()
+    inner.s("name", "Error")
+    inner.s("message", tail)
+    with(error, "cause", with(get(error, "cause"), "cause", inner.done()))
+}
+
+/// The process ended: everything waiting on it fails, and the shells it ran died with it.
+fn Worker.died(mut w: Worker, mut out: Vec<Said>) {
+    if w.dead { return }
+    w.dead = true
+    let requests = std.mem.take(mut w.requests)
+    for e in requests.into_entries() {
+        let r = e.1
+        let reply: Reply = if r.kind == "close" || r.kind == "stopShell" { .Ok(null()) } else { .Err(w.exit_error(r.method)) }
+        if !r.owner.is_empty() { out.push(.Reply { owner: r.owner.clone(), op: r.op, reply }) }
+    }
+    let runs = std.mem.take(mut w.runs)
+    for e in runs.into_entries() { out.push(.RunDone { owner: e.1.owner.clone(), op: e.1.op, reply: .Err(w.exit_error("run.wait")) }) }
+    let shells = std.mem.take(mut w.shells)
+    for s in shells {
+        let .Some(owner) = w.sessions.lookup(s.session) else { continue }
+        let o = obj()
+        o.s("type", "ended")
+        o.s("id", s.id)
+        if s.pid.is_number() { o.v("pid", s.pid) }
+        o.s("command", s.command)
+        o.b("stopped", true)
+        out.push(.Shell { owner: owner.0, op: owner.1, event: o.done() })
+    }
+    let sessions = std.mem.take(mut w.sessions)
+    for e in sessions.into_entries() { out.push(.Ended { owner: e.1.0.clone(), op: e.1.1 }) }
+    w.users = 0
+}
+
+/// Reads what arrived, reports it, and closes an unused worker. Call when a descriptor of `watches`
+/// is ready or `deadline_ms` passed.
+pub fn Worker.pump(mut w: Worker, now_ms: u64, mut out: Vec<Said>) needs { agentproc.Os } {
+    let lines: Vec<str> = []
+    w.proc.pump(mut lines)
+    for l in lines { w.heard(l, mut out) }
+    if w.proc.finished().is_some() {
+        w.died(mut out)
+        return
+    }
+    let late: Vec<u64> = []
+    w.requests.for_each { k, v => if v.deadline_ms > 0 && v.deadline_ms <= now_ms { late.push(k) } }
+    for id in late {
+        // A session that will not close is given up; its runs end with it.
+        if w.requests.shift_remove(id) is .Some(r) {
+            if r.kind == "closeWorker" { continue }
+            w.forget_session(r.session, mut out)
+            out.push(.Reply { owner: r.owner, op: r.op, reply: .Ok(null()) })
+        }
+    }
+    if w.users == 0 && !w.closing { w.close(now_ms, mut out) }
+    if w.closing && w.requests.len() == 0 { w.proc.stop(now_ms) }
+    let _ = w.proc.tick(now_ms)
+}
+
+/// Asks the worker to close every session and exit; `pump` stops it when it does not.
+pub fn Worker.close(mut w: Worker, now_ms: u64, mut out: Vec<Said>) needs { agentproc.Os } {
+    if w.closing || w.dead { return }
+    w.closing = true
+    let id = w.fresh_id()
+    w.write(id, "close", null(), Request { owner: "", op: 0, kind: "closeWorker", method: "agent.close", session: 0, deadline_ms: now_ms + CLOSE_TIMEOUT_MS }, mut out)
+}
