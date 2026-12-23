@@ -35,10 +35,23 @@ const modules = fs
 modules.sort((a, b) => Number(b === "baseSchemas.ts") - Number(a === "baseSchemas.ts"));
 const claimed = new Set<unknown>();
 const exportNames = new Set<string>();
-for (const file of modules) {
-  const mod = await load(path.join(src, file));
-  const moduleName = snake(file.slice(0, -3));
+// Schemas the server keeps outside packages/contracts but persists or passes between its parts.
+const EXTRA: [file: string, module: string, names: string[]][] = [
+  [
+    "packages/provider-core/src/server/ProviderAdapter.ts",
+    "provider_adapter",
+    ["ProviderAdapterV2RuntimeWorkspace", "ProviderAdapterV2RuntimePolicy", "ProviderAdapterV2TurnMessage", "ProviderAdapterV2SessionStatus", "ProviderAdapterV2Event"],
+  ],
+  ["apps/server/src/orchestration-v2/EffectOutbox.ts", "effect_outbox", ["OrchestrationEffectRequestV2", "OrchestrationEffectStatusV2"]],
+];
+const sources: [file: string, module: string, names?: string[]][] = [
+  ...modules.map((file): [string, string] => [path.join(src, file), snake(file.slice(0, -3))]),
+  ...EXTRA.map(([file, module, names]): [string, string, string[]] => [path.join(t3, file), module, names]),
+];
+for (const [file, moduleName, only] of sources) {
+  const mod = await load(file);
   for (const [name, value] of Object.entries(mod)) {
+    if (only && !only.includes(name)) continue;
     if (!Schema.isSchema(value) || claimed.has(value)) continue;
     claimed.add(value);
     if (exportNames.has(name)) continue;
@@ -51,7 +64,8 @@ for (const file of modules) {
       continue;
     }
     const type = emitter.root(name, ir, moduleName, false);
-    if (type) manifest.push({ key: name, module: file, export: name, type });
+    // The corpus loads modules from packages/contracts/src only.
+    if (type && !only) manifest.push({ key: name, module: path.basename(file), export: name, type });
   }
 }
 

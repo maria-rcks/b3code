@@ -1,0 +1,428 @@
+/// The provider adapter: `ProviderAdapterV2` and `ProviderAdapterV2SessionRuntime` of
+/// packages/provider-core as one chain of layers. A driver's package wraps the chain, answers for its
+/// own driver and passes the rest on.
+///
+/// A session is one call of [[Adapters]]`.run` on its own thread. That thread owns the CLI process and
+/// everything else about the session; the rest of the server talks to it through [[SessionHost]]:
+///
+/// ```blood
+/// fn run(input: orch_model.OpenSession) fails { orch_model.AdapterError } {
+///     if input.instance.driver != "claudeAgent" { return orch_model.Adapters.run(input)? }
+///     let s = start(input)?                                  // spawn, handshake
+///     let id = input.provider_session_id
+///     orch_model.SessionHost.opened(id, OpenedSession { .. })
+///     while s.running() {
+///         s.wait(orch_model.SessionHost.wake_fd(id))          // poll the child's fds beside this one
+///         while orch_model.SessionHost.next(id) is .Some(t) { orch_model.SessionHost.reply(t.id, s.handle(t.op)) }
+///         let events = s.pump()
+///         if !orch_model.SessionHost.emit(id, events) { break }
+///     }
+/// }
+/// ```
+///
+/// Covers [[Adapters]], [[Adapters.None]], [[SessionHost]], [[SessionOp]], [[SessionReply]],
+/// [[SessionTraits]], [[AdapterError]], [[Instances]].
+namespace orch_model
+
+// ---- failures ----------------------------------------------------------------------------------
+
+/// The `_tag`s of `ProviderAdapterV2Error`, without the `ProviderAdapter` prefix.
+@derive(Copy, Eq, Show)
+pub enum AdapterErrorTag {
+    Capabilities,
+    OpenSession,
+    CloseSession,
+    ResumeThread,
+    /// Another process owns the native thread's writes. Never fall back to a new thread.
+    ThreadInUse,
+    ResumeUnsupported,
+    CompactionUnsupported,
+    EnsureThread,
+    ReadThreadSnapshot,
+    RollbackThread,
+    ForkThread,
+    TurnStart,
+    SteerRunUnsupported,
+    SteerDeclined,
+    SteerRun,
+    Interrupt,
+    /// The provider did not confirm a stop in time; its processes may still run.
+    InterruptTimeout,
+    RuntimeRequestResponse,
+    EventStream,
+    Protocol,
+    SessionStopped,
+    /// `ProviderMcpSignInError`.
+    McpSignIn,
+    /// No adapter is registered for the driver, or it does not have this optional operation.
+    Unsupported,
+}
+
+@derive(Eq, Show)
+pub struct AdapterError {
+    pub tag: AdapterErrorTag,
+    pub driver: str,
+    /// The TypeScript class's `message`: what a user may see.
+    pub message: str,
+    /// The cause chain as text, for logs only. It can hold private configuration.
+    pub cause: str = "",
+    /// `previous_turn_active` or `attachment_unreadable` (Protocol).
+    pub reason: Option<str> = .None,
+    pub requires_sign_in: bool = false,
+    /// The agent received no part of the turn, so context staged for it is unsent (TurnStart).
+    pub refused_before_prompt: bool = false,
+    /// This server ended the stream itself (EventStream).
+    pub raised_by_t3: bool = false,
+    pub detached_thread_id: Option<str> = .None,
+}
+
+/// The message `ProviderAdapterV2Error` computes for `tag`. `subject` is the id it names.
+pub fn AdapterError.of(tag: AdapterErrorTag, driver: str, subject: str, cause: str) -> AdapterError {
+    let message: str = match tag {
+        .Capabilities => "Failed to read $driver provider capabilities."
+        .OpenSession => "Failed to open $driver provider session $subject."
+        .CloseSession => "Failed to close $driver provider session $subject."
+        .ResumeThread => "Failed to resume $driver provider thread $subject."
+        .ThreadInUse => subject.clone()
+        .ResumeUnsupported => "This provider cannot resume without a new message. Send a message to continue."
+        .CompactionUnsupported => "This provider does not support /compact. Start a new thread to continue with a fresh context."
+        .EnsureThread => "Failed to ensure $driver provider thread for app thread $subject."
+        .ReadThreadSnapshot => "Failed to read $driver provider thread snapshot $subject."
+        .RollbackThread => "Failed to roll back $driver provider thread $subject."
+        .ForkThread => "Failed to fork $driver provider thread $subject."
+        .TurnStart => "Failed to start run $subject on $driver provider thread."
+        .SteerRunUnsupported => "$driver provider thread $subject does not support active-run steering."
+        .SteerDeclined => ""
+        .SteerRun => "Failed to steer active run $subject on $driver provider thread."
+        .Interrupt => "Failed to interrupt $driver provider turn $subject."
+        .InterruptTimeout => "The $driver provider did not confirm stopping turn $subject in time."
+        .RuntimeRequestResponse => "Failed to respond to $driver runtime request $subject."
+        .EventStream => "Failed while streaming $driver provider session $subject events."
+        .Protocol => "$driver provider protocol error: $subject."
+        .SessionStopped => "No running $driver session owns this thread."
+        .McpSignIn => subject.clone()
+        .Unsupported => "The $driver provider does not support $subject."
+    }
+    AdapterError { tag, driver: driver.clone(), message, cause: cause.clone() }
+}
+
+// ---- instances ---------------------------------------------------------------------------------
+
+/// One configured provider instance (`ProviderInstanceRegistry` entry).
+@derive(Eq, Show)
+pub struct Instance {
+    pub instance_id: str,
+    pub driver: str,
+    pub enabled: bool = true,
+    /// Two instances with the same key can continue each other's native threads.
+    pub continuation_key: str = "",
+    /// The driver's own settings object as JSON, secrets resolved.
+    pub config_json: str = "{}",
+    /// Variables to add to the provider's process, secrets resolved.
+    pub environment: Vec<(str, str)> = [],
+    /// Moves whenever settings change; sessions opened under an older one are retired.
+    pub revision: u64 = 0,
+}
+
+/// Which instances exist. `providers` implements it.
+pub shareable service Instances {
+    fn get(instance_id: str) -> Option<Instance>
+    fn list() -> Vec<Instance>
+}
+
+pub layer Instances.None: Instances {
+    fn get(_instance_id: str) -> Option<Instance> { .None }
+    fn list() -> Vec<Instance> { [] }
+}
+
+/// A fixed set, for tests.
+pub layer Instances.Of(move all: Vec<Instance>): Instances {
+    fn get(instance_id: str) -> Option<Instance> {
+        for i in all { if i.instance_id == instance_id { return .Some(i.clone()) } }
+        .None
+    }
+    fn list() -> Vec<Instance> { all.clone() }
+}
+
+// ---- the adapter -------------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct DriverInfo {
+    pub driver: str,
+    /// `open` rates the version the runtime reports itself, so the host skips its own check.
+    pub checks_version_at_handshake: bool = false,
+}
+
+/// What a selection change needs (`ProviderSelectionTransitionPlan`).
+@derive(Eq, Show)
+pub enum SelectionPlan { ApplyOnNextTurn, RestartSession, CreateWithHandoff, Reject { reason: str } }
+
+pub struct OpenSession {
+    pub thread_id: str,
+    pub instance: Instance,
+    pub provider_session_id: str,
+    pub model_selection: contracts.ModelSelection,
+    pub runtime_policy: contracts.ProviderAdapterV2RuntimePolicy,
+    /// Emit `prompt_suggestion.updated` after completed turns, where the provider can.
+    pub prompt_suggestions: bool = false,
+    pub resume_from: Option<contracts.OrchestrationV2ProviderSession> = .None,
+    pub initial_native_thread_id: Option<str> = .None,
+    /// `initialProviderItemIdentityVersion: 2`.
+    pub item_identity_v2: bool = false,
+}
+
+/// The optional members a session runtime has. All false is a valid minimal session.
+@derive(Copy, Eq, Show)
+pub struct SessionTraits {
+    /// False keeps the conversation alive because the provider cannot restore it after a restart.
+    pub can_resume_after_restart: bool = true,
+    /// All background tasks and tool calls end with the session's process.
+    pub background_tasks_end_with_process: bool = false,
+    pub inject_history: bool = false,
+    pub resume_turn: bool = false,
+    pub compact_thread: bool = false,
+    pub apply_model_selection: bool = false,
+    pub apply_thread_title: bool = false,
+    pub stop_task: bool = false,
+    pub await_background_tasks: bool = false,
+    pub stop_subagent: bool = false,
+    pub unload_thread: bool = false,
+    pub upload_feedback: bool = false,
+    pub native_turn_kept: bool = false,
+    pub mcp_apps: bool = false,
+    pub mcp_sign_in: bool = false,
+    pub mcp_reconnect: bool = false,
+}
+
+pub struct OpenedSession { pub session: contracts.OrchestrationV2ProviderSession, pub traits: SessionTraits }
+
+pub struct AppContext { pub key: str, pub text: str, pub updated_at: Option<str> = .None }
+
+/// `ProviderAdapterV2TurnInput`. With `resume` set, `message` has its id and no text.
+pub struct TurnInput {
+    pub agent_feedback: Option<contracts.AgentFeedbackMode> = .None,
+    pub app_thread: contracts.OrchestrationV2AppThread,
+    pub thread_id: str,
+    pub run_id: str,
+    pub run_ordinal: i64,
+    pub native_thread_has_turns: Option<bool> = .None,
+    pub provider_turn_ordinal: i64,
+    pub restart_continuation_of_run_id: Option<str> = .None,
+    pub resume: bool = false,
+    pub attempt_id: str,
+    pub root_node_id: str,
+    pub provider_thread: contracts.OrchestrationV2ProviderThread,
+    pub message: contracts.ProviderAdapterV2TurnMessage,
+    /// Leading UTF-16 units of `message.text` that are inline handoff context.
+    pub inline_context_length: Option<u64> = .None,
+    pub model_selection: contracts.ModelSelection,
+    pub runtime_policy: contracts.ProviderAdapterV2RuntimePolicy,
+    pub app_context: Option<Vec<AppContext>> = .None,
+}
+
+pub struct SteerInput {
+    pub thread_id: str,
+    pub run_id: str,
+    pub provider_thread: contracts.OrchestrationV2ProviderThread,
+    pub provider_turn_id: str,
+    pub message: contracts.ProviderAdapterV2TurnMessage,
+    /// Set when it differs from the running turn's.
+    pub model_selection: Option<contracts.ModelSelection> = .None,
+    pub app_context: Option<Vec<AppContext>> = .None,
+}
+
+pub enum RollbackTarget {
+    ThreadStart { checkpoint_id: str },
+    ProviderTurn { checkpoint_id: str, app_run_ordinal: i64, provider_turn: contracts.OrchestrationV2ProviderTurn, message: Option<contracts.OrchestrationV2ConversationMessage> },
+}
+
+pub struct ForkInput {
+    pub source_provider_thread: contracts.OrchestrationV2ProviderThread,
+    pub source_provider_turns: Option<Vec<contracts.OrchestrationV2ProviderTurn>> = .None,
+    pub provider_turn_id: Option<str> = .None,
+    /// The message that started the run `provider_turn_id` belongs to.
+    pub message: Option<contracts.OrchestrationV2ConversationMessage> = .None,
+    pub target_thread_id: str,
+    pub owner_node_id: Option<str> = .None,
+    pub model_selection: Option<contracts.ModelSelection> = .None,
+    pub runtime_policy: Option<contracts.ProviderAdapterV2RuntimePolicy> = .None,
+}
+
+/// Everything asked of an open session. Operations that need a [[SessionTraits]] flag fail
+/// `Unsupported` without it. The reply each one gives is named beside it; the rest reply `.Done`.
+pub enum SessionOp {
+    /// -> Thread
+    EnsureThread {
+        thread_id: str,
+        title: Option<str>,
+        model_selection: contracts.ModelSelection,
+        runtime_policy: contracts.ProviderAdapterV2RuntimePolicy,
+        existing: Option<contracts.OrchestrationV2ProviderThread>,
+        force_new_native_thread: bool,
+    },
+    /// -> Thread. `imported_native_session`: the native session is the only copy, so fail when it is gone.
+    ResumeThread {
+        provider_thread: contracts.OrchestrationV2ProviderThread,
+        thread_id: Option<str>,
+        model_selection: Option<contracts.ModelSelection>,
+        runtime_policy: Option<contracts.ProviderAdapterV2RuntimePolicy>,
+        imported_native_session: bool,
+    },
+    /// -> Flag: false when the native protocol has no history injection.
+    InjectHistory { provider_thread: contracts.OrchestrationV2ProviderThread, messages: Vec<contracts.OrchestrationV2HistoricalMessage>, context: str },
+    StartTurn(TurnInput),
+    ResumeTurn(TurnInput),
+    CompactThread(TurnInput),
+    SteerTurn(SteerInput),
+    InterruptTurn { provider_thread: contracts.OrchestrationV2ProviderThread, provider_turn_id: str, request_runtime_restart: bool },
+    ApplyModelSelection { provider_thread: contracts.OrchestrationV2ProviderThread, model_selection: contracts.ModelSelection },
+    ApplyThreadTitle { provider_thread: contracts.OrchestrationV2ProviderThread, title: str },
+    StopTask { provider_thread: contracts.OrchestrationV2ProviderThread, task_id: str },
+    /// -> Ids: those running on this provider thread.
+    AwaitBackgroundTasks { provider_thread: contracts.OrchestrationV2ProviderThread, task_ids: Vec<str>, awaited: bool },
+    /// -> Subagent, or Done when the provider reports no outcome.
+    StopSubagent { provider_thread: contracts.OrchestrationV2ProviderThread, native_task_id: str, requested_at: Option<contracts.DateTime> },
+    UnloadThread { provider_thread: contracts.OrchestrationV2ProviderThread, await_closed: bool, archive: bool },
+    RespondToRuntimeRequest { request_id: str, decision: Option<contracts.ProviderApprovalDecision>, feedback: Option<str>, answers_json: Option<str> },
+    /// -> Snapshot
+    ReadThreadSnapshot { provider_thread: contracts.OrchestrationV2ProviderThread },
+    /// -> Snapshot
+    RollbackThread { provider_thread: contracts.OrchestrationV2ProviderThread, target: RollbackTarget, provider_thread_turns: Vec<contracts.OrchestrationV2ProviderTurn> },
+    /// -> Thread
+    ForkThread(ForkInput),
+    /// -> Text: the feedback id.
+    UploadFeedback { provider_thread: contracts.OrchestrationV2ProviderThread, reason: Option<str> },
+    /// -> Flag. False when the native session dropped a cancelled turn's request.
+    NativeTurnKept { provider_thread: contracts.OrchestrationV2ProviderThread, native_turn_id: str },
+    /// -> Json: the tools, the tool result, `{ contents }`.
+    McpListTools { provider_thread: contracts.OrchestrationV2ProviderThread, server: str },
+    McpCallTool { provider_thread: contracts.OrchestrationV2ProviderThread, server: str, tool: str, arguments_json: str },
+    McpReadResource { provider_thread: contracts.OrchestrationV2ProviderThread, server: str, uri: str },
+    /// -> OptText: the page to approve on.
+    McpSignInStart { provider_thread: contracts.OrchestrationV2ProviderThread, server: str },
+    McpSignInComplete { provider_thread: contracts.OrchestrationV2ProviderThread, server: str, callback_url: str },
+    McpReconnect { provider_thread: contracts.OrchestrationV2ProviderThread, server: str },
+    /// -> Flag: whether work outlives the turn, on one provider thread or on any with `.None`.
+    /// `include_subagents` also counts subagents the live process owns.
+    HasBackgroundWork { provider_thread_id: Option<str>, include_subagents: bool },
+    /// Stop the runtime and everything it started, then return from `run`.
+    Close,
+}
+
+pub struct ThreadSnapshot {
+    pub provider_thread: contracts.OrchestrationV2ProviderThread,
+    pub messages: Vec<contracts.OrchestrationV2ConversationMessage> = [],
+    /// Ids in `messages` that hold reasoning, not the reply.
+    pub reasoning_message_ids: Vec<str> = [],
+    pub runtime_requests: Vec<contracts.OrchestrationV2RuntimeRequest> = [],
+}
+
+/// `ProviderAdapterV2SubagentOutcome`; `status` is `completed`, `failed` or `cancelled`.
+pub struct SubagentOutcome { pub status: str, pub completed_at: contracts.DateTime, pub result: Option<str> }
+
+pub enum SessionReply {
+    Done,
+    Thread(contracts.OrchestrationV2ProviderThread),
+    Snapshot(ThreadSnapshot),
+    Flag(bool),
+    Ids(Vec<str>),
+    Text(str),
+    OptText(Option<str>),
+    Json(str),
+    Subagent(SubagentOutcome),
+    Failed(AdapterError),
+}
+
+/// The chain of drivers. Everything but `run` is called inside command decisions: it answers from
+/// memory and does no I/O. A driver that must probe for its capabilities does so in a loop of its own.
+pub shareable service Adapters {
+    fn list(mut out: Vec<DriverInfo>)
+    fn capabilities(at: Instance) -> contracts.OrchestrationV2ProviderCapabilities fails { AdapterError }
+    /// `caps` are the running session's.
+    fn plan_selection(at: Instance, current: contracts.ModelSelection, target: contracts.ModelSelection, caps: contracts.OrchestrationV2ProviderCapabilities) -> SelectionPlan fails { AdapterError }
+    /// Whether steering this text into the running turn would be declined.
+    fn needs_own_turn(at: Instance, text: str, provider_thread_id: str) -> bool
+    /// The model's context window, when the driver knows it.
+    fn context_window(at: Instance, selection: contracts.ModelSelection, cwd: Option<str>) -> Option<i64>
+    /// Runs one whole session on the calling thread and returns when it ended. It fails when the
+    /// session could not open (nothing was reported to [[SessionHost]]`.opened`) or its runtime broke.
+    fn run(input: OpenSession) fails { AdapterError }
+}
+
+/// The end of the chain: no such driver.
+pub layer Adapters.None: Adapters {
+    fn list(mut _out: Vec<DriverInfo>) {}
+    fn capabilities(at: Instance) -> contracts.OrchestrationV2ProviderCapabilities fails { AdapterError } { fail unregistered(at.driver) }
+    fn plan_selection(at: Instance, _current: contracts.ModelSelection, _target: contracts.ModelSelection, _caps: contracts.OrchestrationV2ProviderCapabilities) -> SelectionPlan fails { AdapterError } { fail unregistered(at.driver) }
+    fn needs_own_turn(_at: Instance, _text: str, _provider_thread_id: str) -> bool { false }
+    fn context_window(_at: Instance, _selection: contracts.ModelSelection, _cwd: Option<str>) -> Option<i64> { .None }
+    fn run(input: OpenSession) fails { AdapterError } { fail unregistered(input.instance.driver) }
+}
+
+priv fn unregistered(driver: str) -> AdapterError {
+    AdapterError { tag: .Unsupported, driver: driver.clone(), message: "No orchestration provider adapter is registered for $driver." }
+}
+
+// ---- the other side of a session ---------------------------------------------------------------
+
+/// An operation waiting for its reply.
+pub struct Ticket { pub id: u64, pub op: SessionOp }
+
+/// What an adapter's `run` calls. `orch_run` implements it.
+pub shareable service SessionHost {
+    /// The runtime is ready for operations.
+    fn opened(provider_session_id: str, opened: OpenedSession)
+    /// The next operation, or `.None` at once.
+    fn next(provider_session_id: str) -> Option<Ticket>
+    /// Readable while [[SessionHost]]`.next` has something. Poll it; never read or close it.
+    fn wake_fd(provider_session_id: str) -> i32
+    /// Every ticket gets exactly one reply. A slow operation may be answered later, from any thread.
+    fn reply(ticket: u64, reply: SessionReply)
+    /// Commits the events on the calling thread, which is the back pressure. `false` once the session
+    /// must end: stop the runtime and return from `run`.
+    fn emit(provider_session_id: str, events: Vec<contracts.ProviderAdapterV2Event>) -> bool
+}
+
+/// A host for adapter tests: hands out `ops` in order and keeps what comes back. Give the layer
+/// `script.share()` and read the original afterwards.
+pub struct Script {
+    pub ops: Vec<SessionOp> = [],
+    pub opened: Vec<OpenedSession> = [],
+    pub replies: Vec<(u64, SessionReply)> = [],
+    pub events: Vec<contracts.ProviderAdapterV2Event> = [],
+    pub taken: u64 = 0,
+}
+
+pub layer SessionHost.Scripted(move script: std.sync.Shared<std.sync.Mutex<Script>>): SessionHost {
+    fn opened(_provider_session_id: str, opened: OpenedSession) { std.sync.Shared.with_mutex(script, { mut s => s.opened.push(opened.clone()) }) }
+    fn next(_provider_session_id: str) -> Option<Ticket> {
+        std.sync.Shared.with_mutex(script, { mut s =>
+            let at = s.taken
+            match s.ops.get_cloned(at) {
+                .Some(op) => {
+                    s.taken += 1
+                    .Some(Ticket { id: at, op })
+                }
+                .None => .None
+            }
+        })
+    }
+    /// Poll ignores a negative descriptor.
+    fn wake_fd(_provider_session_id: str) -> i32 { -1 }
+    fn reply(ticket: u64, reply: SessionReply) { std.sync.Shared.with_mutex(script, { mut s => s.replies.push((ticket, reply.clone())) }) }
+    fn emit(_provider_session_id: str, events: Vec<contracts.ProviderAdapterV2Event>) -> bool {
+        std.sync.Shared.with_mutex(script, { mut s => s.events.append_cloned(events) })
+        true
+    }
+}
+
+/// For the command side: what it must know about live sessions. `orch_run` implements it.
+pub shareable service LiveSessions {
+    /// Whether closing this session would kill background work: `.None` when it is not live.
+    /// A probe that fails answers true.
+    fn has_background_work(provider_session_id: str, provider_thread_ids: Vec<str>) -> Option<bool>
+}
+
+pub layer LiveSessions.None: LiveSessions {
+    fn has_background_work(_provider_session_id: str, _provider_thread_ids: Vec<str>) -> Option<bool> { .None }
+}

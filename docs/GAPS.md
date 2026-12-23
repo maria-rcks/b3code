@@ -60,6 +60,8 @@ Where `pkg/contracts` differs from the Effect schemas, or does not cover somethi
 - `contracts.RpcMethod.scope()` is the base scope. The payload-dependent rules of `requiredScopesForRpcCall` (settings patches, asset resources, sign-out prompts, secret references) belong to the server and are not generated.
 - Effect RPC's envelope (request, chunk, exit) is not a schema here. Provider adapter events are TypeScript-only types in `apps/server`, as are its persistence row schemas: neither is generated.
 - The notification and background-task kind lists in `rewrite.blood` are written by hand; a new kind upstream must be added there (the corpus catches it).
+- The corpus run of 2026-12-23 had 2 mismatches in 214,000: a `"NaN"` interval in `BackgroundActivityOverrides` is kept where TypeScript makes it 0,
+  and one sampled `ServerConfig` (with an issue index of 5.5e31) is accepted where TypeScript refuses it.
 - Decoding is slower than `@derive(std.Json)` on the same struct (see docs/CONTRACTS.md). One pass could go by making the readers check punctuation themselves instead of validating the text first.
 
 ## db (vendor/bsqlite/engine, pkg/db)
