@@ -1,0 +1,478 @@
+/// `ScheduledTaskService.ts`: the tasks themselves. Reading, saving, pausing, deleting.
+///
+/// Covers [[Tasks]], [[Tasks.Live]], [[TOPIC]], [[next_run_text]], [[next_after_run]].
+namespace scheduled
+
+/// Fires on every write that can change what a task list shows.
+pub const TOPIC: str = "scheduled.tasks"
+pub const WEBHOOK_ROUTE_PREFIX: str = "/api/hooks"
+
+/// The server's zone, resolved once.
+pub shareable service Clockwork {
+    fn zone_name() -> str
+    fn next(schedule: contracts.ScheduledTaskSchedule, from_ms: i64) -> Option<i64>
+    fn slot(schedule: contracts.ScheduledTaskSchedule, now_ms: i64) -> Option<i64>
+}
+
+pub layer Clockwork.Live: Clockwork needs { core.Config, std.sys.Fs } {
+    let zone: Zone = configured_zone()
+    fn zone_name() -> str { zone.name.clone() }
+    fn next(schedule: contracts.ScheduledTaskSchedule, from_ms: i64) -> Option<i64> { next_run_at(zone, schedule, from_ms) }
+    fn slot(schedule: contracts.ScheduledTaskSchedule, now_ms: i64) -> Option<i64> { current_slot(zone, schedule, now_ms) }
+}
+
+pub layer Clockwork.Of(move zone: Zone): Clockwork {
+    fn zone_name() -> str { zone.name.clone() }
+    fn next(schedule: contracts.ScheduledTaskSchedule, from_ms: i64) -> Option<i64> { next_run_at(zone, schedule, from_ms) }
+    fn slot(schedule: contracts.ScheduledTaskSchedule, now_ms: i64) -> Option<i64> { current_slot(zone, schedule, now_ms) }
+}
+
+priv fn configured_zone() -> Zone needs { core.Config, std.sys.Fs } {
+    local_zone(core.Config.env("TZ"), core.Config.env("TZDIR") ?? "/usr/share/zoneinfo")
+}
+
+/// `nextRunAt`: what goes in `next_run_at`.
+pub fn next_run_text(enabled: bool, schedule: contracts.ScheduledTaskSchedule, from_ms: i64) -> Option<str> needs { Clockwork } {
+    if !enabled { return .None }
+    let next = Clockwork.next(schedule, from_ms)?
+    if next > MAX_DATE_MS { return .None }
+    .Some(core.iso(next))
+}
+
+/// The next run after one that started at `last_run_at`. A one-time task counts from that start, so
+/// a manual run before its time does not use it up. The others never count from before it: a wall
+/// clock that steps back mid-run would otherwise hand out the slot that just fired again.
+pub fn next_after_run(enabled: bool, schedule: contracts.ScheduledTaskSchedule, last_run_at: Option<str>, now_ms: i64) -> Option<str> needs { Clockwork } {
+    let started: Option<i64> = match last_run_at { .Some(t) => parse_instant(t), .None => .None }
+    let .Some(at) = started else { return next_run_text(enabled, schedule, now_ms) }
+    next_run_text(enabled, schedule, if schedule is .Once(_) { at } else if at > now_ms { at } else { now_ms })
+}
+
+pub fn thread_mode_of(task: contracts.ScheduledTask) -> contracts.ScheduledTaskThreadMode {
+    match task.thread_mode { .Some(m) => m, .None => if task.thread_id is .Some(_) { .Continue } else { .NewThread } }
+}
+
+priv fn endpoint(row: TaskRow) -> Option<contracts.ScheduledTaskWebhookEndpoint> {
+    if row.token.is_empty() || !(row.task.schedule is .Webhook(_)) { return .None }
+    // A relay URL needs a T3 Connect tunnel, which the remote packages own.
+    .Some(contracts.ScheduledTaskWebhookEndpoint {
+        path: "$WEBHOOK_ROUTE_PREFIX/${percent(row.task.id.value)}/${row.token}",
+        url: .None,
+        has_secret: row.secret is .Some(_),
+    })
+}
+
+/// `encodeURIComponent`.
+pub fn percent(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '!' || c == '~' || c == '*' || c == '\'' || c == '(' || c == ')' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((c >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((c & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// The row as clients see it.
+pub fn wire(row: TaskRow) -> contracts.ScheduledTask {
+    let task = row.task.clone()
+    task.webhook = endpoint(row)
+    task
+}
+
+pub shareable service Tasks {
+    fn list() -> Vec<contracts.ScheduledTask> fails { TaskError }
+    fn row(id: str) -> Option<TaskRow> fails { TaskError }
+    fn upsert(input: contracts.ScheduledTaskUpsertInput) -> contracts.ScheduledTask fails { TaskError }
+    fn set_enabled(id: str, enabled: bool) -> contracts.ScheduledTask fails { TaskError }
+    fn delete(id: str) fails { TaskError }
+    /// Deletes only tasks that still target this thread, with their webhook deliveries.
+    fn delete_for_thread(thread_id: str) fails { TaskError }
+    /// Points tasks bound to these threads at the project the threads moved to.
+    fn move_threads(thread_ids: Vec<str>, project_id: str) fails { TaskError }
+    fn rotate_token(id: str) -> contracts.ScheduledTask fails { TaskError }
+    /// Tells subscribers the list changed.
+    fn changed()
+}
+
+priv fn db_failed(message: str, id: str, e: db.SqlError) -> TaskError needs { std.Log } {
+    std.Log.warn("scheduled tasks", [std.log.Field.Str("what", message.clone()), std.log.Field.Str("cause", e.message.clone())])
+    task_error(message, id)
+}
+
+pub layer Tasks.Live: Tasks needs { store.Store, core.Bus, Clockwork, Launcher, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    fn list() -> Vec<contracts.ScheduledTask> fails { TaskError } {
+        // Not `updated_at`: toggles, runs and edits rewrite it, and clients render this order as is.
+        let got = try store.read { mut d => select_tasks(mut d, "ORDER BY created_at DESC, task_id ASC", [])? }
+        match got {
+            .Ok(found) => {
+                if !found.bad.is_empty() { fail task_error("Could not list schedule tasks.") }
+                [wire(r) for r in found.rows]
+            }
+            .Err(e) => fail db_failed("Could not list schedule tasks.", "", e),
+        }
+    }
+
+    fn row(id: str) -> Option<TaskRow> fails { TaskError } { load_row(id)? }
+
+    fn upsert(input: contracts.ScheduledTaskUpsertInput) -> contracts.ScheduledTask fails { TaskError } { save(input)? }
+
+    fn set_enabled(id: str, enabled: bool) -> contracts.ScheduledTask fails { TaskError } {
+        let .Some(row) = load_row(id)? else { fail task_error("Schedule task not found.", id) }
+        let task = wire(row)
+        if task.enabled == enabled { return task }
+        let now = core.now_ms()
+        require_future_once(enabled, task.schedule, now, id)?
+        let next = next_run_text(enabled, task.schedule, now)
+        let stamp = core.iso(now)
+        let wrote = try store.write { mut d =>
+            db.run(mut d, "UPDATE scheduled_tasks SET enabled = ?, next_run_at = ?, updated_at = ? WHERE task_id = ?", [db.bool(enabled), db.opt_text(next), db.text(stamp), db.text(id)])?.changes
+        }
+        match wrote {
+            .Ok(n) => if n == 0 { fail task_error("Schedule task not found.", id) }
+            .Err(e) => fail db_failed("Could not update schedule task.", id, e),
+        }
+        changed_now()
+        task.enabled = enabled
+        task.next_run_at = next
+        task.updated_at = stamp
+        task
+    }
+
+    fn delete(id: str) fails { TaskError } {
+        let wrote = try store.write { mut d => delete_row(mut d, id)? }
+        if wrote is .Err(e) { fail db_failed("Could not delete schedule task.", id, e) }
+        changed_now()
+    }
+
+    fn delete_for_thread(thread_id: str) fails { TaskError } {
+        let wrote = try store.write { mut d => delete_thread_rows(mut d, thread_id)? }
+        match wrote {
+            .Ok(n) => if n > 0 { changed_now() }
+            .Err(e) => fail db_failed("Could not delete thread's schedule tasks.", "", e),
+        }
+    }
+
+    fn move_threads(thread_ids: Vec<str>, project_id: str) fails { TaskError } {
+        if thread_ids.is_empty() { return }
+        let wrote = try store.write { mut d => move_rows(mut d, thread_ids, project_id)? }
+        match wrote {
+            .Ok(n) => if n > 0 { changed_now() }
+            .Err(e) => fail db_failed("Could not move the thread's schedule tasks.", "", e),
+        }
+    }
+
+    fn rotate_token(id: str) -> contracts.ScheduledTask fails { TaskError } {
+        let .Some(row) = load_row(id)? else { fail task_error("Schedule task not found.", id) }
+        if !(row.task.schedule is .Webhook(_)) { fail task_error("Only webhook tasks have a URL token.", id) }
+        let token = new_token()
+        let stamp = core.iso(core.now_ms())
+        // Matching created_at keeps a rotation from landing on a task recreated under the same id.
+        let wrote = try store.write { mut d =>
+            db.run(mut d, "UPDATE scheduled_tasks SET webhook_token = ?, updated_at = ? WHERE task_id = ? AND created_at = ?", [db.text(token), db.text(stamp), db.text(id), db.text(row.task.created_at)])?.changes
+        }
+        match wrote {
+            .Ok(n) => if n == 0 { fail task_error("Schedule task was deleted or replaced.", id) }
+            .Err(e) => fail db_failed("Could not rotate webhook token.", id, e),
+        }
+        changed_now()
+        let .Some(after) = load_row(id)? else { fail task_error("Schedule task not found.", id) }
+        wire(after)
+    }
+
+    fn changed() { changed_now() }
+}
+
+priv fn changed_now() needs { core.Bus } { core.Bus.publish(core.Event { topic: TOPIC, json: "null" }) }
+
+priv fn delete_row(mut d: db.Db, id: str) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    db.run(mut d, "DELETE FROM scheduled_task_webhook_deliveries WHERE task_id = ?", [db.text(id)])?
+    let _ = db.run(mut d, "DELETE FROM scheduled_tasks WHERE task_id = ?", [db.text(id)])?
+}
+
+priv fn delete_thread_rows(mut d: db.Db, thread_id: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    db.run(mut d, "DELETE FROM scheduled_task_webhook_deliveries WHERE task_id IN (SELECT task_id FROM scheduled_tasks WHERE thread_id = ?)", [db.text(thread_id)])?
+    db.run(mut d, "DELETE FROM scheduled_tasks WHERE thread_id = ?", [db.text(thread_id)])?.changes
+}
+
+priv fn move_rows(mut d: db.Db, thread_ids: Vec<str>, project_id: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let moved: i64 = 0
+    for thread in thread_ids {
+        moved += db.run(mut d, "UPDATE scheduled_tasks SET project_id = ? WHERE project_id != ? AND thread_id = ?", [db.text(project_id), db.text(project_id), db.text(thread)])?.changes
+    }
+    moved
+}
+
+priv fn load_row(id: str) -> Option<TaskRow> needs { store.Store, std.sys.Fs, std.sys.Clock, std.Log } fails { TaskError } {
+    try {
+        store.read { mut d => select_task(mut d, id)? }?
+    } catch {
+        db.SqlError { code, message } => fail db_failed("Could not load schedule task.", id, db.SqlError { code, message: message.clone() }),
+        TaskError { message, task_id } => fail task_error(message, task_id),
+    }
+}
+
+/// 32 random bytes, base64url without padding.
+priv fn new_token() -> str needs { std.sys.Random } { std.enc.base64_str(core.random_bytes(32), .UrlNoPad) }
+
+priv fn require_future_once(enabled: bool, schedule: contracts.ScheduledTaskSchedule, now_ms: i64, id: str) needs { Clockwork } fails { TaskError } {
+    if enabled && schedule is .Once(_) && next_run_text(enabled, schedule, now_ms) is .None {
+        fail task_error("The run time has passed. Pick a time in the future.", id)
+    }
+}
+
+/// The webhook columns a save writes.
+priv struct Hook { token: Option<str>, secret: Option<str>, secret_changed: bool }
+
+priv fn save(input: contracts.ScheduledTaskUpsertInput) -> contracts.ScheduledTask needs { store.Store, core.Bus, Clockwork, Launcher, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { TaskError } {
+    let now = core.now_ms()
+    let id: str = match input.id {
+        .Some(given) => given.value.clone(),
+        .None => match input.command_id { .Some(c) => "scheduled-task:${c.value}", .None => "scheduled-task:${core.uuid()}" },
+    }
+    // Looked up by the resolved id, so a replayed create keeps its run history.
+    let existing = load_row(id)?
+    let thread_mode = resolve_thread_mode(input, existing)
+    let given_thread: str = match input.thread_id { .Some(t) => match t { .Some(v) => v.value.clone(), .None => "" }, .None => "" }
+    let stored_thread: str = ""
+    let stored_project: str = ""
+    if existing is .Some(row) {
+        stored_project = row.task.project_id.value.clone()
+        if row.task.thread_id is .Some(t) { stored_thread = t.value.clone() }
+    }
+    let kept: str = if !given_thread.is_empty() { given_thread.clone() } else if input.unbind_thread == .Some(true) { "" } else { stored_thread.clone() }
+    // A bound thread belongs to its project, so moving the task leaves it for a new one.
+    let moved_off = existing is .Some(_) && stored_project != input.project_id.value && kept == stored_thread
+    let thread: str = if thread_mode is .NewThread || moved_off { "" } else { kept }
+    // An unchanged destination is not rechecked, so a task on an archived thread stays editable.
+    if !thread.is_empty() && thread != stored_thread { require_destination(thread, input.project_id.value, id)? }
+    let schedule = stored_schedule(input.schedule, existing)
+    let hook = hook_columns(input, existing, id)?
+    let strategy = resolve_strategy(input.project_id.value, input.workspace_strategy)
+    let unchanged = match existing {
+        .Some(row) => row.task.enabled == input.enabled && same_schedule(row.task.schedule, schedule),
+        .None => false,
+    }
+    if !unchanged { require_future_once(input.enabled, schedule, now, id)? }
+    let stamp = core.iso(now)
+    let task = contracts.ScheduledTask {
+        id: contracts.ScheduledTaskId { value: id.clone() },
+        title: input.title.clone(),
+        prompt: input.prompt.clone(),
+        enabled: input.enabled,
+        schedule: schedule.clone(),
+        project_id: input.project_id.clone(),
+        thread_id: if thread.is_empty() { .None } else { .Some(contracts.ThreadId { value: thread.clone() }) },
+        thread_mode: .Some(thread_mode),
+        workspace_strategy: strategy,
+        model_selection: input.model_selection.clone(),
+        runtime_mode: input.runtime_mode,
+        interaction_mode: input.interaction_mode,
+        created_by: match existing { .Some(row) => row.task.created_by, .None => input.created_by ?? .User },
+        creation_source: input.creation_source ?? .Web,
+        created_at: stamp.clone(),
+        updated_at: stamp.clone(),
+        next_run_at: .None,
+        last_run_at: .None,
+        last_run_status: .Never,
+        last_run_error: .None,
+        run_count: 0,
+    }
+    if existing is .Some(row) {
+        task.created_at = row.task.created_at.clone()
+        task.last_run_at = row.task.last_run_at.clone()
+        task.last_run_status = row.task.last_run_status
+        task.last_run_error = row.task.last_run_error.clone()
+        task.run_count = row.task.run_count
+    }
+    task.next_run_at = match existing {
+        .Some(row) => if unchanged { row.task.next_run_at.clone() } else { next_run_text(input.enabled, schedule, now) },
+        .None => next_run_text(input.enabled, schedule, now),
+    }
+    let kept_schedule: Option<str> = match existing {
+        .Some(row) => if unchanged { .Some(contracts.encode(row.task.schedule)) } else { .None },
+        .None => .None,
+    }
+    let unbound: Option<str> = if thread.is_empty() && input.unbind_thread == .Some(true) && !stored_thread.is_empty() { .Some(stored_thread.clone()) } else { .None }
+    let require_existing = input.require_existing == .Some(true)
+    let wrote = try store.write { mut d => upsert_row(mut d, task, require_existing, kept_schedule, unbound, hook)? }
+    match wrote {
+        .Ok(n) => if n == 0 { fail task_error("Schedule task not found.", id) }
+        .Err(e) => fail db_failed("Could not save schedule task.", id, e),
+    }
+    changed_now()
+    match (load_row(id)?) { .Some(row) => wire(row), .None => task }
+}
+
+/// Clients that predate thread modes send none, and may send a thread loaded before the first run
+/// bound one. An edit keeps the stored mode; binding a thread to a new-thread task continues it.
+priv fn resolve_thread_mode(input: contracts.ScheduledTaskUpsertInput, existing: Option<TaskRow>) -> contracts.ScheduledTaskThreadMode {
+    if input.thread_mode is .Some(m) { return m }
+    let stored: contracts.ScheduledTaskThreadMode = match existing { .Some(row) => thread_mode_of(row.task), .None => .NewThread }
+    let given = match input.thread_id { .Some(t) => t is .Some(_), .None => false }
+    if stored is .NewThread && given { .Continue } else { stored }
+}
+
+priv fn require_destination(thread: str, project: str, id: str) needs { Launcher } fails { TaskError } {
+    let found = try Launcher.thread(thread)
+    let .Ok(facts) = found else { fail task_error("Could not read the destination thread.", id) }
+    let .Some(f) = facts else { fail task_error("That thread no longer exists.", id) }
+    if f.deleted { fail task_error("That thread no longer exists.", id) }
+    if f.archived { fail task_error("That thread is archived. Unarchive it or pick another destination.", id) }
+    if f.project_id != project { fail task_error("That thread belongs to a different project.", id) }
+}
+
+/// A folder that is not a Git repository cannot hold a worktree, unless repositories were picked.
+pub fn resolve_strategy(project: str, strategy: contracts.OrchestrationV2ThreadLaunchWorkspaceStrategy) -> contracts.OrchestrationV2ThreadLaunchWorkspaceStrategy needs { Launcher } {
+    if strategy is .Worktree(w) {
+        let picked: bool = match w.repositories { .Some(r) => !r.is_empty(), .None => false }
+        if !picked && Launcher.non_git(project) {
+            let plain: Option<contracts.OrchestrationV2ThreadLaunchWorkspaceStrategy> = try contracts.decode<contracts.OrchestrationV2ThreadLaunchWorkspaceStrategy>(r#"{"type":"root"}"#)
+            if plain is .Some(root) { return root }
+        }
+    }
+    strategy.clone()
+}
+
+priv fn stored_schedule(upsert: contracts.ScheduledTaskUpsertSchedule, existing: Option<TaskRow>) -> contracts.ScheduledTaskSchedule {
+    match upsert {
+        .Interval(i) => .Interval(contracts.ScheduledTaskScheduleInterval { every_ms: i.every_ms }),
+        .FixedTime(f) => .FixedTime(f.clone()),
+        .Once(o) => .Once(contracts.ScheduledTaskScheduleOnce { run_at: match parse_instant(o.run_at) { .Some(at) => core.iso(at), .None => o.run_at.clone() } }),
+        .Webhook(w) => {
+            let signature: Option<contracts.ScheduledTaskWebhookSignature> = match w.signature {
+                .Some(s) => match s {
+                    .Some(v) => .Some(contracts.ScheduledTaskWebhookSignature { header: lower(v.header), encoding: v.encoding, prefix: v.prefix.clone() }),
+                    .None => .None,
+                }
+                .None => .None,
+            }
+            let out = contracts.ScheduledTaskScheduleWebhook {
+                signature,
+                max_delivery_age_minutes: .Some(match w.max_delivery_age_minutes { .Some(a) => a, .None => .None }),
+                dedupe: w.dedupe.clone(),
+                filters: w.filters.clone(),
+            }
+            // Omitted keeps what is stored, so a client that predates these can re-save a task.
+            if existing is .Some(row) {
+                if row.task.schedule is .Webhook(old) {
+                    if out.dedupe is .None { out.dedupe = old.dedupe.clone() }
+                    if out.filters is .None { out.filters = old.filters.clone() }
+                }
+            }
+            if out.filters is .Some(list) {
+                if list.is_empty() { out.filters = .None }
+            }
+            .Webhook(out)
+        }
+    }
+}
+
+/// ASCII lowercase.
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn hook_columns(input: contracts.ScheduledTaskUpsertInput, existing: Option<TaskRow>, id: str) -> Hook needs { Launcher, std.sys.Random } fails { TaskError } {
+    let .Webhook(w) = input.schedule else { return Hook { token: .None, secret: .None, secret_changed: true } }
+    let token: str = ""
+    let stored: Option<str> = .None
+    let had = existing is .Some(_)
+    if existing is .Some(row) {
+        token = row.token.clone()
+        stored = row.secret.clone()
+    }
+    if token.is_empty() { token = new_token() }
+    let signed = match w.signature { .Some(s) => s is .Some(_), .None => false }
+    let provided: Option<str> = .None
+    if w.signature is .Some(maybe) {
+        if maybe is .Some(sig) {
+            match sig.secret_ref {
+                // A reference, when given, is the only source: a plain secret sent beside it must
+                // not replace what a replayed save stored.
+                .Some(reference) => {
+                    let spent = try Launcher.consume_secret(reference.value, input.project_id.value)
+                    match spent {
+                        .Ok(secret) => provided = .Some(secret.clone())
+                        .Err(e) => if !(input.command_id is .Some(_) && stored is .Some(_)) { fail task_error(e.message, id) }
+                    }
+                }
+                .None => provided = sig.secret.clone(),
+            }
+        }
+    }
+    let secret: Option<str> = if !signed { .None } else { match provided { .Some(s) => .Some(s.clone()), .None => stored.clone() } }
+    if signed && secret is .None { fail task_error("A webhook signature check needs a signing secret.", id) }
+    Hook { token: .Some(token), secret, secret_changed: !signed || provided is .Some(_) || !had }
+}
+
+/// Run transitions own the run-state columns; a settings save must not overwrite them. Existence is
+/// checked in the write so an edit cannot undo a concurrent delete.
+priv fn upsert_row(mut d: db.Db, t: contracts.ScheduledTask, require_existing: bool, kept_schedule: Option<str>, unbound: Option<str>, hook: Hook) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let thread: Option<str> = match t.thread_id { .Some(v) => .Some(v.value.clone()), .None => .None }
+    let rows = db.query(mut d, """
+        INSERT INTO scheduled_tasks (
+          task_id, title, prompt, enabled, schedule_json, project_id, thread_id, thread_mode,
+          workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode, created_by,
+          creation_source, created_at, updated_at, next_run_at, last_run_at, last_run_status,
+          last_run_error, run_count, webhook_token, webhook_secret
+        )
+        SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23
+        WHERE ?24 = 1 OR EXISTS (SELECT 1 FROM scheduled_tasks WHERE task_id = ?1)
+        ON CONFLICT (task_id)
+        DO UPDATE SET
+          title = excluded.title,
+          prompt = excluded.prompt,
+          enabled = excluded.enabled,
+          schedule_json = excluded.schedule_json,
+          project_id = excluded.project_id,
+          thread_id = CASE
+            WHEN excluded.thread_mode = 'new_thread' THEN NULL
+            WHEN excluded.project_id != scheduled_tasks.project_id THEN excluded.thread_id
+            ELSE COALESCE(excluded.thread_id, NULLIF(scheduled_tasks.thread_id, ?25))
+          END,
+          thread_mode = excluded.thread_mode,
+          workspace_strategy_json = excluded.workspace_strategy_json,
+          model_selection_json = excluded.model_selection_json,
+          runtime_mode = excluded.runtime_mode,
+          interaction_mode = excluded.interaction_mode,
+          updated_at = excluded.updated_at,
+          next_run_at = CASE
+            WHEN ?26 = 1
+              AND scheduled_tasks.schedule_json IN (excluded.schedule_json, ?27)
+              AND scheduled_tasks.enabled = excluded.enabled
+            THEN scheduled_tasks.next_run_at
+            ELSE excluded.next_run_at
+          END,
+          webhook_token = CASE
+            WHEN excluded.webhook_token IS NULL THEN NULL
+            ELSE COALESCE(scheduled_tasks.webhook_token, excluded.webhook_token)
+          END,
+          webhook_secret = CASE
+            WHEN ?28 = 1 THEN excluded.webhook_secret
+            ELSE scheduled_tasks.webhook_secret
+          END
+        RETURNING task_id
+        """, [
+        db.text(t.id.value), db.text(t.title), db.text(t.prompt), db.bool(t.enabled), db.text(contracts.encode(t.schedule)),
+        db.text(t.project_id.value), db.opt_text(thread), db.text(word(thread_mode_of(t))),
+        db.text(contracts.encode(t.workspace_strategy)), db.text(contracts.encode(t.model_selection)),
+        db.text(word(t.runtime_mode)), db.text(word(t.interaction_mode)), db.text(word(t.created_by)),
+        db.text(word(t.creation_source)), db.text(t.created_at), db.text(t.updated_at), db.opt_text(t.next_run_at),
+        db.opt_text(t.last_run_at), db.text(word(t.last_run_status)), db.opt_text(t.last_run_error), db.int(t.run_count),
+        db.opt_text(hook.token), db.opt_text(hook.secret),
+        db.bool(!require_existing), db.opt_text(unbound), db.bool(kept_schedule is .Some(_)), db.opt_text(kept_schedule),
+        db.bool(hook.secret_changed),
+    ])?
+    rows.len()
+}

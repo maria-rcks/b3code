@@ -1,0 +1,457 @@
+/// Running a task: due tasks, run now, recovery after a restart and following a dispatched run.
+///
+/// Covers [[Runner]], [[Runner.Live]], [[Ran]], [[Trigger]].
+namespace scheduled
+
+const HELD_ERROR: str = "A previous occurrence is held in the thread queue. Resume or remove it to run this task again."
+const MISSED_ERROR: str = "Missed a scheduled run because the server was not running at that time."
+const INTERRUPTED_ERROR: str = "Run was interrupted by a server restart."
+
+@derive(Copy, Eq, Show)
+pub enum Trigger { Scheduled, Manual, Webhook }
+
+pub struct Ran {
+    pub task: contracts.ScheduledTask,
+    /// `""` when nothing was dispatched.
+    pub thread_id: str,
+    pub dispatch_failed: bool,
+}
+
+/// What a webhook delivery adds to a run.
+pub struct Delivery { pub id: str, pub prompt: str }
+
+/// A delivery that must not run, with the reason its log row gets.
+pub struct Skipped { pub reason: str }
+
+pub shareable service Runner {
+    /// Makes runs a restart cut off terminal, so the due filter does not skip them for good.
+    fn recover()
+    /// Sends everything whose time has come, one after another.
+    fn due()
+    /// Writes the result of dispatched runs that have since ended.
+    fn follow()
+    fn run_now(id: str) -> contracts.ScheduledTask fails { TaskError }
+    fn run_delivery(task: contracts.ScheduledTask, delivery: Delivery) -> Ran fails { TaskError, Skipped }
+}
+
+priv struct Busy { ids: Set<str> }
+
+priv fn no_runs() -> std.sync.Shared<std.sync.Mutex<Busy>> { std.sync.Shared.new_mutex<Busy>(Busy { ids: Set.new() }) }
+
+priv fn reserve(busy: std.sync.Shared<std.sync.Mutex<Busy>>, id: str) -> bool {
+    std.sync.Shared.with_mutex(busy, { mut b => b.ids.insert(id.clone()) })
+}
+
+priv fn free(busy: std.sync.Shared<std.sync.Mutex<Busy>>, id: str) {
+    std.sync.Shared.with_mutex(busy, { mut b => { let _ = b.ids.remove(id.clone()) } })
+}
+
+pub layer Runner.Live: Runner needs { Tasks, Clockwork, Launcher, store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    let busy: std.sync.Shared<std.sync.Mutex<Busy>> = no_runs()
+
+    fn recover() { recover_all() }
+
+    fn due() {
+        let now = core.now_ms()
+        let stamp = core.iso(now)
+        let got = try store.read { mut d => due_rows(mut d, stamp)? }
+        let .Ok(rows) = got else { return }
+        for row in rows {
+            let id = row.task.id.value.clone()
+            if !reserve(busy, id) { continue }
+            run_due(row, now)
+            free(busy, id)
+        }
+    }
+
+    fn follow() { follow_all() }
+
+    fn run_now(id: str) -> contracts.ScheduledTask fails { TaskError } {
+        let .Some(row) = Tasks.row(id)? else { fail task_error("Schedule task not found.", id) }
+        if row.task.schedule is .Webhook(_) { fail task_error("Webhook tasks run when their URL receives a request.", id) }
+        if !reserve(busy, id) { fail task_error("Schedule task is already running.", id) }
+        let ran = try execute(wire(row), .Manual, .None, .None)
+        free(busy, id)
+        match move ran {
+            .Ok(r) => r.task.clone(),
+            // A skip is only a webhook's outcome.
+            .Err(e) => fail task_error(failure_text(e), id),
+        }
+    }
+
+    fn run_delivery(task: contracts.ScheduledTask, delivery: Delivery) -> Ran fails { TaskError, Skipped } {
+        let id = task.id.value.clone()
+        // Deliveries of one task are serialized by the caller; a manual run cannot exist for them.
+        if !reserve(busy, id) { return Ran { task: task.clone(), thread_id: "", dispatch_failed: false } }
+        let ran = try execute(task, .Webhook, .Some(Delivery { id: delivery.id.clone(), prompt: delivery.prompt.clone() }), .None)
+        free(busy, id)
+        match move ran {
+            .Ok(r) => r.clone(),
+            .Err(e) => match e {
+                .Skip { reason } => fail Skipped { reason: reason.clone() },
+                .Task { message } => fail task_error(message, id),
+            },
+        }
+    }
+}
+
+priv enum Stop { Task { message: str }, Skip { reason: str } }
+
+priv fn failure_text(s: Stop) -> str { match s { .Task { message } => message.clone(), .Skip { reason } => reason.clone() } }
+
+priv fn run_due(row: TaskRow, now: i64) needs { Tasks, Clockwork, Launcher, store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    let task = wire(row)
+    let due_at: Option<i64> = match task.next_run_at { .Some(t) => parse_instant(t), .None => .None }
+    let .Some(due) = due_at else {
+        std.Log.warn("Skipping schedule task row with invalid next_run_at", [std.log.Field.Str("taskId", task.id.value.clone())])
+        return
+    }
+    // A missed slot does not skip a later one the server is back in time for.
+    let slot: Option<i64> = if is_missed(task.schedule, due, now) { Clockwork.slot(task.schedule, now) } else { .Some(due) }
+    let .Some(at) = slot else {
+        reschedule(task, now, MISSED_ERROR)
+        return
+    }
+    let ran = try execute(task, .Scheduled, .None, .Some(at))
+    if ran is .Err(e) { std.Log.warn("Scheduled task run failed", [std.log.Field.Str("taskId", task.id.value.clone()), std.log.Field.Str("cause", failure_text(e))]) }
+}
+
+priv fn due_rows(mut d: db.Db, now: str) -> Vec<TaskRow> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let found = select_tasks(mut d, "WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ? AND last_run_status <> 'running' ORDER BY next_run_at ASC, task_id ASC", [db.text(now)])?
+    found.rows.clone()
+}
+
+/// Skips an occurrence. `task` can be a stale snapshot: a run or edit since then already moved the
+/// row on, and then nothing is written.
+priv fn reschedule(task: contracts.ScheduledTask, now: i64, run_error: str) needs { Tasks, Clockwork, store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    let next = next_run_text(task.enabled, task.schedule, now)
+    let stamp = core.iso(now)
+    let wrote = try store.write { mut d => reschedule_row(mut d, task, next, stamp, run_error)? }
+    match wrote {
+        .Ok(n) => if n > 0 { Tasks.changed() }
+        .Err(_) => std.Log.warn("Could not reschedule missed schedule task run.", [std.log.Field.Str("taskId", task.id.value.clone())])
+    }
+}
+
+priv fn reschedule_row(mut d: db.Db, task: contracts.ScheduledTask, next: Option<str>, stamp: str, run_error: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let status = word(task.last_run_status)
+    db.run(mut d, """
+        UPDATE scheduled_tasks
+        SET next_run_at = ?1,
+            updated_at = ?2,
+            last_run_status = CASE WHEN ?3 <> '' AND last_run_status IS ?4 AND last_run_error IS ?5 THEN 'failed' ELSE last_run_status END,
+            last_run_error = CASE WHEN ?3 <> '' AND last_run_status IS ?4 AND last_run_error IS ?5 THEN ?3 ELSE last_run_error END
+        WHERE task_id = ?6 AND next_run_at IS ?7 AND last_run_at IS ?8
+        """, [db.opt_text(next), db.text(stamp), db.text(run_error), db.text(status), db.opt_text(task.last_run_error), db.text(task.id.value), db.opt_text(task.next_run_at), db.opt_text(task.last_run_at)])?.changes
+}
+
+priv fn unchanged_run(task: contracts.ScheduledTask) -> Ran { Ran { task: task.clone(), thread_id: "", dispatch_failed: false } }
+
+/// One occurrence, with the task already reserved.
+priv fn execute(snapshot: contracts.ScheduledTask, trigger: Trigger, delivery: Option<Delivery>, slot: Option<i64>) -> Ran needs { Tasks, Clockwork, Launcher, store.Store, std.sys.Fs, std.sys.Clock, std.Log } fails { Stop } {
+    let started = core.now_ms()
+    let started_iso = core.iso(started)
+    let id = snapshot.id.value.clone()
+    // Re-read so a stale poll cannot fire a deleted, paused or postponed task.
+    let read = try Tasks.row(id)
+    let row: Option<TaskRow> = match move read { .Ok(r) => r.clone(), .Err(e) => fail .Task { message: e.message.clone() } }
+    let .Some(found) = row else {
+        if delivery is .Some(_) { fail .Skip { reason: "The task was deleted before this delivery ran." } }
+        if !(trigger is .Scheduled) { fail .Task { message: "Schedule task not found." } }
+        return unchanged_run(snapshot)
+    }
+    let active = wire(found)
+    if delivery is .Some(d) {
+        if delivery_done(d.id) {
+            active.last_run_status = .Succeeded
+            return unchanged_run(active)
+        }
+    }
+    if trigger is .Scheduled {
+        let next: Option<i64> = match active.next_run_at { .Some(t) => parse_instant(t), .None => .None }
+        let early = match next { .Some(n) => n > started, .None => true }
+        // The clock can step back after the poll picked a later slot for a missed one.
+        let ahead = match slot { .Some(s) => s > started, .None => false }
+        if !active.enabled || early || ahead { return unchanged_run(active) }
+        // A thread that stays busy would otherwise collect one copy of the prompt per interval.
+        // A failed read falls through to the normal send.
+        if !(active.schedule is .Once(_)) {
+            if active.thread_id is .Some(t) {
+                let looked = try Launcher.occurrence(id, t.value)
+                let occurrence: Occurrence = match looked { .Ok(o) => o, .Err(_) => .None }
+                if !(occurrence is .None) {
+                    reschedule(active, started, if occurrence is .Held { HELD_ERROR } else { "" })
+                    return unchanged_run(active)
+                }
+            }
+        }
+    }
+    // Reject queued deliveries after pause, same-id recreation or trigger changes.
+    if delivery is .Some(_) {
+        if active.created_at != snapshot.created_at { fail .Skip { reason: "The task was replaced before this delivery ran." } }
+        if !(active.schedule is .Webhook(_)) { fail .Skip { reason: "The task's trigger changed before this delivery ran." } }
+        if !active.enabled { fail .Skip { reason: "The task was paused before this delivery ran." } }
+    }
+    let delivery_id: str = match delivery { .Some(d) => d.id.clone(), .None => "" }
+    let marked = try store.write { mut d => mark_running(mut d, id, started_iso, delivery_id)? }
+    match marked {
+        .Ok(n) => if n == 0 { fail .Task { message: "Schedule task not found." } }
+        .Err(_) => fail .Task { message: "Could not mark schedule task as running." }
+    }
+    Tasks.changed()
+
+    let fire: str = if delivery_id.is_empty() { fire_key(id, started, trigger) } else { "$id:webhook:$delivery_id" }
+    let message_id = "scheduled-task-message:$fire"
+    let prompt: str = match delivery { .Some(d) => d.prompt.clone(), .None => active.prompt.clone() }
+    let mode = thread_mode_of(active)
+    let bound: str = match active.thread_id { .Some(t) => t.value.clone(), .None => "" }
+    let project = active.project_id.value.clone()
+    let strategy = if bound.is_empty() { resolve_strategy(project, active.workspace_strategy) } else { active.workspace_strategy.clone() }
+    let request = LaunchRequest {
+        command_id: "scheduled-task:$fire",
+        message_id: message_id.clone(),
+        task_id: id.clone(),
+        project_id: project,
+        thread_id: bound.clone(),
+        title: active.title.clone(),
+        prompt,
+        model_selection: active.model_selection.clone(),
+        runtime_mode: active.runtime_mode,
+        interaction_mode: active.interaction_mode,
+        workspace_strategy: strategy,
+        fresh_context: mode is .FreshSession,
+        created_by: active.created_by,
+        creation_source: active.creation_source,
+    }
+    let sent = try Launcher.dispatch(request)
+    let thread: str = ""
+    let error: Option<str> = .None
+    match sent {
+        .Ok(t) => {
+            thread = t.clone()
+            if bound.is_empty() && !(mode is .NewThread) { bind_thread(active, thread) }
+        }
+        .Err(e) => error = .Some(e.message.clone()),
+    }
+    record(active, started_iso, thread, message_id, error, delivery_id)?
+}
+
+pub fn fire_key(task_id: str, started_ms: i64, trigger: Trigger) -> str {
+    let name: str = match trigger { .Scheduled => "scheduled", .Manual => "manual", .Webhook => "webhook" }
+    "$task_id:$started_ms:$name"
+}
+
+priv fn delivery_done(delivery: str) -> bool needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    let got = try store.read { mut d => db.query(mut d, "SELECT 1 FROM scheduled_task_webhook_pending WHERE delivery_id = ? AND state = 'completed'", [db.text(delivery)])?.len() }
+    match got { .Ok(n) => n > 0, .Err(_) => false }
+}
+
+priv fn mark_running(mut d: db.Db, id: str, started: str, delivery: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let changes = db.run(mut d, """
+        UPDATE scheduled_tasks
+        SET updated_at = ?1,
+            last_run_at = ?1,
+            last_run_webhook_delivery_id = ?2,
+            last_run_status = 'running',
+            last_run_error = NULL,
+            pending_outcome_thread_id = NULL,
+            pending_outcome_message_id = NULL
+        WHERE task_id = ?3
+        """, [db.text(started), if delivery.is_empty() { db.null() } else { db.text(delivery) }, db.text(id)])?.changes
+    // Recovery must tell this delivery from other windows waiting on the same task.
+    if !delivery.is_empty() { let _ = db.run(mut d, "UPDATE scheduled_task_webhook_pending SET state = 'running' WHERE delivery_id = ?", [db.text(delivery)])? }
+    changes
+}
+
+/// The run started the thread already, so a failed write only costs the binding. A thread deleted
+/// before the binding landed already ran its task cleanup, so it is applied here.
+priv fn bind_thread(task: contracts.ScheduledTask, thread: str) needs { Tasks, Launcher, store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    let wrote = try store.write { mut d =>
+        db.run(mut d, "UPDATE scheduled_tasks SET thread_id = ? WHERE task_id = ? AND created_at = ? AND project_id = ? AND thread_id IS NULL AND thread_mode != 'new_thread'", [db.text(thread), db.text(task.id.value), db.text(task.created_at), db.text(task.project_id.value)])?.changes
+    }
+    if wrote is .Err(_) {
+        std.Log.warn("Could not bind a scheduled task to its first thread.", [std.log.Field.Str("taskId", task.id.value.clone())])
+        return
+    }
+    let looked = try Launcher.thread(thread)
+    // An unconfirmed lookup keeps the binding.
+    let .Ok(facts) = looked else { return }
+    let gone: bool = match facts { .Some(f) => f.deleted, .None => true }
+    if gone {
+        let _ = try Tasks.delete_for_thread(thread)
+    }
+}
+
+/// Writes how the dispatch went, in one transaction, so an edit cannot land between reading the
+/// schedule and writing the next run computed from it.
+priv fn record(active: contracts.ScheduledTask, started: str, thread: str, message_id: str, error: Option<str>, delivery: str) -> Ran needs { Tasks, Clockwork, store.Store, std.sys.Fs, std.sys.Clock, std.Log } fails { Stop } {
+    let now = core.now_ms()
+    let wrote = try store.write { mut d => record_in(mut d, active, started, thread, message_id, error, delivery, now)? }
+    match move wrote {
+        .Ok(out) => {
+            if out.0 { Tasks.changed() }
+            Ran { task: out.1.clone(), thread_id: thread.clone(), dispatch_failed: error is .Some(_) }
+        }
+        .Err(_) => {
+            release(active, started, "Could not record schedule task run.", delivery)
+            fail .Task { message: "Could not record schedule task run." }
+        }
+    }
+}
+
+priv fn record_in(mut d: db.Db, active: contracts.ScheduledTask, started: str, thread: str, message_id: str, error: Option<str>, delivery: str, now: i64) -> (bool, contracts.ScheduledTask) needs { Clockwork, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let found = select_tasks(mut d, "WHERE task_id = ?", [db.text(active.id.value)])?
+    let current = !found.rows.is_empty()
+    let source: contracts.ScheduledTask = if current { wire(found.rows[0]) } else { active.clone() }
+    let completed = source.clone()
+    completed.updated_at = core.iso(now)
+    completed.last_run_at = .Some(started.clone())
+    completed.next_run_at = next_after_run(source.enabled, source.schedule, .Some(started.clone()), now)
+    completed.last_run_status = if error is .Some(_) { .Failed } else { .Succeeded }
+    completed.last_run_error = error.clone()
+    completed.run_count = source.run_count + 1
+    if !current { return (false, completed) }
+    let count = true
+    if !delivery.is_empty() {
+        let pending = db.query(mut d, "SELECT 1 FROM scheduled_task_webhook_pending WHERE delivery_id = ?", [db.text(delivery)])?
+        if pending.len() > 0 {
+            let state: str = if error is .Some(_) { "failed" } else { "completed" }
+            count = db.query(mut d, "UPDATE scheduled_task_webhook_pending SET state = ? WHERE delivery_id = ? AND state NOT IN ('completed', 'failed') RETURNING delivery_id", [db.text(state), db.text(delivery)])?.len() > 0
+        }
+    }
+    let written = false
+    if count {
+        // `last_run_at` in the guard writes only to the row this run marked: a task deleted mid-run
+        // and recreated under the same id must not be stamped.
+        written = db.run(mut d, """
+            UPDATE scheduled_tasks
+            SET updated_at = ?, next_run_at = ?, last_run_status = ?, last_run_error = ?,
+                pending_outcome_thread_id = ?, pending_outcome_message_id = ?, run_count = run_count + 1
+            WHERE task_id = ? AND last_run_status = 'running' AND last_run_at = ?
+            """, [db.text(completed.updated_at), db.opt_text(completed.next_run_at), db.text(word(completed.last_run_status)), db.opt_text(error),
+                if thread.is_empty() { db.null() } else { db.text(thread) }, if thread.is_empty() { db.null() } else { db.text(message_id) },
+                db.text(active.id.value), db.text(started)])?.changes > 0
+    }
+    // A row recreated mid-run is not this run's, so report what is stored.
+    (written, if written { completed } else { source })
+}
+
+/// A failure between marking a run and recording it must still leave a terminal record: `due` skips
+/// running rows, and the dispatch may have gone out, so `next_run_at` must advance.
+priv fn release(task: contracts.ScheduledTask, started: str, message: str, delivery: str) needs { Tasks, Clockwork, store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    let now = core.now_ms()
+    let next = next_after_run(task.enabled, task.schedule, .Some(started.clone()), now)
+    let wrote = try store.write { mut d =>
+        db.run(mut d, "UPDATE scheduled_tasks SET last_run_status = 'failed', last_run_error = ?, next_run_at = ?, updated_at = ?, run_count = run_count + CASE WHEN EXISTS (SELECT 1 FROM scheduled_task_webhook_pending WHERE delivery_id = ? AND state = 'running') THEN 0 ELSE 1 END WHERE task_id = ? AND last_run_status = 'running'", [db.text(message), db.opt_text(next), db.text(core.iso(now)), db.text(delivery), db.text(task.id.value)])?.changes
+    }
+    match wrote {
+        .Ok(_) => Tasks.changed()
+        .Err(_) => std.Log.warn("Could not release stuck schedule task run", [std.log.Field.Str("taskId", task.id.value.clone())])
+    }
+}
+
+priv fn recover_all() needs { Tasks, Clockwork, store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    let now = core.now_ms()
+    let got = try store.write { mut d => recover_in(mut d, now)? }
+    match got {
+        .Ok(n) => if n > 0 { Tasks.changed() }
+        .Err(e) => std.Log.warn("Could not reset interrupted schedule task runs", [std.log.Field.Str("cause", e.message.clone())])
+    }
+}
+
+priv fn recover_in(mut d: db.Db, now: i64) -> u64 needs { Clockwork, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let found = select_tasks(mut d, "WHERE last_run_status = 'running'", [])?
+    for row in found.rows { recover_row(mut d, wire(row), now)? }
+    for bad in found.bad {
+        let _ = db.run(mut d, """
+            UPDATE scheduled_tasks
+            SET last_run_status = 'failed', last_run_error = ?1, updated_at = ?2,
+                run_count = run_count + CASE WHEN EXISTS (
+                  SELECT 1 FROM scheduled_task_webhook_pending
+                  WHERE task_id IS ?3 AND state = 'running' AND delivery_id = scheduled_tasks.last_run_webhook_delivery_id
+                ) THEN 0 ELSE 1 END
+            WHERE task_id IS ?3 AND last_run_status = 'running'
+            """, [db.text(INTERRUPTED_ERROR), db.text(core.iso(now)), db.text(bad.task_id)])?
+    }
+    found.rows.len() + found.bad.len()
+}
+
+priv fn recover_row(mut d: db.Db, task: contracts.ScheduledTask, now: i64) needs { Clockwork, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let slot: Option<i64> = if task.enabled { Clockwork.slot(task.schedule, now) } else { .None }
+    let started: Option<i64> = match task.last_run_at { .Some(t) => parse_instant(t), .None => .None }
+    // A slot still on time that came after the interrupted run started was never sent.
+    let next: Option<str> = match (slot, started) {
+        (.Some(s), .Some(at)) => if at < s { .Some(core.iso(s)) } else { next_after_run(task.enabled, task.schedule, task.last_run_at, now) },
+        _ => next_after_run(task.enabled, task.schedule, task.last_run_at, now),
+    }
+    // A one-time run counts from its start, so an interrupted one has no next run. Its dispatch is
+    // committed with an accepted receipt; without one, run it again.
+    let retry = false
+    if next is .None && task.enabled {
+        if task.schedule is .Once(once) {
+            match (parse_instant(once.run_at), started) {
+            (.Some(at), .Some(from)) => {
+                let receipts = db.query(mut d, "SELECT 1 FROM orchestration_command_receipts WHERE status = 'accepted' AND command_id IN (?, ?)", [
+                    db.text("scheduled-task:${fire_key(task.id.value, from, .Scheduled)}"),
+                    db.text("scheduled-task:${fire_key(task.id.value, from, .Manual)}"),
+                ])?
+                if receipts.len() == 0 {
+                    retry = true
+                    next = .Some(core.iso(at))
+                }
+            }
+            _ => {}
+            }
+        }
+    }
+    let _ = db.run(mut d, """
+        UPDATE scheduled_tasks
+        SET last_run_status = 'failed', last_run_error = ?1, next_run_at = ?2, updated_at = ?3,
+            run_count = run_count + CASE WHEN ?4 = 1 THEN 0 WHEN EXISTS (
+              SELECT 1 FROM scheduled_task_webhook_pending
+              WHERE task_id IS ?5 AND state = 'running' AND delivery_id = scheduled_tasks.last_run_webhook_delivery_id
+            ) THEN 0 ELSE 1 END
+        WHERE task_id IS ?5 AND last_run_status = 'running'
+        """, [db.text(INTERRUPTED_ERROR), db.opt_text(next), db.text(core.iso(now)), db.bool(retry), db.text(task.id.value)])?
+}
+
+/// A dispatch is recorded once accepted; the turn can still fail. The `pending_outcome` columns
+/// keep what to follow, so a restart loses nothing.
+priv struct Waiting { task_id: str, started: str, thread: str, message_id: str }
+
+priv fn waiting_rows(mut d: db.Db) -> Vec<Waiting> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT task_id, last_run_at, pending_outcome_thread_id, pending_outcome_message_id FROM scheduled_tasks WHERE pending_outcome_message_id IS NOT NULL AND last_run_at IS NOT NULL", [])?
+    [Waiting { task_id: rows.text(i, 0), started: rows.text(i, 1), thread: rows.text(i, 2), message_id: rows.text(i, 3) } for i in 0..rows.len()]
+}
+
+priv fn follow_all() needs { Tasks, Launcher, store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    let got = try store.read { mut d => waiting_rows(mut d)? }
+    let .Ok(waiting) = got else { return }
+    for one in waiting {
+        let looked = try Launcher.outcome(one.thread, one.message_id)
+        let .Ok(outcome) = looked else { continue }
+        if outcome is .Pending { continue }
+        let wrote = try store.write { mut d => settle(mut d, one, outcome)? }
+        match wrote {
+            .Ok(n) => if n > 0 { Tasks.changed() }
+            .Err(_) => std.Log.warn("Could not record scheduled run outcome", [std.log.Field.Str("taskId", one.task_id.clone())])
+        }
+    }
+}
+
+/// Answers how many visible rows changed.
+priv fn settle(mut d: db.Db, one: Waiting, outcome: Outcome) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let changed: i64 = 0
+    if outcome is .Completed || outcome is .Steered {
+        changed += db.run(mut d, "UPDATE scheduled_tasks SET last_run_status = 'succeeded', last_run_error = NULL WHERE task_id = ? AND last_run_at = ? AND last_run_status = 'failed' AND last_run_error = ?", [db.text(one.task_id), db.text(one.started), db.text(HELD_ERROR)])?.changes
+    }
+    // A one-time task whose turn completed at or after its time is spent; its thread stays.
+    if outcome is .Completed {
+        changed += db.run(mut d, "DELETE FROM scheduled_tasks WHERE task_id = ? AND last_run_at = ? AND last_run_status = 'succeeded' AND next_run_at IS NULL AND json_extract(schedule_json, '$$.type') = 'once' AND julianday(last_run_at) >= julianday(json_extract(schedule_json, '$$.runAt'))", [db.text(one.task_id), db.text(one.started)])?.changes
+    }
+    if outcome is .Failed { message } {
+        changed += db.run(mut d, "UPDATE scheduled_tasks SET last_run_status = 'failed', last_run_error = ? WHERE task_id = ? AND last_run_at = ? AND (last_run_status = 'succeeded' OR (last_run_status = 'failed' AND last_run_error = ?))", [db.text(message), db.text(one.task_id), db.text(one.started), db.text(HELD_ERROR)])?.changes
+    }
+    let _ = db.run(mut d, "UPDATE scheduled_tasks SET pending_outcome_thread_id = NULL, pending_outcome_message_id = NULL WHERE task_id = ? AND pending_outcome_message_id = ?", [db.text(one.task_id), db.text(one.message_id)])?
+    changed
+}

@@ -1,0 +1,654 @@
+/// Receiving a webhook: `triggerWebhook`, replay and coalescing keys, the delivery log and the
+/// route.
+///
+/// Covers [[Webhooks]], [[Webhooks.Live]], [[Scheduled.Http]], [[verify_signature]], [[Received]].
+namespace scheduled
+
+pub const WEBHOOK_MAX_BODY_BYTES: u64 = 1_048_576
+priv const RETENTION_MAIN: i64 = 50
+priv const RETENTION_OTHER: i64 = 20
+priv const LOGS_PER_MINUTE: u64 = 10
+priv const LOG_LIMIT: u64 = 65_536
+priv const MAX_QUEUED_PER_TASK: i64 = 20
+priv const RATE_PER_MINUTE: u64 = 60
+/// The provider's limit on one prompt (`PROVIDER_SEND_TURN_MAX_INPUT_CHARS`).
+priv const MAX_PROMPT_CHARS: u64 = 120_000
+priv const PROMPT_TOO_LONG: str = "The filled-in prompt is too long."
+
+/// How the request was answered: the HTTP status, the outcome header and the JSON body.
+pub struct Received { pub status: u16, pub outcome: str, pub body: str }
+
+priv fn answered(status: u16, outcome: str, error: str) -> Received { Received { status, outcome: outcome.clone(), body: "{\"error\":\"$error\"}" } }
+priv fn accepted(delivery: str, outcome: str) -> Received {
+    Received { status: 202, outcome: outcome.clone(), body: "{\"deliveryId\":${contracts.encode(delivery)}}" }
+}
+
+/// Constant-time comparison of the hashes, so neither length leaks.
+pub fn constant_time_equals(a: str, b: str) -> bool {
+    let left = std.crypto.sha256(std.bytes.of_str(a).view_of())
+    let right = std.crypto.sha256(std.bytes.of_str(b).view_of())
+    std.crypto.ct_eq(left, right)
+}
+
+/// HMAC-SHA256 of the raw body, in the header and encoding the task names.
+pub fn verify_signature(signature: contracts.ScheduledTaskWebhookSignature, secret: str, r: WebhookRequest, body: [u8]) -> bool {
+    let .Some(received) = r.header(lower(signature.header)) else { return false }
+    let value = received.trim()
+    let prefix = signature.prefix.clone()
+    if !prefix.is_empty() && !lower(value).starts_with(lower(prefix)) { return false }
+    if prefix.len() > value.len() { return false }
+    let candidate = value[prefix.len()..value.len()].clone()
+    let tag: Vec<u8> = []
+    if signature.encoding is .Hex {
+        if candidate.len() % 2 != 0 { return false }
+        for i in 0..candidate.len() / 2 {
+            let .Some(high) = std.enc.hex_nibble(candidate.byte(i * 2)) else { return false }
+            let .Some(low) = std.enc.hex_nibble(candidate.byte(i * 2 + 1)) else { return false }
+            tag.push(high * 16 + low)
+        }
+    } else {
+        let decoded: Option<u64> = try std.enc.base64_decode_with(std.bytes.of_str(candidate).view_of(), .Standard, .Lenient, mut tag.items)
+        if decoded is .None { return false }
+    }
+    let mac = std.crypto.hmac_sha256(std.bytes.of_str(secret).view_of(), body)
+    std.crypto.ct_eq(mac, tag.view_of())
+}
+
+priv struct Window { times: Vec<i64>, rejected_logged: bool }
+priv struct Limits { windows: Map<str, Window>, queued: Map<str, i64>, active: Set<str> }
+
+priv fn no_limits() -> std.sync.Shared<std.sync.Mutex<Limits>> {
+    std.sync.Shared.new_mutex<Limits>(Limits { windows: Map.new(), queued: Map.new(), active: Set.new() })
+}
+
+/// `Allowed`, or refused for the first time or again.
+@derive(Copy, Eq)
+priv enum Slot { Allowed, FirstRejected, Rejected }
+
+priv fn take_in(mut l: Limits, key: str, now: i64, limit: u64) -> Slot {
+    let times: Vec<i64> = []
+    let logged = false
+    if l.windows.get_view(key) is .Some(w) {
+        for at in w.times { if now - at < 60_000 { times.push(at) } }
+        logged = w.rejected_logged
+    }
+    let slot: Slot = if times.len() >= limit { if logged { .Rejected } else { .FirstRejected } } else { .Allowed }
+    if slot is .Allowed { times.push(now) }
+    l.windows.insert(key.clone(), Window { times, rejected_logged: !(slot is .Allowed) })
+    slot
+}
+
+/// Sliding one-minute windows, keyed by what they count.
+priv fn take(limits: std.sync.Shared<std.sync.Mutex<Limits>>, key: str, now: i64, limit: u64) -> Slot {
+    std.sync.Shared.with_mutex(limits, { mut l => take_in(mut l, key, now, limit) })
+}
+
+priv fn refund_in(mut l: Limits, key: str, at: i64) {
+    if l.windows.get_view(key) is .Some(w) {
+        let times: Vec<i64> = []
+        let dropped = false
+        for t in w.times {
+            if t == at && !dropped { dropped = true } else { times.push(t) }
+        }
+        l.windows.insert(key.clone(), Window { times, rejected_logged: false })
+    }
+}
+
+priv fn refund(limits: std.sync.Shared<std.sync.Mutex<Limits>>, key: str, at: i64) {
+    std.sync.Shared.with_mutex(limits, { mut l => refund_in(mut l, key, at) })
+}
+
+priv fn queued(limits: std.sync.Shared<std.sync.Mutex<Limits>>, key: str) -> i64 {
+    std.sync.Shared.with_mutex(limits, { mut l => l.queued.lookup(key) ?? 0 })
+}
+
+priv fn queue_by(limits: std.sync.Shared<std.sync.Mutex<Limits>>, key: str, by: i64) {
+    std.sync.Shared.with_mutex(limits, { mut l =>
+        let next = (l.queued.lookup(key) ?? 0) + by
+        if next <= 0 { let _ = l.queued.remove(key.clone()) } else { l.queued.insert(key.clone(), next) }
+    })
+}
+
+/// One task's deliveries run one at a time.
+priv fn claim_task(limits: std.sync.Shared<std.sync.Mutex<Limits>>, id: str) -> bool {
+    std.sync.Shared.with_mutex(limits, { mut l => l.active.insert(id.clone()) })
+}
+
+priv fn release_task(limits: std.sync.Shared<std.sync.Mutex<Limits>>, id: str) {
+    std.sync.Shared.with_mutex(limits, { mut l => { let _ = l.active.remove(id.clone()) } })
+}
+
+/// What one delivery asks of the loop that runs deliveries.
+priv const DELIVER_LOOP: str = "scheduled.deliver"
+
+pub struct Incoming {
+    pub task_id: str,
+    pub token: str,
+    pub request: WebhookRequest,
+    pub body: Vec<u8>,
+}
+
+pub shareable service Webhooks {
+    fn receive(incoming: Incoming) -> Received
+    /// Runs the persisted deliveries of one task in order.
+    fn drain(task_id: str)
+    /// Closes coalescing windows that are due and starts workers for what waits.
+    fn sweep()
+    fn deliveries(id: str, any_outcome: bool) -> Vec<contracts.ScheduledTaskWebhookDeliverySummary> fails { TaskError }
+    fn delivery(id: str, delivery_id: str, any_outcome: bool) -> contracts.ScheduledTaskWebhookDelivery fails { TaskError }
+}
+
+pub layer Webhooks.Live: Webhooks needs { Tasks, Runner, core.Spawner, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let limits: std.sync.Shared<std.sync.Mutex<Limits>> = no_limits()
+    defer done_limits(move limits)
+
+    fn receive(incoming: Incoming) -> Received { receive_one(limits, incoming) }
+
+    fn drain(task_id: str) {
+        if !claim_task(limits, task_id) { return }
+        drain_task(limits, task_id)
+        release_task(limits, task_id)
+    }
+
+    fn sweep() { sweep_pending() }
+
+    fn deliveries(id: str, any_outcome: bool) -> Vec<contracts.ScheduledTaskWebhookDeliverySummary> fails { TaskError } {
+        let got = try store.read { mut d => summaries(mut d, id, any_outcome)? }
+        match got { .Ok(list) => list.clone(), .Err(_) => fail task_error("Could not list webhook deliveries.", id) }
+    }
+
+    fn delivery(id: str, delivery_id: str, any_outcome: bool) -> contracts.ScheduledTaskWebhookDelivery fails { TaskError } {
+        let got = try store.read { mut d => one_delivery(mut d, id, delivery_id, any_outcome)? }
+        let .Ok(found) = got else { fail task_error("Could not load webhook delivery.", id) }
+        let .Some(delivery) = found else { fail task_error("Webhook delivery not found.", id) }
+        delivery.clone()
+    }
+}
+
+priv fn done_limits(move l: std.sync.Shared<std.sync.Mutex<Limits>>) { std.sync.Shared.release_mutex(move l) }
+
+priv fn legacy(outcome: str) -> bool {
+    outcome == "accepted" || outcome == "dispatch_failed" || outcome == "rejected_signature" || outcome == "disabled" || outcome == "rate_limited" || outcome == "expired"
+}
+
+priv const DELIVERY_COLUMNS: str = "delivery_id, task_id, received_at, method, query, headers_json, body, body_bytes, body_truncated, outcome, signature_verified, missing_fields_json, rendered_prompt, error, EXISTS (SELECT 1 FROM scheduled_task_webhook_pending p WHERE p.delivery_id = d.delivery_id AND p.state IN ('pending', 'dispatching'))"
+
+priv fn headers_map(text: str) -> Map<str, str> {
+    let got: Option<Map<str, str>> = try std.json.decode<Map<str, str>>(text)
+    match got { .Some(m) => m.clone(), .None => Map.new() }
+}
+
+priv fn summary_of(rows: db.Rows, i: u64) -> Option<contracts.ScheduledTaskWebhookDeliverySummary> {
+    let outcome: Option<contracts.ScheduledTaskWebhookDeliveryOutcome2> = try contracts.decode<contracts.ScheduledTaskWebhookDeliveryOutcome2>(contracts.encode(rows.text(i, 9)))
+    let missing: Option<Vec<str>> = try std.json.decode<Vec<str>>(rows.text(i, 11))
+    .Some(contracts.ScheduledTaskWebhookDeliverySummary {
+        id: contracts.ScheduledTaskWebhookDeliveryId { value: rows.text(i, 0) },
+        task_id: contracts.ScheduledTaskId { value: rows.text(i, 1) },
+        received_at: rows.text(i, 2),
+        method: rows.text(i, 3),
+        content_type: headers_map(rows.text(i, 5)).lookup("content-type"),
+        body_bytes: rows.int(i, 7),
+        outcome: outcome?,
+        signature_verified: rows.int(i, 10) == 1,
+        pending_window: .Some(rows.text(i, 9) == "accepted" && rows.int(i, 14) == 1),
+        missing_fields: match missing { .Some(m) => m.clone(), .None => [] },
+        error: rows.opt_text(i, 13),
+    })
+}
+
+priv fn summaries(mut d: db.Db, id: str, any_outcome: bool) -> Vec<contracts.ScheduledTaskWebhookDeliverySummary> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT $DELIVERY_COLUMNS FROM scheduled_task_webhook_deliveries d WHERE task_id = ? ORDER BY received_at DESC, rowid DESC", [db.text(id)])?
+    let out: Vec<contracts.ScheduledTaskWebhookDeliverySummary> = []
+    for i in 0..rows.len() {
+        if !any_outcome && !legacy(rows.text(i, 9)) { continue }
+        if summary_of(rows, i) is .Some(s) { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn one_delivery(mut d: db.Db, id: str, delivery: str, any_outcome: bool) -> Option<contracts.ScheduledTaskWebhookDelivery> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT $DELIVERY_COLUMNS FROM scheduled_task_webhook_deliveries d WHERE task_id = ? AND delivery_id = ?", [db.text(id), db.text(delivery)])?
+    if rows.len() == 0 || (!any_outcome && !legacy(rows.text(0, 9))) { return .None }
+    let s = summary_of(rows, 0)?
+    .Some(contracts.ScheduledTaskWebhookDelivery {
+        id: s.id.clone(), task_id: s.task_id.clone(), received_at: s.received_at.clone(), method: s.method.clone(),
+        content_type: s.content_type.clone(), body_bytes: s.body_bytes, outcome: s.outcome.clone(),
+        signature_verified: s.signature_verified, pending_window: s.pending_window, missing_fields: s.missing_fields.clone(),
+        error: s.error.clone(), query: rows.text(0, 4), headers: headers_map(rows.text(0, 5)), body: rows.text(0, 6),
+        body_truncated: rows.int(0, 8) == 1, rendered_prompt: rows.opt_text(0, 12),
+    })
+}
+
+priv fn clipped(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let at = limit
+    while at > 0 && !text.is_char_boundary(at) { at -= 1 }
+    text[0..at].clone()
+}
+
+priv fn headers_json(headers: Vec<Header>) -> str {
+    let map: Map<str, str> = Map.new()
+    for h in headers { map.insert(h.name.clone(), h.value.clone()) }
+    std.json.encode(map)
+}
+
+/// A delivery log row.
+priv struct Log {
+    id: str,
+    task_id: str,
+    received_at: str,
+    outcome: str,
+    verified: bool = false,
+    missing: Vec<str> = [],
+    prompt: Option<str> = .None,
+    error: Option<str> = .None,
+}
+
+priv fn bucket_of(outcome: str, error: Option<str>) -> str {
+    if outcome == "filtered" { return "filtered" }
+    let long = match error { .Some(e) => e == PROMPT_TOO_LONG, .None => false }
+    if outcome == "duplicate" || outcome == "coalesced" || outcome == "rate_limited" || long { "dedupe" } else { "main" }
+}
+
+priv fn prune(mut d: db.Db, task: str, bucket: str) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let expr = "CASE WHEN outcome = 'filtered' THEN 'filtered' WHEN outcome IN ('duplicate', 'coalesced', 'rate_limited') OR error = 'The filled-in prompt is too long.' THEN 'dedupe' ELSE 'main' END"
+    let keep: i64 = if bucket == "main" { RETENTION_MAIN } else { RETENTION_OTHER }
+    let _ = db.run(mut d, "DELETE FROM scheduled_task_webhook_deliveries WHERE task_id = ?1 AND $expr = ?2 AND delivery_id NOT IN (SELECT delivery_id FROM scheduled_task_webhook_deliveries WHERE task_id = ?1 AND $expr = ?2 ORDER BY received_at DESC, rowid DESC LIMIT ?3)", [db.text(task), db.text(bucket), db.int(keep)])?
+}
+
+/// Each suppression bucket keeps its own rows and never crowds out real run history.
+priv fn record_log(mut d: db.Db, log: Log, r: WebhookRequest, body_bytes: u64) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    // Requires the task to exist, so a delete cannot leave deliveries for a recreated task. A held
+    // request retried after a rate limit reuses its delivery id; the newer attempt replaces it.
+    let _ = db.run(mut d, """
+        INSERT INTO scheduled_task_webhook_deliveries (
+          delivery_id, task_id, received_at, method, query, headers_json, body,
+          body_bytes, body_truncated, outcome, signature_verified, missing_fields_json, rendered_prompt, error
+        )
+        SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
+        WHERE EXISTS (SELECT 1 FROM scheduled_tasks WHERE task_id = ?2)
+        ON CONFLICT (delivery_id) DO UPDATE SET
+          outcome = excluded.outcome, signature_verified = excluded.signature_verified,
+          missing_fields_json = excluded.missing_fields_json, rendered_prompt = excluded.rendered_prompt,
+          error = excluded.error
+        """, [db.text(log.id), db.text(log.task_id), db.text(log.received_at), db.text(r.method), db.text(redact_query(r.query)),
+            db.text(headers_json(redact_headers(r.headers))), db.text(clipped(r.body, LOG_LIMIT)), db.int(body_bytes.to_i64()),
+            db.bool(body_bytes > LOG_LIMIT), db.text(log.outcome), db.bool(log.verified), db.text(std.json.encode(log.missing)),
+            db.opt_text(match log.prompt { .Some(p) => .Some(clipped(p, LOG_LIMIT)), .None => .None }), db.opt_text(log.error)])?
+    prune(mut d, log.task_id, bucket_of(log.outcome, log.error))?
+}
+
+priv fn write_log(log: Log, r: WebhookRequest, body_bytes: u64) needs { store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    let wrote = try store.write { mut d => record_log(mut d, log, r, body_bytes)? }
+    if wrote is .Err(e) { std.Log.warn("Could not record webhook delivery.", [std.log.Field.Str("cause", e.message.clone())]) }
+}
+
+priv fn mark_failed_in(mut d: db.Db, delivery: str, message: str) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "UPDATE scheduled_task_webhook_deliveries SET outcome = 'dispatch_failed', error = ? WHERE delivery_id = ? RETURNING task_id", [db.text(message), db.text(delivery)])?
+    // An oversized prompt moves the row into the suppression bucket.
+    if rows.len() > 0 { prune(mut d, rows.text(0, 0), bucket_of("dispatch_failed", .Some(message.clone())))? }
+}
+
+/// The delivery failed, and its replay and relay claims go so the sender may try again.
+priv fn fail_delivery(delivery: str, message: str) needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    let _ = try store.write { mut d =>
+        mark_failed_in(mut d, delivery, message)?
+        release_claims(mut d, delivery)?
+    }
+}
+
+priv fn release_claims(mut d: db.Db, delivery: str) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let _ = db.run(mut d, "DELETE FROM scheduled_task_webhook_replay_keys WHERE delivery_id = ?", [db.text(delivery)])?
+    let _ = db.run(mut d, "DELETE FROM scheduled_task_webhook_relay_deliveries WHERE relay_delivery_id IN (SELECT substr(value, 16) FROM scheduled_task_webhook_pending, json_each(delivery_ids_json) WHERE delivery_id = ? AND value LIKE 'delivery:relay:%')", [db.text(delivery)])?
+}
+
+/// The hash a replay or coalesce template gives, or `""` when a value is missing.
+priv fn dedupe_key(template: Option<str>, r: WebhookRequest) -> str {
+    let .Some(t) = template else { return "" }
+    let rendered = render_prompt(t, r, "", true)
+    if !rendered.missing.is_empty() || rendered.prompt.is_empty() { return "" }
+    core.hex(std.crypto.sha256(std.bytes.of_str(rendered.prompt).view_of()))
+}
+
+/// What the request becomes once the database has been asked.
+priv enum Admitted { Pending, Coalesced { logged: bool }, Duplicate, Refused { full: bool, log: bool }, Failed }
+
+priv fn request_json(r: WebhookRequest) -> str {
+    let out = std.json.object()
+    out.push("method", .Str { value: r.method.clone() })
+    out.push("path", .Str { value: r.path.clone() })
+    out.push("query", .Str { value: r.query.clone() })
+    let headers = std.json.object()
+    for h in r.headers { headers.push(h.name.clone(), std.json.Value.Str { value: h.value.clone() }) }
+    out.push("headers", std.json.ObjectBuilder.finish(move headers))
+    out.push("bodyText", .Str { value: r.body.clone() })
+    std.json.encode(std.json.ObjectBuilder.finish(move out))
+}
+
+@derive(std.Json)
+priv struct StoredRequest { method: str, path: str, query: str, headers: Map<str, str>, bodyText: str }
+
+priv fn stored_request(text: str) -> Option<WebhookRequest> {
+    let got: Option<StoredRequest> = try std.json.decode<StoredRequest>(text)
+    let stored = got?
+    let headers: Vec<Header> = []
+    for name in stored.headers.keys() { headers.push(Header { name: name.clone(), value: stored.headers.lookup(name) ?? "" }) }
+    .Some(WebhookRequest { method: stored.method.clone(), path: stored.path.clone(), query: stored.query.clone(), headers, body: stored.bodyText.clone() })
+}
+
+/// Everything the admission transaction needs.
+priv struct Admit {
+    task: contracts.ScheduledTask,
+    delivery: str,
+    now: i64,
+    replay_key: str,
+    coalesce_key: str,
+    window_ms: i64,
+    queue_key: str,
+}
+
+/// Claims the replay key and either joins an open window, opens one, or lets the request run now.
+/// Capacity and the rate limit are checked inside the same transaction.
+priv fn admit(mut d: db.Db, limits: std.sync.Shared<std.sync.Mutex<Limits>>, a: Admit, r: WebhookRequest) -> Admitted needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let task = a.task.id.value.clone()
+    if !a.replay_key.is_empty() {
+        let seen = db.query(mut d, "SELECT 1 FROM scheduled_task_webhook_replay_keys WHERE task_id = ? AND replay_key = ? AND expires_at > ?", [db.text(task), db.text(a.replay_key), db.int(a.now)])?
+        if seen.len() > 0 { return .Duplicate }
+    }
+    let owner: str = ""
+    if !a.coalesce_key.is_empty() {
+        let pending = db.query(mut d, "SELECT delivery_id FROM scheduled_task_webhook_pending WHERE task_id = ? AND coalesce_key = ? AND state = 'pending' AND due_at > ?", [db.text(task), db.text(a.coalesce_key), db.int(a.now)])?
+        if pending.len() > 0 { owner = pending.text(0, 0) }
+    }
+    if owner.is_empty() {
+        let held = db.query(mut d, "SELECT COUNT(*) FROM scheduled_task_webhook_pending WHERE task_id = ? AND state IN ('pending', 'dispatching', 'running')", [db.text(task)])?
+        if held.int(0, 0) + queued(limits, a.queue_key) >= MAX_QUEUED_PER_TASK { return .Refused { full: true, log: false } }
+        let slot = take(limits, "run:$task", a.now, RATE_PER_MINUTE)
+        if !(slot is .Allowed) { return .Refused { full: false, log: slot is .FirstRejected } }
+    }
+    if !a.replay_key.is_empty() {
+        let _ = db.run(mut d, "DELETE FROM scheduled_task_webhook_replay_keys WHERE expires_at <= ?", [db.int(a.now)])?
+        let holder: str = if owner.is_empty() { a.delivery.clone() } else { owner.clone() }
+        let _ = db.run(mut d, "INSERT INTO scheduled_task_webhook_replay_keys (task_id, replay_key, delivery_id, expires_at) VALUES (?, ?, ?, ?)", [db.text(task), db.text(a.replay_key), db.text(holder), db.int(a.now + 604_800_000)])?
+    }
+    if a.coalesce_key.is_empty() { return .Pending }
+    let stored = request_json(r)
+    if !owner.is_empty() {
+        let _ = db.run(mut d, "UPDATE scheduled_task_webhook_pending SET request_json = ?, delivery_ids_json = json_insert(delivery_ids_json, '$$[#]', ?) WHERE delivery_id = ?", [db.text(stored), db.text(a.delivery), db.text(owner)])?
+        let _ = db.run(mut d, "UPDATE scheduled_task_webhook_deliveries SET method = ?, query = ?, headers_json = ?, body = ?, body_bytes = ?, body_truncated = ? WHERE delivery_id = ?", [db.text(r.method), db.text(redact_query(r.query)), db.text(headers_json(redact_headers(r.headers))), db.text(clipped(r.body, LOG_LIMIT)), db.int(r.body.len().to_i64()), db.bool(r.body.len() > LOG_LIMIT), db.text(owner)])?
+        return .Coalesced { logged: true }
+    }
+    // Expired windows are immutable, even if the sweep has not dispatched them yet.
+    let _ = db.run(mut d, "UPDATE scheduled_task_webhook_pending SET state = 'dispatching' WHERE task_id = ? AND coalesce_key = ? AND state = 'pending' AND due_at <= ?", [db.text(task), db.text(a.coalesce_key), db.int(a.now)])?
+    let _ = db.run(mut d, "INSERT INTO scheduled_task_webhook_pending (delivery_id, task_id, coalesce_key, due_at, task_json, request_json, delivery_ids_json) VALUES (?, ?, ?, ?, ?, ?, json_array(?))", [db.text(a.delivery), db.text(task), db.text(a.coalesce_key), db.int(a.now + a.window_ms), db.text(contracts.encode(a.task)), db.text(stored), db.text(a.delivery)])?
+    .Pending
+}
+
+priv fn receive_one(limits: std.sync.Shared<std.sync.Mutex<Limits>>, incoming: Incoming) -> Received needs { Tasks, core.Spawner, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let not_found = answered(404, "not_found", "hook_not_found")
+    let looked = try Tasks.row(incoming.task_id)
+    let .Ok(maybe) = looked else { return answered(500, "error", "internal_error") }
+    let .Some(row) = maybe else { return not_found }
+    // A wrong token reads like an unknown hook, so a URL does not reveal which hooks exist.
+    if row.token.is_empty() || !constant_time_equals(incoming.token, row.token) { return not_found }
+    let .Webhook(schedule) = row.task.schedule else { return not_found }
+    let task = wire(row)
+    let now = core.now_ms()
+    let id = task.id.value.clone()
+    let delivery = "delivery:${core.uuid()}"
+    let size = incoming.body.len()
+    let log = Log { id: delivery.clone(), task_id: id.clone(), received_at: core.iso(now), outcome: "accepted" }
+    // Floods are refused before signature work; a valid request gets this reservation back.
+    let rejection = take(limits, "rejected:$id", now, RATE_PER_MINUTE)
+    if !(rejection is .Allowed) {
+        if rejection is .FirstRejected {
+            log.outcome = "rate_limited"
+            write_log(log, incoming.request, size)
+        }
+        return answered(429, "rate_limited", "rate_limited")
+    }
+    if !task.enabled {
+        log.outcome = "disabled"
+        write_log(log, incoming.request, size)
+        return answered(409, "disabled", "hook_disabled")
+    }
+    let signed = schedule.signature is .Some(_)
+    if schedule.signature is .Some(signature) {
+        let verified = match row.secret { .Some(secret) => verify_signature(signature, secret, incoming.request, incoming.body.view_of()), .None => false }
+        if !verified {
+            log.outcome = "rejected_signature"
+            write_log(log, incoming.request, size)
+            return answered(401, "rejected_signature", "invalid_signature")
+        }
+    }
+    log.verified = signed
+    refund(limits, "rejected:$id", now)
+    let filters: Vec<contracts.ScheduledTaskWebhookFilter> = match schedule.filters { .Some(f) => f.clone(), .None => [] }
+    if failed_filter(filters, incoming.request) is .Some(reason) {
+        if take(limits, "filtered:$id", now, LOGS_PER_MINUTE) is .Allowed {
+            log.outcome = "filtered"
+            log.error = .Some(reason.clone())
+            write_log(log, incoming.request, size)
+        }
+        return accepted(delivery, "filtered")
+    }
+    let replay: Option<str> = match schedule.dedupe { .Some(d) => d.replay_key.clone(), .None => .None }
+    let coalesce: Option<str> = match schedule.dedupe { .Some(d) => d.coalesce_key.clone(), .None => .None }
+    let window: i64 = match schedule.dedupe { .Some(d) => d.coalesce_window_seconds ?? 120, .None => 120 }
+    let admission = Admit {
+        task: task.clone(),
+        delivery: delivery.clone(),
+        now,
+        replay_key: dedupe_key(replay, incoming.request),
+        coalesce_key: dedupe_key(coalesce, incoming.request),
+        window_ms: window * 1000,
+        queue_key: "$id:${task.created_at}",
+    }
+    let rendered = render_prompt(task.prompt, incoming.request, core.random_hex(6))
+    let too_long = admission.coalesce_key.is_empty() && rendered.prompt.trim().len() > MAX_PROMPT_CHARS
+    if too_long {
+        log.outcome = "dispatch_failed"
+        log.missing = rendered.missing.clone()
+        log.prompt = .Some(rendered.prompt.clone())
+        log.error = .Some(PROMPT_TOO_LONG)
+        write_log(log, incoming.request, size)
+        return accepted(delivery, "prompt_too_long")
+    }
+    let got = try store.write { mut d => admit(mut d, limits, admission, incoming.request)? }
+    let .Ok(admitted) = got else { return answered(500, "error", "internal_error") }
+    match admitted {
+        .Duplicate => {
+            if take(limits, "dedupe:$id", now, LOGS_PER_MINUTE) is .Allowed {
+                log.outcome = "duplicate"
+                write_log(log, incoming.request, size)
+            }
+            accepted(delivery, "duplicate")
+        }
+        .Refused { full, log: first } => {
+            if first {
+                log.outcome = "rate_limited"
+                write_log(log, incoming.request, size)
+            }
+            let why: str = if full { "queue_full" } else { "rate_limited" }
+            answered(429, why, why)
+        }
+        .Coalesced { .. } => {
+            if take(limits, "dedupe:$id", now, LOGS_PER_MINUTE) is .Allowed {
+                log.outcome = "coalesced"
+                write_log(log, incoming.request, size)
+            }
+            accepted(delivery, "coalesced")
+        }
+        .Pending => {
+            if !admission.coalesce_key.is_empty() {
+                write_log(log, incoming.request, size)
+                return accepted(delivery, "accepted")
+            }
+            log.missing = rendered.missing.clone()
+            log.prompt = .Some(rendered.prompt.clone())
+            write_log(log, incoming.request, size)
+            // Held in a row until it runs, so a restart does not lose an accepted delivery.
+            let kept = try store.write { mut d =>
+                db.run(mut d, "INSERT INTO scheduled_task_webhook_pending (delivery_id, task_id, coalesce_key, due_at, task_json, request_json, delivery_ids_json, state) VALUES (?, ?, '', ?, ?, ?, json_array(?), 'dispatching')", [db.text(delivery), db.text(id), db.int(now), db.text(contracts.encode(task)), db.text(request_json(incoming.request)), db.text(delivery)])?.changes
+            }
+            if kept is .Err(_) { return answered(500, "error", "internal_error") }
+            core.Spawner.start(DELIVER_LOOP, id)
+            accepted(delivery, "accepted")
+        }
+        .Failed => answered(500, "error", "internal_error"),
+    }
+}
+
+priv struct Waiting2 { delivery: str, task_json: str, request_json: str, state: str }
+
+priv fn next_delivery(mut d: db.Db, task: str) -> Option<Waiting2> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT delivery_id, task_json, request_json, state FROM scheduled_task_webhook_pending WHERE task_id = ? AND state IN ('dispatching', 'running', 'completed', 'failed') ORDER BY due_at, rowid LIMIT 1", [db.text(task)])?
+    if rows.len() == 0 { return .None }
+    .Some(Waiting2 { delivery: rows.text(0, 0), task_json: rows.text(0, 1), request_json: rows.text(0, 2), state: rows.text(0, 3) })
+}
+
+priv fn forget(delivery: str) needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    let _ = try store.write { mut d => db.run(mut d, "DELETE FROM scheduled_task_webhook_pending WHERE delivery_id = ?", [db.text(delivery)])?.changes }
+}
+
+/// Sends one waiting row. `false` leaves it for a later sweep.
+priv fn send_one(task_id: str, entry: Waiting2) -> bool needs { Tasks, Runner, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    if entry.state == "completed" { return true }
+    if entry.state == "failed" {
+        fail_delivery(entry.delivery, "The run failed to start.")
+        return true
+    }
+    let decoded: Option<contracts.ScheduledTask> = try contracts.decode<contracts.ScheduledTask>(entry.task_json)
+    let parsed = stored_request(entry.request_json)
+    let (.Some(snapshot), .Some(request)) = (decoded, parsed) else {
+        fail_delivery(entry.delivery, "The pending webhook payload could not be prepared.")
+        return true
+    }
+    let task = snapshot.clone()
+    // The snapshot keeps the identity the run checks; a row not yet sent uses the prompt saved now.
+    if entry.state == "dispatching" {
+        let looked = try Tasks.row(task_id)
+        if looked is .Ok(maybe) {
+            if maybe is .Some(row) {
+                if row.task.created_at == task.created_at { task.prompt = row.task.prompt.clone() }
+            }
+        }
+    }
+    let rendered = render_prompt(task.prompt, request, core.random_hex(6))
+    if rendered.prompt.trim().len() > MAX_PROMPT_CHARS {
+        fail_delivery(entry.delivery, PROMPT_TOO_LONG)
+        return true
+    }
+    let _ = try store.write { mut d =>
+        db.run(mut d, "UPDATE scheduled_task_webhook_deliveries SET outcome = 'accepted', error = NULL, rendered_prompt = ?, missing_fields_json = ? WHERE delivery_id = ?", [db.text(clipped(rendered.prompt, LOG_LIMIT)), db.text(std.json.encode(rendered.missing)), db.text(entry.delivery)])?.changes
+    }
+    run_one(task_id, task, Delivery { id: entry.delivery.clone(), prompt: rendered.prompt.clone() })
+    true
+}
+
+priv fn run_one(task_id: str, task: contracts.ScheduledTask, delivery: Delivery) needs { Runner, store.Store, std.sys.Fs, std.sys.Clock, std.Log } {
+    let id = delivery.id.clone()
+    try {
+        if Runner.run_delivery(task, delivery)?.dispatch_failed { fail_delivery(id, "The run failed to start.") }
+    } catch {
+        scheduled.Skipped { reason } => fail_delivery(id, reason),
+        scheduled.TaskError { message } => {
+            std.Log.warn("Webhook dispatch failed", [std.log.Field.Str("taskId", task_id.clone()), std.log.Field.Str("cause", message.clone())])
+            fail_delivery(id, "The run failed to start.")
+        }
+    }
+}
+
+priv fn drain_task(limits: std.sync.Shared<std.sync.Mutex<Limits>>, task_id: str) needs { Tasks, Runner, store.Store, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    loop (sent: u64 = 0) {
+        let got = try store.read { mut d => next_delivery(mut d, task_id)? }
+        let .Ok(maybe) = got else { break }
+        let .Some(entry) = maybe else { break }
+        if !send_one(task_id, entry) || sent > 100 { break }
+        forget(entry.delivery)
+        continue(sent + 1)
+    }
+}
+
+priv fn waiting_tasks(mut d: db.Db, now: i64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let _ = db.run(mut d, "UPDATE scheduled_task_webhook_pending SET state = 'dispatching' WHERE state = 'pending' AND due_at <= ?", [db.int(now)])?
+    let rows = db.query(mut d, "SELECT DISTINCT task_id FROM scheduled_task_webhook_pending WHERE state IN ('dispatching', 'running', 'completed', 'failed')", [])?
+    [rows.text(i, 0) for i in 0..rows.len()]
+}
+
+priv fn sweep_pending() needs { core.Spawner, store.Store, std.sys.Fs, std.sys.Clock } {
+    let now = core.now_ms()
+    let got = try store.write { mut d => waiting_tasks(mut d, now)? }
+    let .Ok(tasks) = got else { return }
+    for task in tasks { core.Spawner.start(DELIVER_LOOP, task) }
+}
+
+priv fn request_of(req: http.Request, path: str) -> WebhookRequest {
+    let headers: Vec<Header> = []
+    let block = req.head.headers
+    let rx = req.rx.view_of()
+    let text: str = std.bytes.to_str(rx[block.off.to_u64()..block.off.to_u64() + block.len.to_u64()]) ?? ""
+    for line in text.lines() {
+        let cut: u64 = line.find(":") ?? line.len()
+        if cut == line.len() { continue }
+        let name = lower(line[0..cut].clone())
+        // Webhook senders do not use cookies, so the request a task reads carries none.
+        if name == "cookie" { continue }
+        let value = line[cut + 1..line.len()].clone().trim()
+        add_header(mut headers, name, value)
+    }
+    let method: str = match req.method() { .Get => "GET", .Post => "POST", .Put => "PUT", .Patch => "PATCH", .Head => "HEAD", _ => "OTHER" }
+    WebhookRequest {
+        method,
+        path: path.clone(),
+        query: std.bytes.to_str(req.query()) ?? "",
+        headers,
+        body: std.text.from_utf8_lossy(req.body_bytes()),
+    }
+}
+
+/// Repeated headers join with `, `, as Node does.
+priv fn add_header(mut headers: Vec<Header>, name: str, value: str) {
+    for h in mut headers {
+        if h.name == name {
+            h.value.push(", $value")
+            return
+        }
+    }
+    headers.push(Header { name: name.clone(), value: value.clone() })
+}
+
+priv fn hook_response(got: Received) -> http.Outcome {
+    .Reply(web.json(got.status, got.body).with_header("x-t3-hook-outcome", got.outcome))
+}
+
+priv fn handle_hook(mut req: http.Request) -> http.Outcome needs { Webhooks } {
+    let id: str = percent_decode(req.param(0) ?? "")
+    let token: str = req.param(1) ?? ""
+    let body: Vec<u8> = []
+    let raw = req.body_bytes()
+    for i in 0..raw.len { body.push(raw[i]) }
+    let request = request_of(req, "$WEBHOOK_ROUTE_PREFIX/${percent(id)}")
+    hook_response(Webhooks.receive(Incoming { task_id: id, token, request, body }))
+}
+
+priv fn percent_decode(s: str) -> str {
+    let out: str = ""
+    std.enc.push_percent_decode_lossy(mut out, s)
+    out
+}
+
+pub layer Scheduled.Http: web.Routes needs { web.Routes, Webhooks } {
+    fn list(mut out: web.Table) {
+        for method in [http.Method.Get, http.Method.Post, http.Method.Put, http.Method.Patch] {
+            out.add(method, "/api/hooks/{hookId}/{token}", "scheduled.hook", WEBHOOK_MAX_BODY_BYTES)
+        }
+        web.Routes.list(mut out)
+    }
+    fn handle(name: str, mut req: http.Request) -> http.Outcome {
+        match name {
+            "scheduled.hook" => handle_hook(mut req)
+            _ => web.Routes.handle(name, mut req)
+        }
+    }
+}

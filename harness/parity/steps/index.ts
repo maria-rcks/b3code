@@ -2,6 +2,7 @@ import type { Side } from "../core.ts";
 import { assetGroups } from "./assets.ts";
 import { forgeGroups } from "./forge.ts";
 import { httpGroups } from "./http.ts";
+import { scheduledGroups } from "./scheduled.ts";
 import { serverGroups } from "./server.ts";
 import { threadGroups } from "./threads.ts";
 import { workspaceGroups } from "./workspace.ts";
@@ -18,6 +19,7 @@ export const groups: Group[] = [
   ...workspaceGroups,
   ...forgeGroups,
   ...threadGroups,
+  ...scheduledGroups,
   ...httpGroups.filter((g) => g.name !== "auth"),
   ...httpGroups.filter((g) => g.name === "auth"),
 ];

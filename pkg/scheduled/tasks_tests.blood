@@ -1,0 +1,128 @@
+namespace scheduled
+
+// Every dispatch answers a thread named after the command, and records it.
+priv struct Sent { commands: Vec<str>, fail_next: bool, outcome: Outcome }
+
+priv fn nothing_sent() -> std.sync.Shared<std.sync.Mutex<Sent>> { std.sync.Shared.new_mutex<Sent>(Sent { commands: [], fail_next: false, outcome: .Pending }) }
+
+priv fn done_sent(move s: std.sync.Shared<std.sync.Mutex<Sent>>) { std.sync.Shared.release_mutex(move s) }
+
+priv layer Launcher.Recording(move sent: std.sync.Shared<std.sync.Mutex<Sent>>): Launcher {
+    defer done_sent(move sent)
+    fn dispatch(req: LaunchRequest) -> str fails { LaunchError } {
+        let refused = std.sync.Shared.with_mutex(sent, { mut s =>
+            s.commands.push("${req.command_id}|${req.thread_id}|${req.prompt}")
+            std.mem.replace(mut s.fail_next, false)
+        })
+        if refused { fail LaunchError { message: "Provider is unavailable." } }
+        "thread-1"
+    }
+    fn thread(thread_id: str) -> Option<ThreadFacts> fails { LaunchError } {
+        if thread_id == "gone" { return .None }
+        .Some(ThreadFacts { project_id: "p", deleted: false, archived: thread_id == "archived" })
+    }
+    fn occurrence(_task_id: str, _thread_id: str) -> Occurrence fails { LaunchError } { .None }
+    fn outcome(_thread_id: str, _message_id: str) -> Outcome fails { LaunchError } {
+        std.sync.Shared.with_mutex(sent, { mut s => s.outcome.clone() })
+    }
+    fn non_git(_project_id: str) -> bool { true }
+    fn consume_secret(_reference: str, _project_id: str) -> str fails { LaunchError } { "from-ref" }
+}
+
+priv fn input(schedule: str, extra: str) -> contracts.ScheduledTaskUpsertInput {
+    let text = "{\"title\":\"t\",\"prompt\":\"p\",\"enabled\":true,\"schedule\":$schedule,\"projectId\":\"p\",\"workspaceStrategy\":{\"type\":\"worktree\",\"baseRef\":\"main\"},\"modelSelection\":{\"instanceId\":\"codex\",\"model\":\"m\"},\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\"$extra}"
+    let got: Option<contracts.ScheduledTaskUpsertInput> = try contracts.decode<contracts.ScheduledTaskUpsertInput>(text)
+    got ?? input(schedule, extra)
+}
+
+priv fn set_next(id: str, next: str) needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    let _ = try store.write { mut d => db.run(mut d, "UPDATE scheduled_tasks SET next_run_at = ? WHERE task_id = ?", [db.text(next), db.text(id)])?.changes }
+}
+
+priv fn commands(sent: std.sync.Shared<std.sync.Mutex<Sent>>) -> Vec<str> { std.sync.Shared.with_mutex(sent, { mut s => s.commands.clone() }) }
+
+test "save, pause, run now, due runs, missed slots, outcomes and recovery" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("tasks")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let sent = nothing_sent()
+        defer done_sent(move sent)
+        provide { std.Log.Null, store.Store.Open(dir.join("s.sqlite")?, 2), core.Bus.Live, Clockwork.Of(Zone.utc()), Launcher.Recording(sent.share()), Tasks.Live, Runner.Live } {
+            let daily = Tasks.upsert(input(r#"{"type":"fixed_time","timeOfDay":"09:00"}"#, r#","commandId":"c1""#))?
+            assert daily.id.value == "scheduled-task:c1"
+            assert daily.next_run_at is .Some(_)
+            assert daily.thread_mode == .Some(.NewThread)
+            // A folder without Git cannot hold a worktree.
+            assert contracts.encode(daily.workspace_strategy) == r#"{"type":"root"}"#
+            // Editing the title keeps the clock and the run history.
+            set_next(daily.id.value, "2000-01-01T09:00:00.000Z")
+            let edited = Tasks.upsert(input(r#"{"type":"fixed_time","timeOfDay":"9:00"}"#, r#","commandId":"c1""#))?
+            assert edited.next_run_at == .Some("2000-01-01T09:00:00.000Z")
+            assert edited.created_at == daily.created_at
+
+            // A slot missed by years is skipped, not sent.
+            Runner.due()
+            assert commands(sent).is_empty()
+            let skipped = Tasks.list()?[0].clone()
+            assert skipped.last_run_status is .Failed
+            assert skipped.last_run_error == .Some("Missed a scheduled run because the server was not running at that time.")
+
+            let ran = Runner.run_now(daily.id.value)?
+            assert ran.last_run_status is .Succeeded
+            assert ran.run_count == 1
+            assert commands(sent).len() == 1
+            assert commands(sent)[0].starts_with("scheduled-task:scheduled-task:c1:")
+
+            let paused = Tasks.set_enabled(daily.id.value, false)?
+            assert paused.next_run_at == .None
+            Tasks.delete(daily.id.value)?
+            assert Tasks.list()?.is_empty()
+
+            // A one-time task is removed once its turn completes.
+            let once = Tasks.upsert(input(r#"{"type":"once","runAt":"2090-01-01T00:00:00+02:00"}"#, ""))?
+            assert once.next_run_at == .Some("2089-12-31T22:00:00.000Z")
+            set_next(once.id.value, core.iso(core.now_ms() - 1000))
+            Runner.due()
+            assert Tasks.list()?[0].last_run_status is .Succeeded
+            std.sync.Shared.with_mutex(sent, { mut s => s.outcome = .Failed { message: "boom" } })
+            Runner.follow()
+            assert Tasks.list()?[0].last_run_error == .Some("boom")
+
+            // A failed dispatch keeps the message; an interrupted run is closed on the next start.
+            let every = Tasks.upsert(input(r#"{"type":"interval","everyMs":60000}"#, ""))?
+            std.sync.Shared.with_mutex(sent, { mut s => s.fail_next = true })
+            let refused = Runner.run_now(every.id.value)?
+            assert refused.last_run_error == .Some("Provider is unavailable.")
+            let _ = try store.write { mut d => db.run(mut d, "UPDATE scheduled_tasks SET last_run_status = 'running' WHERE task_id = ?", [db.text(every.id.value)])?.changes }
+            Runner.recover()
+            let back = Tasks.row(every.id.value)?
+            assert back is .Some(_)
+            if back is .Some(row) {
+                assert row.task.last_run_error == .Some("Run was interrupted by a server restart.")
+                assert row.task.run_count == 2
+            }
+        }
+    }
+}
+
+test "a destination thread is checked, and a webhook gets a token" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("tasks")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { std.Log.Null, store.Store.Open(dir.join("s.sqlite")?, 2), core.Bus.Live, Clockwork.Of(Zone.utc()), Launcher.Recording(nothing_sent()), Tasks.Live } {
+            let bad = try Tasks.upsert(input(r#"{"type":"interval","everyMs":60000}"#, r#","threadId":"archived""#))
+            assert bad.is_err()
+            let past = try Tasks.upsert(input(r#"{"type":"once","runAt":"2001-01-01T00:00:00Z"}"#, ""))
+            assert past.is_err()
+            let hook = Tasks.upsert(input(r#"{"type":"webhook","signature":{"header":"X-Sig","encoding":"hex","prefix":"sha256=","secretRef":"r"}}"#, ""))?
+            assert hook.next_run_at == .None
+            assert hook.webhook is .Some(_)
+            if hook.webhook is .Some(endpoint) {
+                assert endpoint.has_secret
+                assert endpoint.path.starts_with("/api/hooks/scheduled-task%3A")
+                let rotated = Tasks.rotate_token(hook.id.value)?
+                if rotated.webhook is .Some(next) { assert next.path != endpoint.path }
+            }
+        }
+    }
+}

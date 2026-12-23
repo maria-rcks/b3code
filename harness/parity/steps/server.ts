@@ -154,39 +154,6 @@ export const serverGroups: Group[] = [
     },
   },
   {
-    name: "scheduledTasks",
-    async run(t) {
-      const projectId = await t.projectId();
-      const task = {
-        id: "harness-task",
-        title: "nightly",
-        prompt: "Say hello. bench-run-700",
-        enabled: false,
-        schedule: { type: "fixed_time", timeOfDay: "03:00" },
-        projectId,
-        workspaceStrategy: { type: "root" },
-        modelSelection: { instanceId: "claudeAgent", model: CLAUDE_MODEL },
-        runtimeMode: "full-access",
-        interactionMode: "default",
-      };
-      const volatile = { ignore: ["nextRunAt"] };
-      await t.call("scheduledTasks.upsert", task, volatile);
-      await t.stream("scheduledTasks.subscribe", {}, volatile);
-      await t.call("scheduledTasks.setEnabled", { id: task.id, enabled: true }, volatile);
-      await t.call("scheduledTasks.setEnabled", { id: task.id, enabled: false }, { ...volatile, label: "disable" });
-      await t.call("scheduledTasks.runNow", { id: task.id }, { shape: true });
-      await t.call("scheduledTasks.upsert", { ...task, id: "hook", schedule: { type: "webhook" } }, { shape: true, label: "webhook" });
-      await t.call("scheduledTasks.rotateWebhookToken", { id: "hook" }, { shape: true });
-      await t.call("scheduledTasks.listWebhookDeliveries", { id: "hook" });
-      await t.call("scheduledTasks.getWebhookDelivery", { id: "hook", deliveryId: "nope" });
-      await t.call("scheduledTasks.upsert", { ...task, id: "bad", schedule: { type: "interval", everyMs: -1 } }, { label: "invalid" });
-      await t.call("scheduledTasks.setEnabled", { id: "nope", enabled: true }, { label: "missing" });
-      await t.call("scheduledTasks.delete", { id: "hook" });
-      await t.call("scheduledTasks.delete", { id: task.id }, { label: "second" });
-      await t.call("scheduledTasks.delete", { id: randomUUID() }, { label: "missing" });
-    },
-  },
-  {
     name: "workflows",
     async run(t) {
       await t.call("server.updateSettings", { patch: { workflowsEnabled: true } }, { shape: true, label: "enable workflows" });
