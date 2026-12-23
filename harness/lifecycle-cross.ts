@@ -556,6 +556,24 @@ const scenarios: Scenario[] = [
     },
   },
   {
+    name: "/logout signs Cursor and Antigravity out",
+    before: () => {
+      const file = path.join(ROOT, "base/userdata/settings.json");
+      const settings = JSON.parse(fs.readFileSync(file, "utf8"));
+      for (const driver of ["cursor", "antigravity"]) settings.providerInstances[driver] = { driver, enabled: true, config: { enabled: true } };
+      fs.writeFileSync(file, JSON.stringify(settings));
+    },
+    run: async (c) => {
+      for (const [instanceId, model] of [["cursor", "composer-2.5"], ["antigravity", "gemini-3-flash"]]) {
+        await c.dispatch("thread.create", {
+          commandId: `cmd-create-${instanceId}`, threadId: `${instanceId}-thread`, projectId: c.state.projectId, title: "bench", modelSelection: { instanceId, model }, runtimeMode: "full-access", interactionMode: "default", branch: null, worktreePath: null, createdBy: "user", creationSource: "web",
+        });
+        await say(c, `${instanceId}-thread`, "/logout");
+      }
+      return "signed out";
+    },
+  },
+  {
     name: "a stopped turn goes on without a word",
     run: async (c) => {
       const threadId = c.state.threads.shared!;
