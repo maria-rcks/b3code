@@ -435,7 +435,7 @@ repo's recorded fixtures through both servers. Left:
 - **After a restart** that ended Claude's background command, TypeScript shows one more, empty turn ("Background task completed."): the CLI's own notice
   arrives before the turn counts as begun there. Here the turn that tells of the restart takes it, so there is none. Left as it is.
 - **A session's `stopped` row** at shutdown is written with the reconcile command here; TypeScript's session manager writes it without one.
-- **Kiro's title** of a turn stopped at once: Kiro sends another one after the stop, which TypeScript drops and this server keeps.
+- **Kiro's title** of a turn stopped at once can be the one Kiro sends after the stop, which TypeScript mostly drops.
 - **Replay fixtures below the process** (Cursor's SDK, OpenCode's HTTP) and those that move the test clock do not run in `harness/replays`.
 - After a crash of OpenCode's server the next message fails once, in TypeScript too; after a Codex crash both leave the cut reply `running`.
 
