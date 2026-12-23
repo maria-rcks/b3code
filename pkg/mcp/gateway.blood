@@ -6,7 +6,7 @@
 namespace mcp
 
 pub const MAX_REQUEST_BYTES: u64 = 8_388_608
-/// The relay holds an answer whole before passing it on.
+/// An answer read whole, when the request was already committed to an event stream.
 const MAX_ANSWER_BYTES: u64 = 33_554_432
 
 /// What a provider session is told about its servers.
@@ -33,9 +33,33 @@ pub shareable service Gateway {
     fn revoke_credential(credential_id: str)
     /// The threads whose route offers this server, routed or not yet.
     fn threads_offering(name: str) -> Vec<str>
-    /// One request to `/mcp/up/<name>`.
-    fn relay(name: str, req: Incoming, last_event_id: Option<str>) -> Answer
+    /// Checks one request to `/mcp/up/<name>`: an answer, or the relay to run on a waiting thread.
+    fn plan_relay(name: str, req: Incoming, last_event_id: Option<str>) -> Planned
+    /// Runs a relay: publishes its head, then feeds `stream` as the upstream sends.
+    fn run(job: RelayJob, id: u64, stream: u64)
 }
+
+/// A request that may go upstream.
+pub struct RelayJob {
+    pub name: str,
+    pub bearer: str,
+    pub grant: Grant,
+    pub upstream: Server,
+    pub method: str,
+    pub headers: Vec<Header>,
+    pub body: str,
+    pub session_id: Option<str>,
+    /// The JSON-RPC id of the request, as JSON; `.None` for a notification or a `GET`.
+    pub request_id: Option<str>,
+    /// The messages a client opens a session with.
+    pub handshake: bool,
+}
+
+pub enum Planned {
+    Refused(Answer),
+    Send(RelayJob),
+}
+
 
 priv struct Binding {
     credential_id: str,
@@ -50,7 +74,7 @@ priv struct Binding {
 
 priv fn no_bindings() -> std.sync.Shared<std.sync.Mutex<Map<str, Binding>>> { std.sync.Shared.new_mutex<Map<str, Binding>>(Map.new()) }
 
-pub layer Gateway.Live: Gateway needs { OAuth, Outbound, Credentials, ThreadFacts, settings.Settings, std.Log } {
+pub layer Gateway.Live: Gateway needs { OAuth, Credentials, ThreadFacts, settings.Settings, Waiting, web.Streams, std.Log, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
     let bindings: std.sync.Shared<std.sync.Mutex<Map<str, Binding>>> = no_bindings()
 
     fn route(input: Routing) -> Vec<Server> { plan(bindings, input) }
@@ -63,7 +87,8 @@ pub layer Gateway.Live: Gateway needs { OAuth, Outbound, Credentials, ThreadFact
     fn forget_thread(thread_id: str) { std.sync.Shared.with_mutex(bindings, { mut m => let _ = m.remove(thread_id) }) }
     fn revoke_credential(credential_id: str) { std.sync.Shared.with_mutex(bindings, { mut m => revoke(mut m, credential_id) }) }
     fn threads_offering(name: str) -> Vec<str> { std.sync.Shared.with_mutex(bindings, { mut m => offering(m, name) }) }
-    fn relay(name: str, req: Incoming, last_event_id: Option<str>) -> Answer { relay_request(bindings, name, req, last_event_id) }
+    fn plan_relay(name: str, req: Incoming, last_event_id: Option<str>) -> Planned { check_relay(bindings, name, req, last_event_id) }
+    fn run(job: RelayJob, id: u64, stream: u64) { relay(bindings, job, id, stream) }
 }
 
 priv fn revoke(mut m: Map<str, Binding>, credential_id: str) {
@@ -201,12 +226,12 @@ priv fn apply(mut m: Map<str, Binding>, thread_id: str, credential_id: str, chan
 
 priv fn forwarded_header(name: str) -> bool { name == "content-type" || name.starts_with("mcp-") }
 
-priv fn relay_request(bindings: std.sync.Shared<std.sync.Mutex<Map<str, Binding>>>, name: str, req: Incoming, last_event_id: Option<str>) -> Answer needs { OAuth, Outbound, Credentials, ThreadFacts, settings.Settings, std.Log } {
+priv fn check_relay(bindings: std.sync.Shared<std.sync.Mutex<Map<str, Binding>>>, name: str, req: Incoming, last_event_id: Option<str>) -> Planned needs { Credentials, ThreadFacts, settings.Settings, std.Log } {
     // The transport allows no browser Origin; refused before credentials, as the MCP spec requires.
-    if req.origin.is_some() { return bare(403) }
-    if name.is_empty() || name.contains("/") { return bare(404) }
+    if req.origin.is_some() { return .Refused(bare(403)) }
+    if name.is_empty() || name.contains("/") { return .Refused(bare(404)) }
     if req.method != "POST" && req.method != "GET" && req.method != "DELETE" {
-        return Answer { status: 405, headers: [Header { name: "allow", value: "GET, POST, DELETE" }] }
+        return .Refused(Answer { status: 405, headers: [Header { name: "allow", value: "GET, POST, DELETE" }] })
     }
     // Only a provider session's own credential: outside clients never reach a user's upstreams.
     let bearer = bearer_of(req.authorization)
@@ -214,27 +239,21 @@ priv fn relay_request(bindings: std.sync.Shared<std.sync.Mutex<Map<str, Binding>
         refused(name, "credential")
         let answer = refuse(401, "invalid_mcp_credential", "A valid T3 Code MCP credential is required.")
         answer.headers.push(Header { name: "www-authenticate", value: "Bearer error=\"invalid_token\"" })
-        return answer
+        return .Refused(answer)
     }
     let thread = grant.thread.thread_id.clone()
-    let credential = grant.thread.provider_session_id.clone()
     let route = route_of(bindings, grant, name)
     let .Some(upstream) = route else {
         refused(name, "not_routed")
-        return bare(404)
+        return .Refused(bare(404))
     }
     if !still_allowed(thread, upstream) {
         refused(name, "not_allowed")
-        return bare(404)
+        return .Refused(bare(404))
     }
     // An upstream session belongs to the credential it was created for.
-    if req.session_id is .Some(id) && !owns(bindings, thread, "$name\n$id") { return bare(404) }
-    if req.body.len() > MAX_REQUEST_BYTES { return bare(413) }
-    // A stream the upstream opens on its own cannot be relayed yet; the protocol lets a server
-    // offer none.
-    if req.method == "GET" {
-        return Answer { status: 405, headers: [Header { name: "allow", value: "POST, DELETE" }] }
-    }
+    if req.session_id is .Some(id) && !owns(bindings, thread, "$name\n$id") { return .Refused(bare(404)) }
+    if req.body.len() > MAX_REQUEST_BYTES { return .Refused(bare(413)) }
     let headers: Vec<Header> = []
     // The configured Authorization must not outlive the token.
     for h in upstream.headers {
@@ -247,57 +266,200 @@ priv fn relay_request(bindings: std.sync.Shared<std.sync.Mutex<Map<str, Binding>
     if req.mcp_method is .Some(v) { set(mut headers, "mcp-method", v) }
     if req.mcp_name is .Some(v) { set(mut headers, "mcp-name", v) }
     if req.session_id is .Some(v) { set(mut headers, "mcp-session-id", v) }
-    let handshake = req.method != "POST" || is_handshake(req.body)
+    let message = match (try std.json.Value.parse(req.body)) { .Ok(v) => v.clone(), .Err(_) => std.json.Value.Null }
+    let method_name: str = value_at(message, "method").as_str() ?? ""
+    let request_id: Option<str> = match message.get_view("id") { .Some(x) => .Some(std.json.encode(x)), .None => .None }
+    .Send(RelayJob {
+        name: name.clone(),
+        bearer,
+        grant: grant.clone(),
+        upstream: upstream.clone(),
+        method: req.method.clone(),
+        headers,
+        body: req.body.clone(),
+        session_id: req.session_id.clone(),
+        request_id,
+        handshake: req.method != "POST" || method_name == "initialize" || method_name == "server/discover",
+    })
+}
+
+/// Publishes a head with its whole body; nothing upstream follows.
+priv fn finish_with(id: u64, stream: u64, request_id: Option<str>, answer: Answer) needs { Waiting, web.Streams } {
+    if !Waiting.publish(id, RelayHead { status: answer.status, headers: answer.headers.clone(), body: .Some(answer.body.clone()) }) {
+        // The request was answered as an event stream; the refusal becomes its message.
+        if request_id is .Some(rid) {
+            let said: str = match (try std.json.Value.parse(answer.body)) { .Ok(v) => value_at(v, "message").as_str() ?? "", .Err(_) => "" }
+            let why: str = if said.is_empty() { "The MCP server answered ${answer.status}." } else { said }
+            let _ = web.Streams.push(stream, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":$rid,\"error\":{\"code\":-32603,\"message\":${std.json.encode(why)}}}\n\n")
+        }
+    }
+    web.Streams.finish(stream)
+}
+
+priv struct Upstreamed { status: u16, headers: Vec<Header> }
+
+priv fn request_to(job: RelayJob, token: str) -> Option<http.ClientRequest> {
+    let made: Option<http.ClientRequest> = try {
+        let request = match job.method {
+            "POST" => http.ClientRequest.post(job.upstream.url)
+            "DELETE" => http.ClientRequest.delete(job.upstream.url)
+            _ => http.ClientRequest.get(job.upstream.url)
+        }
+        for h in job.headers {
+            if h.name != "authorization" { request = request.with_header(h.name, h.value)? }
+        }
+        request = request.with_header("authorization", "Bearer $token")?
+        if job.method == "POST" {
+            if !job.headers.any({ h => h.name == "content-type" }) { request = request.with_header("content-type", "application/json")? }
+            request = request.with_bytes_body(std.bytes.of_str(job.body))
+        }
+        // A call may run for as long as the tool does, and a standing stream as long as the session.
+        request.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 0, total_ms: 0, idle_ms: 0 })
+    }
+    made
+}
+
+/// Reads are stopped when the client leaves, or the route ends as a revoked credential or changed
+/// settings end it.
+priv fn relay(bindings: std.sync.Shared<std.sync.Mutex<Map<str, Binding>>>, job: RelayJob, id: u64, stream: u64) needs { OAuth, Credentials, ThreadFacts, settings.Settings, Waiting, web.Streams, std.Log, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    scope {
+        let stop = std.tasks.scope_token()
+        let watching = fork { watch(bindings, job, stream, stop) }
+        provide { http.tls.Live, http.DnsLookup } { relay_upstream(bindings, job, id, stream, stop) }
+        stop.cancel()
+        std.tasks.Task.join_ok(move watching)
+    }
+}
+
+priv fn watch(bindings: std.sync.Shared<std.sync.Mutex<Map<str, Binding>>>, job: RelayJob, stream: u64, stop: std.tasks.CancelToken) needs { Credentials, ThreadFacts, settings.Settings, web.Streams, std.tasks.Tasks } {
+    while (try std.tasks.sleep(std.time.Duration { ns: 250_000_000 })) is .Ok(_) {
+        if !web.Streams.alive(stream) || !still_authorized(bindings, job.bearer, job.grant, job.name, job.upstream) {
+            stop.cancel()
+            break
+        }
+    }
+}
+
+priv fn relay_upstream(bindings: std.sync.Shared<std.sync.Mutex<Map<str, Binding>>>, job: RelayJob, id: u64, stream: u64, stop: std.tasks.CancelToken) needs { OAuth, Credentials, ThreadFacts, settings.Settings, Waiting, web.Streams, std.Log, http.Tls, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } {
+    let thread = job.grant.thread.thread_id.clone()
+    let credential = job.grant.thread.provider_session_id.clone()
+    let name = job.name.clone()
     let required = refuse(401, "mcp_sign_in_required", "Sign in to $name in T3 Code, then try again.")
-    let .Some(token) = OAuth.access_token(upstream, .None) else {
+    let .Some(first_token) = OAuth.access_token(job.upstream, .None) else {
         update_binding(bindings, thread, credential, "require", name)
-        note_sign_in(thread, name, handshake)
-        return required
+        note_sign_in(thread, name, job.handshake)
+        finish_with(id, stream, job.request_id, required)
+        return
     }
-    if !still_authorized(bindings, bearer, grant, name, upstream) { return bare(404) }
-    let .Some(first) = relay_once(upstream, req, headers, token) else { return unreachable(name) }
-    let got = first
-    if got.status == 401 {
-        // The upstream may have revoked it early: refresh once, then ask for a new sign-in.
-        let next = OAuth.access_token(upstream, .Some(token.clone()))
-        let usable: bool = match next { .Some(n) => n != token, .None => false }
-        if !usable {
-            update_binding(bindings, thread, credential, "require", name)
-            note_sign_in(thread, name, handshake)
-            return required
+    let token = first_token.clone()
+    let refreshed = false
+    loop {
+        if !still_authorized(bindings, job.bearer, job.grant, name, job.upstream) {
+            finish_with(id, stream, job.request_id, bare(404))
+            return
         }
-        // Anything may have changed while the refresh waited.
-        if !still_authorized(bindings, bearer, grant, name, upstream) { return bare(404) }
-        let .Some(again) = relay_once(upstream, req, headers, next ?? "") else { return unreachable(name) }
-        got = again
-        if got.status == 401 {
-            update_binding(bindings, thread, credential, "require", name)
-            note_sign_in(thread, name, handshake)
-            return required
+        let .Some(request) = request_to(job, token) else {
+            finish_with(id, stream, job.request_id, unreachable(name))
+            return
         }
+        let config = http.StreamConfig { allow_http: true, allow_private_ips: true }
+        let opened = try http.HttpStream.open_with_cancel(request, config, stop)
+        let upstream = match move opened {
+            .Ok(s) => move s
+            .Err(_) => {
+                finish_with(id, stream, job.request_id, unreachable(name))
+                return
+            }
+        }
+        let status = upstream.status()
+        if status == 401 {
+            http.HttpStream.close(move upstream)
+            // The upstream may have revoked it early: refresh once, then ask for a new sign-in.
+            let next: str = if refreshed { "" } else { OAuth.access_token(job.upstream, .Some(token.clone())) ?? "" }
+            if next.is_empty() || next == token {
+                update_binding(bindings, thread, credential, "require", name)
+                note_sign_in(thread, name, job.handshake)
+                finish_with(id, stream, job.request_id, required)
+                return
+            }
+            token = next
+            refreshed = true
+            continue
+        }
+        if status >= 300 && status < 400 {
+            http.HttpStream.close(move upstream)
+            refused(name, "upstream_redirect")
+            finish_with(id, stream, job.request_id, refuse(502, "mcp_upstream_redirect", "$name answered with a redirect."))
+            return
+        }
+        let headers: Vec<Header> = [Header { name: "cache-control", value: "no-store, no-transform" }]
+        let content: str = upstream.header("content-type") ?? ""
+        for h in upstream.headers().entries() {
+            let lower = std.text.ascii_lower_str(h.name)
+            if forwarded_header(lower) { headers.push(Header { name: lower, value: h.value.to_str() ?? "" }) }
+        }
+        if status < 300 {
+            if upstream.header("mcp-session-id") is .Some(issued) { update_binding(bindings, thread, credential, "claim", "$name\n$issued") }
+            update_binding(bindings, thread, credential, "satisfied", name)
+            if job.method == "DELETE" && job.session_id is .Some(sid) { update_binding(bindings, thread, credential, "drop", "$name\n$sid") }
+        }
+        let wanted = Waiting.publish(id, RelayHead { status, headers })
+        let events = std.text.ascii_lower_str(content).contains("text/event-stream")
+        if wanted || (status < 300 && events) {
+            pipe(mut upstream, stream, stop)
+        } else {
+            // Committed to an event stream, but the upstream answered otherwise.
+            let body = whole(mut upstream, stop)
+            if status < 300 {
+                let line: str = match (try std.json.Value.parse(body)) { .Ok(v) => std.json.encode(v), .Err(_) => "" }
+                if !line.is_empty() { let _ = web.Streams.push(stream, "event: message\ndata: $line\n\n") }
+            } else if job.request_id is .Some(rid) {
+                let _ = web.Streams.push(stream, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":$rid,\"error\":{\"code\":-32603,\"message\":\"The MCP server answered $status.\"}}\n\n")
+            }
+        }
+        http.HttpStream.close(move upstream)
+        web.Streams.finish(stream)
+        return
     }
-    if got.status >= 300 && got.status < 400 {
-        refused(name, "upstream_redirect")
-        return refuse(502, "mcp_upstream_redirect", "$name answered with a redirect.")
-    }
-    if got.status < 300 {
-        if got.header("mcp-session-id") is .Some(issued) { update_binding(bindings, thread, credential, "claim", "$name\n$issued") }
-        update_binding(bindings, thread, credential, "satisfied", name)
-        if req.method == "DELETE" && req.session_id is .Some(id) { update_binding(bindings, thread, credential, "drop", "$name\n$id") }
-    }
-    let out: Vec<Header> = [Header { name: "cache-control", value: "no-store, no-transform" }]
-    for h in got.headers { if forwarded_header(h.name) { out.push(h.clone()) } }
-    Answer { status: got.status, headers: out, body: got.body.clone() }
 }
 
-priv fn set(mut headers: Vec<Header>, name: str, value: str) {
-    let kept: Vec<Header> = [h.clone() for h in headers if h.name != name]
-    kept.push(Header { name: name.clone(), value: value.clone() })
-    headers = kept
+/// The longest prefix that is whole UTF-8; a chunk can end inside a character.
+priv fn whole_text(bytes: [u8]) -> u64 {
+    for back in 0..4 {
+        if back > bytes.len { break }
+        let end = bytes.len - back
+        if (try std.bytes.to_str(bytes[0..end])) is .Ok(_) { return end }
+    }
+    bytes.len
 }
 
-priv fn owns(bindings: std.sync.Shared<std.sync.Mutex<Map<str, Binding>>>, thread_id: str, session: str) -> bool {
-    match read_binding(bindings, thread_id) { .Some(b) => b.sessions.contains(session), .None => false }
+priv fn pipe(mut upstream: http.HttpStream, stream: u64, stop: std.tasks.CancelToken) needs { web.Streams, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let held = std.bytes.Bytes.new()
+    loop {
+        let next = try http.HttpStream.next_chunk_with_cancel(mut upstream, stop)
+        let .Ok(chunk) = move next else { break }
+        let .Some(piece) = chunk else { break }
+        held.push_bytes(piece)
+        let cut = whole_text(held.view_of())
+        if cut == 0 { continue }
+        let text: str = std.bytes.to_str(held.view_of()[0..cut]) ?? ""
+        let rest: Vec<u8> = held.view_of()[cut..held.len()].to_vec()
+        held.clear()
+        held.push_bytes(rest)
+        if !web.Streams.push(stream, text) { break }
+    }
+}
+
+priv fn whole(mut upstream: http.HttpStream, stop: std.tasks.CancelToken) -> str needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let held = std.bytes.Bytes.new()
+    loop {
+        let next = try http.HttpStream.next_chunk_with_cancel(mut upstream, stop)
+        let .Ok(chunk) = move next else { break }
+        let .Some(piece) = chunk else { break }
+        held.push_bytes(piece)
+        if held.len() > MAX_ANSWER_BYTES { break }
+    }
+    std.bytes.to_str(held.view_of()) ?? ""
 }
 
 /// Authorization as of now, checked right before anything goes upstream.
@@ -306,21 +468,6 @@ priv fn still_authorized(bindings: std.sync.Shared<std.sync.Mutex<Map<str, Bindi
     if current.thread.provider_session_id != grant.thread.provider_session_id || current.thread.thread_id != grant.thread.thread_id { return false }
     let routed: bool = match route_of(bindings, grant, name) { .Some(s) => s == upstream, .None => false }
     routed && still_allowed(grant.thread.thread_id, upstream)
-}
-
-priv fn relay_once(upstream: Server, req: Incoming, headers: Vec<Header>, token: str) -> Option<Got> needs { Outbound } {
-    let sent = headers.clone()
-    set(mut sent, "authorization", "Bearer $token")
-    if req.method == "POST" && req.content_type.is_empty() { set(mut sent, "content-type", "application/json") }
-    Outbound.send(Ask { method: req.method.clone(), url: upstream.url.clone(), headers: sent, body: req.body.clone(), timeout_ms: 300_000, max_bytes: MAX_ANSWER_BYTES })
-}
-
-/// The messages a client opens a session with, before it calls anything.
-priv fn is_handshake(body: str) -> bool {
-    match (try std.json.Value.parse(body)) {
-        .Ok(v) => match v.get_view("method") { .Some(m) => m.as_str() == .Some("initialize") || m.as_str() == .Some("server/discover"), .None => false }
-        .Err(_) => false
-    }
 }
 
 priv fn refused(server: str, reason: str) needs { std.Log } {
@@ -336,4 +483,14 @@ priv fn unreachable(name: str) -> Answer needs { std.Log } {
 /// fails mid-turn, where only T3 can ask: the timeline card needs orchestration.
 priv fn note_sign_in(thread_id: str, server: str, handshake: bool) needs { std.Log } {
     if !handshake { std.Log.warn("mcp-gateway.sign-in-required", [std.log.Field.Str("thread", thread_id), std.log.Field.Str("server", server)]) }
+}
+
+priv fn set(mut headers: Vec<Header>, name: str, value: str) {
+    let kept: Vec<Header> = [h.clone() for h in headers if h.name != name]
+    kept.push(Header { name: name.clone(), value: value.clone() })
+    headers = kept
+}
+
+priv fn owns(bindings: std.sync.Shared<std.sync.Mutex<Map<str, Binding>>>, thread_id: str, session: str) -> bool {
+    match read_binding(bindings, thread_id) { .Some(b) => b.sessions.contains(session), .None => false }
 }
