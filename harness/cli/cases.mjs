@@ -33,6 +33,16 @@ const sql = (base, statements) => {
   db.close();
 };
 
+const sorted = (text) => {
+  try {
+    return `${JSON.stringify(JSON.parse(text).sort((a, b) => a.title.localeCompare(b.title)))}\n`;
+  } catch {
+    // The ids in front are random.
+    const rest = (line) => line.replace(/^\S+/, "");
+    return text.split("\n").sort((a, b) => rest(a).localeCompare(rest(b))).join("\n");
+  }
+};
+
 /**
  * Runs steps on both sides at once, each in a folder of its own (`side-a`, `side-b`) that the
  * comparison treats as one. `<name>` in an argument is what an earlier step kept.
@@ -56,6 +66,8 @@ const session = (context, name, steps) => async () => {
       }
       const result = await context.run(step.by ?? side, step.argv.map(fill), { ...step, cwd: step.cwd && fill(step.cwd), env: step.pathOf ? { ...step.env, ...step.pathOf(vars) } : step.env });
       if (step.keep) step.keep(vars, result.stdout, result.stderr);
+      // Threads that moved in the background reorder a list from one run to the next.
+      if (step.unordered) result.stdout = sorted(result.stdout);
       results.push({ name: `${name}: ${quote(step.argv)}`, result });
     }
     return results;
@@ -150,9 +162,9 @@ const threadSteps = (context) => {
       git(project, "worktree", "add", "-q", elsewhere);
     },
     step(["thread", "list", ...at]),
-    step(["thread", "list", ...at], { cwd: project }),
+    step(["thread", "list", ...at], { cwd: project, unordered: true }),
     step(["project", "add", project, "--title", "Proj", ...at], { by: "ts", keep: id("project") }),
-    step(["thread", "list", ...at], { cwd: project }),
+    step(["thread", "list", ...at], { cwd: project, unordered: true }),
     step(["thread", "list", "--json", ...at], { cwd: path.join(project, "deep") }),
     step(["thread", "list", "--project", "<project>", ...at]),
     step(["thread", "list", "--project", elsewhere, ...at]),
@@ -192,8 +204,8 @@ const threadSteps = (context) => {
     step(["thread", "show", "<thread>", "--messages", "0", ...at]),
     step(["thread", "show", "<thread>", "--json", ...at]),
     step(["thread", "show", "nope", ...at]),
-    step(["thread", "list", ...at], { cwd: project }),
-    step(["thread", "list", "--json", ...at], { cwd: project }),
+    step(["thread", "list", ...at], { cwd: project, unordered: true }),
+    step(["thread", "list", "--json", ...at], { cwd: project, unordered: true }),
   ];
 };
 

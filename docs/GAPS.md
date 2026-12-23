@@ -23,6 +23,23 @@
 - **Log lines** name fiber 2 always, and an error's JavaScript stack and `[cause]` block are not printed.
 - **Automatic port under WSL** does not ask Windows which ports it uses.
 - **Command wording** assumes a standalone program: a copy started by `npx`, `pnpm dlx` or `bunx` is not recognized.
+- **`__claude-history` and `__speech-worker`** are refused. They are helpers the TypeScript server starts for itself (the Claude
+  SDK's history functions, a speech model in a worker process); this server does not start them.
+- **`__speech-worker --help`** prints help; the TypeScript CLI run from source fails on it.
+
+## service, update and storage (cli, lifecycle, service, storage)
+
+A native binary is not an npm package, so what "a release" is differs:
+
+- An update downloads `<base>/v<version>/t3-<version>-<platform>.tar.gz`, checks it against that release's `SHA256SUMS` and
+  unpacks one executable, `t3`, into `runtime/versions/<version>/`. That is the layout of the TypeScript project's own
+  standalone archives, and the default base is that project's GitHub releases. **No native releases are published**, so an
+  update from the default base installs the TypeScript server. Until native archives exist, set `T3CODE_RELEASE_BASE_URL`
+  to where they are. Needs a release job that builds and uploads them.
+- The version of a track is still looked up in the npm registry (`t3@latest`, `t3@nightly`), which names TypeScript releases.
+- `t3 install` puts the running standalone binary on PATH as TypeScript does. There is no offer to install on a first run:
+  that belongs to `npx`, `pnpm dlx` and `bunx`.
+- macOS and Windows: the service commands, the launcher and reclaim were only run on Linux.
 
 ## agentproc
 

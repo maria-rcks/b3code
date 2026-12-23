@@ -102,6 +102,28 @@ try {
   const before = s.pid; s = await serving(own, before);
   check("service restart", s !== undefined && /^Restarted the T3 Code service on t3@/.test(r.out), r.out.trim());
 
+  // ---- Settings' Reclaim: a database from an old server that only grows.
+  {
+    const { DatabaseSync } = await import("node:sqlite");
+    const { connect } = await import("./rpc.mjs");
+    const file = path.join(base, "userdata/statev2.sqlite");
+    await systemctl("stop", "t3code.service");
+    const db = new DatabaseSync(file);
+    db.exec("PRAGMA auto_vacuum = NONE; VACUUM; CREATE TABLE junk(x); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) INSERT INTO junk SELECT zeroblob(1000000) FROM n; DROP TABLE junk;");
+    db.close();
+    const big = fs.statSync(file).size;
+    await systemctl("start", "t3code.service");
+    s = await serving(own, s.pid);
+    const paired = await call(t3, ["auth", "pairing", "create", "--json"]);
+    const rpc = await connect(s.origin, /"credential": ?"([^"]+)"/.exec(paired.out)?.[1] ?? paired.out);
+    const exit = await rpc.call("server.reclaimDatabaseSpace", {});
+    const was = s.pid; s = await serving(own, was);
+    const after = new DatabaseSync(file, { readOnly: true });
+    const vacuum = after.prepare("PRAGMA auto_vacuum").get().auto_vacuum;
+    after.close();
+    check("reclaim restarts the server and shrinks the database", exit._tag === "Success" && s !== undefined && vacuum === 2 && fs.statSync(file).size < big / 10, `${JSON.stringify(exit)} ${big} -> ${fs.statSync(file).size} auto_vacuum ${vacuum}`);
+  }
+
   r = await call(t3, ["update", next(1)]); show(`update ${next(1)}`, r);
   check("without a terminal the service stays", r.code === 0 && runtimeState().pid === s.pid && fs.readFileSync(t3, "utf8").includes(`/${next(1)}/t3'`));
   show("service status", await call(t3, ["service", "status"]));
