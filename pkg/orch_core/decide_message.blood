@@ -1,7 +1,278 @@
+/// `message.dispatch`: what a message sent to a thread leads to. This file loads the thread, drops what
+/// came too late and brings the thread itself up to date; decide_message_mode.blood says how the message
+/// joins the thread's work, and decide_message_queue, _start and _transfer build the run.
+///
+/// Covers [[decide_message]], [[dispatch_message]], [[is_too_late]], [[touch_thread]].
 namespace orch_core
 
-priv fn decide_message(mut _d: db.Db, mut p: Plan, _c: contracts.OrchestrationV2ServerCommand) needs { Decides } fails { Refusal, db.SqlError } { fail unported(p) }
+priv fn decide_message(mut d: db.Db, mut p: Plan, command: contracts.OrchestrationV2ServerCommand) needs { Decides } fails { Refusal, db.SqlError } {
+    let .MessageDispatch(c) = command else { fail unported(p) }
+    let t = thread_row(mut d, p, c.thread_id.value)?
+    refuse_native_subagent(p, t)?
+    refuse_moved(p, t)?
+    let sent = without_guest(c)
+    if c.guest_message_id is .Some(g) {
+        let got = guest_model.decide_send(t, g.value, p.now.epoch_ms) catch { guest_model.Refused { message } => fail p.refuse(message) }
+        // With the message, so the share and the send commit together.
+        p.thread_event(.ThreadGuestShareUpdated, got.thread)
+        sent.text = got.text.clone()
+        sent.context = .Some(contracts.OrchestrationMessageContext { records: [], guest: .Some(got.guest.clone()) })
+    }
+    dispatch_message(mut d, mut p, sent)?
+    if t.lineage.relationship_to_parent is .Some(.Subagent) { record_subagent_followup(mut d, mut p, sent)? }
+}
+
+/// Guest attribution comes only from sending a guest's message; a client cannot claim it.
+priv fn without_guest(c: contracts.OrchestrationV2CommandMessageDispatch) -> contracts.OrchestrationV2CommandMessageDispatch {
+    let out = c.clone()
+    if out.context is .Some(x) && x.guest.is_some() { out.context = .Some(contracts.OrchestrationMessageContext { guest: .None, ..x.clone() }) }
+    out
+}
 
 /// `dispatchMessage`. `thread.create` with a first message and a workspace handoff's continuation send
 /// through it too.
-priv fn dispatch_message(mut _d: db.Db, mut p: Plan, _c: contracts.OrchestrationV2CommandMessageDispatch) needs { Decides } fails { Refusal, db.SqlError } { fail unported(p) }
+priv fn dispatch_message(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandMessageDispatch) needs { Decides } fails { Refusal, db.SqlError } {
+    ensure_input_fits(p, c.text)?
+    let id = c.thread_id.value.clone()
+    let all = command_projection(mut d, p, id, rows_for(c))?
+    if is_too_late(mut d, p, all, c)? {
+        keep_thread(mut p, all.thread)
+        return
+    }
+    // Another provider is handed what ran since it last saw the thread, which can be older than the
+    // recent runs: a switch reads the whole history.
+    let to: contracts.ModelSelection = c.model_selection.clone() ?? all.thread.model_selection.clone()
+    if find_provider_thread(all.provider_threads, all.thread.active_provider_thread_id) is .Some(t) && t.provider_instance_id != to.instance_id { all = command_projection(mut d, p, id, .None)? }
+    if c.manual_continuation_of_run_id is .Some(r) { ensure_resumable(p, all, c, r.value)? }
+    if c.usage_limit_continuation_of_run_id is .Some(r) && !limit_still_resumes(p, all, c, r.value) {
+        keep_limited_thread(mut p, all.thread, c, r.value)
+        return
+    }
+    if c.restart_continuation_of_run_id is .Some(r) && !restart_still_continues(mut d, all, r.value)? {
+        keep_thread(mut p, all.thread)
+        return
+    }
+    if c.idle_compaction == .Some(.BeforeCacheExpires) && is_busy(all) {
+        keep_thread(mut p, all.thread)
+        return
+    }
+    let task = continued_task(all, c)
+    touch_thread(mut d, mut p, mut all, c)?
+    let s = settle_mode(mut d, p, all, c, task)?
+    if s.mode.target() is .Some(run_id) {
+        steer_send(mut d, mut p, all, s, run_id)?
+        return
+    }
+    start_or_queue(mut d, mut p, all, s)?
+}
+
+// ---- rows --------------------------------------------------------------------------------------
+
+/// The runs a send looks at. An idle compaction looks for a delegated result under any old run.
+priv fn rows_for(c: contracts.OrchestrationV2CommandMessageDispatch) -> Option<orch_model.RecentRuns> {
+    if c.idle_compaction.is_some() { return .None }
+    let keep: Vec<str> = []
+    for r in [c.manual_continuation_of_run_id.clone(), c.restart_continuation_of_run_id.clone(), c.usage_limit_continuation_of_run_id.clone(), c.steer_follow_up_of_run_id.clone()] { if r is .Some(x) { keep.push(x.value.clone()) } }
+    if c.delegated_completion is .Some(x) { keep.push(x.parent_run_id.value.clone()) }
+    if Mode.of(c.dispatch_mode).target() is .Some(x) { keep.push(x) }
+    let plain = c.created_by is .User && c.dispatch_mode is .StartImmediately(_) && (c.delivery_intent is .None | .Some(.Auto)) && c.notification.is_none() && keep.is_empty()
+    .Some(orch_model.RecentRuns { keep_run_ids: keep, keep_message_id: .Some(c.message_id.value.clone()), omit_older_completed_runs: plain })
+}
+
+/// Rewrites the thread as it is, so a delivery that came too late gets an accepted receipt and is not
+/// tried again.
+priv fn keep_thread(mut p: Plan, t: contracts.OrchestrationV2AppThread) needs { std.sys.Random } {
+    let s = Scope { thread_id: t.id.clone(), occurred_at: p.now }
+    p.thread_changed(s, .ThreadMetadataUpdated, t)
+}
+
+// ---- deliveries that can come too late ---------------------------------------------------------
+
+priv fn is_put_away(t: contracts.OrchestrationV2AppThread) -> bool { t.archived_at.is_some() || t.deleted_at.is_some() }
+
+/// A steer whose run was stopped or that was sent elsewhere since, or a wake for a question that was
+/// answered.
+priv fn is_too_late(mut d: db.Db, p: Plan, all: contracts.OrchestrationV2ThreadProjection, c: contracts.OrchestrationV2CommandMessageDispatch) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    if c.steer_follow_up_of_run_id is .Some(source) {
+        if find_run(all.runs, source.value).is_none() || !(c.dispatch_mode is .QueueAfterActive(_)) || is_put_away(all.thread) { return true }
+        let .Some(m) = find_message(all.messages, c.message_id.value) else { return true }
+        if m.run_id != .Some(source.clone()) || stop_reached_run(mut d, all.thread.id.value, source.value)? { return true }
+    }
+    is_stale_question_wake(mut d, p, all, c.message_id.value, c.notification)?
+}
+
+priv fn ensure_resumable(p: Plan, all: contracts.OrchestrationV2ThreadProjection, c: contracts.OrchestrationV2CommandMessageDispatch, run_id: str) fails { Refusal } {
+    let ok: bool = false
+    if find_run(all.runs, run_id) is .Some(r) && c.dispatch_mode is .StartImmediately(_) {
+        let limited = root_failure(r, all.turn_items) is .Some(f) && f.class is .UsageLimit
+        ok = (r.status is .Interrupted || limited) && latest_executed_run(all.runs) is .Some(last) && last.id == r.id && !is_put_away(all.thread) && !has_pending_request(all.runtime_requests)
+    }
+    if !ok { fail p.refuse("This thread can no longer be resumed from that run.") }
+}
+
+priv fn is_asleep(t: contracts.OrchestrationV2AppThread, now: contracts.DateTime) -> bool { (t.snoozed_until ?? .None) is .Some(u) && u.epoch_ms > now.epoch_ms }
+
+/// The automatic resume after a usage limit is still the one that was planned, and its time has come.
+priv fn limit_still_resumes(p: Plan, all: contracts.OrchestrationV2ThreadProjection, c: contracts.OrchestrationV2CommandMessageDispatch, run_id: str) -> bool {
+    let t = all.thread
+    let .Some(run) = limit_blocked_run(all.runs, all.turn_items, .None) else { return false }
+    let .Some(failure) = root_failure(run, all.turn_items) else { return false }
+    let .Some(.Some(plan)) = t.limit_recovery else { return false }
+    let due = (try contracts.DateTime.parse(plan.reset_at)) is .Ok(at) && at.epoch_ms <= p.now.epoch_ms
+    run.id.value == run_id && shows_usage_limit(all) && plan.auto_resume && plan.request_id == c.usage_limit_recovery_request_id && plan.run_id == run.id && failure.reset_at == .Some(.Some(plan.reset_at.clone())) && due
+        && !is_put_away(t) && !(t.settled_override is .Some(.Settled)) && t.provider_instance_id == run.provider_instance_id && !has_pending_request(all.runtime_requests) && !is_asleep(t, p.now)
+}
+
+/// The thread as it is; asleep, the recovery takes this command's id so waking plans it again.
+priv fn keep_limited_thread(mut p: Plan, t: contracts.OrchestrationV2AppThread, c: contracts.OrchestrationV2CommandMessageDispatch, run_id: str) needs { std.sys.Random } {
+    let next = t.clone()
+    if (t.limit_recovery ?? .None) is .Some(r) && r.auto_resume && r.request_id == c.usage_limit_recovery_request_id && r.run_id.value == run_id && is_asleep(t, p.now) {
+        next.limit_recovery = .Some(.Some(contracts.OrchestrationV2LimitRecovery { request_id: .Some(c.command_id.clone()), ..r.clone() }))
+    }
+    keep_thread(mut p, next)
+}
+
+/// Whether the thread's list row shows a usage limit (`threadShellFromProjection(..).lastErrorClass`). T3
+/// Code's own idle compactions stay out of it unless they fail.
+priv fn shows_usage_limit(all: contracts.OrchestrationV2ThreadProjection) -> bool {
+    let error: Option<str> = .None
+    let newest: Option<i64> = .None
+    for s in all.provider_sessions {
+        if s.provider_instance_id != all.thread.provider_instance_id || (newest is .Some(n) && s.updated_at.epoch_ms <= n) { continue }
+        newest = .Some(s.updated_at.epoch_ms)
+        error = s.last_error.clone()
+    }
+    let shown: Vec<contracts.OrchestrationV2Run> = [r.clone() for r in all.runs if r.status is .Failed || !is_own_compaction(all.messages, r)]
+    if limit_blocked_run(shown, all.turn_items, error) is .Some(b) && shown.any({ r => r.ordinal > b.ordinal }) { return true }
+    let latest: Option<contracts.OrchestrationV2Run> = .None
+    for r in shown {
+        if is_held(r) || outlived_before_start(r, shown) || (latest is .Some(l) && r.ordinal <= l.ordinal) { continue }
+        latest = .Some(r.clone())
+    }
+    let .Some(run) = latest else { return false }
+    let .Some(failure) = root_failure(run, all.turn_items) else { return false }
+    failure.class is .UsageLimit && !(error is .Some(e) && e != failure.message)
+}
+
+priv fn is_own_compaction(messages: Vec<contracts.OrchestrationV2ConversationMessage>, r: contracts.OrchestrationV2Run) -> bool {
+    let .Some(m) = find_message(messages, r.user_message_id.value) else { return false }
+    // Servers before `idleCompaction` marked their own as agent-created.
+    is_compaction(m.text, m.attachments.len()) && (m.idle_compaction.is_some() || (m.created_by is .Agent && m.creation_source is .Server))
+}
+
+/// Steering a queued message cancels its run and hands the message to the earlier one, which outlives it
+/// and then presents as the latest.
+priv fn outlived_before_start(r: contracts.OrchestrationV2Run, all: Vec<contracts.OrchestrationV2Run>) -> bool {
+    if !(r.status is .Cancelled) || r.started_at.is_some() { return false }
+    let .Some(at) = r.completed_at else { return false }
+    for e in all {
+        if e.ordinal >= r.ordinal || e.status is .Queued { continue }
+        let .Some(end) = e.completed_at else { return true }
+        if end.epoch_ms >= at.epoch_ms { return true }
+    }
+    false
+}
+
+/// The continuation of a run a restart cut short: not once other work ran, or Stop reached it.
+priv fn restart_still_continues(mut d: db.Db, all: contracts.OrchestrationV2ThreadProjection, run_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let .Some(source) = find_run(all.runs, run_id) else { return false }
+    if !continues_after_restart(source, all.provider_turns) && !failed_before_prompt(source, all.provider_turns) { return false }
+    if is_put_away(all.thread) || all.thread.provider_instance_id != source.provider_instance_id { return false }
+    for r in all.runs { if r.id != source.id && !(r.status is .Queued) && !cancelled_before_start(r) && ran_after(r, source) { return false } }
+    !stop_reached_run(mut d, all.thread.id.value, run_id)?
+}
+
+/// `isRestartContinuationSource`: a run that ended but lost work its agent waited on, or one that was
+/// cancelled itself. Failed and interrupted turns never continue.
+pub fn continues_after_restart(r: contracts.OrchestrationV2Run, turns: Vec<contracts.OrchestrationV2ProviderTurn>) -> bool {
+    let lost: Vec<contracts.OrchestrationV2RestartCancelledBackgroundWork> = r.restart_cancelled_background_work.clone() ?? []
+    let turn_cancelled = turns.any({ t => t.run_attempt_id == r.active_attempt_id && t.status is .Cancelled })
+    if r.status is .Completed | .Waiting | .Cancelled && !lost.is_empty() && !turn_cancelled { return lost.any({ w => is_awaited_work(w) }) }
+    r.status is .Cancelled
+}
+
+/// `continuationFailedBeforePrompt`: its provider never took the prompt, so starting it again repeats
+/// nothing.
+pub fn failed_before_prompt(r: contracts.OrchestrationV2Run, turns: Vec<contracts.OrchestrationV2ProviderTurn>) -> bool {
+    r.status is .Failed && r.restart_continuation_of_run_id.is_some() && !turns.any({ t => t.run_attempt_id == r.active_attempt_id && !t.prompt_dropped })
+}
+
+/// A run, or a delegated result on its way, landed since the idle check: that turn refreshes the cache.
+priv fn is_busy(all: contracts.OrchestrationV2ThreadProjection) -> bool {
+    for r in all.runs {
+        if r.status is .Queued || is_active_run(r) { return true }
+        if r.delegated_completion is .Some(k) && k.disposition is .Open && k.delivery is .Some(x) && find_message(all.messages, x.message_id.value).is_none() { return true }
+    }
+    false
+}
+
+/// A run the thread queues for itself continues the task of the run that sent it.
+priv fn continued_task(all: contracts.OrchestrationV2ThreadProjection, c: contracts.OrchestrationV2CommandMessageDispatch) -> Option<contracts.NodeId> {
+    for r in all.runs {
+        let sender: bool = match c.restart_continuation_of_run_id { .Some(x) => r.id == x, .None => c.sender_thread_id == .Some(c.thread_id.clone()) && is_active_run(r) }
+        if sender { return r.delegated_task_id.clone() }
+    }
+    .None
+}
+
+// ---- the thread itself -------------------------------------------------------------------------
+
+priv fn change_thread(mut p: Plan, mut all: contracts.OrchestrationV2ThreadProjection, type_: contracts.OrchestrationV2DomainEventThreadArchivedType, next: contracts.OrchestrationV2AppThread) needs { std.sys.Random } {
+    p.thread_event(type_, next)
+    apply_to_projection(mut all, p.events[p.events.len() - 1])
+}
+
+/// A send starts the read watermark, ends a settlement and a snooze, and names an untitled thread.
+priv fn touch_thread(mut d: db.Db, mut p: Plan, mut all: contracts.OrchestrationV2ThreadProjection, c: contracts.OrchestrationV2CommandMessageDispatch) needs { Decides } fails { Refusal, db.SqlError } {
+    let now = p.now
+    let maintenance = is_maintenance(c.text, c.attachments.len())
+    // Null keeps imported history read. Just before now, so a completion in the same millisecond is unread.
+    if all.thread.last_visited_at.is_none() && !maintenance {
+        change_thread(mut p, mut all, .ThreadMetadataUpdated, contracts.OrchestrationV2AppThread { last_visited_at: .Some(contracts.DateTime { epoch_ms: now.epoch_ms - 1 }), ..all.thread.clone() })
+    }
+    if all.thread.settled_override is .Some(o) {
+        let since: Option<contracts.DateTime> = if o is .Active { all.thread.unsettled_at ?? .None } else { .Some(now) }
+        change_thread(mut p, mut all, .ThreadUnsettled, contracts.OrchestrationV2AppThread { settled_override: .None, settled_at: .None, unsettled_at: .Some(since), updated_at: now, ..all.thread.clone() })
+    }
+    // Wakes, delegated results and scheduled runs continue work the user already snoozed.
+    let automatic = c.notification.is_some() || c.delegated_completion.is_some() || c.scheduled_task_id.is_some()
+    if (all.thread.snoozed_until ?? .None).is_some() && !automatic {
+        change_thread(mut p, mut all, .ThreadUnsnoozed, contracts.OrchestrationV2AppThread { snoozed_until: .Some(.None), snoozed_at: .Some(.None), updated_at: now, ..all.thread.clone() })
+    }
+    if maintenance || !needs_title(mut d, p, all, c)? { return }
+    change_thread(mut p, mut all, .ThreadMetadataUpdated, contracts.OrchestrationV2AppThread {
+        title: c.title_seed.clone() ?? all.thread.title.clone(), title_regeneration: .Some(.Some(contracts.OrchestrationV2AppThreadTitleRegeneration { request_id: c.command_id.clone(), started_at: now })), updated_at: now, ..all.thread.clone()
+    })
+    p.own_effect("thread-title.generate", c.thread_id.value, .ThreadTitleGenerate(contracts.OrchestrationEffectRequestV2ThreadTitleGenerate { kind: .Initial(contracts.OrchestrationEffectRequestV2ThreadTitleGenerateKindInitial { message_id: c.message_id.clone() }) }))
+}
+
+/// The first real message names the thread, unless someone already did. One that opened with `/compact`
+/// was titled after it.
+priv fn needs_title(mut d: db.Db, p: Plan, all: contracts.OrchestrationV2ThreadProjection, c: contracts.OrchestrationV2CommandMessageDispatch) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    if c.title_seed is .Some(seed) && !is_titled(all.thread, seed) && message_count(mut d, c.thread_id.value)? == 0 { return true }
+    if !(c.created_by is .User) || all.thread.title_renamed == .Some(true) { return false }
+    let loaded_users: Vec<contracts.OrchestrationV2ConversationMessage> = [m.clone() for m in all.messages if m.role is .User]
+    if loaded_users.any({ m => !is_maintenance_message(m) }) { return false }
+    for x in all.turn_items { if x is .UserMessage(m) && !is_maintenance(m.text, m.attachments.len()) { return false } }
+    // The recent runs can hold only a `/compact` while an older prompt exists. A thread this command
+    // creates has no stored messages yet.
+    let stored: Vec<contracts.OrchestrationV2ConversationMessage> = match records(mut d, c.thread_id.value, [.Messages], orch_model.Filter { message_roles: .Some(["user"]) })? { .Some(rows) => rows.messages.clone(), .None => [] }
+    !(stored.is_empty() && loaded_users.is_empty()) && !stored.any({ m => !is_maintenance_message(m) })
+}
+
+/// `hasTitleSetBeforeFirstMessage`: clients seed a thread with its first message, and empty ones start as
+/// "New thread" or an agent's placeholder. A fork's first message replaces its title, so only a rename
+/// keeps that.
+priv fn is_titled(t: contracts.OrchestrationV2AppThread, seed: str) -> bool {
+    if t.title_renamed == .Some(true) { return true }
+    let title: str = contracts.trim_js(t.title).to_owned()
+    t.forked_from.is_none() && t.lineage.side_chat != .Some(true) && !title.is_empty() && title != "New thread" && !is_placeholder_title(title) && title != contracts.trim_js(seed).to_owned()
+}
+
+/// `/ thread \d+$/`
+priv fn is_placeholder_title(title: str) -> bool {
+    let at = title.len()
+    while at > 0 && contracts.is_digit(title.byte(at - 1)) { at -= 1 }
+    let head: view str = title[0..at]
+    at < title.len() && head.ends_with(" thread ")
+}

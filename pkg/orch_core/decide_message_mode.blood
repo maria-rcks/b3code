@@ -1,0 +1,242 @@
+/// How a sent message joins what its thread is doing: starts now, waits in the queue, steers the running
+/// turn or restarts it. The rules apply in order, each to what the one before it decided.
+///
+/// Covers [[settle_mode]], [[Sending]], [[steer_send]].
+namespace orch_core
+
+/// A queued run that goes first and stops the run in its way.
+priv struct StopFirst { run_id: str, reason: str, skips_held_queue: bool = false }
+
+/// The decided send: what every way of delivering it needs.
+priv struct Sending {
+    c: contracts.OrchestrationV2CommandMessageDispatch,
+    mode: Mode,
+    model_selection: contracts.ModelSelection,
+    fresh: bool = false,
+    completion: Option<contracts.OrchestrationV2ConversationMessageDelegatedCompletion> = .None,
+    notification: Option<contracts.OrchestrationV2Notification> = .None,
+    text: str,
+    output_schema: Option<Map<str, contracts.Json>> = .None,
+    /// The delegated task this run continues.
+    task: Option<contracts.NodeId> = .None,
+    stop: Option<StopFirst> = .None,
+    /// The run that takes this message as a steer once its turn runs.
+    park_for: Option<contracts.RunId> = .None,
+    /// The plan this message carries out.
+    plan: Option<contracts.OrchestrationV2PlanArtifactProposedPlan> = .None,
+    /// Runs on the thread's pick when it starts, not on a copy from now.
+    follows_thread: bool = false,
+}
+
+/// The message as it is stored, without its run.
+priv fn Sending.message(s: Sending, now: contracts.DateTime) -> contracts.OrchestrationV2ConversationMessage {
+    let c = s.c
+    contracts.OrchestrationV2ConversationMessage {
+        created_by: c.created_by, creation_source: c.creation_source, scheduled_task_id: c.scheduled_task_id.clone(), sender_thread_id: c.sender_thread_id.clone(), linked_sender: c.linked_sender.clone(), idle_compaction: c.idle_compaction,
+        follows_thread_selection: s.follows_thread, id: c.message_id.clone(), thread_id: c.thread_id.clone(), run_id: .None, node_id: .None, role: .User, text: s.text.clone(), context: c.context.clone(), attachments: c.attachments.clone(),
+        streaming: false, created_at: now, updated_at: now, delegated_completion: s.completion.clone(), notification: s.notification.clone(),
+    }
+}
+
+priv fn settle_mode(mut d: db.Db, p: Plan, all: contracts.OrchestrationV2ThreadProjection, c: contracts.OrchestrationV2CommandMessageDispatch, task: Option<contracts.NodeId>) -> Sending needs { Decides } fails { Refusal, db.SqlError } {
+    let files = c.attachments.len()
+    let selection: contracts.ModelSelection = c.model_selection.clone() ?? all.thread.model_selection.clone()
+    let goal = parse_goal(c.text, files)
+    if goal.is_some() && goal_driver(p, selection.instance_id.value)?.is_none() { goal = .None }
+    let s = Sending { c: c.clone(), mode: joining_mode(mut d, all, c, goal.is_some())?, model_selection: selection, fresh: c.fresh_context == .Some(true), text: c.text.clone(), task }
+    s.output_schema = asked_output(p, all, c)?
+    // A result is asked of one whole turn, so a send that declares one never joins a running turn.
+    if (s.fresh || c.output_schema.is_some()) && s.mode.target().is_some() { s.mode = .Queue }
+    if goal is .Some(g) { place_goal(mut d, all, mut s, g)? }
+    ensure_delivery_allowed(p, all, mut s)?
+    if c.model_selection.is_some() { wait_to_switch(mut d, p, all, mut s)? }
+    queue_restart(mut d, all, mut s)?
+    if takes_as_steer(mut d, p, all, s)? is .Some(run_id) { s.mode = .Steer { run_id } }
+    if c.manual_continuation_of_run_id.is_some() {
+        s.notification = .Some(contracts.OrchestrationV2Notification { source: .System(contracts.OrchestrationV2NotificationSourceSystem {}), outcome: .Updated, summary: "Resumed thread" })
+        s.text = ""
+    } else {
+        s.notification = c.notification.clone()
+        if s.completion is .Some(k) { s.text = wake_detail(k.task_ids, all.subagents) }
+    }
+    s.plan = source_plan(mut d, p, all, c)?
+    park_steer(mut d, p, all, mut s)?
+    s
+}
+
+/// What the sender asked for, held against the state of the run it aims at.
+priv fn joining_mode(mut d: db.Db, all: contracts.OrchestrationV2ThreadProjection, c: contracts.OrchestrationV2CommandMessageDispatch, is_goal: bool) -> Mode needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let asked = Mode.of(c.dispatch_mode)
+    // A goal command keeps the run it was sent at; place_goal queues it.
+    let mode = if is_goal { resolve_dispatch_intent(all, asked, c.delivery_intent) } else { resolve_message_dispatch(all, asked, c.delivery_intent, c.text, c.attachments.len()) }
+    let .Some(run_id) = mode.target() else { return mode }
+    if find_run(all.runs, run_id) is .Some(r) && is_past_steering(all, r, mode is .Restart { .. }) { return .Start }
+    let automatic = c.delivery_intent == .Some(.Auto)
+    let stopping = stop_reached_run(mut d, all.thread.id.value, run_id)?
+    // Stop leaves the run reading as running until its provider stops. A plain send in that window waits
+    // behind the stopped queue; an explicit steer still fails, and a restart has only its start left.
+    if automatic && stopping { return .Queue }
+    if automatic && c.created_by is .Agent && has_own_queued(mut d, all, c)? { return .Queue }
+    if mode is .Restart { .. } && stopping { return .Start }
+    mode
+}
+
+/// The client may still show a running turn while its end is being stored: a steer that is too late
+/// becomes a turn of its own.
+priv fn is_past_steering(all: contracts.OrchestrationV2ThreadProjection, r: contracts.OrchestrationV2Run, restart: bool) -> bool {
+    if r.status is .Completed || (restart && !is_active_run(r)) { return true }
+    if !(r.status is .Running | .Waiting) { return false }
+    let own: Vec<contracts.OrchestrationV2ProviderTurn> = [t.clone() for t in all.provider_turns if r.root_node_id == .Some(t.node_id.clone())]
+    let .Some(t) = latest_turn_for_attempt(own, r.active_attempt_id) else { return false }
+    t.status is .Completed || (restart && !(t.status is .Pending | .Running))
+}
+
+/// An agent's message must not overtake its own earlier one that still waits, such as behind `/compact`.
+/// One it queued as a later turn on purpose is no such barrier.
+priv fn has_own_queued(mut d: db.Db, all: contracts.OrchestrationV2ThreadProjection, c: contracts.OrchestrationV2CommandMessageDispatch) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let ids: Vec<str> = [r.user_message_id.value.clone() for r in all.runs if r.status is .Queued && !is_held_run(r) && !r.explicit_queue]
+    if ids.is_empty() { return false }
+    let .Some(rows) = records(mut d, all.thread.id.value, [.Messages], orch_model.Filter { message_ids: .Some(ids) })? else { return false }
+    rows.messages.any({ m => m.created_by is .Agent && m.sender_thread_id == c.sender_thread_id })
+}
+
+/// A run that continues one cut short still owes that run's result.
+priv fn asked_output(p: Plan, all: contracts.OrchestrationV2ThreadProjection, c: contracts.OrchestrationV2CommandMessageDispatch) -> Option<Map<str, contracts.Json>> fails { Refusal } {
+    if c.output_schema is .Some(schema) {
+        if output_request_problem(schema, c.text, c.attachments.len()) is .Some(problem) { fail p.refuse(problem) }
+        return .Some(schema.clone())
+    }
+    for r in [c.restart_continuation_of_run_id.clone(), c.usage_limit_continuation_of_run_id.clone(), c.manual_continuation_of_run_id.clone()] {
+        let .Some(id) = r else { continue }
+        return match find_run(all.runs, id.value) { .Some(run) => run.output_schema.clone(), .None => .None }
+    }
+    .None
+}
+
+/// A goal command never joins a running turn. One that starts or ends goal work stops the run and goes
+/// first in the queue; the rest wait. A send that asked to be queued only queues, and a run that is only
+/// finishing or running background work is never stopped.
+priv fn place_goal(mut d: db.Db, all: contracts.OrchestrationV2ThreadProjection, mut s: Sending, goal: Goal) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let at: Option<contracts.OrchestrationV2Run> = .None
+    if s.mode.target() is .Some(id) { at = find_run(all.runs, id) } else if s.mode is .Queue && s.c.delivery_intent.is_some() { for r in all.runs { if is_live_run(r) { at = .Some(r.clone()) } } }
+    let .Some(run) = at else { return }
+    let status: Option<contracts.OrchestrationV2ProviderGoalStatus> = .None
+    if find_provider_thread(all.provider_threads, run.provider_thread_id) is .Some(t) && t.goal is .Some(g) { status = .Some(g.status) }
+    if is_live_run(run) && goal_stops_active_run(goal, status) && !runs_maintenance(all, run) && !stop_reached_run(mut d, all.thread.id.value, run.id.value)? {
+        s.stop = .Some(StopFirst { run_id: run.id.value.clone(), reason: "Stopped to apply /goal" })
+    }
+    s.mode = .Queue
+}
+
+priv fn runs_maintenance(all: contracts.OrchestrationV2ThreadProjection, r: contracts.OrchestrationV2Run) -> bool { find_message(all.messages, r.user_message_id.value) is .Some(m) && is_maintenance_message(m) }
+
+/// Notifications and delegated results come from the server, through the queue. A result must still be the
+/// one its parent run is waiting to hand over.
+priv fn ensure_delivery_allowed(p: Plan, all: contracts.OrchestrationV2ThreadProjection, mut s: Sending) fails { Refusal } {
+    let c = s.c
+    if c.notification.is_some() {
+        let placed = s.mode is .Queue || (c.restart_continuation_of_run_id.is_some() && s.mode is .Start)
+        if !(c.created_by is .Agent) || !(c.creation_source is .Server | .Provider) || !placed { fail p.refuse("Notifications must be server- or provider-created queued messages.") }
+    }
+    let .Some(asked) = c.delegated_completion else { return }
+    if !(c.created_by is .Agent) || !(c.creation_source is .Server) || !(s.mode is .Queue) { fail p.refuse("Delegated completion delivery must be a server-created queued message.") }
+    let gone = p.refuse("Delegated completion delivery is no longer dispatchable.")
+    let parent = find_run(all.runs, asked.parent_run_id.value) ?? fail gone.clone()
+    let cohort = parent.delegated_completion.clone() ?? fail gone.clone()
+    let delivery = cohort.delivery.clone() ?? fail gone.clone()
+    let sent_before = find_message(all.messages, c.message_id.value).is_some() && c.steer_follow_up_of_run_id.is_none() && !is_undelivered_steer(all, c.message_id.value)
+    if !(cohort.disposition is .Open) || delivery.generation != asked.generation || delivery.message_id != c.message_id || sent_before { fail gone }
+    s.completion = .Some(contracts.OrchestrationV2ConversationMessageDelegatedCompletion { parent_run_id: asked.parent_run_id.clone(), generation: delivery.generation, task_ids: delivery.task_ids.clone() })
+}
+
+/// A steer that switches provider needs a new turn, which a provider that cannot restart its turn for new
+/// input takes after this one. Before the session starts, the adapter answers for it.
+priv fn wait_to_switch(mut d: db.Db, p: Plan, all: contracts.OrchestrationV2ThreadProjection, mut s: Sending) needs { Decides } fails { Refusal, db.SqlError } {
+    let .Steer { run_id } = s.mode else { return }
+    let .Some(run) = find_run(all.runs, run_id) else { return }
+    if !is_active_run(run) || run.provider_instance_id == s.model_selection.instance_id || stop_reached_run(mut d, all.thread.id.value, run_id)? { return }
+    let turns: contracts.OrchestrationV2TurnCapabilities = match turn_capabilities(all, run) {
+        .Some(t) => t
+        .None => adapter_capabilities(p, adapter_instance(p, run.provider_instance_id.value, .AsDispatch)?, .AsDispatch)?.turns
+    }
+    if switch_waits_for_turn(turns) { s.mode = .Queue }
+}
+
+/// A provider that can stop a turn but not restart it with new input runs a restart as the next turn:
+/// first in the queue, with the running turn stopped.
+priv fn queue_restart(mut d: db.Db, all: contracts.OrchestrationV2ThreadProjection, mut s: Sending) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let .Restart { run_id } = s.mode else { return }
+    if is_maintenance(s.c.text, s.c.attachments.len()) { return }
+    let .Some(run) = find_run(all.runs, run_id) else { return }
+    let .Some(turns) = turn_capabilities(all, run) else { return }
+    let as_next = run.status is .Running && turns.supports_interrupt && turns.supports_queued_messages && !turns.supports_steering_by_interrupt_restart
+    if !as_next || runs_maintenance(all, run) || stop_reached_run(mut d, all.thread.id.value, run_id)? { return }
+    // The restart replaces the stopped turn, so an older held queue does not hold it.
+    s.stop = .Some(StopFirst { run_id, reason: "Stopped to send a new message", skips_held_queue: true })
+    s.mode = .Queue
+}
+
+/// The run that takes a wake at once. Queued behind a long turn or a goal run, delegated results, task
+/// questions and command notices are never seen; the turn is never interrupted for one.
+priv fn takes_as_steer(mut d: db.Db, p: Plan, all: contracts.OrchestrationV2ThreadProjection, s: Sending) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let c = s.c
+    // A follow-up was declined by the active turn already, and steering refuses what reads like a command.
+    if s.fresh || c.steer_follow_up_of_run_id.is_some() || is_slash_command(c.text, c.attachments.len()) { return .None }
+    let command_notice = c.creation_source is .Server && c.notification is .Some(n) && n.source is .Command(_)
+    let wanted: bool = match s.completion {
+        .Some(k) => !k.task_ids.any({ id => !all.subagents.any({ t => t.id == id && t.completion_wake == .Some(.Always) }) })
+        .None => command_notice || (c.notification is .Some(n) && n.source is .DelegatedTask(_))
+    }
+    if !wanted { return .None }
+    let active: Option<contracts.OrchestrationV2Run> = .None
+    for r in all.runs { if active.is_none() && r.status is .Running { active = .Some(r.clone()) } }
+    let .Some(run) = active else { return .None }
+    if running_turn(all.provider_turns, run.active_attempt_id).is_none() || runs_maintenance(all, run) { return .None }
+    let .Some(thread) = find_provider_thread(all.provider_threads, run.provider_thread_id) else { return .None }
+    let .Some(session) = find_session(all.provider_sessions, thread.provider_session_id) else { return .None }
+    let pursues = thread.goal is .Some(g) && g.status is .Active
+    if (command_notice && !pursues) || !p.probes.live_sessions.contains(session.id.value) { return .None }
+    let turns = session.capabilities.turns
+    if !turns.supports_active_steering || turns.active_steering_interrupts_tools == .Some(true) || stop_reached_run(mut d, all.thread.id.value, run.id.value)? { return .None }
+    .Some(run.id.value.clone())
+}
+
+/// The proposed plan the message carries out: active, and of the same project.
+priv fn source_plan(mut d: db.Db, p: Plan, all: contracts.OrchestrationV2ThreadProjection, c: contracts.OrchestrationV2CommandMessageDispatch) -> Option<contracts.OrchestrationV2PlanArtifactProposedPlan> needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    let .Some(ref) = c.source_plan_ref else { return .None }
+    let source = thread_row(mut d, p, ref.thread_id.value)?
+    let stored: Option<contracts.OrchestrationV2PlanArtifact> = one_payload(mut d, "SELECT payload_json FROM orchestration_v2_projection_plans WHERE thread_id = ? AND plan_id = ?", [db.text(ref.thread_id.value), db.text(ref.plan_id.value)], "plan")?
+    let .Some(.ProposedPlan(plan)) = stored else { fail p.refuse("Proposed plan ${ref.plan_id.value} does not exist on thread ${ref.thread_id.value}.") }
+    if source.project_id != all.thread.project_id { fail p.refuse("Proposed plan ${ref.plan_id.value} belongs to a different project.") }
+    if !(plan.status is .Active) { fail p.refuse("Proposed plan ${plan.id.value} is not active.") }
+    .Some(plan.clone())
+}
+
+/// `completeSourcePlan`
+priv fn complete_plan(mut p: Plan, s: Sending) needs { std.sys.Random } {
+    let .Some(plan) = s.plan else { return }
+    let at = Scope { thread_id: plan.thread_id.clone(), run_id: plan.run_id.clone(), node_id: .Some(plan.node_id.clone()), occurred_at: p.now }
+    p.plan_updated(at, .ProposedPlan(contracts.OrchestrationV2PlanArtifactProposedPlan { status: .Completed, ..plan.clone() }))
+}
+
+/// A steer at a run whose turn does not run yet waits in the queue and is handed over when it does.
+priv fn park_steer(mut d: db.Db, p: Plan, all: contracts.OrchestrationV2ThreadProjection, mut s: Sending) needs { Decides } fails { Refusal, db.SqlError } {
+    let .Steer { run_id } = s.mode else { return }
+    let .Some(run) = find_run(all.runs, run_id) else { return }
+    let early = run.status is .Preparing | .Starting || (run.status is .Running && running_turn(all.provider_turns, run.active_attempt_id).is_none())
+    if !early || stop_reached_run(mut d, all.thread.id.value, run_id)? { return }
+    s.mode = .Queue
+    if may_not_park_steer(p) { return }
+    let at = adapter_instance(p, run.provider_instance_id.value, .AsDispatch)?
+    let _ = steering_execution(p, run.provider_instance_id.value, adapter_capabilities(p, at, .AsDispatch)?, false)?
+    ensure_steering_message(p, s.c.text, s.c.attachments.len())?
+    s.park_for = .Some(run.id.clone())
+}
+
+priv fn steer_send(mut d: db.Db, mut p: Plan, all: contracts.OrchestrationV2ThreadProjection, s: Sending, run_id: str) needs { Decides } fails { Refusal, db.SqlError } {
+    ensure_goal_supported(p, s.c.text, s.c.attachments.len(), s.model_selection.instance_id.value)?
+    let selection = s.model_selection.clone()
+    // A wake has no pick of its own: it joins on the turn's.
+    if s.completion.is_some() || s.notification.is_some() { if find_run(all.runs, run_id) is .Some(r) { selection = r.model_selection.clone() } }
+    steer_into_run(mut d, mut p, all, SteerMessage { message: s.message(p.now), target_run_id: run_id.clone(), model_selection: selection, force_restart: s.mode is .Restart { .. } })?
+}
