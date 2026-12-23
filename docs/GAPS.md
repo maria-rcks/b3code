@@ -384,14 +384,15 @@ Gaps in what is ported:
 - **Provider drivers.** The registry only lists what a `providers.Drivers` layer answers; any other instance shows as
   unavailable ("Driver 'x' is not registered in this build."). Cursor, OpenCode, Pi, Muse, Antigravity, Kiro,
   fx and ACP status probes are those packages' to add (docs/PROVIDERS.md).
-- **Maintenance.** `server.updateProvider` refuses: the install-ownership proof and update runners
-  (`providerMaintenanceRunner`, `maintenanceResolver`) are not ported, so snapshots carry no `versionAdvisory`,
-  `compatibilityAdvisory` or `updateState`, and `enableProviderUpdateChecks` does nothing.
+- **Maintenance.** `server.updateProvider` and version advisories cover codex, Claude, OpenCode and Pi. Missing: T3's
+  managed Codex and Antigravity updates, the winget and Chocolatey rules (Windows), fx/muse advisories, one shared
+  `npm outdated` run for several packages, live progress lines and draining running turns before an update
+  (`ProviderInstallationGate`, needs orch-run).
 - **Sign-in and installs.** `provider.auth.*`, `provider.install.*`, `provider.chatgpt.*` and reset credits are refused
   unless a driver implements them in `Drivers.handle`. `provider.chatgpt.handoff.subscribe` fails where TypeScript starts
   a flow. The provider credential store is not ported.
-- **Model manifest and usage limits.** `model-manifest.json`, `refreshModels`, account usage limits, usage limit
-  sources and the reset-credit coordinator are not ported; `modelCatalogOnly` and `limitsOnly` refreshes answer `[]`.
+- **Usage limits.** Usage limit sources are not ported; `limitsOnly` refreshes answer `[]`.
+- **Model manifest.** Claude's adapter block is checked by its driver only, which falls back to the bundled copy.
 - **Workspace snapshots** (`refreshProviders` with a `cwd`, per-project skills and commands) and
   `getProviderRuntimeModeLimits` (always empty) need driver support in the interface.
 - **Document text** extraction for attachments (`documentTextWorker.ts`: PDF and Office readers) is not ported.
@@ -404,8 +405,6 @@ Gaps in what is ported:
 - **Scopes of `server.updateSettings`.** The reactor requires `settings:write` before the payload rules run, so a
   session holding only `providers:manage` or `access:write` is refused where TypeScript accepts it.
 - **File watching** is a 250 ms read of both files, not inotify.
-- **Editors.** `availableEditors` is the Linux `PATH` check; the file manager needs `xdg-open` and a display, without
-  TypeScript's directory-handler probe.
 - **Schema messages.** Invalid keybinding entries and undecodable patches report shorter texts than Effect's.
 
 ## policy
