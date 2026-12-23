@@ -216,7 +216,8 @@ skips every `defer` and poisons each lock held, which for the bus or the databas
 newer standard library in blood-src has `std.rt.pool_live_drain`, which reports a task's trap to the scope that owns
 it; it depends on the same recovery. So a crash has to be cheap instead: commits are durable before they are
 acknowledged, `processes.ProviderProcesses` stops the agents a dead server left, and the service manager starts the next
-server. `harness/fuzz/crash.ts` proves the first two, `tools/service/e2e.mjs` the third.
+server about 5 s later, though not after a fifth crash within 300 s (`StartLimitBurst`, as in TypeScript's unit).
+`harness/fuzz/crash.ts` proves the first two, `tools/service/e2e.mjs` the third.
 
 ## 2. RPC and HTTP registration
 
