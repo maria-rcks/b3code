@@ -1,0 +1,223 @@
+# Architecture
+
+`t3-blood serve` is one process, one binary, a fixed set of threads and a registry of packages. A
+subsystem is a package that wraps four small service chains and adds one line to
+[`pkg/server/registry.blood`](../pkg/server/registry.blood). Start from
+[`pkg/example`](../pkg/example/notes.blood): it is compiled and tested, and every snippet here is
+from it.
+
+## Packages
+
+| Package | Holds |
+|---|---|
+| `core` | config and paths, ids, timestamps, the event bus, background loops, short commands, secrets, contributions |
+| `rpc` | Effect RPC's protocol, the socket reactor, the method registry, scopes per method |
+| `web` | the HTTP route registry and the contract's error bodies |
+| `store` | the database pool |
+| `auth` | pairing, sessions, tickets, and the checks routes use |
+| `environment` | descriptor, lifecycle events, server config |
+| `server` | command line, startup, shutdown, the registry |
+| `db_interim` | stand-in for `db` ([DB.md](DB.md)); goes away when `db` lands |
+| `example` | the template; not in the registry |
+
+Dependencies point one way: `core` <- `rpc` <- `web` <- `auth` <- `environment` <- `server`, and
+subsystems sit between `auth` and `server`. New packages go in `pkg/<name>` and are picked up by
+the workspace glob; packages at the top level are listed in `workspace.blood`.
+
+## Adding a subsystem
+
+1. Copy `pkg/example`, rename it, and declare in `package.blood` the packages it uses. Every
+   `Dep` on a workspace package repeats that package's `caps`, or the build says a package
+   "hands X the capability Y it may not reach".
+2. Export `pub bundle Live = { Thing.Live, Thing.Rpc, Thing.Http, Thing.Loops }`, leaving out what
+   it does not have.
+3. Add `thing.Live,` to `Packages` in `registry.blood` and a `Dep` to `pkg/server/package.blood`.
+
+That is the whole wiring. The four chains work the same way: a layer wraps the one below it,
+handles its own names and passes the rest on.
+
+| Chain | For |
+|---|---|
+| `rpc.Methods` | RPC methods |
+| `web.Routes` | HTTP routes |
+| `core.Loops` | background work |
+| `core.Contrib` | fields of the server config, capability flags, config events |
+
+```blood
+pub layer Notes.Rpc: rpc.Methods needs { rpc.Methods, Notes, core.Bus } {
+    fn list(mut out: rpc.Table) {
+        out.unary("example.add", .Fast)
+        out.stream("example.tail", .Fast, 8)
+        rpc.Methods.list(mut out)
+    }
+    fn call(c: rpc.Call) -> rpc.Exit {
+        match c.method {
+            "example.add" => add(c)
+            _ => rpc.Methods.call(c)
+        }
+    }
+    ...
+}
+```
+
+Before a method runs, the reactor has checked the session's scope for it against
+`pkg/rpc/scopes.blood`, generated from `RpcAuthorization.ts`. A check that depends on the payload is
+the handler's: `c.require("providers:manage")`. A method of the contract nobody registered answers
+with a defect naming it, and the log says so.
+
+Set a capability flag in `Contrib.capabilities` only when the feature works. Clients hide what is
+not advertised, which is the honest form of "not ported yet".
+
+## 1. Concurrency
+
+| Threads | Work | May block |
+|---|---|---|
+| 1 HTTP reactor (main) | `pkg/http`: accept, parse, write, `/ws` upgrades | no |
+| 1 socket reactor | every WebSocket: frames, acks, scopes, heartbeats | no |
+| 6 fast workers | RPC methods in lane `.Fast`: memory and database | milliseconds |
+| 24 slow workers | lane `.Slow`: child processes, network, big files | yes |
+| 8 HTTP workers | `web.Routes` handlers | yes |
+| 1 + loops | `core.Loops` | yes |
+
+Nothing is per connection. Idle threads are parked; the server holds about 17 MB at rest.
+
+**The bus** (`core.Bus`) carries everything from threads that work to clients that watch. Each RPC
+request owns a feed, a bounded queue the socket reactor drains as the client acknowledges chunks.
+
+- A stream **fed by events** follows a topic, pushes its snapshot, and skips what the snapshot
+  covers. Follow before you read, or a change in between is lost:
+
+  ```blood
+  core.Bus.follow(c.feed, TOPIC)
+  for r in Notes.after(0)? { c.push(r.1); core.Bus.skip_through(c.feed, r.0.to_u64()) }
+  .Open
+  ```
+
+- A stream **woken by events** watches a topic, and `pull` builds the next values from the
+  database when the topic fired and the client has room. Its position lives in the feed's memo. Use
+  this for anything large or per client, threads above all: a slow client costs a position, not a
+  queue.
+- An event is encoded once and copied to its subscribers. If clients need different shapes,
+  publish to different topics and let `open` pick.
+- `Bus.listeners(topic)` is `0` when nobody watches: skip the work.
+- A feed over 64 MB closes its connection. The client reconnects and gets a new snapshot.
+
+**Loops.** `Loop { name, every_ms }` repeats and never overlaps itself; `every_ms: 0` runs once and
+may live as long as the server. Start one at run time with `core.Spawner.start("thing.session", id)`
+(list it with `on_demand: true`). A long-lived loop holds a thread: one per provider session is
+fine, one per client is not. Shutdown cancels the loops' task scope, so wait with
+`std.tasks.sleep(d)?` or a timeout and stop when it fails.
+
+**Child processes.** `core.run` is for commands that end: it captures output, kills the child on
+timeout, on too much output, or when the request it was given (`cancel: .Some(c.feed)`) is
+cancelled. A CLI that lives as long as a session is `agentproc`'s: one loop owns the `Proc`, polls
+its `watches()`, and publishes what it reads to a topic.
+
+**Cancellation.** A client's interrupt or disconnect closes the request's feed at once. The worker
+notices through `c.cancelled()`, or because `c.push` answered `false`; check it in long work.
+
+**Traps** (`v[i]` out of range, overflow, a failed `assert`) end the process. Data from outside goes
+through `get_view`, `checked_add` and typed failures.
+
+## 2. RPC and HTTP registration
+
+Above. HTTP handlers return an `http.Outcome`, so server-sent events, streamed bodies and proxying
+are `pkg/http`'s own. `auth.require(req, scope)` gives the session or the response to send. A route
+asks for a bigger body with `max_body` (up to 64 MB). The `/ws` upgrade is the only check that
+touches the database on a reactor thread: one indexed read, because `pkg/http` cannot upgrade from
+a worker.
+
+## 3. Services
+
+Every service is a `shareable service`, because workers call it from other threads. That means its
+layers may need only shareable services: no `std.sys.Env`, use `core.Config.env(name)`. State is
+`std.sync.Shared<std.sync.Mutex<T>>` in a `let` step.
+
+Tests replace what they do not test:
+
+```blood
+provide { std.sys.Host, core.Bus.Live, Notes.Broken, rpc.Methods.None, Notes.Rpc } {
+    assert rpc.Methods.call(call("example.add", ...)) == .Fail { json: ... }
+}
+```
+
+Compiler rules that cost time:
+
+- A `let` step in a layer is one call without nested calls; put the rest in a function.
+- A closure can hold neither another closure nor a `return`. Give `store.write` a block that calls
+  one named function.
+- In one function, a second loop that forks into the same linear `Vec` fails to build
+  (`UseUninit`), though `blood check` passes. Fork from a helper with its own scope.
+- `view str` in a `const` passes `blood check` and fails `blood build`. Use `str`.
+- `blood check` does not find everything `blood build server.main` does. Build before you push.
+
+## 4. Database
+
+[DB.md](DB.md) is the interface; `store` lends connections:
+
+```blood
+let rows = store.read { mut d => select_after(mut d, rowid)? }?
+store.write { mut d => insert(mut d, note)? }?
+```
+
+There is one writer. `write` runs its block in `BEGIN IMMEDIATE`, commits when it returns and rolls
+back when it fails, so read, decide and write in one block. Publish events after `write` returns.
+Never call `read`, `write`, a process or the network inside a block. Eight readers serve `read`.
+
+`store.Store.Open` migrates before anything else starts. Name `db`, never `bsqlite`.
+
+## 5. Wire conventions
+
+- **Errors.** A method's error union is an enum with `@std.Json(tag: "_tag")`, one variant per
+  tagged error, returned with `rpc.Exit.fail(e)`. What the contract has no error for is
+  `.Die { message }`. Messages are fixed text; causes go to the log. A payload that does not decode
+  is a defect, as in `RpcServer`.
+- **Names.** `@std.Json(rename_all: "camelCase")` on a struct. On an enum it renames the variants, so
+  fields inside a variant need their own `rename`.
+- **Null or absent.** `Schema.NullOr` is `Option<T>`; `Schema.optional` is `Option<T>` with
+  `omit_empty`. `Schema.Void` is `null` (`rpc.Exit.void()`).
+- **Time.** `core.iso(ms)` writes what `toISOString()` writes, always three digits; the database
+  compares these as text. `core.now_ms()` is `Date.now()`.
+- **Ids** are `str`. Brands add nothing on the wire; the contract's checks run when decoding.
+- **Already JSON?** Use `.Ok { json }`, `c.push_json` and `web.json`; do not decode to encode again.
+- **Client capabilities** in the socket's URL are `c.param("clientCapabilities")`.
+
+## 6. Contract types
+
+`contracts` generates types and codecs from `packages/contracts`. Until it lands, declare the few
+you need as private structs in the file that uses them, as `pkg/auth/http.blood` does, and replace
+them later. Do not start a second shared set.
+
+## Build times
+
+On the 8-core VM, Blood 0.0.19:
+
+| | |
+|---|---|
+| `blood check`, nothing cached | 13 s |
+| `blood check` after an edit in `core` / in a leaf | 1.5 s / 0.1 s |
+| `blood build server.main`, nothing cached | 37 s |
+| `blood build server.main` after an edit in `core` / in a leaf | 5.7 s / 5.9 s |
+| the same with `--dev`, after an edit in a leaf | 3.6 s (7 s cold) |
+
+An incremental build costs about the same wherever the edit is, because linking and the root's own
+code dominate. Building with an unchanged tree takes 0.1 s.
+
+- Work with `blood test pkg/<yours>`; it checks only what the tests reach.
+- One package per subsystem, several files of a few hundred lines. Split a package when two people
+  would edit it at once, not by size.
+- `core` and `rpc` are under everything: keep them small and their public names stable. A type two
+  subsystems share belongs to the one that owns it, not to `core`.
+
+## Running it
+
+```sh
+blood pkg lock                                  # once per checkout, and after a manifest change
+blood check && blood test pkg/<yours>
+blood build server.main -o /tmp/t3-blood
+/tmp/t3-blood serve --base-dir /tmp/home --port 4802 --static-dir ~/web ~/project
+```
+
+`tools/slice.ts` drives a running server with the unmodified TypeScript client; its first lines say
+how to run it. `tools/raw.mjs` prints raw frames, for comparing an answer with the TypeScript
+server's byte for byte.

@@ -1,0 +1,119 @@
+/// The HTTP front on `pkg/http`'s reactor. Every registered route runs on the HTTP worker pool; only
+/// the `/ws` upgrade is answered on the reactor thread, because an upgrade cannot leave it. That
+/// check is one indexed read on a read connection.
+///
+/// Covers [[Front]], [[Handlers]].
+namespace server
+
+const WS_ROUTE: u32 = 0
+const STATIC_ROUTE: u32 = 1
+const INDEX_ROUTE: u32 = 2
+const FIRST_ROUTE: u32 = 3
+/// The largest `max_body` a route may ask for.
+pub const MAX_BODY: u64 = 67_108_864
+
+pub fn route_table() -> web.Table needs { web.Routes } {
+    let t = web.Table.new()
+    web.Routes.list(mut t)
+    t
+}
+
+/// Route names by router id.
+pub fn route_names(t: web.Table) -> Vec<str> {
+    let out: Vec<str> = ["ws", "static", "index"]
+    for r in t.routes() { out.push(r.name.clone()) }
+    out
+}
+
+priv struct Upgrading { session: core.Session, query: str }
+priv struct Upgrades { next: u64 = 1, waiting: Map<u64, Upgrading> }
+
+priv fn no_upgrades() -> std.sync.Shared<std.sync.Mutex<Upgrades>> { std.sync.Shared.new_mutex<Upgrades>(Upgrades { waiting: Map.new() }) }
+
+pub layer Front: http.Exchange needs { web.Routes, auth.Auth, rpc.Door, std.Log, std.sys.Random, std.sys.Net } {
+    let upgrades: std.sync.Shared<std.sync.Mutex<Upgrades>> = no_upgrades()
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/ws", WS_ROUTE)?
+        let table = route_table()
+        let id: u32 = FIRST_ROUTE
+        for r in table.routes() {
+            b.add_with_plan(r.method, r.pattern, id, .Worker { max_bytes: .Some(r.max_body) })?
+            id += 1
+        }
+        b.add_with_plan(.Get, "/", INDEX_ROUTE, .Worker { max_bytes: .Some(0) })?
+        b.add_with_plan(.Get, "/*path", STATIC_ROUTE, .Worker { max_bytes: .Some(0) })?
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        // Every API answer is readable cross-origin; credentials never travel that way.
+        if req.method() is .Options && req.header("access-control-request-method").is_some() {
+            return .Reply(http.Response.empty(204)
+                .with_header("access-control-allow-methods", "GET, POST, OPTIONS")
+                .with_header("access-control-allow-headers", "authorization,b3,traceparent,content-type,dpop,x-t3-orchestration-protocol")
+                .with_header("access-control-max-age", "600"))
+        }
+        .Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == WS_ROUTE { return ws_upgrade(req, upgrades) }
+        .Reply(http.unmatched_response(req) ?? http.Response.text(404, "Not Found"))
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        head.headers.set("access-control-allow-origin", "*") ?? ()
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let (_, fd, rx) = http.DetachedConn.into_raw(move detached)
+        match (std.sync.Shared.with_mutex(upgrades, { mut u => u.waiting.remove(flight.raw()) })) {
+            .Some(p) => rpc.Door.enter(rpc.Incoming { fd, rx: move rx, session: p.session.clone(), query: p.query.clone() }),
+            .None => {
+                let f = std.os.from_raw(fd)
+                std.sys.Net.close_quiet(move f)
+            }
+        }
+        .None
+    }
+}
+
+/// Checks the protocol, the ticket or session, and the handshake, in the TypeScript server's order.
+priv fn ws_upgrade(req: http.Request, upgrades: std.sync.Shared<std.sync.Mutex<Upgrades>>) -> http.Outcome needs { auth.Auth, std.Log, std.sys.Random } {
+    let spoken: str = web.query(req, "orchestrationProtocol") ?? req.header("x-t3-orchestration-protocol") ?? ""
+    if spoken != "${core.PROTOCOL_VERSION}" {
+        return .Reply(web.json(426, "{\"code\":\"orchestration_protocol_incompatible\",\"message\":\"Update this client to one that supports orchestration protocol ${core.PROTOCOL_VERSION}.\",\"orchestrationProtocolVersion\":${core.PROTOCOL_VERSION}}"))
+    }
+    let session: core.Session = match (try auth.authenticate_upgrade(req, "rpc")) {
+        .Ok(s) => s.clone(),
+        .Err(e) => return .Reply(auth.refusal(e, "internal_error")),
+    }
+    let accept = http.websocket_accept_key(req.header("sec-websocket-key") ?? "")
+    let wants = std.text.eq_ignore_ascii_case(req.header("upgrade") ?? "", "websocket")
+    if !wants || accept.is_empty() || req.header("sec-websocket-version") != .Some("13") {
+        return .Reply(http.Response.text(400, "Bad Request"))
+    }
+    let query = std.bytes.to_str(req.query()) ?? ""
+    let id = std.sync.Shared.with_mutex(upgrades, { mut u =>
+        let id = u.next
+        u.next += 1
+        u.waiting.insert(id, Upgrading { session: session.clone(), query: query.clone() })
+        id
+    })
+    let head = http.ResponseHead.new(101)
+    head.headers.set("upgrade", "websocket") ?? ()
+    head.headers.set("connection", "Upgrade") ?? ()
+    head.headers.set("sec-websocket-accept", accept) ?? ()
+    .Upgrade { head, flight: http.FlightId.new(id) }
+}
+
+/// Runs routes on the worker pool. `names` maps router ids to route names.
+pub layer Handlers(move names: Vec<str>): http.WorkerHandler needs { web.Routes, core.Config, std.sys.Fs } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == STATIC_ROUTE || meta.route_id == INDEX_ROUTE { return .Reply(static_file(req)) }
+        match names.get_cloned(meta.route_id.to_u64()) {
+            .Some(name) => web.Routes.handle(name, mut req)
+            .None => .Reply(http.Response.text(404, "Not Found"))
+        }
+    }
+}

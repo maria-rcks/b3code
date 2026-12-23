@@ -1,0 +1,127 @@
+/// Everything that runs while the server is up, inside one task scope:
+///
+/// | Thread | What it does |
+/// |---|---|
+/// | main | the HTTP reactor (`pkg/http`): accepts, parses, writes responses, upgrades `/ws` |
+/// | sockets | `rpc.serve_sockets`: every WebSocket |
+/// | fast, slow | `rpc.run_workers`: RPC methods |
+/// | http pool | `web.Routes` handlers |
+/// | loops | `core.run_loops` and the loops it runs |
+///
+/// Shutdown: SIGINT or SIGTERM drains HTTP, then sockets close, queues close, loops are cancelled
+/// and every thread is joined before the database closes.
+namespace server
+
+@derive(std.Json)
+priv struct RuntimeState {
+    version: u64 = 1,
+    pid: u64,
+    @std.Json(omit_empty) host: Option<str> = .None,
+    port: u64,
+    origin: str,
+    @std.Json(rename: "devUrl", omit_empty) dev_url: Option<str> = .None,
+    @std.Json(rename: "startedAt") started_at: str,
+    @std.Json(rename: "serverVersion") server_version: str,
+    @std.Json(rename: "managedPolicy") managed_policy: Option<str> = .None,
+    @std.Json(rename: "ownerId") owner_id: str,
+}
+
+/// The address a browser on this machine uses.
+pub fn local_origin(host: Option<str>, port: u64) -> str {
+    let h = host ?? "127.0.0.1"
+    "http://${if h == "0.0.0.0" { "127.0.0.1" } else { h }}:$port"
+}
+
+priv fn serve(addr: u32) needs { std.sys.Host, std.Log, std.tasks.Tasks, core.Config, core.Bus, core.Loops, core.Spawner, rpc.Queue, rpc.Door, rpc.Methods, rpc.Presence, web.Routes, auth.Auth, environment.Environment, environment.Lifecycle } fails { std.sys.IoError, http.WorkerLimitExceeded } {
+    let info = core.Config.info()
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let pool = http.WorkerPool.new(http.WorkerConfig {
+        workers: HTTP_WORKERS,
+        offload: http.OffloadOptions { max_in_flight: 256 },
+        max_response_bytes: 268_435_456,
+    })?
+    defer pool.release()
+    let (bound, handle) = http.BoundServer.bind(http.ServerConfig {
+        addr,
+        port: info.port,
+        config: http.Config { max_body: MAX_BODY, idle_ms: 95_000 },
+    })?
+    let stop = std.sync.WaitFlag.new()
+    let names = route_names(route_table())
+    provide { Handlers(move names), http.SseHub.None } {
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            tasks.push_linear(fork { pool.run() })
+            tasks.push_linear(fork { rpc.run_workers(.Fast, FAST_WORKERS) })
+            tasks.push_linear(fork { rpc.run_workers(.Slow, SLOW_WORKERS) })
+            tasks.push_linear(fork { sockets_task(handle) })
+            tasks.push_linear(fork { core.run_loops(stop) })
+            tasks.push_linear(fork { ready_task(handle) })
+            try {
+                provide { http.WorkerLane.FromPool(pool), http.PipeLane.None, http.Ticker.None, Front } { bound.run_on_signals(signals)? }
+            } catch {
+                http.RouteConflict.Duplicate { path, .. } => std.Log.error("two packages registered the same HTTP route", [std.log.Field.Str("path", path)]),
+                std.sys.IoError { path, .. } => std.Log.error("the HTTP server stopped", [std.log.Field.Str("path", path)]),
+                http.RouteConflict.InvalidPattern { path, reason, .. } => std.Log.error("an HTTP route is not valid", [std.log.Field.Str("path", path), std.log.Field.Str("reason", reason)]),
+                http.RouteConflict.AmbiguousParam { first_path, second_path, .. } => std.Log.error("two HTTP routes clash", [std.log.Field.Str("first", first_path), std.log.Field.Str("second", second_path)]),
+                http.RouteConflict.AmbiguousAffix { first_path, second_path, .. } => std.Log.error("two HTTP routes clash", [std.log.Field.Str("first", first_path), std.log.Field.Str("second", second_path)]),
+                _ => std.Log.error("the HTTP routes cannot be compiled"),
+            }
+            rpc.Door.stop()
+            rpc.Queue.close()
+            stop.notify_all()
+            pool.close()
+            Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+        }
+    }
+    std.sync.WaitFlag.close(move stop)
+    handle.release()
+    forget_runtime(info.paths.runtime_state)
+}
+
+/// Runs the socket reactor; without it no client can connect, so its failure ends the server.
+priv fn sockets_task(handle: http.ServerHandle) needs { rpc.Methods, rpc.Door, rpc.Queue, core.Bus, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let table = rpc.Table.new()
+    rpc.Methods.list(mut table)
+    if (try rpc.serve_sockets(move table)) is .Err(e) {
+        let why = e.kind.message()
+        std.Log.error("the socket reactor stopped", [std.log.Field.Str("error", why)])
+        handle.shutdown()
+    }
+}
+
+/// What follows once the port answers: the runtime record other tools find this server by, the
+/// lifecycle events, and the pairing details.
+priv fn ready_task(handle: http.ServerHandle) needs { core.Config, auth.Auth, environment.Environment, environment.Lifecycle, std.Log, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let info = core.Config.info()
+    let port = handle.port().to_u64()
+    let origin = local_origin(info.host, port)
+    let state = RuntimeState {
+        pid: std.sys.Process.pid().to_u64(),
+        host: info.host.clone(),
+        port,
+        origin: origin.clone(),
+        dev_url: info.dev_url.clone(),
+        started_at: core.now_iso(),
+        server_version: core.SERVER_VERSION,
+        owner_id: core.uuid(),
+    }
+    let temp = "${info.paths.runtime_state}.${core.uuid()}.tmp"
+    let kept = try {
+        core.secret_write(temp, "${std.json.encode<RuntimeState>(state)}\n")?
+        std.sys.Fs.rename(temp, info.paths.runtime_state)?
+    }
+    if kept is .Err(e) {
+        let why = e.kind.message()
+        std.Log.error("could not write the runtime record", [std.log.Field.Str("error", why)])
+    }
+    environment.announce()
+    match (try auth.Auth.startup_code()) {
+        .Ok(code) => say("T3 Code server is ready.\nConnection string: $origin\nToken: $code\nPairing URL: $origin/pair#token=$code\n\n"),
+        .Err(_) => std.Log.error("could not create the startup pairing code"),
+    }
+}
+
+/// Only this server's own record: the ownership lock is still held here.
+priv fn forget_runtime(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
