@@ -1,12 +1,12 @@
 #!/bin/bash
-# record.sh <t3code checkout with dependencies>: rewrites golden.json, queue.json and threads.json from the TypeScript
-# orchestrator. Adds a few files to the checkout while it runs and removes them again.
+# record.sh <t3code checkout with dependencies>: rewrites golden.json, queue.json, threads.json and stops.json from the
+# TypeScript orchestrator. Adds a few files to the checkout while it runs and removes them again.
 here=$(cd "$(dirname "$0")" && pwd)
 o2=$1/apps/server/src/orchestration-v2
-trap 'rm -f "$o2/decisions-record.test.ts" "$o2/decisions-scenarios.mjs" "$o2/decisions-threads.mjs" "$o2/testkit/DecisionsHarness.ts"' EXIT
+trap 'rm -f "$o2/decisions-record.test.ts" "$o2/decisions-scenarios.mjs" "$o2/decisions-threads.mjs" "$o2/decisions-stops.mjs" "$o2/testkit/DecisionsHarness.ts"' EXIT
 cp "$here/record.test.ts" "$o2/decisions-record.test.ts"
 cp "$here/scenarios.mjs" "$o2/decisions-scenarios.mjs"
-sed 's#"./scenarios.mjs"#"./decisions-scenarios.mjs"#' "$here/threads.mjs" > "$o2/decisions-threads.mjs"
+for set in threads stops; do sed 's#"./scenarios.mjs"#"./decisions-scenarios.mjs"#' "$here/$set.mjs" > "$o2/decisions-$set.mjs"; done
 # The replay harness with sessions that answer as live without a provider.
 python3 - "$o2/testkit/ProviderReplayHarness.ts" "$o2/testkit/DecisionsHarness.ts" <<'P'
 import sys

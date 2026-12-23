@@ -4,6 +4,7 @@
 import { it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { OrchestrationV2Command, OrchestrationV2DomainEvent } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -19,6 +20,7 @@ import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/DecisionsHarness.ts";
 import { instances, queue, scenarios } from "./decisions-scenarios.mjs";
 import { threads } from "./decisions-threads.mjs";
+import { stops } from "./decisions-stops.mjs";
 
 const plan = (target: { model: string }) =>
   target.model === "restart" ? { type: "restart_session" }
@@ -40,8 +42,14 @@ const registry = Layer.succeed(ProviderAdapterRegistry.ProviderAdapterRegistryV2
 
 const decodeEvent = Schema.decodeUnknownSync(Schema.toCodecJson(OrchestrationV2DomainEvent));
 const decodeClientCommand = Schema.decodeUnknownSync(Schema.toCodecJson(OrchestrationV2Command));
-/** The server's own commands have no exported schema; a scenario marks them and they are used as written. */
-const decodeCommand = ({ internal, ...command }: any) => (internal === true ? command : decodeClientCommand(command));
+/** The server's own commands have no exported schema; a scenario marks them and they are used as written,
+ * but for the times a settled subagent brings. */
+const decodeCommand = ({ internal, ...command }: any): any => {
+  if (internal !== true) return decodeClientCommand(command);
+  if (command.subagent?.stoppedAt === undefined) return command;
+  const { stoppedAt, outcome, ...subagent } = command.subagent;
+  return { ...command, subagent: { ...subagent, stoppedAt: DateTime.makeUnsafe(stoppedAt), outcome: { ...outcome, completedAt: DateTime.makeUnsafe(outcome.completedAt) } } };
+};
 
 /** Keys sorted, random ids numbered in order of appearance, times of this run as `T`. */
 const normalizer = () => {
@@ -62,8 +70,8 @@ const normalizer = () => {
   return value;
 };
 
-const golden = { golden: [] as Array<unknown>, queue: [] as Array<unknown>, threads: [] as Array<unknown> };
-for (const [file, written] of [...(scenarios as Array<any>).map((s) => ["golden", s] as const), ...(queue as Array<any>).map((s) => ["queue", s] as const), ...(threads as Array<any>).map((s) => ["threads", s] as const)]) {
+const golden = { golden: [] as Array<unknown>, queue: [] as Array<unknown>, threads: [] as Array<unknown>, stops: [] as Array<unknown> };
+for (const [file, written] of [...(scenarios as Array<any>).map((s) => ["golden", s] as const), ...(queue as Array<any>).map((s) => ["queue", s] as const), ...(threads as Array<any>).map((s) => ["threads", s] as const), ...(stops as Array<any>).map((s) => ["stops", s] as const)]) {
   const scenario = JSON.parse(JSON.stringify(written).replace(/"@(\w+)"/g, (_, id) => JSON.stringify(instances.find((x: any) => x.id === id)!.capabilities)).replace(/"x\*(\d+)"/g, (_, n) => `"${"x".repeat(Number(n))}"`));
   const database = SqlitePersistence.layerMemory;
   const live = new Map<string, any>();
@@ -117,6 +125,6 @@ for (const [file, written] of [...(scenarios as Array<any>).map((s) => ["golden"
   );
 }
 it("writes the golden files", () => {
-  for (const file of ["golden", "queue", "threads"] as const)
+  for (const file of ["golden", "queue", "threads", "stops"] as const)
     writeFileSync(`${process.env.GOLDEN!}/${file}.json`, `{"instances":${JSON.stringify(instances)},"scenarios":[\n${golden[file].map((g) => JSON.stringify(g)).join(",\n")}\n]}\n`);
 });
