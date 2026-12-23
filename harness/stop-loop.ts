@@ -1,6 +1,8 @@
 // Start, a running turn, an open terminal, a text generation request, SIGTERM; many times over. Every
 // run that takes longer than the limit keeps the server's log and what its threads waited on.
 //   harness/run.sh <vm> 'T3_BLOOD=~/t3-blood node stop-loop.ts [server] [--runs 200] [--lanes 4] [--limit 5000] [--keep ~/stops]'
+// `--hung` stops a server while a status probe waits on a `claude` that never answers: at `--version`,
+// at `auth status`, at the probe's session, or deaf to SIGTERM with a child of its own holding its output.
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
@@ -21,6 +23,7 @@ const args = parseArgs({
     lanes: { type: "string", default: "4" },
     limit: { type: "string", default: "5000" },
     keep: { type: "string", default: path.join(os.homedir(), "stops") },
+    hung: { type: "boolean", default: false },
   },
 });
 const name = args.positionals[0] ?? "blood";
@@ -60,7 +63,38 @@ let next = 0;
 let slow = 0;
 let failed = 0;
 
+const ANSWERS = `case "$*" in *--version*) echo "2.1.300 (Claude Code)"; exit;; *"auth status"*) echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit;; esac`;
+const HANGS: Record<string, string> = {
+  version: `exec sleep 61`,
+  auth: `case "$*" in *--version*) echo "2.1.300 (Claude Code)";; *) exec sleep 61;; esac`,
+  session: `${ANSWERS}\nexec sleep 61`,
+  deaf: `${ANSWERS}\ntrap "" TERM INT HUP PIPE; sleep 61 & wait`,
+};
+const hung = (mode: string) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-hung-"));
+  fs.writeFileSync(path.join(dir, "claude"), `#!/bin/sh\n${HANGS[mode]}\n`, { mode: 0o755 });
+  return dir;
+};
+
+const stopProbing = async (index: number) => {
+  const mode = Object.keys(HANGS)[index % Object.keys(HANGS).length]!;
+  const dir = hung(mode);
+  const server = await start(target(name), api.port, { env: { PATH: `${dir}:${process.env.PATH}` } });
+  // Half of them have a client waiting on a check of its own, which runs on a request's thread.
+  const asked = Math.floor(index / Object.keys(HANGS).length) % 2 === 1;
+  if (asked) {
+    const { rpc } = await session(server);
+    rpc.request("server.refreshProviders", {}, () => {});
+  }
+  await sleep(200 + Math.random() * 3000);
+  const phase = `hung ${mode}${asked ? ", asked" : ""}`;
+  phases.set(phase, (phases.get(phase) ?? 0) + 1);
+  await stopped(index, server, phase);
+  fs.rmSync(dir, { recursive: true, force: true });
+};
+
 const one = async (index: number) => {
+  if (args.values.hung) return stopProbing(index);
   const server = await start(target(name), api.port, {
     settings: { textGenerationModelSelection: modelSelection, enableProviderUpdateChecks: false },
   });
@@ -96,6 +130,11 @@ const one = async (index: number) => {
   await Promise.race([sleep(wait), index % 3 === 2 ? work.then(() => sleep(Math.random() * 1500)) : new Promise(() => {})]);
   done = true;
   phases.set(phase, (phases.get(phase) ?? 0) + 1);
+  await stopped(index, server, phase);
+};
+
+/** SIGTERM, the time it takes, and what it leaves. */
+const stopped = async (index: number, server: Awaited<ReturnType<typeof start>>, phase: string) => {
   const kids = descendants(server.pid);
   const from = Date.now();
   process.kill(server.pid, "SIGTERM");
