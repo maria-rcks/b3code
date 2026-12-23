@@ -234,6 +234,30 @@ const observe = async (pair: string, api: FakeApi) => {
     await step("delegate_task: another provider without a model", () => call(boss, "delegate_task", { task: "x", target: { ...env, providerInstanceId: "codex" } }));
     await step("delegate_task: unlinked", () => call(boss, "delegate_task", { task: "x", target: { environmentId: "elsewhere" } }));
 
+    // The tools that had only their refusals compared: a move to a linked environment, and a workflow.
+    for (const [label, input] of [["t3_thread_handoff", { ...env, projectId: there.projectId, continuationPrompt: "Go on." }], ["t3_thread_handoff: the user picks", {}]] as const) {
+      await step(label, async () => {
+        const t = await newThread("full-access");
+        const out = await call(t, "t3_thread_handoff", input);
+        const card = rows(here, "turn_items", t).find((i) => i.type === "handoff_request");
+        return { out, card: card && { status: card.handoffStatus, environmentId: card.environmentId, label: card.label, projectId: card.projectId, prompt: card.continuationPrompt, itemStatus: card.status } };
+      });
+    }
+    await step("t3_workflow_stop: running", async () => {
+      const t = await newThread("full-access");
+      const script = "export const meta = { name: 'probe', description: 'Waits.' }\nawait agent('Wait. [[slow:900:100]]')\n";
+      await dispatch(here.rpc, t, randomUUID(), `[[tool:Workflow:${Buffer.from(JSON.stringify({ script })).toString("base64url")}]]`);
+      const workflow = () => rows(here, "subagents", t).find((x) => x.workflow !== undefined && x.workflow !== null);
+      for (let i = 0; i < 300 && workflow()?.status !== "running"; i++) await sleep(100);
+      const running = workflow();
+      if (running === undefined) return { items: rows(here, "turn_items", t).map((i) => [i.type, i.output]) };
+      await idle(here, t, 1);
+      const out = await call(main, "t3_workflow_stop", { threadId: t, subagentId: running.id });
+      for (let i = 0; i < 300 && workflow()?.status === "running"; i++) await sleep(100);
+      const again = await call(main, "t3_workflow_stop", { threadId: t, subagentId: running.id });
+      return { before: running.status, out, after: workflow()?.status, again };
+    });
+
     // A caller below full access, and a link below it.
     const limited = await newThread("auto-accept-edits");
     await step("limited caller: project update", () => call(limited, "t3_project_update", { ...env, projectId: there.projectId, title: "no" }));
