@@ -1,0 +1,157 @@
+/// Hub traffic to a TLS upstream (an Expo session's preview host). TLS connections cannot be polled,
+/// so each has a loop of its own for as long as it lasts.
+///
+/// Covers [[tls_socket]], [[tls_stream]].
+namespace device
+
+const TLS_TURN_NS: u64 = 10_000_000
+
+priv fn tls_request_of(out: Outgoing) -> http.ClientRequest fails { http.InvalidHeader } {
+    let request = match out.method {
+        "POST" => http.ClientRequest.post(out.url)
+        "PUT" => http.ClientRequest.put(out.url)
+        "PATCH" => http.ClientRequest.patch(out.url)
+        "DELETE" => http.ClientRequest.delete(out.url)
+        "HEAD" => http.ClientRequest.head(out.url)
+        _ => http.ClientRequest.get(out.url)
+    }
+    for h in out.headers { request = request.with_header(h.0, h.1)? }
+    if !out.body.is_empty() { request = request.with_bytes_body(out.body.clone()) }
+    request.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 55_000, total_ms: 0, idle_ms: 0 })
+}
+
+priv fn publish_head(shelf: std.sync.Shared<std.sync.Mutex<Shelf>>, ticket: u64, status: u16, move headers: Vec<(str, str)>) {
+    std.sync.Shared.with_mutex(shelf, { mut s => s.heads.insert(ticket, TlsHead { status, headers: move headers }) })
+}
+
+/// Stops the reads once the viewer left or the session was revoked.
+priv fn watch_viewer(stream: u64, session: str, stop: std.tasks.CancelToken) needs { RelaySessions, web.Streams, std.tasks.Tasks } {
+    while (try std.tasks.sleep(std.time.millis(1_000))) is .Ok(_) {
+        if !web.Streams.alive(stream) || !RelaySessions.live(session) {
+            stop.cancel()
+            break
+        }
+    }
+}
+
+priv fn tls_body(shelf: std.sync.Shared<std.sync.Mutex<Shelf>>, ticket: u64, job: TlsStreamJob, stop: std.tasks.CancelToken) needs { web.Streams, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let made: Option<http.ClientRequest> = try tls_request_of(job.out)
+    let .Some(request) = move made else { return publish_head(shelf, ticket, 0, []) }
+    let opened = try http.HttpStream.open_with_cancel(request, http.StreamConfig { allow_private_ips: true }, stop)
+    let upstream = match move opened {
+        .Ok(s) => move s
+        .Err(_) => return publish_head(shelf, ticket, 0, [])
+    }
+    let headers: Vec<(str, str)> = []
+    for h in upstream.headers().entries() { headers.push((std.text.ascii_lower_str(h.name), h.value.to_str() ?? "")) }
+    let mjpeg = (upstream.header("content-type") ?? "").starts_with("multipart/x-mixed-replace")
+    publish_head(shelf, ticket, upstream.status(), headers)
+    let frames = StillFrames.new()
+    loop {
+        let next = try http.HttpStream.next_chunk_with_cancel(mut upstream, stop)
+        let .Ok(chunk) = move next else { break }
+        let .Some(piece) = chunk else { break }
+        while web.Streams.queued(job.stream) > HIGH_WATER && web.Streams.alive(job.stream) {
+            if (try std.tasks.sleep(std.time.millis(20))) is .Err(_) { break }
+        }
+        if !web.Streams.push_bytes(job.stream, piece.view_of()) { break }
+        if mjpeg { frames.feed(piece.view_of()) }
+    }
+    http.HttpStream.close(move upstream)
+}
+
+pub fn tls_stream(shelf: std.sync.Shared<std.sync.Mutex<Shelf>>, ticket: u64, move job: TlsStreamJob) needs { RelaySessions, web.Streams, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    scope {
+        let stop = std.tasks.scope_token()
+        let watching = fork { watch_viewer(job.stream, job.out.session, stop) }
+        provide { http.tls.Live, http.DnsLookup } { tls_body(shelf, ticket, job, stop) }
+        stop.cancel()
+        std.tasks.Task.join_ok(move watching)
+    }
+    web.Streams.finish(job.stream)
+}
+
+/// Client frames to the upstream. `false` once the client closed or sent nonsense.
+priv fn forward_frames(mut conn: http.WsConn, mut rx: std.bytes.Bytes, mut down: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let at: u64 = 0
+    let open = true
+    let text_message = true
+    let message = std.bytes.Bytes.new()
+    while open && at < rx.len() {
+        match http.ws_decode_frame(rx.view_range(at, rx.len()), 16_777_216) {
+            .Incomplete => break
+            .TooLarge { .. } => open = false
+            .Malformed => open = false
+            .Frame { frame, consumed } => {
+                at += consumed
+                let deadline = std.sys.Clock.now() + 5_000_000_000
+                match frame.opcode {
+                    1 => {
+                        let text: str = std.bytes.to_str(frame.payload) ?? ""
+                        open = (try conn.send_text(text, deadline)) is .Ok(_)
+                    }
+                    2 => open = (try conn.send_binary(frame.payload, deadline)) is .Ok(_)
+                    8 => open = false
+                    9 => http.ws_encode_frame_into(mut down, true, http.WS_OPCODE_PONG, frame.payload, .None)
+                    10 => {}
+                    _ => open = false
+                }
+            }
+        }
+    }
+    if at > 0 { rx.consume(at) }
+    open
+}
+
+priv fn close_frame_into(mut down: std.bytes.Bytes) {
+    let body: Vec<u8> = [3, 232]
+    http.ws_encode_frame_into(mut down, true, http.WS_OPCODE_CLOSE, body.view_of(), .None)
+}
+
+priv fn carry_socket(client: i32, mut rx: std.bytes.Bytes, mut conn: http.WsConn, session: str) needs { RelaySessions, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let down = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    let checked = core.now_ms()
+    let open = true
+    while open && !std.tasks.scope_cancelled() {
+        if down.len() - sent < HIGH_WATER {
+            if !pull_in(client, rx) { open = false }
+            if !forward_frames(mut conn, mut rx, mut down) { open = false }
+            match (try conn.next_event(std.sys.Clock.now() + TLS_TURN_NS)) {
+                .Ok(.Some(event)) => match event {
+                    .Message(m) => match m {
+                        .Text(t) => http.ws_encode_frame_into(mut down, true, http.WS_OPCODE_TEXT, std.bytes.of_str(t).view_of(), .None)
+                        .Binary(b) => http.ws_encode_frame_into(mut down, true, http.WS_OPCODE_BINARY, b.view_of(), .None)
+                    }
+                    .Closed(_) => { close_frame_into(mut down); open = false }
+                    .Opened { .. } | .Ping(_) | .Pong(_) => {}
+                }
+                .Ok(.None) => { close_frame_into(mut down); open = false }
+                // A quiet upstream is a timeout; anything else ends the socket.
+                .Err(e) => if !(e is .Transport(.Timeout)) { open = false }
+            }
+        } else {
+            if (try std.tasks.sleep(std.time.millis(10))) is .Err(_) { break }
+        }
+        if !drain(client, down, mut sent) { break }
+        if core.now_ms() - checked >= CHECK_MS {
+            checked = core.now_ms()
+            if !RelaySessions.live(session) { break }
+        }
+    }
+    let _ = drain(client, down, mut sent)
+    http.WsConn.close(move conn, http.WsClose.normal(), 1_000)
+}
+
+pub fn tls_socket(move a: Arrival) needs { RelaySessions, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    let Arrival { job, client, rx } = move a
+    provide { http.DnsLookup } {
+        let protocol: Option<str> = if job.protocols.is_empty() { .None } else { .Some(job.protocols[0].clone()) }
+        let dialled = try http.WsConn.connect(job.url, job.headers.clone(), protocol, http.WsDialConfig { allow_private_ips: true, client: http.WsClientConfig { max_frame_bytes: 16_777_216, max_message_bytes: 16_777_216 } })
+        match (move dialled) {
+            .Ok(conn) => carry_socket(client, rx, move conn, job.session)
+            .Err(_) => {}
+        }
+    }
+    close_fd(client)
+}

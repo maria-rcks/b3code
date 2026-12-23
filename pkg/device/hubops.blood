@@ -1,0 +1,508 @@
+/// Discovery and lifecycle on a host that runs expo-device-hub (`DeviceHubOperations.ts`): this
+/// machine, or an SSH host behind its forward.
+///
+/// Covers [[hub_list]], [[hub_boot]], [[hub_attach]], [[hub_shutdown]], [[hub_screenshot]], [[uri_component]].
+namespace device
+
+const BOOT_TIMEOUT_MS: u64 = 180_000
+const ANDROID_BOOT_COMPLETED_MS: i64 = 120_000
+/// Poll every 1.5 s once adb is online, without hammering SSH hosts.
+const ANDROID_BOOT_POLL_MS: i64 = 1_500
+/// Cold serve-emu startup can outlast the client's frame timer.
+const ANDROID_WARMUP_MS: i64 = 60_000
+const ANDROID_STREAM_POLL_MS: i64 = 2_000
+const ANDROID_MAX_WARMUP_FAILURES: u64 = 2
+const ANDROID_EXIT_PROBE_MS: i64 = 2_000
+/// Two exit-confirmation probes and their gap, reserved inside each deadline.
+const ANDROID_EXIT_RESERVE_MS: i64 = 5_500
+const SCREENSHOT_TIMEOUT_MS: u64 = 20_000
+/// The hub waits up to 30 s for the emulator to leave adb after the kill.
+const ANDROID_SHUTDOWN_MS: u64 = 45_000
+const ADB_DEVICES_MS: i64 = 10_000
+/// Let the hub's 30 s simctl timeout report its cause first.
+const LIST_TIMEOUT_S: u64 = 40
+const AVDMANAGER_LIST_FAILED: str = "[android-utils] Failed to run `avdmanager list avd`"
+const DEFAULT_DISPLAY_SCREENSHOT: str = "f=$(mktemp -t t3-screenshot) || exit 1\ntrap 'rm -f \"$f\"' 0\nxcrun simctl io \"$1\" screenshot --type=png \"$f\" >/dev/null && base64 -i \"$f\""
+
+pub fn uri_component(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        let plain = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '!' || b == '~' || b == '*' || b == '\'' || b == '(' || b == ')'
+        if plain { out.push_byte(b) } else {
+            let digits = std.bytes.of_str("0123456789ABCDEF")
+            out.push_byte('%')
+            out.push_byte(digits[(b / 16).to_u64()])
+            out.push_byte(digits[(b % 16).to_u64()])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_json(text: str) -> Option<std.json.Value> { settings.parse(text) }
+
+priv fn text_field(v: std.json.Value, key: str) -> Option<str> { settings.get(v, key).as_str() }
+priv fn bool_field(v: std.json.Value, key: str) -> Option<bool> {
+    match settings.get(v, key) { .Bool { value } => .Some(value), _ => .None }
+}
+
+priv fn hub_call(ready: Ready, method: str, path: str, body: str, timeout_ms: u64) -> HubReply needs { HubNet } fails { HubDown } {
+    HubNet.send(HubAsk { method: method.clone(), url: "${ready.hub_origin}$path", bearer: ready.hub_token.clone(), body: body.clone(), timeout_ms, max_bytes: 67_108_864 })?
+}
+
+/// `HubActionResult`
+priv struct Acted {
+    ok: bool,
+    id: Option<str> = .None,
+    serial: Option<str> = .None,
+    /// What the hub said went wrong, joined for diagnostics.
+    diagnostics: str = "",
+}
+
+priv fn acted_of(text: str) -> Option<Acted> {
+    let .Some(v) = parse_json(text) else { return .None }
+    let .Some(ok) = bool_field(v, "ok") else { return .None }
+    let parts: Vec<str> = []
+    if text_field(v, "error") is .Some(e) { parts.push(e.clone()) }
+    for one in settings.items(settings.get(v, "errors")) {
+        if text_field(one, "message") is .Some(m) { parts.push(m.clone()) }
+        if text_field(one, "error") is .Some(e) { parts.push(e.clone()) }
+    }
+    let kept: Vec<str> = [p.clone() for p in parts if !p.trim().is_empty()]
+    .Some(Acted { ok, id: text_field(v, "id"), serial: text_field(v, "serial"), diagnostics: std.text.join(kept, "\n\n") })
+}
+
+/// A hub action: a 2xx answer that is a `HubActionResult`.
+priv fn hub_action(ready: Ready, path: str, body: str, operation: str, timeout_ms: u64) -> Acted needs { HubNet } fails { Fault } {
+    let .Ok(reply) = try hub_call(ready, "POST", path, body, timeout_ms) else { fail operation_fault(operation, .RequestFailed, "The device hub did not answer.") }
+    if !reply.ok() { fail operation_fault(operation, .RequestFailed, "The device hub answered ${reply.status}.") }
+    let .Some(acted) = acted_of(reply.text()) else { fail operation_fault(operation, .RequestFailed, "The device hub's answer was not understood.") }
+    acted
+}
+
+// ---- listing ----------------------------------------------------------------------------------------
+
+/// Hub diagnostics can carry a whole stderr dump.
+priv fn bounded(text: str) -> str {
+    let units: u64 = 0
+    let cut: u64 = 0
+    let long = false
+    let at: u64 = 0
+    for c in text.chars() {
+        let width: u64 = if c > 0xFFFF { 2 } else { 1 }
+        let bytes: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        units += width
+        at += bytes
+        if units <= 1_999 { cut = at }
+        if units > 2_000 { long = true; break }
+    }
+    if long { "${text[0..cut]}…" } else { text.clone() }
+}
+
+/// The hub's `error` is a `util.inspect` of Node's exec error: keep the lines before the first frame.
+priv fn error_head(error: str) -> str {
+    let kept: Vec<str> = []
+    for line in error.split("\n") {
+        let t = line.trim()
+        if line.starts_with(" ") || line.starts_with("\t") { if t.starts_with("at ") { break } }
+        if !t.is_empty() { kept.push(t.clone()) }
+    }
+    std.text.join(kept, " ")
+}
+
+priv fn hub_device(v: std.json.Value, host_id: str) -> Option<contracts.DeviceSummary> {
+    let .Some(id) = text_field(v, "id") else { return .None }
+    let .Some(name) = text_field(v, "name") else { return .None }
+    let .Some(version) = text_field(v, "version") else { return .None }
+    let .Some(platform) = text_field(v, "platform") else { return .None }
+    let .Some(booted) = bool_field(v, "booted") else { return .None }
+    let .Some(physical) = bool_field(v, "physical") else { return .None }
+    if platform != "ios" && platform != "android" { return .None }
+    .Some(contracts.DeviceSummary { host_id: host_id.clone(), id, platform: if platform == "ios" { .Ios } else { .Android }, name, version, booted, physical })
+}
+
+priv struct HubErrorEntry { message: str, error: str }
+priv struct HubList { simulators: Vec<contracts.DeviceSummary>, emulators: Vec<contracts.DeviceSummary>, errors: Vec<HubErrorEntry> }
+
+priv fn hub_devices(v: std.json.Value, key: str, host_id: str) -> Option<Vec<contracts.DeviceSummary>> {
+    let list = settings.get(v, key)
+    if !(list is .List { .. }) { return .None }
+    let out: Vec<contracts.DeviceSummary> = []
+    for item in settings.items(list) {
+        let .Some(d) = hub_device(item, host_id) else { return .None }
+        out.push(d.clone())
+    }
+    .Some(out)
+}
+
+priv fn hub_list_of(text: str, host_id: str) -> Option<HubList> {
+    let .Some(v) = parse_json(text) else { return .None }
+    let .Some(simulators) = hub_devices(v, "simulators", host_id) else { return .None }
+    let .Some(emulators) = hub_devices(v, "emulators", host_id) else { return .None }
+    let errors: Vec<HubErrorEntry> = []
+    for one in settings.items(settings.get(v, "errors")) {
+        let .Some(message) = text_field(one, "message") else { return .None }
+        errors.push(HubErrorEntry { message, error: text_field(one, "error") ?? "" })
+    }
+    .Some(HubList { simulators, emulators, errors })
+}
+
+/// CoreSimulator can keep deleted devices; their optional usage timestamps are absent.
+priv fn deleted_simulator_noise(e: HubErrorEntry) -> bool {
+    if !e.message.starts_with("[apple-utils] Failed to read CoreSimulator plist at ") || !e.message.ends_with("/device.plist:") { return false }
+    let pieces = e.message.split("/CoreSimulator/Devices/")
+    if pieces.len() < 2 { return false }
+    let tail = pieces[pieces.len() - 1].split("/")
+    if tail.len() != 2 || tail[0].is_empty() { return false }
+    enoent(e.error)
+}
+
+priv fn enoent(error: str) -> bool {
+    if error.starts_with("Error:") && error[6..error.len()].trim().starts_with("ENOENT:") { return true }
+    let pieces = error.split("code:")
+    for i in 1..pieces.len() {
+        let t = pieces[i].trim()
+        if t.starts_with("'ENOENT'") || t.starts_with("\"ENOENT'") || t.starts_with("'ENOENT\"") || t.starts_with("\"ENOENT\"") { return true }
+    }
+    false
+}
+
+priv fn simulator_list_failed(message: str) -> bool {
+    message.starts_with("[apple-utils] Failed to run `xcrun simctl list devices")
+        || message.starts_with("[apple-utils] Failed to parse JSON output:")
+        || message.starts_with("[apple-utils] Failed to list devices:")
+        || message.starts_with("[apple-utils] `xcrun simctl list devices --json` did not respond within ")
+}
+
+/// `adb shell getprop` lines: `[key]: [value]`.
+priv fn properties(text: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for line in text.split("\n") {
+        let t = line.trim()
+        if !t.starts_with("[") || !t.ends_with("]") { continue }
+        let .Ok(cut) = try t.find("]: [") else { continue }
+        if cut < 2 { continue }
+        out.insert(t[1..cut].clone(), t[cut + 4..t.len() - 1].clone())
+    }
+    out
+}
+
+priv fn words(line: str) -> Vec<str> { [w.clone() for w in line.trim().replace("\t", " ").split(" ") if !w.is_empty()] }
+
+priv fn all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for c in s.chars() { if c < 48 || c > 57 { return false } }
+    true
+}
+
+/// The hub's own adb discovery, for when it skips it. `.None` when adb could not list.
+priv fn adb_devices(ready: Ready) -> Option<Vec<contracts.DeviceSummary>> needs { HostRun } {
+    let listed = HostRun.run(ready, RunArgs { command: "adb", args: ["devices", "-l"] })
+    if listed.code != 0 { return .None }
+    let out: Vec<contracts.DeviceSummary> = []
+    for line in listed.stdout.split("\n") {
+        let w = words(line)
+        if w.len() < 2 || w[1] != "device" { continue }
+        let serial = w[0].clone()
+        let props = properties(HostRun.run(ready, RunArgs { command: "adb", args: ["-s", serial.clone(), "shell", "getprop"] }).stdout)
+        let emulator = props.lookup("ro.kernel.qemu") == .Some("1") || props.lookup("ro.boot.qemu") == .Some("1")
+        let avd: Option<str> = .None
+        if emulator {
+            for l in HostRun.run(ready, RunArgs { command: "adb", args: ["-s", serial.clone(), "emu", "avd", "name"] }).stdout.split("\n") {
+                let t = l.trim()
+                if !t.is_empty() && t != "OK" && !t.starts_with("KO") { avd = .Some(t.clone()); break }
+            }
+        }
+        let model = props.lookup("ro.product.model")
+        let manufacturer = props.lookup("ro.product.manufacturer")
+        let release = props.lookup("ro.build.version.release")
+        let name: str = serial.clone()
+        if emulator { name = avd ?? serial.clone() } else if model is .Some(m) && !m.is_empty() {
+            name = match manufacturer { .Some(mk) => if mk.is_empty() { m.clone() } else { "$mk $m" }, .None => m.clone() }
+        }
+        let version: str = match release {
+            .Some(r) => if r.is_empty() { "Android" } else if all_digits(r) { "Android $r.0" } else { "Android $r" }
+            .None => "Android"
+        }
+        out.push(contracts.DeviceSummary { host_id: ready.host_id.clone(), id: serial, platform: .Android, name, version, booted: true, physical: !emulator })
+    }
+    .Some(out)
+}
+
+pub fn hub_list(ready: Ready) -> Listing needs { HubNet, HostRun } fails { Fault } {
+    let asked = try hub_call(ready, "GET", "/api/devices", "", LIST_TIMEOUT_S * 1_000)
+    let text: str = match (move asked) {
+        .Ok(reply) => {
+            if !reply.ok() { fail operation_fault("list", .RequestFailed, "The device hub answered ${reply.status}.") }
+            reply.text()
+        }
+        .Err(down) => {
+            if !down.timed_out { fail operation_fault("list", .RequestFailed, "The device hub did not answer.") }
+            let incomplete: Vec<contracts.DevicePlatform> = []
+            if HostRun.platform_available(ready, .Ios) { incomplete.push(.Ios) }
+            if HostRun.platform_available(ready, .Android) { incomplete.push(.Android) }
+            return Listing { devices: [], detail: .Some("The device hub did not answer within $LIST_TIMEOUT_S seconds."), incomplete }
+        }
+    }
+    let .Some(listed) = hub_list_of(text, ready.host_id) else { fail operation_fault("list", .RequestFailed, "The device hub's answer was not understood.") }
+    let devices = listed.simulators.clone()
+    for d in listed.emulators { devices.push(d.clone()) }
+    let android = HostRun.platform_available(ready, .Android)
+    let avds = android && HostRun.avds_available(ready)
+    let details: Vec<str> = []
+    let avdmanager_failed = false
+    let simulators_failed = false
+    for e in listed.errors {
+        if e.message.starts_with(AVDMANAGER_LIST_FAILED) { avdmanager_failed = true }
+        if simulator_list_failed(e.message) { simulators_failed = true }
+        // The host summary already explains a missing SDK; the hub's failed probes are noise.
+        if !android && e.message.starts_with("[android-utils] ") { continue }
+        if !avds && e.message.starts_with(AVDMANAGER_LIST_FAILED) { continue }
+        if deleted_simulator_noise(e) { continue }
+        let head = error_head(e.error)
+        details.push(bounded(if head.is_empty() { e.message.clone() } else { "${e.message} $head" }))
+    }
+    let android_incomplete = false
+    if android && avdmanager_failed {
+        match adb_devices(ready) {
+            .Some(found) => { for d in found { devices.push(d.clone()) } }
+            .None => {
+                android_incomplete = true
+                details.push("Could not list Android devices (adb devices -l).")
+            }
+        }
+    }
+    if avds {
+        let names = HostRun.run(ready, RunArgs { command: "emulator", args: ["-list-avds"] })
+        if names.code != 0 {
+            android_incomplete = true
+            details.push("Could not list Android virtual devices (emulator -list-avds, exit code ${names.code}). Discovered devices remain available.")
+        } else {
+            for line in names.stdout.split("\n") {
+                let name = line.trim()
+                if name.is_empty() { continue }
+                if devices.any({ d => d.platform is .Android && d.name == name }) { continue }
+                devices.push(contracts.DeviceSummary { host_id: ready.host_id.clone(), id: name.clone(), platform: .Android, name: name.clone(), version: "Android", booted: false, physical: false })
+            }
+        }
+    }
+    let incomplete: Vec<contracts.DevicePlatform> = []
+    if listed.simulators.is_empty() && simulators_failed { incomplete.push(.Ios) }
+    let joined = std.text.join(details, "\n")
+    Listing { devices, detail: if joined.is_empty() { .None } else { .Some(joined) }, android_incomplete, incomplete }
+}
+
+// ---- booting ----------------------------------------------------------------------------------------
+
+priv fn emulator_serial(s: str) -> bool { s.starts_with("emulator-") && all_digits(s[9..s.len()].clone()) }
+
+/// Whether adb no longer lists the serial in any state, which is how the hub counts it as off.
+priv fn emulator_exited(ready: Ready, serial: str, timeout_ms: i64 = 10_000) -> bool needs { HostRun } {
+    if !emulator_serial(serial) || timeout_ms <= 0 { return false }
+    let ran = HostRun.run(ready, RunArgs { command: "adb", args: ["devices"], timeout_ms: .Some(timeout_ms.to_u64()) })
+    if ran.code != 0 { return false }
+    for line in ran.stdout.split("\n") {
+        let w = words(line)
+        if !w.is_empty() && w[0] == serial { return false }
+    }
+    true
+}
+
+priv fn wait_ms(ms: i64) needs { std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.millis(ms.to_u64()))
+}
+
+/// Two omissions separated by a poll, so a brief adb transport blip is not read as an exit.
+priv fn confirm_exited(ready: Ready, serial: str, deadline: i64) -> bool needs { HostRun, std.sys.Clock, std.tasks.Tasks } {
+    if !emulator_exited(ready, serial, std.num.min(ANDROID_EXIT_PROBE_MS, deadline - core.now_ms())) { return false }
+    if deadline - core.now_ms() <= ANDROID_BOOT_POLL_MS { return false }
+    wait_ms(ANDROID_BOOT_POLL_MS)
+    emulator_exited(ready, serial, std.num.min(ANDROID_EXIT_PROBE_MS, deadline - core.now_ms()))
+}
+
+priv fn exited_during_boot(device: contracts.DeviceSummary, serial: str, stage: str, cause: str) -> Fault {
+    Fault { error: .DeviceBootError(contracts.DeviceBootError {
+        host_id: device.host_id.clone(), device_id: device.id.clone(), reason: .LaunchFailed,
+        diagnostics: .Some(bounded("The emulator process for \"${device.name}\" ($serial) exited $stage.")),
+        cause: defect("Error", cause),
+    }) }
+}
+
+/// `true` once `sys.boot_completed=1`, `false` when a slow boot outlasts the deadline (boot then
+/// degrades to opening), and a failure only when the emulator is confirmed gone.
+priv fn wait_boot_completed(ready: Ready, device: contracts.DeviceSummary, serial: str, deadline: i64) -> bool needs { HostRun, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Fault } {
+    let probe_deadline = deadline - ANDROID_EXIT_RESERVE_MS
+    loop {
+        let left = probe_deadline - core.now_ms()
+        if left <= 0 { break }
+        let probe = HostRun.run(ready, RunArgs { command: "adb", args: ["-s", serial.clone(), "shell", "getprop", "sys.boot_completed"], timeout_ms: .Some(std.num.min(ADB_DEVICES_MS, left).to_u64()) })
+        if probe.code == 0 && probe.stdout.trim() == "1" { return true }
+        if probe.code != 0 && confirm_exited(ready, serial, deadline) { fail exited_during_boot(device, serial, "before finishing boot", probe.stderr) }
+        if probe_deadline - core.now_ms() <= ANDROID_BOOT_POLL_MS { break }
+        wait_ms(ANDROID_BOOT_POLL_MS)
+    }
+    std.Log.warn("Timed out waiting for Android boot completion", [std.log.Field.Str("serial", serial)])
+    false
+}
+
+/// serve-emu starts capturing on `/health`, which answers 200 once it streams. Video failures
+/// degrade so agent-only flows and Reconnect work; a confirmed exit fails the boot.
+priv fn warm_stream(ready: Ready, device: contracts.DeviceSummary, serial: str, deadline: i64) needs { HubNet, HostRun, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Fault } {
+    let probe_deadline = deadline - ANDROID_EXIT_RESERVE_MS
+    let failures: u64 = 0
+    loop {
+        let left = probe_deadline - core.now_ms()
+        if left <= 0 { break }
+        let asked = try hub_call(ready, "GET", "/vendor/serve-emu/health?device=${uri_component(serial)}", "", left.to_u64())
+        let (status, body): (u16, Option<std.json.Value>) = match (move asked) {
+            .Ok(reply) => (reply.status, parse_json(reply.text()))
+            .Err(_) => {
+                if confirm_exited(ready, serial, deadline) { fail exited_during_boot(device, serial, "during stream warm-up", "request failed") }
+                std.Log.warn("Android stream warm-up request failed", [std.log.Field.Str("serial", serial)])
+                return
+            }
+        }
+        let healthy = match body { .Some(v) => bool_field(v, "ok") == .Some(true) && (text_field(v, "status") == .None || text_field(v, "status") == .Some("streaming")), .None => false }
+        if status >= 200 && status < 300 && healthy { return }
+        if status != 503 {
+            std.Log.warn("Android stream warm-up returned an unexpected response", [std.log.Field.Str("serial", serial)])
+            return
+        }
+        if confirm_exited(ready, serial, deadline) { fail exited_during_boot(device, serial, "during stream warm-up", "503") }
+        // expo-device-hub answers so during its retry cooldown.
+        let cooling = match body { .Some(v) => std.text.ascii_lower_str(text_field(v, "error") ?? "").contains("cooling down after a failure"), .None => false }
+        if !cooling {
+            failures += 1
+            if failures >= ANDROID_MAX_WARMUP_FAILURES {
+                std.Log.warn("Android stream warm-up did not become ready", [std.log.Field.Str("serial", serial)])
+                return
+            }
+        }
+        if probe_deadline - core.now_ms() <= ANDROID_STREAM_POLL_MS { break }
+        wait_ms(ANDROID_STREAM_POLL_MS)
+    }
+    std.Log.warn("Android stream warm-up timed out", [std.log.Field.Str("serial", serial)])
+}
+
+/// Booting alone does not attach a serve-sim helper; the grid start does both and is idempotent.
+priv fn attach_ios(ready: Ready, udid: str) needs { HubNet } fails { Fault } {
+    let _ = hub_action(ready, "/vendor/serve-sim/grid/api/start", "{\"udid\":${std.json.encode<str>(udid)}}", "attach stream", BOOT_TIMEOUT_MS)?
+}
+
+pub fn hub_attach(ready: Ready, device: contracts.DeviceSummary) needs { HubNet } fails { Fault } {
+    if device.platform is .Ios { attach_ios(ready, device.id)? }
+}
+
+priv fn boot_reason(diagnostics: str) -> contracts.DeviceBootErrorReason {
+    let text = std.text.ascii_lower_str(diagnostics)
+    for line in text.split("\n") {
+        if line.contains("no space left") { return .DiskSpace }
+        for lead in ["insufficient", "not enough"] {
+            if (try line.find(lead)) is .Ok(at) {
+                let rest: str = line[at + lead.len()..line.len()].clone()
+                if rest.contains("disk") || rest.contains("space") { return .DiskSpace }
+            }
+        }
+    }
+    if text.contains("time out") || text.contains("timed out") || text.contains("timeout") { .Timeout } else { .LaunchFailed }
+}
+
+/// Boots and prepares the stream. An AVD's id changes when it boots (name to serial), so the
+/// returned id is the one to use.
+pub fn hub_boot(ready: Ready, device: contracts.DeviceSummary) -> str needs { HubNet, HostRun, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Fault } {
+    let platform: str = platform_word(device.platform)
+    let body = "{\"platform\":\"$platform\",\"id\":${std.json.encode<str>(device.id)},\"name\":${std.json.encode<str>(device.name)}}"
+    let result = hub_action(ready, "/api/devices/boot", body, "boot", BOOT_TIMEOUT_MS)?
+    if !result.ok {
+        fail Fault { error: .DeviceBootError(contracts.DeviceBootError {
+            host_id: ready.host_id.clone(), device_id: device.id.clone(), reason: boot_reason(result.diagnostics),
+            diagnostics: if result.diagnostics.is_empty() { .None } else { .Some(bounded(result.diagnostics)) },
+            cause: defect("Error", "The device hub could not boot the device."),
+        }) }
+    }
+    let booted: str = result.serial ?? (result.id ?? device.id)
+    if device.platform is .Ios {
+        attach_ios(ready, device.id)?
+    } else if !device.physical && emulator_serial(booted) {
+        if wait_boot_completed(ready, device, booted, core.now_ms() + ANDROID_BOOT_COMPLETED_MS)? {
+            warm_stream(ready, device, booted, core.now_ms() + ANDROID_WARMUP_MS)?
+        }
+    }
+    booted
+}
+
+// ---- shutdown and screenshots -----------------------------------------------------------------------
+
+priv fn post_shutdown(ready: Ready, path: str, body: str, timeout_ms: u64) needs { HubNet } fails { Fault } {
+    let result = hub_action(ready, path, body, "shutdown", timeout_ms)?
+    if !result.ok { fail operation_fault("shutdown", .HubRejected, result.diagnostics) }
+}
+
+pub fn hub_shutdown(ready: Ready, device_id: str, platform: contracts.DevicePlatform) needs { HubNet, HostRun } fails { Fault } {
+    if platform is .Ios {
+        // serve-sim closes its capture session before `simctl shutdown`, which fails when already off.
+        let posted = try post_shutdown(ready, "/vendor/serve-sim/grid/api/shutdown", "{\"udid\":${std.json.encode<str>(device_id)}}", 15_000)
+        if (move posted) is .Err(cause) {
+            let listed = hub_list(ready)?
+            if !listed.devices.any({ d => d.id == device_id && !d.booted }) { fail move cause }
+        }
+    } else {
+        let posted = try post_shutdown(ready, "/api/devices/shutdown", "{\"platform\":\"android\",\"id\":${std.json.encode<str>(device_id)}}", ANDROID_SHUTDOWN_MS)
+        if (move posted) is .Err(cause) {
+            if !emulator_exited(ready, device_id) { fail move cause }
+        }
+    }
+}
+
+/// `^iOS (\d+)` at most 26: the hub passes numeric display ids those Xcodes take.
+priv fn runs_on_xcode26(version: str) -> bool {
+    if !version.starts_with("iOS ") { return false }
+    let n: u64 = 0
+    let seen = false
+    for c in version[4..version.len()].chars() {
+        if c < 48 || c > 57 || n > 1_000 { break }
+        n = n * 10 + (c - 48).to_u64()
+        seen = true
+    }
+    seen && n <= 26
+}
+
+priv fn default_display_screenshot(ready: Ready, udid: str) -> Vec<u8> needs { HostRun } fails { Fault } {
+    let capture = HostRun.run(ready, RunArgs { command: "sh", args: ["-c", DEFAULT_DISPLAY_SCREENSHOT, "sh", udid.clone()], timeout_ms: .Some(SCREENSHOT_TIMEOUT_MS), max_bytes: .Some(67_108_864) })
+    if capture.code != 0 { fail operation_fault("screenshot", .CommandFailed, capture.stderr.trim(), .Some(capture.code)) }
+    let text = capture.stdout.replace("\n", "").replace("\r", "").replace(" ", "")
+    match (try std.enc.base64_decode_vec_with(text, .Standard, .Strict)) {
+        .Ok(bytes) => bytes.clone()
+        .Err(_) => []
+    }
+}
+
+pub fn hub_screenshot(ready: Ready, device: contracts.DeviceSummary) -> Vec<u8> needs { HubNet, HostRun } fails { Fault } {
+    let vendor: str = if device.platform is .Ios { "/vendor/serve-sim" } else { "/vendor/serve-emu" }
+    let asked = try hub_call(ready, "POST", "$vendor/api/screenshot?device=${uri_component(device.id)}", "", SCREENSHOT_TIMEOUT_MS)
+    let .Ok(reply) = move asked else { fail operation_fault("screenshot", .RequestFailed, "The device hub did not answer.") }
+    if reply.ok() { return reply.body.clone() }
+    if device.platform is .Ios && runs_on_xcode26(device.version) { return default_display_screenshot(ready, device.id)? }
+    fail operation_fault("screenshot", .HubRejected, "The device hub answered ${reply.status}.")
+}
+
+/// `extractPng`: the first complete PNG; `adb` can print warnings around the image.
+pub fn extract_png(bytes: [u8]) -> Option<Vec<u8>> {
+    let signature: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    if bytes.len < 8 { return .None }
+    let start: Option<u64> = .None
+    for i in 0..bytes.len - 7 {
+        let matched = true
+        for k in 0..8 { if bytes[i + k] != signature[k] { matched = false; break } }
+        if matched { start = .Some(i); break }
+    }
+    let .Some(from) = start else { return .None }
+    let chunk = from + 8
+    while chunk + 12 <= bytes.len {
+        let size = (bytes[chunk].to_u64() * 16_777_216) + (bytes[chunk + 1].to_u64() * 65_536) + (bytes[chunk + 2].to_u64() * 256) + bytes[chunk + 3].to_u64()
+        let end = chunk + 12 + size
+        if end > bytes.len { return .None }
+        if bytes[chunk + 4] == 'I' && bytes[chunk + 5] == 'E' && bytes[chunk + 6] == 'N' && bytes[chunk + 7] == 'D' { return .Some(bytes[from..end].to_vec()) }
+        chunk = end
+    }
+    .None
+}

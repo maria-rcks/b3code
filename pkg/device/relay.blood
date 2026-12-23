@@ -1,0 +1,831 @@
+/// What the hub proxy keeps sending: WebSockets as raw bytes, and HTTP bodies that do not end.
+///
+/// One loop carries every connection to a plain `http` hub (this machine or an SSH forward) and
+/// stops when none is left. A TLS upstream (an Expo session's preview host) cannot be polled, so
+/// each of those has a loop of its own. Every connection closes when its session is revoked.
+///
+/// Covers [[Relay]], [[Relay.Live]], [[Relay.Loops]], [[SocketJob]], [[Outgoing]], [[proxy_http]], [[StillFrames]].
+namespace device
+
+const RELAY_LOOP: str = "device.relay"
+const TLS_SOCKET_LOOP: str = "device.relay.tls-socket"
+const TLS_STREAM_LOOP: str = "device.relay.tls-stream"
+const HIGH_WATER: u64 = 4_194_304
+const READ_BYTES: u64 = 65_536
+const CHECK_MS: i64 = 1_000
+const STILL_FRAME_MS: i64 = 100
+const MAX_HEADER_BYTES: u64 = 16_384
+const MAX_PART_BYTES: u64 = 16_777_216
+const MAX_WAITING: u64 = 64
+
+/// One accepted WebSocket upgrade, waiting for its connection.
+pub struct SocketJob {
+    pub url: str,
+    pub headers: Vec<(str, str)>,
+    pub protocols: Vec<str> = [],
+    pub session: str,
+}
+
+/// One HTTP request to the hub.
+pub struct Outgoing {
+    pub method: str,
+    pub url: str,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8> = [],
+    pub session: str,
+}
+
+/// A body still arriving from a plain upstream.
+priv struct Flow {
+    fd: i32,
+    stream: u64,
+    session: str,
+    chunked: bool,
+    /// What a sized body still owes; `.None` ends at close.
+    left: Option<u64>,
+    early: std.bytes.Bytes,
+    mjpeg: bool,
+}
+
+pub struct Arrival { job: SocketJob, client: i32, rx: std.bytes.Bytes }
+
+pub struct TlsStreamJob { out: Outgoing, stream: u64 }
+
+pub struct TlsHead { status: u16, headers: Vec<(str, str)> }
+
+pub struct Shelf {
+    next: u64 = 1,
+    held: Map<u64, SocketJob>,
+    arrived: Vec<Arrival>,
+    flows: Vec<Flow>,
+    running: bool = false,
+    tls_sockets: Map<u64, Arrival>,
+    tls_streams: Map<u64, TlsStreamJob>,
+    /// Response heads TLS stream loops have read; a status of 0 is a failure.
+    heads: Map<u64, TlsHead>,
+}
+
+pub shareable service Relay {
+    fn hold(move job: SocketJob) -> u64
+    fn arrive(ticket: u64, client: i32, move rx: std.bytes.Bytes)
+    /// Keeps sending a body from a connected plain upstream into a stream.
+    fn flow(fd: i32, stream: u64, session: str, chunked: bool, left: Option<u64>, move early: std.bytes.Bytes, mjpeg: bool)
+    /// Sends a request over TLS on a loop of its own and waits for the response head.
+    fn tls_request(move out: Outgoing, stream: u64) -> Option<(u16, Vec<(str, str)>)>
+    fn carry()
+    fn carry_tls_socket(ticket: u64)
+    fn carry_tls_stream(ticket: u64)
+}
+
+pub shareable service RelaySessions {
+    fn live(session_id: str) -> bool
+}
+
+priv fn select_session(mut d: db.Db, id: str, now: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    !db.query(mut d, "SELECT 1 FROM auth_sessions WHERE session_id = ? AND revoked_at IS NULL AND expires_at > ?", [db.text(id), db.text(now)])?.is_empty()
+}
+
+pub layer RelaySessions.Live: RelaySessions needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    fn live(session_id: str) -> bool {
+        let now = core.now_iso()
+        match (try store.read { mut d => select_session(mut d, session_id, now)? }) { .Ok(yes) => yes, .Err(_) => false }
+    }
+}
+
+priv fn empty_shelf() -> std.sync.Shared<std.sync.Mutex<Shelf>> {
+    std.sync.Shared.new_mutex<Shelf>(Shelf { held: Map.new(), arrived: [], flows: [], tls_sockets: Map.new(), tls_streams: Map.new(), heads: Map.new() })
+}
+
+priv fn take_ticket(mut s: Shelf) -> u64 {
+    let id = s.next
+    s.next += 1
+    id
+}
+
+priv fn keep_job(mut s: Shelf, move job: SocketJob) -> u64 {
+    // An upgrade that never came leaves its job here.
+    if s.held.len() >= MAX_WAITING {
+        let oldest = s.held.keys()[0]
+        let _ = s.held.shift_remove(oldest)
+    }
+    let id = take_ticket(mut s)
+    s.held.insert(id, move job)
+    id
+}
+
+priv fn started(mut s: Shelf) -> bool {
+    let was = s.running
+    s.running = true
+    !was
+}
+
+pub fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+pub layer Relay.Live: Relay needs { RelaySessions, core.Spawner, web.Streams, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, std.Log } {
+    let shelf: std.sync.Shared<std.sync.Mutex<Shelf>> = empty_shelf()
+
+    fn hold(move job: SocketJob) -> u64 { std.sync.Shared.with_mutex(shelf, { mut s => keep_job(mut s, move job) }) }
+
+    fn arrive(ticket: u64, client: i32, move rx: std.bytes.Bytes) {
+        let found = std.sync.Shared.with_mutex(shelf, { mut s => s.held.remove(ticket) })
+        let .Some(job) = found else { return close_fd(client) }
+        if job.url.starts_with("wss:") {
+            let id = std.sync.Shared.with_mutex(shelf, { mut s => {
+                let id = take_ticket(mut s)
+                s.tls_sockets.insert(id, Arrival { job: move job, client, rx: move rx })
+                id
+            } })
+            core.Spawner.start(TLS_SOCKET_LOOP, "$id")
+            return
+        }
+        let start = std.sync.Shared.with_mutex(shelf, { mut s => {
+            s.arrived.push(Arrival { job: move job, client, rx: move rx })
+            started(mut s)
+        } })
+        if start { core.Spawner.start(RELAY_LOOP, "") }
+    }
+
+    fn flow(fd: i32, stream: u64, session: str, chunked: bool, left: Option<u64>, move early: std.bytes.Bytes, mjpeg: bool) {
+        let start = std.sync.Shared.with_mutex(shelf, { mut s => {
+            s.flows.push(Flow { fd, stream, session: session.clone(), chunked, left, early: move early, mjpeg })
+            started(mut s)
+        } })
+        if start { core.Spawner.start(RELAY_LOOP, "") }
+    }
+
+    fn tls_request(move out: Outgoing, stream: u64) -> Option<(u16, Vec<(str, str)>)> {
+        let id = std.sync.Shared.with_mutex(shelf, { mut s => {
+            let id = take_ticket(mut s)
+            s.tls_streams.insert(id, TlsStreamJob { out: move out, stream })
+            id
+        } })
+        core.Spawner.start(TLS_STREAM_LOOP, "$id")
+        let deadline = core.now_ms() + 60_000
+        while core.now_ms() < deadline {
+            if std.sync.Shared.with_mutex(shelf, { mut s => s.heads.remove(id) }) is .Some(head) {
+                return if head.status == 0 { .None } else { .Some((head.status, head.headers.clone())) }
+            }
+            if (try std.tasks.sleep(std.time.millis(10))) is .Err(_) { break }
+        }
+        .None
+    }
+
+    fn carry() {
+        if (try carry_all(shelf)) is .Err(e) {
+            std.Log.error("the device hub relay stopped", [std.log.Field.Str("error", e.kind.message())])
+            std.sync.Shared.with_mutex(shelf, { mut s => s.running = false })
+        }
+    }
+
+    fn carry_tls_socket(ticket: u64) {
+        let found = std.sync.Shared.with_mutex(shelf, { mut s => s.tls_sockets.remove(ticket) })
+        if found is .Some(a) { tls_socket(move a) }
+    }
+
+    fn carry_tls_stream(ticket: u64) {
+        let found = std.sync.Shared.with_mutex(shelf, { mut s => s.tls_streams.remove(ticket) })
+        if found is .Some(job) { tls_stream(shelf, ticket, move job) }
+    }
+}
+
+pub layer Relay.Loops: core.Loops needs { core.Loops, Relay } {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: RELAY_LOOP, on_demand: true })
+        out.push(core.Loop { name: TLS_SOCKET_LOOP, on_demand: true })
+        out.push(core.Loop { name: TLS_STREAM_LOOP, on_demand: true })
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) {
+        match name {
+            "device.relay" => Relay.carry()
+            "device.relay.tls-socket" => { if (try std.num.parse_u64(arg)) is .Ok(id) { Relay.carry_tls_socket(id) } }
+            "device.relay.tls-stream" => { if (try std.num.parse_u64(arg)) is .Ok(id) { Relay.carry_tls_stream(id) } }
+            _ => core.Loops.run(name, arg)
+        }
+    }
+}
+
+// ---- still frames -----------------------------------------------------------------------------------
+
+/// Browsers paint a `multipart/x-mixed-replace` part only once the next one begins, and the hub
+/// writes a part only when the screen changes. Re-sending the last part after a short quiet makes it
+/// paint (`mjpegStillFrame.ts`). Any other framing turns tracking off.
+pub struct StillFrames {
+    pub part: std.bytes.Bytes,
+    /// The last complete part, while the stream sits at a part boundary.
+    pub still: std.bytes.Bytes,
+    pub part_end: Option<u64> = .None,
+    pub off: bool = false,
+}
+
+pub fn StillFrames.new() -> StillFrames { StillFrames { part: std.bytes.Bytes.new(), still: std.bytes.Bytes.new() } }
+
+priv fn header_end(bytes: [u8]) -> Option<u64> {
+    if bytes.len < 4 { return .None }
+    for i in 0..bytes.len - 3 {
+        if bytes[i] == '\r' && bytes[i + 1] == '\n' && bytes[i + 2] == '\r' && bytes[i + 3] == '\n' { return .Some(i) }
+    }
+    .None
+}
+
+/// The declared length of a part whose headers start with a boundary.
+priv fn part_length(headers: [u8]) -> Option<u64> {
+    let text = std.text.from_utf8_lossy(headers)
+    if !text.starts_with("--") { return .None }
+    for line in text.split("\n") {
+        let t = std.text.ascii_lower_str(line.trim())
+        if t.starts_with("content-length:") {
+            let .Ok(n) = try std.num.parse_u64(t[15..t.len()].trim()) else { return .None }
+            return if n <= MAX_PART_BYTES { .Some(n) } else { .None }
+        }
+    }
+    .None
+}
+
+pub fn StillFrames.feed(mut f: StillFrames, chunk: [u8]) {
+    if f.off { return }
+    let at: u64 = 0
+    let complete = std.bytes.Bytes.new()
+    while at < chunk.len {
+        if f.part_end.is_none() {
+            let before = f.part.len()
+            let take = std.num.min(chunk.len - at, MAX_HEADER_BYTES + 4)
+            f.part.push_bytes(chunk[at..at + take])
+            let found = header_end(f.part.view_of())
+            if found is .None && f.part.len() <= MAX_HEADER_BYTES {
+                at += take
+                continue
+            }
+            let length: Option<u64> = match found { .Some(e) => if e > MAX_HEADER_BYTES { .None } else { part_length(f.part.view_of()[0..e]) }, .None => .None }
+            let .Some(n) = length else {
+                f.off = true
+                break
+            }
+            let end = (found ?? 0) + 4 + n + 2
+            f.part_end = .Some(end)
+            // Keep what belongs to the header scan; the body is taken below.
+            f.part.truncate(before)
+        }
+        let end = f.part_end ?? 0
+        let take = std.num.min(chunk.len - at, end - f.part.len())
+        f.part.push_bytes(chunk[at..at + take])
+        at += take
+        if f.part.len() < end { break }
+        let all = f.part.view_of()
+        if end < 2 || all[end - 2] != '\r' || all[end - 1] != '\n' {
+            f.off = true
+            break
+        }
+        complete = std.mem.replace(mut f.part, std.bytes.Bytes.new())
+        f.part_end = .None
+    }
+    if f.off {
+        f.part.clear()
+        f.still.clear()
+    } else if !f.part.is_empty() {
+        f.still.clear()
+    } else if !complete.is_empty() {
+        f.still = complete
+    }
+}
+
+// ---- HTTP -------------------------------------------------------------------------------------------
+
+priv struct Target { tls: bool, host: str, port: u16, path: str }
+
+priv fn target_of(url: str) -> Option<Target> {
+    let .Ok(at) = try url.find("://") else { return .None }
+    let scheme: str = url[0..at].clone()
+    let tls = scheme == "https" || scheme == "wss"
+    let rest: str = url[at + 3..url.len()].clone()
+    let slash = (try rest.find("/")).ok() ?? rest.len()
+    let authority: str = rest[0..slash].clone()
+    let path: str = if slash == rest.len() { "/" } else { rest[slash..rest.len()].clone() }
+    let host: str = authority.clone()
+    let port: u16 = if tls { 443 } else { 80 }
+    let colon_at: Option<u64> = .None
+    let bytes = std.bytes.of_str(authority)
+    for i in 0..bytes.len() { if bytes[i] == ':' { colon_at = .Some(i) } else if bytes[i] == ']' { colon_at = .None } }
+    if colon_at is .Some(c) {
+        let .Ok(n) = try std.num.parse_u64(authority[c + 1..authority.len()]) else { return .None }
+        port = (try n.to_u16()).ok() ?? port
+        host = authority[0..c].clone()
+    }
+    .Some(Target { tls, host, port, path })
+}
+
+priv fn host_header(t: Target) -> str {
+    if (t.tls && t.port == 443) || (!t.tls && t.port == 80) { t.host.clone() } else { "${t.host}:${t.port}" }
+}
+
+/// Connects to a hub address. Loopback and forwards answer at once.
+priv fn dial(t: Target, wait_ms: u64) -> Option<i32> needs { std.sys.Net, std.sys.Dns } {
+    let host: str = if t.host.starts_with("[") && t.host.ends_with("]") { t.host[1..t.host.len() - 1].clone() } else { t.host.clone() }
+    let addresses: Vec<std.sys.SocketAddr> = []
+    if (try std.sys.Ipv4Addr.parse(host)) is .Ok(ip) { addresses.push(std.sys.SocketAddr.v4(ip, t.port)) }
+    else if (try std.sys.Ipv6Addr.parse(host)) is .Ok(ip) { addresses.push(.V6 { ip, port: t.port }) }
+    else if (try std.sys.Dns.resolve(host)) is .Ok(found) {
+        for ip in found { if (try std.sys.Ipv4Addr.parse("$ip")) is .Ok(v4) { addresses.push(std.sys.SocketAddr.v4(v4, t.port)) } }
+    }
+    for addr in addresses {
+        if (try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: (wait_ms / 1_000).to_i64(), nsec: ((wait_ms % 1_000) * 1_000_000).to_i64() }))) is .Ok(fd) {
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            return .Some(std.os.into_raw(move fd))
+        }
+    }
+    .None
+}
+
+priv fn blocked(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .WouldBlock => true
+        .Other { code } => code == std.os.EINTR || code == std.os.EAGAIN
+        _ => false
+    }
+}
+
+/// Sends what is queued and keeps the rest.
+pub fn drain(fd: i32, mut buf: std.bytes.Bytes, mut sent: u64) -> bool needs { std.sys.Net } {
+    while sent < buf.len() {
+        let f = std.os.from_raw(fd)
+        let put = try std.sys.Net.send_from(f, buf, sent)
+        let _ = std.os.into_raw(move f)
+        match put {
+            .Ok(n) => sent += n
+            .Err(e) => return blocked(e)
+        }
+    }
+    buf.clear()
+    sent = 0
+    true
+}
+
+/// One read. `false` at end of stream or on an error.
+pub fn pull_in(fd: i32, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got = try std.sys.Net.recv_upto(f, into, READ_BYTES)
+    let _ = std.os.into_raw(move f)
+    match got {
+        .Ok(n) => n > 0
+        .Err(e) => blocked(e)
+    }
+}
+
+/// Waits for `fd` to take or give bytes, for the worker's side of a request.
+priv fn pause_briefly() needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(1)) }
+
+priv fn send_all(fd: i32, mut bytes: std.bytes.Bytes, deadline: i64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let sent: u64 = 0
+    while true {
+        if !drain(fd, mut bytes, mut sent) { return false }
+        if bytes.is_empty() { return true }
+        if core.now_ms() > deadline || !wait_for(fd, .Writable, 100) { return false }
+    }
+    false
+}
+
+/// Blocks a worker until the descriptor is ready or `ms` pass; `false` when it cannot be watched.
+priv fn wait_for(fd: i32, interest: std.sys.Interest, ms: u64) -> bool needs { std.sys.Poll } {
+    let .Ok(opened) = try std.sys.Poll.open() else { return false }
+    let poll = move opened
+    let ok = (try std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(interest))) is .Ok(_)
+    if ok {
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = try std.sys.Poll.wait(mut poll, events, .Some(ms * 1_000_000))
+    }
+    let _ = try std.sys.Poll.close(mut poll)
+    ok
+}
+
+priv fn request_bytes(out: Outgoing, t: Target) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("${out.method} ${t.path} HTTP/1.1\r\nhost: ${host_header(t)}\r\n")
+    for h in out.headers { bytes.push_str("${h.0}: ${h.1}\r\n") }
+    if out.method != "GET" && out.method != "HEAD" { bytes.push_str("content-length: ${out.body.len()}\r\n") }
+    bytes.push_str("connection: close\r\n\r\n")
+    bytes.push_bytes(out.body.view_of())
+    bytes
+}
+
+priv fn header_pairs(block: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in block.split("\n") {
+        let .Ok(colon) = try line.find(":") else { continue }
+        out.push((line[0..colon].trim().clone(), line[colon + 1..line.len()].trim().clone()))
+    }
+    out
+}
+
+priv fn header_of(headers: [(str, str)], name: str) -> str {
+    for h in headers { if std.text.eq_ignore_ascii_case(h.0, name) { return h.1.clone() } }
+    ""
+}
+
+priv struct Head { status: u16, headers: Vec<(str, str)>, framing: http.BodyFraming, rest: std.bytes.Bytes }
+
+/// Reads until the response head is whole.
+priv fn read_head(fd: i32, head_only: bool, deadline: i64) -> Option<Head> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        if header_end(rx.view_of()).is_some() { break }
+        if rx.len() > 65_536 || core.now_ms() > deadline { return .None }
+        if !wait_for(fd, .Readable, 100) { return .None }
+        if !pull_in(fd, rx) && header_end(rx.view_of()).is_none() { return .None }
+    }
+    let .Ok(head) = try http.parse_reply_head(rx.view_of(), head_only) else { return .None }
+    // Interim responses are not expected from a hub.
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(rx.view_range(head.body_start, rx.len()))
+    .Some(Head { status: head.status, headers: header_pairs(head.headers), framing: head.framing, rest })
+}
+
+/// Sends one request to the hub and answers with what it says: whole when the length is declared and
+/// small, else as it arrives.
+pub fn proxy_http(out: Outgoing) -> http.Outcome needs { Relay, web.Streams, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let failed: http.Outcome = .Reply(http.Response.empty(500))
+    let .Some(t) = target_of(out.url) else { return failed }
+    if t.tls {
+        let stream = web.Streams.open()
+        let .Some(head) = Relay.tls_request(Outgoing { method: out.method.clone(), url: out.url.clone(), headers: out.headers.clone(), body: out.body.clone(), session: out.session.clone() }, stream) else {
+            web.Streams.finish(stream)
+            return failed
+        }
+        return streamed_answer(head.0, head.1.view_of(), stream)
+    }
+    let .Some(fd) = dial(t, 5_000) else { return failed }
+    let deadline = core.now_ms() + UPSTREAM_HEAD_MS.to_i64()
+    let request = request_bytes(out, t)
+    if !send_all(fd, request, deadline) {
+        close_fd(fd)
+        return failed
+    }
+    let head_only = out.method == "HEAD"
+    let .Some(head) = read_head(fd, head_only, deadline) else {
+        close_fd(fd)
+        return failed
+    }
+    let status = head.status
+    let headers = head.headers.clone()
+    let sized: Option<u64> = match head.framing { .Sized { len } => .Some(len), .Empty => .Some(0), _ => .None }
+    if head_only || (sized is .Some(n) && n <= WHOLE_LIMIT) {
+        let want: u64 = if head_only { 0 } else { sized ?? 0 }
+        let body = std.bytes.Bytes.new()
+        body.push_bytes(head.rest.view_of())
+        while body.len() < want {
+            if core.now_ms() > deadline || !wait_for(fd, .Readable, 100) || !pull_in(fd, body) { break }
+        }
+        close_fd(fd)
+        if body.len() < want { return failed }
+        return whole_answer(status, headers.view_of(), body.view_of()[0..want].to_vec())
+    }
+    let stream = web.Streams.open()
+    let early = std.bytes.Bytes.new()
+    early.push_bytes(head.rest.view_of())
+    let chunked = head.framing is .Chunked
+    let mjpeg = header_of(headers.view_of(), "content-type").starts_with("multipart/x-mixed-replace")
+    Relay.flow(fd, stream, out.session, chunked, sized, early, mjpeg)
+    streamed_answer(status, headers.view_of(), stream)
+}
+
+// ---- the loop ---------------------------------------------------------------------------------------
+
+/// A WebSocket being carried. Bytes go through as they are: the client masks what it sends, as the
+/// hub expects of its client, and the hub's frames need no change.
+priv struct Pipe {
+    client: i32,
+    upstream: i32,
+    session: str,
+    /// Waiting for the hub's `101`; what it said so far.
+    opening: bool = true,
+    head: std.bytes.Bytes,
+    early: std.bytes.Bytes,
+    up: std.bytes.Bytes,
+    up_sent: u64 = 0,
+    down: std.bytes.Bytes,
+    down_sent: u64 = 0,
+    client_done: bool = false,
+    upstream_done: bool = false,
+    dead: bool = false,
+}
+
+/// A body being carried into a stream.
+priv struct Body {
+    fd: i32,
+    stream: u64,
+    session: str,
+    chunked: bool,
+    left: Option<u64>,
+    /// Undecoded bytes of a chunked body.
+    raw: std.bytes.Bytes,
+    /// What the current chunk still owes, and whether its closing CRLF is due.
+    chunk_left: u64 = 0,
+    crlf_due: bool = false,
+    mjpeg: bool,
+    frames: StillFrames,
+    last_ms: i64 = 0,
+    paused: bool = false,
+    done: bool = false,
+}
+
+priv fn emit(mut b: Body, bytes: [u8]) needs { web.Streams, std.sys.Clock } {
+    if bytes.len == 0 { return }
+    if !web.Streams.push_bytes(b.stream, bytes) { b.done = true }
+    if b.mjpeg { b.frames.feed(bytes) }
+    b.last_ms = core.now_ms()
+}
+
+/// Takes what arrived through the body's framing.
+priv fn advance(mut b: Body) needs { web.Streams, std.sys.Clock } {
+    if !b.chunked {
+        let n: u64 = match b.left { .Some(l) => std.num.min(l, b.raw.len()), .None => b.raw.len() }
+        let piece: Vec<u8> = b.raw.view_of()[0..n].to_vec()
+        b.raw.clear()
+        emit(mut b, piece.view_of())
+        if b.left is .Some(l) {
+            b.left = .Some(l - n)
+            if l == n { b.done = true }
+        }
+        return
+    }
+    let at: u64 = 0
+    let out = std.bytes.Bytes.new()
+    let all = b.raw.view_of()
+    while at < all.len && !b.done {
+        if b.chunk_left > 0 {
+            let n = std.num.min(b.chunk_left, all.len - at)
+            out.push_bytes(all[at..at + n])
+            at += n
+            b.chunk_left -= n
+            if b.chunk_left == 0 { b.crlf_due = true }
+            continue
+        }
+        if b.crlf_due {
+            if all.len - at < 2 { break }
+            at += 2
+            b.crlf_due = false
+            continue
+        }
+        let end: Option<u64> = .None
+        for i in at..all.len { if all[i] == '\n' { end = .Some(i); break } }
+        let .Some(e) = end else {
+            if all.len - at > 4_096 { b.done = true }
+            break
+        }
+        let size: u64 = 0
+        let digits: u64 = 0
+        for i in at..e {
+            let c = all[i]
+            let value: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { break }
+            if size > 1_073_741_824 { break }
+            size = size * 16 + value
+            digits += 1
+        }
+        at = e + 1
+        if digits == 0 || size == 0 { b.done = true } else { b.chunk_left = size }
+    }
+    if at > 0 { b.raw.consume(at) }
+    let finished = b.done
+    emit(mut b, out.view_of())
+    b.done = b.done || finished
+}
+
+priv fn handshake(job: SocketJob, t: Target) -> std.bytes.Bytes needs { std.sys.Random } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("GET ${t.path} HTTP/1.1\r\nhost: ${host_header(t)}\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-version: 13\r\n")
+    let key = std.enc.base64_str(core.random_bytes(16).view_of(), .Standard)
+    bytes.push_str("sec-websocket-key: $key\r\n")
+    if !job.protocols.is_empty() { bytes.push_str("sec-websocket-protocol: ${std.text.join(job.protocols, ", ")}\r\n") }
+    for h in job.headers { bytes.push_str("${h.0}: ${h.1}\r\n") }
+    bytes.push_str("\r\n")
+    bytes
+}
+
+/// Reads the hub's answer to the upgrade; anything but a `101` ends the client's socket.
+priv fn finish_opening(mut p: Pipe) {
+    if !p.opening { return }
+    let .Some(end) = header_end(p.head.view_of()) else {
+        if p.head.len() > 65_536 || p.upstream_done { p.dead = true }
+        return
+    }
+    let text = std.text.from_utf8_lossy(p.head.view_of()[0..end])
+    if !text.starts_with("HTTP/1.1 101") {
+        p.dead = true
+        return
+    }
+    p.down.push_bytes(p.head.view_range(end + 4, p.head.len()))
+    p.head.clear()
+    p.opening = false
+    p.up.push_bytes(p.early.view_of())
+    p.early.clear()
+}
+
+priv fn serve_client(mut p: Pipe) needs { std.sys.Net } {
+    if p.client_done { return }
+    let into = std.bytes.Bytes.new()
+    if !pull_in(p.client, into) { p.client_done = true }
+    if p.opening { p.early.push_bytes(into.view_of()) } else { p.up.push_bytes(into.view_of()) }
+    if p.early.len() > HIGH_WATER { p.dead = true }
+}
+
+priv fn serve_upstream(mut p: Pipe) needs { std.sys.Net } {
+    if p.upstream_done { return }
+    let into = std.bytes.Bytes.new()
+    if !pull_in(p.upstream, into) { p.upstream_done = true }
+    if p.opening {
+        p.head.push_bytes(into.view_of())
+        finish_opening(mut p)
+    } else {
+        p.down.push_bytes(into.view_of())
+    }
+}
+
+priv fn flush_pipe(mut p: Pipe) needs { std.sys.Net } {
+    if p.dead { return }
+    if !drain(p.upstream, p.up, mut p.up_sent) { p.upstream_done = true }
+    if !drain(p.client, p.down, mut p.down_sent) { p.dead = true }
+    // A side that ended: what it sent still arrives, then both close.
+    if p.client_done && p.up_sent >= p.up.len() { p.dead = true }
+    if p.upstream_done && p.down_sent >= p.down.len() { p.dead = true }
+}
+
+priv fn interest(read: bool, write: bool) -> std.sys.Interest {
+    let bits = std.sys.Interest.empty()
+    if read { bits = bits.with(.Readable) }
+    if write { bits = bits.with(.Writable) }
+    // An empty interest is refused; errors and hangups arrive either way.
+    if bits.is_empty() { bits = bits.with(.Writable).with(.Edge) }
+    bits
+}
+
+priv fn with_entry<T>(mut all: Map<u64, T>, id: u64, f: (mut T) -> ()) {
+    if all.index_of_opt(id) is .Some(at) {
+        let values: [T] = all.values_view_mut()
+        f(mut values[at])
+    }
+}
+
+/// Flushes a pipe and tells the poller what it now waits for, or closes it.
+priv fn settle_pipe(mut poll: std.sys.Poller, mut pipes: Map<u64, Pipe>, id: u64) needs { std.sys.Net, std.sys.Poll } {
+    let dead = false
+    let client: i32 = -1
+    let upstream: i32 = -1
+    let wants = std.sys.Interest.empty()
+    let other = std.sys.Interest.empty()
+    with_entry(mut pipes, id, { mut p =>
+        flush_pipe(mut p)
+        dead = p.dead
+        client = p.client
+        upstream = p.upstream
+        wants = interest(!p.client_done && p.up.len() - p.up_sent < HIGH_WATER, p.down_sent < p.down.len())
+        other = interest(!p.upstream_done && p.down.len() - p.down_sent < HIGH_WATER, p.up_sent < p.up.len())
+    })
+    if client < 0 { return }
+    if !dead {
+        let a = try std.sys.Poll.modify(mut poll, client, std.sys.Token { raw: id * 2 }, wants)
+        let b = try std.sys.Poll.modify(mut poll, upstream, std.sys.Token { raw: id * 2 + 1 }, other)
+        if a.is_ok() && b.is_ok() { return }
+    }
+    let _ = try std.sys.Poll.deregister(mut poll, client)
+    let _ = try std.sys.Poll.deregister(mut poll, upstream)
+    close_fd(client)
+    close_fd(upstream)
+    let _ = pipes.remove(id)
+}
+
+priv fn admit_socket(mut poll: std.sys.Poller, mut pipes: Map<u64, Pipe>, move a: Arrival, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns } {
+    let Arrival { job, client, rx } = move a
+    let target = target_of(job.url)
+    let upstream: Option<i32> = match target { .Some(t) => dial(t, 1_000), .None => .None }
+    let .Some(up) = upstream else { return close_fd(client) }
+    let .Some(t) = target else { return close_fd(client) }
+    let _ = try std.sys.Net.set_nonblocking_raw(client)
+    let one = try std.sys.Poll.register(mut poll, client, std.sys.Token { raw: id * 2 }, std.sys.Interest.of(.Readable))
+    let two = try std.sys.Poll.register(mut poll, up, std.sys.Token { raw: id * 2 + 1 }, std.sys.Interest.of(.Readable))
+    if one.is_err() || two.is_err() {
+        close_fd(client)
+        close_fd(up)
+        return
+    }
+    pipes.insert(id, Pipe { client, upstream: up, session: job.session.clone(), head: std.bytes.Bytes.new(), early: move rx, up: handshake(job, t), down: std.bytes.Bytes.new() })
+    settle_pipe(mut poll, mut pipes, id)
+}
+
+priv fn end_body(mut poll: std.sys.Poller, mut bodies: Map<u64, Body>, id: u64) needs { web.Streams, std.sys.Net, std.sys.Poll } {
+    if bodies.remove(id) is .Some(b) {
+        if !b.paused { let _ = try std.sys.Poll.deregister(mut poll, b.fd) }
+        close_fd(b.fd)
+        web.Streams.finish(b.stream)
+    }
+}
+
+priv fn take_work(mut s: Shelf) -> (Vec<Arrival>, Vec<Flow>) { (std.mem.take(mut s.arrived), std.mem.take(mut s.flows)) }
+
+/// Stops the loop when nothing is left, so that the next arrival starts another.
+priv fn retire(mut s: Shelf) -> bool {
+    if !s.arrived.is_empty() || !s.flows.is_empty() { return false }
+    s.running = false
+    true
+}
+
+priv fn carry_all(shelf: std.sync.Shared<std.sync.Mutex<Shelf>>) needs { RelaySessions, web.Streams, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    let pipes: Map<u64, Pipe> = Map.new()
+    let bodies: Map<u64, Body> = Map.new()
+    let next: u64 = 1
+    let checked = core.now_ms()
+    let events: Vec<std.sys.PollEvent> = []
+    while !std.tasks.scope_cancelled() {
+        let (arrivals, flows) = std.sync.Shared.with_mutex(shelf, { mut s => take_work(mut s) })
+        for a in move arrivals {
+            admit_socket(mut poll, mut pipes, move a, next)
+            next += 1
+        }
+        for f in move flows {
+            let Flow { fd, stream, session, chunked, left, early, mjpeg } = move f
+            let id = next
+            next += 1
+            let registered = (try std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: id * 2 }, std.sys.Interest.of(.Readable))) is .Ok(_)
+            if !registered {
+                close_fd(fd)
+                web.Streams.finish(stream)
+                continue
+            }
+            bodies.insert(id, Body { fd, stream, session: move session, chunked, left, raw: move early, mjpeg, frames: StillFrames.new() })
+            let over = false
+            with_entry(mut bodies, id, { mut b =>
+                advance(mut b)
+                over = b.done
+            })
+            if over { end_body(mut poll, mut bodies, id) }
+        }
+        if pipes.is_empty() && bodies.is_empty() && std.sync.Shared.with_mutex(shelf, { mut s => retire(mut s) }) { break }
+        events.clear()
+        // Arrivals are noticed on the next turn; a body needs the still frame and backpressure ticks.
+        let _ = std.sys.Poll.wait(mut poll, events, .Some(20_000_000))?
+        for ev in events {
+            let id = ev.token.raw / 2
+            if pipes.contains(id) {
+                with_entry(mut pipes, id, { mut p =>
+                    if ev.token.raw % 2 == 0 {
+                        if ev.readable || ev.hangup { serve_client(mut p) }
+                    } else {
+                        if ev.readable || ev.hangup { serve_upstream(mut p) }
+                    }
+                })
+                settle_pipe(mut poll, mut pipes, id)
+            } else {
+                let over = false
+                with_entry(mut bodies, id, { mut b =>
+                    let open = pull_in(b.fd, b.raw)
+                    advance(mut b)
+                    over = b.done || !open
+                })
+                if over { end_body(mut poll, mut bodies, id) }
+            }
+        }
+        let now = core.now_ms()
+        for id in bodies.keys() {
+            let over = false
+            with_entry(mut bodies, id, { mut b =>
+                if b.mjpeg && !b.frames.still.is_empty() && now - b.last_ms >= STILL_FRAME_MS {
+                    if !web.Streams.push_bytes(b.stream, b.frames.still.view_of()) { b.done = true }
+                    b.frames.still.clear()
+                }
+                if !web.Streams.alive(b.stream) { b.done = true }
+                // A slow viewer holds the hub back instead of being dropped.
+                let behind = web.Streams.queued(b.stream) > HIGH_WATER
+                if behind && !b.paused {
+                    let _ = try std.sys.Poll.deregister(mut poll, b.fd)
+                    b.paused = true
+                } else if !behind && b.paused && (try std.sys.Poll.register(mut poll, b.fd, std.sys.Token { raw: id * 2 }, std.sys.Interest.of(.Readable))) is .Ok(_) {
+                    b.paused = false
+                }
+                over = b.done
+            })
+            if over { end_body(mut poll, mut bodies, id) }
+        }
+        if now - checked >= CHECK_MS {
+            checked = now
+            for id in pipes.keys() {
+                let session: str = match (pipes.get_view(id)) { .Some(p) => p.session.clone(), .None => "" }
+                if !RelaySessions.live(session) {
+                    with_entry(mut pipes, id, { mut p => p.dead = true })
+                    settle_pipe(mut poll, mut pipes, id)
+                }
+            }
+            for id in bodies.keys() {
+                let session: str = match (bodies.get_view(id)) { .Some(b) => b.session.clone(), .None => "" }
+                if !RelaySessions.live(session) { end_body(mut poll, mut bodies, id) }
+            }
+        }
+    }
+    for id in pipes.keys() {
+        with_entry(mut pipes, id, { mut p => p.dead = true })
+        settle_pipe(mut poll, mut pipes, id)
+    }
+    for id in bodies.keys() { end_body(mut poll, mut bodies, id) }
+    std.sys.Poll.close(mut poll)?
+}

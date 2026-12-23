@@ -1,0 +1,1069 @@
+/// `DeviceService`: what the Device panel, the `device_*` tools and the hub proxy call.
+///
+/// Nothing here runs on its own. The settings are read when something asks, and a change to them is
+/// taken up by the next call, by `server.updateSettings` and by any open state subscription.
+///
+/// Covers [[Devices]], [[Devices.Live]], [[Screenshot]], [[AgentTarget]], [[Located]], [[Launchers]], [[Launchers.Live]].
+namespace device
+
+const LIFE: str = "life"
+pub const PROBE_LOOP: str = "device.probe"
+const OFF: str = "Device support is off. Enable it in the Device panel before installing or starting device tools."
+const CHANGED: str = "Host configuration changed. Retry the operation."
+const AGENT_REQUIRES: str = "Agent device access requires enabled device support, agent access, and an available simulator platform on this host."
+
+pub struct Screenshot { pub device: contracts.DeviceSummary, pub png: Vec<u8> }
+
+/// The agent-device flags that reach a device.
+pub struct AgentTarget {
+    /// `.None` when the session alone picks the device.
+    pub agent_device_id: Option<str> = .None,
+    pub session: str,
+    pub args: Vec<str>,
+    pub install_directory: Option<str> = .None,
+}
+
+/// The device an id names. Ids are unique per host, not across hosts.
+pub enum Located<T> {
+    Found(T)
+    Missing
+    /// On more than one host: each `(id, label)`.
+    Ambiguous(Vec<(str, Option<str>)>)
+    /// Not on the named host, but on these.
+    Elsewhere((str, Option<str>), Vec<(str, Option<str>)>)
+}
+
+pub shareable service Devices {
+    /// Takes up changed settings. Cheap when nothing changed.
+    fn reconcile()
+    fn state() -> Snapshot
+    fn state_json() -> str
+    fn configure(input: contracts.DeviceConfigureInput) fails { Fault }
+    /// Asks every ready host what it has.
+    fn list() fails { Fault }
+    fn inspect()
+    /// `tool` is `"hub"` or `"agent"`.
+    fn update_tool(tool: str) fails { Fault }
+    fn retry_host(host_id: str) fails { Fault }
+    /// `workspace_root` is `""` when unknown.
+    fn open(input: contracts.DeviceOpenInput, workspace_root: str) -> contracts.DeviceSession fails { Fault }
+    fn close(input: contracts.DeviceCloseInput) fails { Fault }
+    fn shutdown(input: contracts.DeviceShutdownInput) fails { Fault }
+    fn detail(host_id: Option<str>, device_id: str) -> contracts.DeviceDetail fails { Fault }
+    fn action(input: contracts.DeviceActionInput) -> contracts.DeviceDetail fails { Fault }
+    fn screenshot(host_id: Option<str>, device_id: str) -> Screenshot fails { Fault }
+    fn test_host(config: contracts.SshDeviceHostConfig) -> contracts.DeviceHostSummary fails { Fault }
+    /// `agentReadinessIfSupported`: `false` when support or agent access is off, or this machine has
+    /// no platform.
+    fn agent_readiness(host_id: str) -> bool fails { Fault }
+    /// The host's hub as it is now, starting nothing.
+    fn current_ready(host_id: str) -> Option<Ready>
+    fn agent_target(thread_id: str, host_id: str, device_id: str) -> AgentTarget fails { Fault }
+    /// The command agents run for one session; `.None` when it closed before it could be bound.
+    fn agent_launcher(thread_id: str, host_id: str, device_id: str, target_args: Vec<str>) -> Option<str> fails { Fault }
+    fn sessions_for_thread(thread_id: str) -> Vec<contracts.DeviceSession>
+    fn locate_device(host_id: Option<str>, device_id: str) -> Located<contracts.DeviceSummary>
+    fn locate_session(thread_id: str, host_id: Option<str>, device_id: str) -> Located<contracts.DeviceSession>
+    /// Other threads' sessions on a device that may hold the daemon's claim on it.
+    fn agent_claims(thread_id: str, host_id: str, device_id: str) -> Vec<contracts.DeviceSession>
+    /// The lifecycle lock, held around the idle check of [[release_claim]].
+    fn lock_lifecycle()
+    fn unlock_lifecycle()
+    /// `releaseIdleClaim` once the caller, holding the lock, found the thread idle: retires `claim`
+    /// if it is still the live one.
+    fn release_claim(claim: contracts.DeviceSession) -> bool fails { Fault }
+    /// Releases a thread's claims as `device_close` does; the devices stay booted.
+    fn close_thread(thread_id: str) fails { Fault }
+    /// Removes launchers a previous run left behind.
+    fn startup()
+    /// The background half of adding a Simlock host.
+    fn probe_host(host_id: str)
+    /// Refreshes one host, for [[list]]'s workers.
+    fn refresh_host(host_id: str)
+}
+
+// ---- launchers --------------------------------------------------------------------------------------
+
+/// The launchers bound since the server started, by agent-device session.
+pub shareable service Launchers {
+    fn bind(session: str, target_args: Vec<str>) -> str fails { Fault }
+    /// Whether the thread's own session holds a launcher that a host session does not stand in for.
+    fn bound(session: str) -> bool
+    /// Marks a session the host leases to every thread: the host ends it, not a retiring thread.
+    fn host_session(session: str)
+    /// Releases and removes every launcher whose session is not in `live`.
+    fn prune(live: Vec<str>)
+    fn release(sessions: Vec<str>)
+}
+
+priv struct Bound { launchers: Map<str, str>, host: Set<str> }
+
+priv fn nothing_bound() -> std.sync.Shared<std.sync.Mutex<Bound>> { std.sync.Shared.new_mutex<Bound>(Bound { launchers: Map.new(), host: Set.new() }) }
+
+priv fn retired_of(mut b: Bound, live: [str]) -> Vec<str> {
+    let gone: Vec<str> = []
+    let ending: Vec<str> = []
+    for session in b.launchers.keys_view() {
+        if !live.contains(session) { gone.push(session.clone()) }
+    }
+    for session in gone {
+        let launcher = b.launchers.lookup(session)
+        let _ = b.launchers.remove(session)
+        if !b.host.remove(session) && launcher is .Some(l) { ending.push(l.clone()) }
+    }
+    ending
+}
+
+priv fn take_own(mut b: Bound, session: str) -> Option<str> {
+    if b.host.contains(session) { return .None }
+    let found = b.launchers.lookup(session)
+    if found.is_some() { let _ = b.launchers.remove(session) }
+    found
+}
+
+/// Best effort: an unreachable host fails fast in the launcher's own connection check.
+priv fn run_close(launcher: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.Log } {
+    let .Some(node) = find_command("node", env_or("PATH")) else { return }
+    let ran = exec(Exec { program: node, args: [std.path.join(parent_of(launcher), "agent-device-launcher.mjs"), "close"], env: .Some(environment([("ELECTRON_RUN_AS_NODE", "1")])), timeout_ms: 15_000 })
+    let outcome = close_outcome(ran)
+    if outcome == .Failed || outcome == .TimedOut { std.Log.warn("Could not end the agent-device session", [std.log.Field.Str("launcher", launcher)]) }
+}
+
+priv fn local_automation(reason: str) -> Fault { unavailable_fault(LOCAL_ID, reason, .Some(LOCAL_LABEL)) }
+
+priv fn install_agent_cli(base: str) -> str needs { DeviceLocks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Fault } {
+    DeviceLocks.acquire("install")
+    defer DeviceLocks.release("install")
+    match (try install_tool(base, agent_spec())) {
+        .Ok(_) => entry_path(base, agent_spec())
+        .Err(e) => fail operation_fault("install agent CLI", .CommandFailed, ToolError.message(e))
+    }
+}
+
+priv fn bind_launcher(state: std.sync.Shared<std.sync.Mutex<Bound>>, base: str, state_dir: str, session: str, target_args: Vec<str>) -> str needs { DeviceLocks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Fault } {
+    let .Some(node) = find_command("node", env_or("PATH")) else { fail local_automation(node_missing("Device automation")) }
+    let entry = install_agent_cli(base)?
+    // The unbound launcher stays current for agents that still call it with flags.
+    let written: Result<str, std.sys.IoError> = try {
+        let _ = write_launcher(shim_dir(state_dir), node, entry, [])?
+        write_launcher(launcher_dir(state_dir, session), node, entry, target_args.view_of())?
+    }
+    let .Ok(path) = move written else { fail local_automation("Could not prepare the agent-device launcher.") }
+    std.sync.Shared.with_mutex(state, { mut b => b.launchers.insert(session.clone(), path.clone()) })
+    path.clone()
+}
+
+pub layer Launchers.Live: Launchers needs { DeviceLocks, core.Config, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Log } {
+    let state: std.sync.Shared<std.sync.Mutex<Bound>> = nothing_bound()
+    let base: str = core.Config.paths().base_dir.clone()
+    let state_dir: str = core.Config.paths().state_dir.clone()
+
+    fn bind(session: str, target_args: Vec<str>) -> str fails { Fault } { bind_launcher(state, base, state_dir, session, target_args)? }
+    fn bound(session: str) -> bool { std.sync.Shared.with_mutex(state, { mut b => b.launchers.contains(session) && !b.host.contains(session) }) }
+    fn host_session(session: str) { std.sync.Shared.with_mutex(state, { mut b => { let _ = b.host.insert(session.clone()) } }) }
+    fn prune(live: Vec<str>) {
+        let ending = std.sync.Shared.with_mutex(state, { mut b => retired_of(mut b, live.view_of()) })
+        for launcher in ending { run_close(launcher) }
+        prune_launchers(state_dir, live.view_of())
+    }
+    fn release(sessions: Vec<str>) {
+        for session in sessions {
+            if std.sync.Shared.with_mutex(state, { mut b => take_own(mut b, session) }) is .Some(launcher) { run_close(launcher) }
+        }
+    }
+}
+
+// ---- failures ---------------------------------------------------------------------------------------
+
+priv fn host_down(h: HostRef, reason: str) -> Fault { unavailable_fault(h.id, reason, .Some(h.label)) }
+
+priv fn unknown_host(id: str) -> Fault { unavailable_fault(id, "Unknown host.") }
+
+priv fn settings_fault(operation: str) -> Fault { operation_fault(operation, .SettingsFailed, "The settings could not be used.") }
+
+/// What the host list shows under a host that failed.
+priv fn fault_detail(host_id: str, f: HostFault) -> str {
+    match f {
+        .Failed { step, actionable } => actionable ?? "Device host $host_id failed while $step."
+        .Timeout { timeout_ms } => "Device host $host_id did not start agent tools within $timeout_ms ms."
+        .AgentStart { message } => message.clone()
+        .NodeMissing { feature } => node_missing(feature)
+        .Unavailable { reason } => reason.clone()
+    }
+}
+
+/// What the caller of a failed operation is told.
+priv fn fault_reason(f: HostFault) -> str {
+    match f {
+        .Failed { step, actionable } => actionable ?? "Device support failed during $step."
+        .Timeout { timeout_ms } => "Agent tools did not start within $timeout_ms ms."
+        .AgentStart { message } => message.clone()
+        .NodeMissing { .. } => node_missing("Local device support")
+        .Unavailable { reason } => reason.clone()
+    }
+}
+
+priv fn fault_message(e: contracts.DeviceError) -> str {
+    match e {
+        .DeviceHostUnavailableError(x) => x.reason.clone()
+        .DeviceNotFoundError(x) => "Device ${x.device_id} was not found on host ${x.host_id}."
+        .DeviceOperationError(x) => "Device ${x.operation} failed: ${x.reason.wire()}"
+        .DeviceBootError(x) => "Device ${x.device_id} failed to boot."
+        .DevicePlatformUnavailableError(x) => x.reason.clone()
+        .DeviceActionUnavailableError(x) => "Device ${x.operation} is not supported."
+    }
+}
+
+// ---- state ------------------------------------------------------------------------------------------
+
+priv struct DeviceSettingsNow { enabled: bool, agent_access: bool, onboarding: bool }
+
+priv fn flag_of(v: std.json.Value, key: str) -> bool { settings.get(v, key) == .Bool { value: true } }
+
+priv fn read_settings() -> DeviceSettingsNow needs { settings.Settings } fails { Fault } {
+    match (try settings.Settings.current()) {
+        .Ok(v) => DeviceSettingsNow { enabled: flag_of(v, "enableDeviceSupport"), agent_access: flag_of(v, "enableAgentDeviceAccess"), onboarding: flag_of(v, "deviceOnboardingCompleted") }
+        .Err(_) => fail settings_fault("settings")
+    }
+}
+
+priv fn enabled_now() -> bool needs { settings.Settings } {
+    match (try read_settings()) { .Ok(s) => s.enabled, .Err(_) => false }
+}
+
+priv struct Seen {
+    started: bool = false,
+    version: u64 = 0,
+    /// Generations in the host list as last published.
+    published: Map<str, u64>,
+}
+
+priv fn fresh_seen() -> std.sync.Shared<std.sync.Mutex<Seen>> { std.sync.Shared.new_mutex<Seen>(Seen { published: Map.new() }) }
+
+/// Ids of hosts being refreshed by forked workers, which cannot take a `str`.
+priv struct Work { next: u64 = 1, ids: Map<u64, str> }
+
+priv fn no_work() -> std.sync.Shared<std.sync.Mutex<Work>> { std.sync.Shared.new_mutex<Work>(Work { ids: Map.new() }) }
+
+priv fn session_key(s: contracts.DeviceSession) -> str { "${s.host_id}\n${s.device_id}\n${s.thread_id.value}\n${s.opened_at}" }
+
+priv fn session_name(s: contracts.DeviceSession) -> str { agent_session(s.thread_id.value, s.host_id, s.device_id) }
+
+priv fn copy_session(s: contracts.DeviceSession) -> contracts.DeviceSession { s.clone() }
+
+/// Publishes a change, then ends the launchers of the sessions it retired.
+priv fn publish(before: [str], next: Snapshot) needs { DeviceState, Launchers, DeviceLocks } {
+    let kept: Vec<str> = [session_key(s) for s in next.sessions]
+    let retired = false
+    for k in before { if !kept.contains(k) { retired = true } }
+    let _ = DeviceState.replace(copy_snapshot(next))
+    if retired { prune_now() }
+}
+
+priv fn keys_of(s: Snapshot) -> Vec<str> { [session_key(x) for x in s.sessions] }
+
+/// Binding and pruning read sessions under one lock, so neither acts on an outdated list.
+priv fn prune_now() needs { DeviceState, Launchers, DeviceLocks } {
+    DeviceLocks.acquire("launch")
+    defer DeviceLocks.release("launch")
+    let snapshot = DeviceState.read()
+    Launchers.prune([session_name(s) for s in snapshot.sessions])
+}
+
+priv fn summaries() -> Vec<contracts.DeviceHostSummary> needs { Hosts, HostServices } {
+    let out: Vec<contracts.DeviceHostSummary> = []
+    for h in Hosts.all() { out.push(host_summary(h)) }
+    out
+}
+
+priv fn still_current(h: HostRef) -> bool needs { Hosts } {
+    match Hosts.find(h.id) { .Some(now) => now.generation == h.generation, .None => false }
+}
+
+priv fn published_is(mut seen: Seen, id: str, generation: u64) -> bool { seen.published.lookup(id) == .Some(generation) }
+
+priv fn set_published(mut seen: Seen, all: [HostRef]) {
+    let next: Map<str, u64> = Map.new()
+    for h in all { next.insert(h.id.clone(), h.generation) }
+    seen.published = next
+}
+
+/// Drops what belonged to hosts that left or were replaced.
+priv fn refresh_hosts(seen: std.sync.Shared<std.sync.Mutex<Seen>>) needs { DeviceState, Hosts, HostServices, Launchers, DeviceLocks } {
+    let all = Hosts.all()
+    let hosts = summaries()
+    let unchanged: Vec<str> = []
+    for h in all {
+        if std.sync.Shared.with_mutex(seen, { mut s => published_is(mut s, h.id, h.generation) }) { unchanged.push(h.id.clone()) }
+    }
+    let next = DeviceState.read()
+    let before = keys_of(next)
+    next.hosts = hosts
+    let statuses: Map<str, HostStatus> = Map.new()
+    for id in next.host_statuses.keys_view() {
+        if unchanged.contains(id) && next.host_statuses.lookup(id) is .Some(v) { statuses.insert(id.clone(), v.clone()) }
+    }
+    next.host_statuses = statuses
+    let devices: Vec<contracts.DeviceSummary> = [d.clone() for d in next.devices if unchanged.contains(d.host_id)]
+    next.devices = devices
+    let sessions: Vec<contracts.DeviceSession> = [copy_session(s) for s in next.sessions if unchanged.contains(s.host_id)]
+    next.sessions = sessions
+    publish(before.view_of(), next)
+    std.sync.Shared.with_mutex(seen, { mut s => set_published(mut s, all.view_of()) })
+}
+
+priv fn start_host(config: HostConfig) needs { SshHosts, EasHosts, SimlockHosts } {
+    match config {
+        .Local => {}
+        .Ssh(c) => SshHosts.start(c)
+        .Eas(c) => EasHosts.start(c)
+        .Simlock(c) => SimlockHosts.start(c)
+    }
+}
+
+priv fn remove_host(h: HostRef) needs { SshHosts, EasHosts, SimlockHosts, core.Config, std.sys.Fs } {
+    match h.kind {
+        .Local => {}
+        .Ssh => SshHosts.remove(h.id)
+        .Eas => EasHosts.remove(h.id)
+        .Simlock => SimlockHosts.remove(h.id)
+    }
+    remove_file_quietly(agent_config_path(core.Config.paths().state_dir, h.id, .None))
+}
+
+/// `reconcile`: makes the host list what the settings say.
+priv fn reconcile_hosts(seen: std.sync.Shared<std.sync.Mutex<Seen>>) needs { DeviceState, Hosts, HostServices, Launchers, DeviceLocks, settings.Settings, core.Config, core.Spawner, std.sys.Fs } {
+    DeviceLocks.acquire("reconcile")
+    defer DeviceLocks.release("reconcile")
+    let .Ok(current) = try settings.Settings.current() else { return }
+    let version = settings.Settings.version()
+    let (started, last) = std.sync.Shared.with_mutex(seen, { mut s => (s.started, s.version) })
+    if started && version == last { return }
+    if !started {
+        DeviceState.start(Snapshot {
+            host_status: if flag_of(current, "enableDeviceSupport") { .Idle } else { .Disabled },
+            host_statuses: Map.new(),
+            onboarding_completed: flag_of(current, "deviceOnboardingCompleted"),
+            agent_access_enabled: flag_of(current, "enableAgentDeviceAccess"),
+            hosts: summaries(),
+        })
+        std.sync.Shared.with_mutex(seen, { mut s => set_published(mut s, Hosts.all().view_of()) })
+    }
+    std.sync.Shared.with_mutex(seen, { mut s => {
+        s.started = true
+        s.version = version
+    } })
+    let next: Vec<Configured> = []
+    for c in configured_hosts(current) {
+        if c.config is .Ssh(h) && SshHosts.is_local(h) { continue }
+        next.push(Configured { config: c.config.clone(), fingerprint: c.fingerprint.clone() })
+    }
+    DeviceLocks.acquire(LIFE)
+    let removed: Vec<HostRef> = []
+    for old in Hosts.fingerprints() {
+        if next.any({ c => config_id(c.config) == old.0 && c.fingerprint == old.1 }) { continue }
+        if Hosts.find(old.0) is .Some(h) {
+            removed.push(HostRef { id: h.id.clone(), label: h.label.clone(), kind: h.kind, generation: h.generation })
+            Hosts.remove(old.0)
+        }
+    }
+    if !removed.is_empty() { refresh_hosts(seen) }
+    DeviceLocks.release(LIFE)
+    // Old writers stop before replacements are published, without blocking healthy hosts.
+    for h in removed { remove_host(h) }
+    DeviceLocks.acquire(LIFE)
+    let added: Vec<str> = []
+    for c in next {
+        let id = config_id(c.config)
+        if Hosts.find(id).is_some() { continue }
+        start_host(c.config)
+        Hosts.add(c.config.clone(), c.fingerprint)
+        added.push(id.clone())
+    }
+    // Again after removed hosts closed, so a late status from an old one cannot linger.
+    if !added.is_empty() || !removed.is_empty() { refresh_hosts(seen) }
+    DeviceLocks.release(LIFE)
+    for id in added {
+        // Ask the gateway now, so a refused token shows in Settings before anyone opens a device.
+        if Hosts.find(id) is .Some(h) && h.kind == .Simlock && flag_of(current, "enableDeviceSupport") { core.Spawner.start(PROBE_LOOP, id) }
+    }
+}
+
+// ---- readiness --------------------------------------------------------------------------------------
+
+priv fn resolve_host(host_id: Option<str>) -> HostRef needs { Hosts } fails { Fault } {
+    let id: str = host_id ?? LOCAL_ID
+    let .Some(h) = Hosts.find(id) else { fail unknown_host(id) }
+    HostRef { id: h.id.clone(), label: h.label.clone(), kind: h.kind, generation: h.generation }
+}
+
+priv fn mark_ready(host_id: str) needs { DeviceState } {
+    let status = DeviceState.read().host_statuses.lookup(host_id)
+    let ready = match status { .Some(s) => s.status is .Ready, .None => false }
+    if !ready { DeviceState.set_status(host_id, .Ready, .None) }
+}
+
+priv fn readiness(host_id: str) -> Ready needs { DeviceState, Hosts, HostServices, DeviceLocks, settings.Settings } fails { Fault } {
+    DeviceLocks.acquire(LIFE)
+    defer DeviceLocks.release(LIFE)
+    let h = resolve_host(.Some(host_id))?
+    if !read_settings()?.enabled { fail host_down(h, OFF) }
+    let ready = match (try host_ensure_ready(h)) {
+        .Ok(r) => r.clone()
+        .Err(f) => {
+            DeviceState.set_status(h.id, .Failed, .Some(fault_detail(h.id, f)))
+            fail host_down(h, fault_reason(f))
+        }
+    }
+    if !still_current(h) { fail host_down(h, CHANGED) }
+    mark_ready(h.id)
+    ready
+}
+
+priv fn has_platform(h: HostRef) -> bool needs { HostServices } {
+    let summary = host_summary(h)
+    !(summary_kind(summary) == .Local && !summary_platforms(summary).any({ p => p.available }))
+}
+
+priv fn readiness_if_supported(host_id: str) -> Option<Ready> needs { DeviceState, Hosts, HostServices, DeviceLocks, settings.Settings } fails { Fault } {
+    if !read_settings()?.enabled { return .None }
+    let h = resolve_host(.Some(host_id))?
+    if !has_platform(h) { return .None }
+    .Some(readiness(h.id)?)
+}
+
+priv fn agent_readiness(host_id: str) -> Option<Ready> needs { DeviceState, Hosts, HostServices, DeviceLocks, settings.Settings } fails { Fault } {
+    DeviceLocks.acquire(LIFE)
+    defer DeviceLocks.release(LIFE)
+    let now = read_settings()?
+    if !now.enabled || !now.agent_access { return .None }
+    let h = resolve_host(.Some(host_id))?
+    if !has_platform(h) { return .None }
+    let ready = match (try host_ensure_agent_ready(h)) {
+        .Ok(r) => r.clone()
+        .Err(f) => {
+            DeviceState.set_status(h.id, .Failed, .Some(fault_detail(h.id, f)))
+            fail host_down(h, fault_reason(f))
+        }
+    }
+    let next = DeviceState.read()
+    next.hosts = summaries()
+    let _ = DeviceState.replace(copy_snapshot(next))
+    DeviceState.set_status(h.id, .Ready, .None)
+    .Some(ready)
+}
+
+priv fn current_of(host_id: str) -> Option<Ready> needs { Hosts, HostServices } {
+    let .Some(h) = Hosts.find(host_id) else { return .None }
+    host_current(h)
+}
+
+// ---- listing ----------------------------------------------------------------------------------------
+
+/// Takes one host's listing into the state.
+priv fn refresh(ready: Ready) needs { DeviceState, Hosts, HostServices, HubNet, HostRun, Launchers, DeviceLocks, settings.Settings } fails { Fault } {
+    let .Some(h) = Hosts.find(ready.host_id) else { return }
+    // A session opened while the listing ran is on a device it could not have seen yet.
+    let before: Vec<str> = keys_of(DeviceState.read())
+    let listed = list_on(ready)?
+    let hosts = summaries()
+    DeviceLocks.acquire(LIFE)
+    defer DeviceLocks.release(LIFE)
+    if !enabled_now() || !still_current(h) { return }
+    let incomplete = listed.incomplete.clone()
+    let partial = !incomplete.is_empty() || listed.android_incomplete
+    DeviceState.remember_discovery(h.id, if partial { listed.detail.clone() } else { .None })
+    let next = DeviceState.read()
+    let live = keys_of(next)
+    next.hosts = hosts
+    if h.id == LOCAL_ID { next.host_status_detail = listed.detail.clone() }
+    let devices: Vec<contracts.DeviceSummary> = [d.clone() for d in next.devices if d.host_id != h.id || incomplete.contains(d.platform)]
+    for d in listed.devices { if !incomplete.contains(d.platform) { devices.push(d.clone()) } }
+    next.devices = devices
+    if listed.ends_devices {
+        let sessions: Vec<contracts.DeviceSession> = []
+        for s in next.sessions {
+            if s.host_id != h.id || !before.contains(session_key(s)) || listed.devices.any({ d => d.id == s.device_id }) { sessions.push(copy_session(s)) }
+        }
+        next.sessions = sessions
+    }
+    next.host_statuses.insert(h.id.clone(), HostStatus {
+        status: .Ready,
+        detail: listed.detail.clone(),
+        android_incomplete: if listed.android_incomplete { .Some(true) } else { .None },
+        incomplete: if incomplete.is_empty() { .None } else { .Some(incomplete.clone()) },
+    })
+    publish(live.view_of(), next)
+}
+
+priv fn refresh_after_shutdown(ready: Ready) needs { DeviceState, Hosts, HostServices, HubNet, HostRun, Launchers, DeviceLocks, settings.Settings, std.Log } {
+    if (try refresh(ready)) is .Err(e) { std.Log.warn("Device discovery unavailable after shutdown", [std.log.Field.Str("error", fault_message(e.error))]) }
+}
+
+/// One host's part of `list`: failures become its status.
+priv fn list_host(host_id: str) needs { DeviceState, Hosts, HostServices, HubNet, HostRun, Launchers, DeviceLocks, settings.Settings } {
+    let done: Result<(), Fault> = try {
+        if readiness_if_supported(host_id)? is .Some(ready) { refresh(ready)? }
+    }
+    if (move done) is .Err(e) { DeviceState.set_status(host_id, .Failed, .Some(fault_message(e.error))) }
+}
+
+priv fn refresh_queued(work: std.sync.Shared<std.sync.Mutex<Work>>, ticket: u64) needs { Devices } {
+    if std.sync.Shared.with_mutex(work, { mut w => w.ids.remove(ticket) }) is .Some(id) { Devices.refresh_host(id) }
+}
+
+priv fn queue_host(mut w: Work, id: str) -> u64 {
+    let ticket = w.next
+    w.next += 1
+    w.ids.insert(ticket, id.clone())
+    ticket
+}
+
+priv linear struct Listing4 { task: std.tasks.Task<(), std.tasks.NoError> }
+
+priv fn Listing4.join(move l: Listing4) needs { std.tasks.Tasks } {
+    let Listing4 { task } = move l
+    std.tasks.Task.join_ok(move task)
+}
+
+// ---- inspection -------------------------------------------------------------------------------------
+
+priv fn put_host(summary: contracts.DeviceHostSummary) needs { DeviceState } { DeviceState.set_summary(summary) }
+
+priv fn inspect_error(s: contracts.DeviceHostSummary, text: str) -> contracts.DeviceHostSummary {
+    let note: Option<str> = .Some(text.clone())
+    match s {
+        .Local(h) => {
+            let next = h.clone()
+            next.tool_inspection_error = note
+            .Local(next)
+        }
+        .Eas(h) => {
+            let next = h.clone()
+            next.tool_inspection_error = note
+            .Eas(next)
+        }
+        .Simlock(h) => {
+            let next = h.clone()
+            next.tool_inspection_error = note
+            .Simlock(next)
+        }
+    }
+}
+
+priv fn inspect_hosts() needs { DeviceState, Hosts, HostServices } {
+    for h in Hosts.all() {
+        if h.kind == .Ssh {
+            let asked = try SshHosts.inspect(h.id)
+            if !still_current(h) { continue }
+            match (move asked) {
+                .Ok(s) => put_host(s.clone())
+                .Err(_) => {
+                    for s in DeviceState.read().hosts {
+                        if summary_id(s) == h.id { put_host(inspect_error(s, "Cannot check versions. Reconnect the host and check again. Installed tools have not been changed.")) }
+                    }
+                }
+            }
+        } else {
+            let summary = host_summary(h)
+            if still_current(h) { put_host(summary) }
+        }
+    }
+}
+
+// ---- devices ----------------------------------------------------------------------------------------
+
+priv fn find_device(s: Snapshot, host_id: str, device_id: str) -> Option<contracts.DeviceSummary> {
+    for d in s.devices { if d.host_id == host_id && d.id == device_id { return .Some(d.clone()) } }
+    .None
+}
+
+priv fn not_found(host_id: str, device_id: str) -> Fault {
+    Fault { error: .DeviceNotFoundError(contracts.DeviceNotFoundError { host_id: host_id.clone(), device_id: device_id.clone() }) }
+}
+
+priv struct Resolved { ready: Ready, device: contracts.DeviceSummary }
+
+priv fn resolve_device(host_id: Option<str>, device_id: str) -> Resolved needs { DeviceState, Hosts, HostServices, HubNet, HostRun, Launchers, DeviceLocks, settings.Settings } fails { Fault } {
+    let h = resolve_host(host_id)?
+    let ready = readiness(h.id)?
+    let found = find_device(DeviceState.read(), h.id, device_id)
+    if found is .None {
+        refresh(ready)?
+        found = find_device(DeviceState.read(), h.id, device_id)
+    }
+    let .Some(device) = found else { fail not_found(h.id, device_id) }
+    Resolved { ready, device }
+}
+
+priv fn ensure_platform(h: HostRef, platform: contracts.DevicePlatform) needs { HostServices } fails { Fault } {
+    let a = host_platform(h, platform)
+    if !a.available {
+        fail Fault { error: .DevicePlatformUnavailableError(contracts.DevicePlatformUnavailableError { host_id: h.id.clone(), platform, reason: a.reason ?? "Platform toolchain missing." }) }
+    }
+}
+
+/// Resolves the encoder on the device host the way its hub does.
+const ENCODERS_SCRIPT: str = "const { spawnSync } = require(\"node:child_process\");\n  const result = spawnSync(process.env.SERVE_EMU_FFMPEG?.trim() || \"ffmpeg\", [\"-hide_banner\", \"-encoders\"], {\n    stdio: \"inherit\", timeout: 10000, killSignal: \"SIGKILL\",\n  });\n  process.exitCode = result.error ? 1 : (result.status ?? 1);"
+const AFTER_PATH: str = "After changing PATH or SERVE_EMU_FFMPEG, turn device support off and on for SSH hosts, or restart the local environment server."
+
+/// `^\s*V\S*[ \t]+libx264(?:[ \t]|$)`
+priv fn lists_libx264(text: str) -> bool {
+    for line in text.split("\n") {
+        let words = line.trim().replace("\t", " ").split(" ")
+        let kept: Vec<str> = [w.clone() for w in words if !w.is_empty()]
+        if kept.len() >= 2 && kept[0].starts_with("V") && kept[1] == "libx264" { return true }
+    }
+    false
+}
+
+priv fn check_encoder(h: HostRef, ready: Ready) needs { HostRun } fails { Fault } {
+    let ran = HostRun.run(ready, RunArgs { command: ready.node_path.clone(), args: ["-e", ENCODERS_SCRIPT] })
+    let reason: str = if ran.code != 0 {
+        "Android emulator video needs working ffmpeg with the libx264 encoder. Install it on the device host's PATH or set SERVE_EMU_FFMPEG there, then retry opening the emulator. $AFTER_PATH"
+    } else if !lists_libx264("${ran.stdout}\n${ran.stderr}") {
+        "Android emulator video needs the libx264 encoder. Install an ffmpeg build that includes libx264 on the device host, then retry opening the emulator. $AFTER_PATH"
+    } else { return }
+    fail Fault { error: .DevicePlatformUnavailableError(contracts.DevicePlatformUnavailableError { host_id: h.id.clone(), platform: .Android, reason }) }
+}
+
+priv fn without_booting(s: Snapshot, host_id: str, device_id: str) -> Vec<Booting> {
+    let out: Vec<Booting> = []
+    if s.booting is .Some(all) {
+        for b in all {
+            if b.device.host_id != host_id || b.device.id != device_id { out.push(Booting { device: b.device.clone(), thread_id: b.thread_id.clone() }) }
+        }
+    }
+    out
+}
+
+priv fn mark_booting(device: contracts.DeviceSummary, thread_id: str, on: bool) needs { DeviceState } {
+    let next = DeviceState.read()
+    let list = without_booting(next, device.host_id, device.id)
+    if on { list.push(Booting { device: device.clone(), thread_id: thread_id.clone() }) }
+    next.booting = .Some(list)
+    let _ = DeviceState.replace(copy_snapshot(next))
+}
+
+priv fn open_device(input: contracts.DeviceOpenInput, workspace_root: str) -> contracts.DeviceSession needs { DeviceState, Hosts, HostServices, HubNet, HostRun, Launchers, DeviceLocks, settings.Settings, std.sys.Clock, std.tasks.Tasks, std.Log } fails { Fault } {
+    let h = resolve_host(input.host_id)?
+    ensure_platform(h, input.platform)?
+    let ready = readiness(h.id)?
+    refresh(ready)?
+    let .Some(device) = find_device(DeviceState.read(), h.id, input.device_id) else { fail not_found(h.id, input.device_id) }
+    // Hosts that route their own streams never encode emulator video with serve-emu's ffmpeg.
+    let routed = ready.kind == .Eas || ready.kind == .Simlock
+    if device.platform is .Android && !device.physical && !routed { check_encoder(h, ready)? }
+    let chosen = device.clone()
+    if !device.booted && input.boot != .Some(false) {
+        mark_booting(device, input.thread_id.value, true)
+        let booted = try boot_on(ready, device, workspace_root)
+        mark_booting(device, input.thread_id.value, false)
+        let booted_id: str = match (move booted) { .Ok(id) => id.clone(), .Err(e) => fail move e }
+        refresh(ready)?
+        let now = DeviceState.read()
+        // Retained entries predate the boot, so only a complete listing confirms the booted device.
+        let unlisted = match now.host_statuses.lookup(h.id) {
+            .Some(s) => match s.incomplete { .Some(p) => p.contains(device.platform), .None => false }
+            .None => false
+        }
+        let found: Option<contracts.DeviceSummary> = .None
+        if !unlisted {
+            found = find_device(now, h.id, booted_id)
+            if found is .None { found = find_device(now, h.id, device.id) }
+        }
+        let .Some(f) = found else { fail not_found(h.id, booted_id) }
+        chosen = f.clone()
+    } else if device.booted {
+        attach_on(ready, device)?
+    }
+    if !still_current(h) { fail host_down(h, CHANGED) }
+    let session = contracts.DeviceSession { thread_id: contracts.ThreadId { value: input.thread_id.value.clone() }, host_id: h.id.clone(), device_id: chosen.id.clone(), platform: chosen.platform, opened_at: core.now_iso() }
+    DeviceLocks.acquire(LIFE)
+    defer DeviceLocks.release(LIFE)
+    if !read_settings()?.enabled { fail host_down(h, "Device support was turned off while the device was opening.") }
+    let next = DeviceState.read()
+    let before = keys_of(next)
+    let sessions: Vec<contracts.DeviceSession> = [copy_session(s) for s in next.sessions if !(s.thread_id.value == session.thread_id.value && s.host_id == session.host_id && s.device_id == session.device_id)]
+    sessions.push(copy_session(session))
+    next.sessions = sessions
+    publish(before.view_of(), next)
+    session
+}
+
+priv fn shutdown_device(ready: Ready, device_id: str, platform: contracts.DevicePlatform) needs { DeviceState, HostServices, HubNet, HostRun } fails { Fault } {
+    shutdown_on(ready, device_id, platform)?
+    let next = DeviceState.read()
+    let devices: Vec<contracts.DeviceSummary> = []
+    for d in next.devices {
+        let copy = d.clone()
+        if d.host_id == ready.host_id && d.id == device_id { copy.booted = false }
+        devices.push(copy)
+    }
+    next.devices = devices
+    let _ = DeviceState.replace(copy_snapshot(next))
+}
+
+priv fn drop_sessions(keys: [str]) needs { DeviceState, Launchers, DeviceLocks } {
+    let next = DeviceState.read()
+    let before = keys_of(next)
+    let sessions: Vec<contracts.DeviceSession> = [copy_session(s) for s in next.sessions if !keys.contains(session_key(s))]
+    next.sessions = sessions
+    publish(before.view_of(), next)
+}
+
+priv fn close_sessions(input: contracts.DeviceCloseInput) needs { DeviceState, Hosts, HostServices, HubNet, HostRun, Launchers, DeviceLocks, settings.Settings, std.Log } fails { Fault } {
+    let shutting = input.shutdown == .Some(true)
+    let closing: Vec<contracts.DeviceSession> = []
+    {
+        // An open publishes under the same lock, so an old close cannot release a reopened claim.
+        DeviceLocks.acquire(LIFE)
+        defer DeviceLocks.release(LIFE)
+        let all = DeviceState.read().sessions
+        for s in all {
+            if s.thread_id.value != input.thread_id.value { continue }
+            if input.host_id is .Some(id) && s.host_id != id { continue }
+            if input.device_id is .Some(id) && s.device_id != id { continue }
+            closing.push(copy_session(s))
+        }
+        let ending: Vec<contracts.DeviceSession> = []
+        if shutting {
+            for s in all { if closing.any({ c => c.host_id == s.host_id && c.device_id == s.device_id }) { ending.push(copy_session(s)) } }
+        } else {
+            for s in closing { ending.push(copy_session(s)) }
+        }
+        for s in ending {
+            let h = resolve_host(.Some(s.host_id))?
+            let ready = host_current(h)
+            // A lost SSH tunnel does not establish that the remote daemon stopped.
+            if ready.is_none() && h.kind == .Ssh { fail host_down(h, "Device host is reconnecting. Retry close after it reconnects.") }
+            if ready is .Some(r) { release_on(r, session_name(s), s.device_id)? }
+        }
+        if shutting {
+            DeviceLocks.acquire("launch")
+            Launchers.release([session_name(s) for s in ending])
+            DeviceLocks.release("launch")
+            for s in closing {
+                let .Some(ready) = current_of(s.host_id) else { fail unavailable_fault(s.host_id, "Device host is not running. Reconnect before retrying close.") }
+                shutdown_device(ready, s.device_id, s.platform)?
+            }
+        }
+        let keys: Vec<str> = [session_key(s) for s in ending]
+        drop_sessions(keys.view_of())
+    }
+    if shutting {
+        for s in closing {
+            if current_of(s.host_id) is .Some(ready) { refresh_after_shutdown(ready) }
+        }
+    }
+}
+
+// ---- agents -----------------------------------------------------------------------------------------
+
+priv fn configure_agent(host_id: str, base_url: str, token: str, state_dir: Option<str>, device_id: Option<str>) -> str needs { core.Config, std.sys.Fs, std.sys.Random } fails { Fault } {
+    let file = agent_config_path(core.Config.paths().state_dir, host_id, device_id)
+    if (try write_agent_config(file, base_url, token, state_dir)) is .Err(_) { fail operation_fault("configure agent", .SettingsFailed, "Could not write the agent-device config.") }
+    file
+}
+
+priv fn agent_target_of(thread_id: str, host_id: str, device_id: str) -> AgentTarget needs { DeviceState, Hosts, HostServices, Launchers, DeviceLocks, settings.Settings, core.Config, std.sys.Fs, std.sys.Random } fails { Fault } {
+    let h = resolve_host(.Some(host_id))?
+    let .Some(ready) = agent_readiness(h.id)? else { fail host_down(h, AGENT_REQUIRES) }
+    let path: str = ""
+    let agent_device_id: Option<str> = .None
+    let bound: Option<str> = .None
+    let install: Option<str> = .None
+    {
+        DeviceLocks.acquire(LIFE)
+        defer DeviceLocks.release(LIFE)
+        if !still_current(h) { fail host_down(h, CHANGED) }
+        if ready.kind == .Eas || ready.kind == .Simlock {
+            let b = if ready.kind == .Eas { EasHosts.agent_binding(h.id, device_id)? } else { SimlockHosts.agent_binding(h.id, device_id)? }
+            path = configure_agent(h.id, b.base_url, b.token, b.state_dir.clone(), .Some(device_id.clone()))?
+            agent_device_id = b.agent_device_id.clone()
+            bound = b.session.clone()
+            install = b.install_directory.clone()
+        } else {
+            let .Some(agent) = ready.agent else { fail host_down(h, "This host has no agent-device daemon.") }
+            path = configure_agent(h.id, agent.base_url, agent.token, .None, .None)?
+            agent_device_id = .Some(device_id.clone())
+        }
+    }
+    let own = agent_session(thread_id, host_id, device_id)
+    if bound.is_some() { Launchers.host_session(own) }
+    let session: str = bound ?? own
+    AgentTarget { agent_device_id, session: session.clone(), args: ["--config", path, "--session", session], install_directory: install }
+}
+
+// ---- locating ---------------------------------------------------------------------------------------
+
+priv fn named(s: Snapshot, id: str) -> (str, Option<str>) {
+    for h in s.hosts { if summary_id(h) == id { return (id.clone(), .Some(summary_label(h))) } }
+    (id.clone(), .None)
+}
+
+priv fn distinct(ids: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in ids { if !out.contains(id) { out.push(id.clone()) } }
+    out
+}
+
+pub layer Devices.Live: Devices needs { DeviceState, Hosts, HostServices, HubNet, HostRun, Launchers, DeviceLocks, settings.Settings, core.Config, core.Spawner, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+    let seen: std.sync.Shared<std.sync.Mutex<Seen>> = fresh_seen()
+    let work: std.sync.Shared<std.sync.Mutex<Work>> = no_work()
+
+    fn reconcile() { reconcile_hosts(seen) }
+    fn state() -> Snapshot {
+        reconcile_hosts(seen)
+        DeviceState.read()
+    }
+    fn state_json() -> str {
+        reconcile_hosts(seen)
+        DeviceState.json()
+    }
+
+    fn configure(input: contracts.DeviceConfigureInput) fails { Fault } {
+        reconcile_hosts(seen)
+        let current = read_settings()?
+        let enabled: bool = input.enabled ?? current.enabled
+        let access: bool = input.agent_access_enabled ?? current.agent_access
+        {
+            DeviceLocks.acquire(LIFE)
+            defer DeviceLocks.release(LIFE)
+            let patch = std.json.object()
+            if input.enabled is .Some(v) { patch.push("enableDeviceSupport", .Bool { value: v }) }
+            if input.agent_access_enabled is .Some(v) { patch.push("enableAgentDeviceAccess", .Bool { value: v }) }
+            if input.onboarding_completed is .Some(v) { patch.push("deviceOnboardingCompleted", .Bool { value: v }) }
+            if (try settings.Settings.update(patch.finish(), .None)) is .Err(_) { fail settings_fault("configure") }
+            if !enabled { for h in Hosts.all() { host_stop(h) } }
+            else if input.agent_access_enabled == .Some(false) { for h in Hosts.all() { host_stop_agent(h) } }
+            let next = DeviceState.read()
+            let before = keys_of(next)
+            next.host_status = if enabled { .Idle } else { .Disabled }
+            next.host_status_detail = .None
+            next.host_statuses = Map.new()
+            if !enabled {
+                next.devices = []
+                next.sessions = []
+                next.booting = .Some([])
+            }
+            next.agent_access_enabled = access
+            next.onboarding_completed = input.onboarding_completed ?? next.onboarding_completed
+            publish(before.view_of(), next)
+        }
+        if enabled && access && input.agent_access_enabled == .Some(true) { let _ = agent_readiness(LOCAL_ID)? }
+        Devices.list()?
+    }
+
+    fn list() fails { Fault } {
+        reconcile_hosts(seen)
+        if !read_settings()?.enabled { return }
+        let ids: Vec<str> = [h.id.clone() for h in Hosts.all()]
+        if ids.len() == 1 { list_host(ids[0]) ; return }
+        // Four hosts at a time, as the TypeScript service lists them.
+        let at: u64 = 0
+        while at < ids.len() {
+            let end = std.num.min(at + 4, ids.len())
+            scope {
+                let running: Vec<Listing4> = Vec.new_linear<Listing4>()
+                for i in at..end {
+                    let ticket = std.sync.Shared.with_mutex(work, { mut w => queue_host(mut w, ids[i]) })
+                    running.push_linear(Listing4 { task: fork { refresh_queued(work, ticket) } })
+                }
+                Vec.drain_with(move running) { move t => t.join() }
+            }
+            at = end
+        }
+    }
+
+    fn refresh_host(host_id: str) { list_host(host_id) }
+
+    fn inspect() {
+        reconcile_hosts(seen)
+        inspect_hosts()
+    }
+
+    fn update_tool(tool: str) fails { Fault } {
+        reconcile_hosts(seen)
+        DeviceLocks.acquire(LIFE)
+        defer DeviceLocks.release(LIFE)
+        let spec = if tool == "hub" { hub_spec() } else { agent_spec() }
+        DeviceLocks.acquire("install")
+        let installed = try install_tool(core.Config.paths().base_dir, spec)
+        DeviceLocks.release("install")
+        if (move installed) is .Err(e) {
+            // npm's output can carry registry credentials: only the reason and exit code leave.
+            fail operation_fault("update device tool", if e.npm_missing { .PackageManagerMissing } else { .CommandFailed }, ToolError.message(e), e.exit_code)
+        }
+        inspect_hosts()
+    }
+
+    fn retry_host(host_id: str) fails { Fault } {
+        reconcile_hosts(seen)
+        let _ = resolve_host(.Some(host_id))?
+        if !read_settings()?.enabled { return }
+        let done: Result<(), Fault> = try {
+            let ready = agent_readiness(host_id)?
+            if ready is .None { ready = readiness_if_supported(host_id)? }
+            if ready is .Some(r) { refresh(r)? }
+        }
+        if (move done) is .Err(e) { DeviceState.set_status(host_id, .Failed, .Some(fault_message(e.error))) }
+    }
+
+    fn open(input: contracts.DeviceOpenInput, workspace_root: str) -> contracts.DeviceSession fails { Fault } {
+        reconcile_hosts(seen)
+        open_device(input, workspace_root)?
+    }
+
+    fn close(input: contracts.DeviceCloseInput) fails { Fault } {
+        reconcile_hosts(seen)
+        close_sessions(input)?
+    }
+
+    fn shutdown(input: contracts.DeviceShutdownInput) fails { Fault } {
+        reconcile_hosts(seen)
+        let h = resolve_host(input.host_id)?
+        // Sessions retire before the power-off, while their agent-device sessions can still close.
+        let keys: Vec<str> = [session_key(s) for s in DeviceState.read().sessions if s.host_id == h.id && s.device_id == input.device_id]
+        drop_sessions(keys.view_of())
+        let ready = readiness(h.id)?
+        shutdown_device(ready, input.device_id, input.platform)?
+        refresh_after_shutdown(ready)
+    }
+
+    fn detail(host_id: Option<str>, device_id: str) -> contracts.DeviceDetail fails { Fault } {
+        reconcile_hosts(seen)
+        let r = resolve_device(host_id, device_id)?
+        let read = read_detail(r.ready, r.device.platform, r.device.id)
+        read.read_at = core.now_iso()
+        read
+    }
+
+    fn action(input: contracts.DeviceActionInput) -> contracts.DeviceDetail fails { Fault } {
+        reconcile_hosts(seen)
+        let (host_id, device_id) = action_target(input)
+        let r = resolve_device(host_id.clone(), device_id)?
+        run_action(r.ready, r.device.platform, input)?
+        Devices.detail(.Some(r.ready.host_id.clone()), r.device.id)?
+    }
+
+    fn screenshot(host_id: Option<str>, device_id: str) -> Screenshot fails { Fault } {
+        reconcile_hosts(seen)
+        let r = resolve_device(host_id, device_id)?
+        let bytes = screenshot_on(r.ready, r.device)?
+        let .Some(png) = extract_png(bytes.view_of()) else { fail operation_fault("screenshot", .HubRejected, "The hub returned ${bytes.len()} bytes without a complete PNG.") }
+        Screenshot { device: r.device.clone(), png }
+    }
+
+    fn test_host(config: contracts.SshDeviceHostConfig) -> contracts.DeviceHostSummary fails { Fault } {
+        reconcile_hosts(seen)
+        if SshHosts.is_local(config) { return LocalHost.summary() }
+        match (try SshHosts.probe(config)) {
+            .Ok(s) => s.clone()
+            .Err(e) => fail Fault { error: e.clone() }
+        }
+    }
+
+    fn agent_readiness(host_id: str) -> bool fails { Fault } {
+        reconcile_hosts(seen)
+        agent_readiness(host_id)?.is_some()
+    }
+
+    fn current_ready(host_id: str) -> Option<Ready> { current_of(host_id) }
+
+    fn agent_target(thread_id: str, host_id: str, device_id: str) -> AgentTarget fails { Fault } {
+        reconcile_hosts(seen)
+        agent_target_of(thread_id, host_id, device_id)?
+    }
+
+    fn agent_launcher(thread_id: str, host_id: str, device_id: str, target_args: Vec<str>) -> Option<str> fails { Fault } {
+        let session = agent_session(thread_id, host_id, device_id)
+        DeviceLocks.acquire("launch")
+        defer DeviceLocks.release("launch")
+        if !DeviceState.read().sessions.any({ s => s.thread_id.value == thread_id && s.host_id == host_id && s.device_id == device_id }) { return .None }
+        .Some(Launchers.bind(session, target_args.clone())?)
+    }
+
+    fn sessions_for_thread(thread_id: str) -> Vec<contracts.DeviceSession> {
+        [copy_session(s) for s in DeviceState.read().sessions if s.thread_id.value == thread_id]
+    }
+
+    fn locate_device(host_id: Option<str>, device_id: str) -> Located<contracts.DeviceSummary> {
+        let s = DeviceState.read()
+        let found: Option<contracts.DeviceSummary> = .None
+        let on: Vec<str> = []
+        let elsewhere: Vec<str> = []
+        for d in s.devices {
+            if d.id != device_id { continue }
+            elsewhere.push(d.host_id.clone())
+            if host_id is .Some(id) && d.host_id != id { continue }
+            on.push(d.host_id.clone())
+            found = .Some(d.clone())
+        }
+        let ids = distinct(on.view_of())
+        if ids.len() == 1 && found is .Some(f) { return .Found(f.clone()) }
+        if ids.len() > 1 { return .Ambiguous([named(s, id) for id in ids]) }
+        if host_id is .Some(id) && !elsewhere.is_empty() { return .Elsewhere(named(s, id), [named(s, e) for e in distinct(elsewhere.view_of())]) }
+        .Missing
+    }
+
+    fn locate_session(thread_id: str, host_id: Option<str>, device_id: str) -> Located<contracts.DeviceSession> {
+        let s = DeviceState.read()
+        let found: Option<contracts.DeviceSession> = .None
+        let on: Vec<str> = []
+        let elsewhere: Vec<str> = []
+        for x in s.sessions {
+            if x.thread_id.value != thread_id || x.device_id != device_id { continue }
+            elsewhere.push(x.host_id.clone())
+            if host_id is .Some(id) && x.host_id != id { continue }
+            on.push(x.host_id.clone())
+            found = .Some(copy_session(x))
+        }
+        let ids = distinct(on.view_of())
+        if ids.len() == 1 && found is .Some(f) { return .Found(copy_session(f)) }
+        if ids.len() > 1 { return .Ambiguous([named(s, id) for id in ids]) }
+        if host_id is .Some(id) && !elsewhere.is_empty() { return .Elsewhere(named(s, id), [named(s, e) for e in distinct(elsewhere.view_of())]) }
+        .Missing
+    }
+
+    fn agent_claims(thread_id: str, host_id: str, device_id: str) -> Vec<contracts.DeviceSession> {
+        [copy_session(s) for s in DeviceState.read().sessions if s.thread_id.value != thread_id && s.host_id == host_id && s.device_id == device_id && Launchers.bound(session_name(s))]
+    }
+
+    fn lock_lifecycle() { DeviceLocks.acquire(LIFE) }
+    fn unlock_lifecycle() { DeviceLocks.release(LIFE) }
+
+    fn release_claim(claim: contracts.DeviceSession) -> bool fails { Fault } {
+        // Identity, not thread and device: a reopened session is a new claim.
+        let key = session_key(claim)
+        if !DeviceState.read().sessions.any({ s => session_key(s) == key }) { return false }
+        let h = resolve_host(.Some(claim.host_id))?
+        let ready = host_current(h)
+        if ready.is_none() && h.kind == .Ssh { return false }
+        if ready is .Some(r) { release_on(r, session_name(claim), claim.device_id)? }
+        drop_sessions([key])
+        true
+    }
+
+    fn close_thread(thread_id: str) fails { Fault } {
+        let failure: Option<Fault> = .None
+        for s in Devices.sessions_for_thread(thread_id) {
+            let closed = try Devices.close(contracts.DeviceCloseInput { thread_id: contracts.ThreadId { value: thread_id.clone() }, host_id: .Some(s.host_id.clone()), device_id: .Some(s.device_id.clone()) })
+            if (move closed) is .Err(e) && failure.is_none() { failure = .Some(Fault { error: e.error.clone() }) }
+        }
+        if failure is .Some(f) { fail Fault { error: f.error.clone() } }
+    }
+
+    fn startup() {
+        // Sessions live in memory, so this removes every launcher a previous run left behind.
+        prune_now()
+        reconcile_hosts(seen)
+    }
+
+    fn probe_host(host_id: str) {
+        let _ = SimlockHosts.platform_availability(host_id, .Ios)
+        DeviceLocks.acquire(LIFE)
+        defer DeviceLocks.release(LIFE)
+        refresh_hosts(seen)
+    }
+}

@@ -1,0 +1,291 @@
+/// The device hub proxy (`DeviceHubProxy.ts`), `/api/device-hub/*`.
+///
+/// The hubs listen on loopback and expose a shell and unauthenticated actions, so this is the
+/// security boundary: an exact list of paths and methods, the caller's session with the scope the
+/// path needs, and only then the hub, whose token the client never sees.
+///
+/// Covers [[Proxy.Http]], [[Proxy.Sockets]], [[allowed_get]], [[allowed_mutable]], [[allowed_socket]], [[forwarded_headers]].
+namespace device
+
+const READ_SCOPE: str = "orchestration:read"
+const OPERATE_SCOPE: str = "orchestration:operate"
+/// A body this large or smaller, with a declared length, is answered whole.
+const WHOLE_LIMIT: u64 = 8_388_608
+const UPSTREAM_HEAD_MS: u64 = 60_000
+
+priv fn helper_path(path: str) -> Option<str> {
+    let prefix = "/vendor/serve-sim/helper/"
+    if !path.starts_with(prefix) { return .None }
+    let rest: str = path[prefix.len()..path.len()].clone()
+    let .Ok(slash) = try rest.find("/") else { return .None }
+    if slash == 0 { return .None }
+    .Some(rest[slash + 1..rest.len()].clone())
+}
+
+/// Paths that take GET and HEAD.
+pub fn allowed_get(path: str) -> bool {
+    if path == "/api/devices" || path == "/vendor/serve-sim/api" || path == "/vendor/serve-sim/api/screenshot"
+        || path == "/vendor/serve-sim/api/event-log" || path == "/vendor/serve-sim/api/event-log/events"
+        || path == "/vendor/serve-sim/appstate" || path == "/vendor/serve-emu/api" || path == "/vendor/serve-emu/health" { return true }
+    if path.starts_with("/vendor/serve-emu/api/") {
+        let name: str = path[22..path.len()].clone()
+        return name == "devices" || name == "screenshot" || name == "stream-mode" || name == "stream-settings" || name == "accessibility" || name == "fold"
+    }
+    match helper_path(path) {
+        .Some(tail) => tail == "stream.mjpeg" || tail == "stream.avcc" || tail == "config" || tail == "health" || tail == "ax" || tail == "foreground"
+            || tail == "panel/1/stream.avcc" || tail == "panel/3/stream.avcc" || tail == "webrtc/offer" || tail == "webrtc/close"
+        .None => false
+    }
+}
+
+/// Paths that take other methods; one missing from [[allowed_get]] takes no GET.
+pub fn allowed_mutable(path: str) -> bool {
+    if path == "/vendor/serve-sim/api/screenshot" || path == "/vendor/serve-emu/webrtc/offer" || path == "/vendor/serve-emu/webrtc/close"
+        || path == "/vendor/serve-emu/api/screenshot" || path == "/vendor/serve-emu/api/stream-mode" || path == "/vendor/serve-emu/api/stream-settings"
+        || path == "/vendor/serve-emu/api/fold" { return true }
+    // WebRTC signalling opens and closes a view of the stream, so read scope.
+    match helper_path(path) { .Some(tail) => tail == "webrtc/offer" || tail == "webrtc/close", .None => false }
+}
+
+pub fn allowed_socket(path: str) -> bool {
+    path == "/api/devices/ws" || path == "/vendor/serve-sim/helper/ws" || path == "/vendor/serve-emu/ws"
+}
+
+priv fn dropped(name: str) -> bool {
+    name == "host" || name == "connection" || name == "upgrade" || name == "sec-websocket-key" || name == "sec-websocket-version"
+        || name == "sec-websocket-extensions" || name == "sec-websocket-protocol" || name == "cookie" || name == "authorization"
+        || name == "dpop" || name == "content-length" || name == "accept-encoding" || name == "x-forwarded-proto"
+        // The server's own framing, which this proxy decides for itself.
+        || name == "transfer-encoding" || name == "expect"
+}
+
+/// The client's headers as the hub gets them: no credentials, and an `Origin` that is the hub's own,
+/// which serve-emu requires of mutations.
+pub fn forwarded_headers(req: http.Request, origin: str) -> Vec<(str, str)> {
+    let from = req.head.headers.off.to_u64()
+    let block: str = std.bytes.to_str(req.rx.view_range(from, from + req.head.headers.len.to_u64())) ?? ""
+    let out: Vec<(str, str)> = []
+    for line in block.split("\r\n") {
+        let .Ok(colon) = try line.find(":") else { continue }
+        let name = std.text.ascii_lower_str(line[0..colon])
+        if name.is_empty() || dropped(name) { continue }
+        let value: str = line[colon + 1..line.len()].trim().clone()
+        if name == "origin" { out.push((name, origin.clone())) } else { out.push((name, value)) }
+    }
+    out
+}
+
+/// `scheme://host:port` of a URL.
+priv fn origin_of(url: str) -> str {
+    let .Ok(at) = try url.find("://") else { return url.clone() }
+    let rest: str = url[at + 3..url.len()].clone()
+    let end = rest.len()
+    if (try rest.find("/")) is .Ok(slash) { end = slash }
+    if (try rest.find("?")) is .Ok(mark) && mark < end { end = mark }
+    "${url[0..at + 3]}${rest[0..end]}"
+}
+
+/// The query without the auth ticket and the host, which the hub never sees, re-encoded as
+/// `URLSearchParams` writes it.
+priv fn form_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '*' || b == '-' || b == '.' || b == '_' { out.push_byte(b) }
+        else if b == ' ' { out.push_byte('+') }
+        else {
+            let digits = std.bytes.of_str("0123456789ABCDEF")
+            out.push_byte('%')
+            out.push_byte(digits[(b / 16).to_u64()])
+            out.push_byte(digits[(b % 16).to_u64()])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv struct Asked { host_id: Option<str> = .None, device: Option<str> = .None, search: str = "" }
+
+priv fn asked(req: http.Request) -> Asked {
+    let raw: str = std.bytes.to_str(req.query()) ?? ""
+    let out = Asked {}
+    let kept: Vec<str> = []
+    for piece in raw.split("&") {
+        if piece.is_empty() { continue }
+        let name: str = piece.clone()
+        let value: str = ""
+        if (try piece.find("=")) is .Ok(at) {
+            name = piece[0..at].clone()
+            value = piece[at + 1..piece.len()].clone()
+        }
+        let key = decoded(name)
+        let text = decoded(value)
+        if key == "wsTicket" { continue }
+        if key == "hostId" {
+            if out.host_id.is_none() { out.host_id = .Some(text) }
+            continue
+        }
+        if key == "device" && out.device.is_none() { out.device = .Some(text.clone()) }
+        kept.push("${form_encode(key)}=${form_encode(text)}")
+    }
+    if !kept.is_empty() { out.search = "?${std.text.join(kept, "&")}" }
+    out
+}
+
+/// One query name or value: `+` is a space, and a bad escape stays as it is.
+priv fn decoded(piece: str) -> str { rpc.query_param("v=$piece", "v") ?? "" }
+
+priv struct Upstream { url: str, headers: Vec<(str, str)>, protocols: Vec<str> = [] }
+
+/// Where the request goes, or `.None` for a host that has nothing there.
+priv fn upstream_of(ready: Ready, hub_path: str, search: str) -> Option<Upstream> needs { HostServices } {
+    if ready.kind == .Eas || ready.kind == .Simlock {
+        let query: str = if search.is_empty() { "" } else { search[1..search.len()].clone() }
+        let routed = if ready.kind == .Eas { EasHosts.route(ready.host_id, hub_path, query) } else { SimlockHosts.route(ready.host_id, hub_path, query) }
+        let .Some(r) = routed else { return .None }
+        return .Some(Upstream { url: r.url.clone(), headers: r.headers.clone(), protocols: r.protocols.clone() })
+    }
+    let headers: Vec<(str, str)> = []
+    if !ready.hub_token.is_empty() { headers.push(("authorization", "Bearer ${ready.hub_token}")) }
+    .Some(Upstream { url: "${ready.hub_origin}$hub_path$search", headers })
+}
+
+/// The extra headers replace the client's of the same name.
+priv fn merged(req: http.Request, up: Upstream) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [h.clone() for h in forwarded_headers(req, origin_of(up.url)) if !up.headers.any({ e => std.text.ascii_lower_str(e.0) == h.0 })]
+    for e in up.headers { out.push(e.clone()) }
+    out
+}
+
+priv fn plain_text(status: u16, text: str) -> http.Response { http.Response.text(status, text.clone()) }
+
+/// What both kinds of request check after their path: the session, its scope and the running host.
+priv struct Admitted { session: str, ready: Ready, query: Asked }
+
+priv fn admit(req: http.Request, scope_name: str) -> Admitted needs { auth.Auth, Hosts, HostServices, std.Log, std.sys.Random } fails { http.Answered } {
+    let session: core.Session = match (try auth.authenticate_upgrade(req, "media")) {
+        .Ok(s) => s.clone()
+        .Err(e) => fail http.Answered { answer: auth.refusal(e, .InternalError) }
+    }
+    if !session.has(scope_name) { fail http.Answered { answer: web.scope_required(scope_name) } }
+    let query = asked(req)
+    let host_id: str = query.host_id ?? LOCAL_ID
+    let ready: Option<Ready> = .None
+    if Hosts.find(host_id) is .Some(h) { ready = host_current(h) }
+    let .Some(r) = ready else { fail http.Answered { answer: plain_text(503, "Device hub is not running") } }
+    Admitted { session: session.id.clone(), ready: r.clone(), query }
+}
+
+priv fn hub_path_of(req: http.Request) -> str {
+    let path: str = std.bytes.to_str(req.path()) ?? ""
+    let rest: str = if path.starts_with(HUB_PREFIX) { path[HUB_PREFIX.len()..path.len()].clone() } else { "" }
+    if rest.is_empty() { "/" } else { rest }
+}
+
+priv fn upgrading(req: http.Request) -> bool { std.text.eq_ignore_ascii_case(req.header("upgrade") ?? "", "websocket") }
+
+/// The response as the client gets it: none of the upstream's framing or cookies, never cached, and
+/// never a page on this origin.
+priv fn answer_headers(upstream: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for h in upstream {
+        let name = std.text.ascii_lower_str(h.0)
+        if name == "content-encoding" || name == "transfer-encoding" || name == "connection" || name == "set-cookie" || name == "clear-site-data"
+            || name == "cache-control" || name == "x-content-type-options" || name == "content-security-policy" || name == "content-length" || name == "keep-alive"
+            || name == "access-control-allow-origin" { continue }
+        out.push((name, h.1.clone()))
+    }
+    out.push(("cache-control", "no-store, no-transform"))
+    out.push(("x-content-type-options", "nosniff"))
+    out.push(("content-security-policy", "default-src 'none'; sandbox"))
+    out
+}
+
+priv fn whole_answer(status: u16, headers: [(str, str)], move body: Vec<u8>) -> http.Outcome {
+    let response = http.Response.bytes(status, move body)
+    for h in answer_headers(headers) {
+        response = if h.0 == "content-type" { response.with_content_type(h.1) } else { response.with_added_header(h.0, h.1) }
+    }
+    .Reply(response)
+}
+
+priv fn streamed_answer(status: u16, headers: [(str, str)], stream: u64) -> http.Outcome {
+    let head = http.ResponseHead.new(status)
+    for h in answer_headers(headers) { head.headers.append(h.0, h.1) ?? () }
+    .Pull { head, flight: http.FlightId.new(stream) }
+}
+
+priv fn screenshot_answer(host_id: str, device_id: str) -> http.Outcome needs { Devices, std.sys.Random, std.Log } {
+    match (try Devices.screenshot(.Some(host_id.clone()), device_id)) {
+        .Ok(shot) => .Reply(http.Response.bytes(200, shot.png.clone()).with_content_type("image/png").with_header("cache-control", "no-store, no-transform"))
+        // TypeScript lets the device error reach the router, which answers 500.
+        .Err(_) => .Reply(http.Response.empty(500))
+    }
+}
+
+priv fn handle_request(mut req: http.Request) -> http.Outcome needs { auth.Auth, Devices, Hosts, HostServices, Relay, web.Streams, std.Log, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.Answered } {
+    let hub_path = hub_path_of(req)
+    // An upgrade of a path that has no socket route.
+    if upgrading(req) { return .Reply(plain_text(404, "Not Found")) }
+    if !allowed_get(hub_path) && !allowed_mutable(hub_path) { return .Reply(plain_text(404, "Not Found")) }
+    let read_only = req.method() is .Get || req.method() is .Head
+    if !(if read_only { allowed_get(hub_path) } else { allowed_mutable(hub_path) }) { return .Reply(plain_text(405, "Method Not Allowed")) }
+    let controls = !read_only && (hub_path.ends_with("/api/stream-mode") || hub_path.ends_with("/api/stream-settings") || hub_path.ends_with("/api/fold"))
+    let who = admit(req, if controls { OPERATE_SCOPE } else { READ_SCOPE })?
+    if (hub_path == "/vendor/serve-sim/api/screenshot" || hub_path == "/vendor/serve-emu/api/screenshot") && who.query.device is .Some(device) && !device.is_empty() {
+        return screenshot_answer(who.ready.host_id, device)
+    }
+    let .Some(up) = upstream_of(who.ready, hub_path, who.query.search) else { return .Reply(plain_text(404, "Not Found")) }
+    let headers = merged(req, up)
+    let method: str = http.method_name(req.method())
+    let body: Vec<u8> = if read_only { [] } else { req.body_bytes().to_vec() }
+    proxy_http(Outgoing { method, url: up.url.clone(), headers, body, session: who.session.clone() })
+}
+
+pub layer Proxy.Http: web.Routes needs { web.Routes, auth.Auth, Devices, Hosts, HostServices, Relay, web.Streams, std.Log, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn list(mut out: web.Table) {
+        for method in [http.Method.Get, http.Method.Head, http.Method.Post, http.Method.Put, http.Method.Patch, http.Method.Delete] {
+            out.add(method, "/api/device-hub/*rest", "device.hub")
+        }
+        web.Routes.list(mut out)
+    }
+    fn handle(name: str, mut req: http.Request) -> http.Outcome {
+        if name != "device.hub" { return web.Routes.handle(name, mut req) }
+        match (try handle_request(mut req)) {
+            .Ok(outcome) => move outcome
+            .Err(refused) => .Reply(refused.answer.clone())
+        }
+    }
+}
+
+// ---- WebSockets -------------------------------------------------------------------------------------
+
+const SOCKET: str = "device.hub.socket"
+
+/// Runs on the reactor thread: the checks read memory and one auth row.
+priv fn open_socket(req: http.Request) -> web.Verdict needs { auth.Auth, Hosts, HostServices, Relay, std.Log, std.sys.Random } {
+    let hub_path = hub_path_of(req)
+    // A plain request to a socket's path is not one the hub takes.
+    if !upgrading(req) { return .Refused(plain_text(404, "Not Found")) }
+    let scope_name: str = if hub_path == "/api/devices/ws" { READ_SCOPE } else { OPERATE_SCOPE }
+    let who: Admitted = match (try admit(req, scope_name)) {
+        .Ok(a) => Admitted { session: a.session.clone(), ready: a.ready.clone(), query: Asked { search: a.query.search.clone() } }
+        .Err(refused) => return .Refused(refused.answer.clone())
+    }
+    let .Some(up) = upstream_of(who.ready, hub_path, who.query.search) else { return .Refused(plain_text(404, "Not Found")) }
+    let url: str = if up.url.starts_with("http") { "ws${up.url[4..up.url.len()]}" } else { up.url.clone() }
+    .Accepted(Relay.hold(SocketJob { url, headers: merged(req, up), protocols: up.protocols.clone(), session: who.session.clone() }))
+}
+
+pub layer Proxy.Sockets: web.Sockets needs { web.Sockets, auth.Auth, Hosts, HostServices, Relay, std.Log, std.sys.Random } {
+    fn list(mut out: web.SocketTable) {
+        out.add("/api/device-hub/api/devices/ws", SOCKET)
+        out.add("/api/device-hub/vendor/serve-sim/helper/ws", SOCKET)
+        out.add("/api/device-hub/vendor/serve-emu/ws", SOCKET)
+        web.Sockets.list(mut out)
+    }
+    fn open(name: str, req: http.Request) -> web.Verdict {
+        if name == SOCKET { open_socket(req) } else { web.Sockets.open(name, req) }
+    }
+    fn take(name: str, ticket: u64, fd: i32, move rx: std.bytes.Bytes) {
+        if name == SOCKET { Relay.arrive(ticket, fd, move rx) } else { web.Sockets.take(name, ticket, fd, move rx) }
+    }
+}

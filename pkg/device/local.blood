@@ -1,0 +1,693 @@
+/// This machine (`LocalDeviceHost.ts`): the Android SDK and Xcode, expo-device-hub as a child of the
+/// server, and the agent-device daemon.
+///
+/// One loop owns the hub's process and exists only while a hub is wanted. A server that never opens
+/// a device starts nothing.
+///
+/// Covers [[LocalHost]], [[LocalHost.Live]], [[LocalHost.Loops]], [[Sdk]], [[android_sdk]].
+namespace device
+
+pub const HUB_LOOP: str = "device.hub"
+const HUB_LOCK: str = "host.local"
+const HUB_READY_MS: i64 = 30_000
+const DAEMON_READY_MS: u64 = 30_000
+const HUB_STABLE_MS: i64 = 60_000
+const HUB_MAX_DELAY_MS: u64 = 30_000
+
+pub shareable service LocalHost {
+    fn summary() -> contracts.DeviceHostSummary
+    fn platform_availability(platform: contracts.DevicePlatform) -> contracts.DevicePlatformAvailability
+    fn has_emulator() -> bool
+    fn ensure_ready() -> Ready fails { HostFault }
+    fn ensure_agent_ready() -> Ready fails { HostFault }
+    fn current() -> Option<Ready>
+    /// Stops the agent-device daemon, which outlives the server.
+    fn stop_agent()
+    fn stop()
+    fn run(args: RunArgs) -> RunOut
+    /// The loop of one hub generation.
+    fn supervise(generation: str)
+}
+
+pub struct Sdk { pub root: Option<str> = .None, pub adb: bool = false, pub emulator: bool = false }
+
+priv struct Hub {
+    origin: str = "",
+    token: str = "",
+    node_path: str,
+    emulator_args: str = "",
+    emulator_stamp: str = "",
+    pid: u64 = 0,
+}
+
+priv struct Book {
+    /// The generation whose loop may run a hub; 0 wants none.
+    wanted: u64 = 0,
+    next: u64 = 1,
+    /// Loops with a child still running.
+    running: u64 = 0,
+    /// The hub being started: its token once printed, and whether its process already ended.
+    starting: Option<Hub> = .None,
+    starting_exited: bool = false,
+    /// The published hub. A dead one stays until a replacement is published: the agent daemon
+    /// outlives the hub, and close needs its endpoint.
+    hub: Option<Hub> = .None,
+    alive: bool = false,
+    agent: Option<AgentDevice> = .None,
+    serve_sim_ax: Option<str> = .None,
+    serve_sim_cli: Option<str> = .None,
+    server_cwd: str = "",
+}
+
+priv fn no_book() -> std.sync.Shared<std.sync.Mutex<Book>> { std.sync.Shared.new_mutex<Book>(Book {}) }
+
+priv fn copy_hub(h: Hub) -> Hub {
+    Hub { origin: h.origin.clone(), token: h.token.clone(), node_path: h.node_path.clone(), emulator_args: h.emulator_args.clone(), emulator_stamp: h.emulator_stamp.clone(), pid: h.pid }
+}
+
+priv fn hub_of(b: Book) -> Option<Hub> { match b.hub { .Some(h) => .Some(copy_hub(h)), .None => .None } }
+
+// ---- the machine ------------------------------------------------------------------------------------
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)).ok() ?? false }
+
+priv fn inspect_sdk(root: str) -> Sdk needs { std.sys.Fs } {
+    Sdk { root: .Some(root.clone()), adb: exists(std.path.join(root, "platform-tools/adb")), emulator: exists(std.path.join(root, "emulator/emulator")) }
+}
+
+/// Resolved per use: a shell's snapshot can select another SDK after the host exists.
+pub fn android_sdk() -> Sdk needs { std.sys.Env, std.sys.Fs } {
+    let home: str = std.sys.Env.var("HOME") ?? env_or("USERPROFILE")
+    let explicit: Vec<str> = []
+    for name in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if std.sys.Env.var(name) is .Some(v) && !v.trim().is_empty() { explicit.push(v.trim().clone()) }
+    }
+    let candidates = explicit.clone()
+    candidates.push(std.path.join(home, "Library/Android/sdk"))
+    candidates.push(std.path.join(home, "Android/Sdk"))
+    candidates.push(std.path.join(std.sys.Env.var("LOCALAPPDATA") ?? std.path.join(home, "AppData/Local"), "Android/Sdk"))
+    for root in candidates {
+        let sdk = inspect_sdk(root)
+        if sdk.adb || sdk.emulator { return sdk }
+    }
+    // PATH entries can be slow to stat, so they are consulted only after the usual places.
+    for dir in env_or("PATH").split(":") {
+        if dir.is_empty() { continue }
+        let adb = std.path.join(dir, "adb")
+        if !exists(adb) { continue }
+        let resolved: str = (try std.sys.Fs.resolve(adb)).ok() ?? adb
+        let sdk = inspect_sdk(parent_of(parent_of(resolved)))
+        if sdk.adb || sdk.emulator { return sdk }
+    }
+    // No real SDK anywhere: report what the configured root is missing.
+    if !explicit.is_empty() { return inspect_sdk(explicit[0]) }
+    Sdk {}
+}
+
+/// The variables the SDK adds for the hub, the daemon and commands.
+priv fn sdk_variables(sdk: Sdk) -> Vec<(str, str)> needs { std.sys.Env } {
+    let .Some(root) = sdk.root else { return [] }
+    [("ANDROID_HOME", root.clone()), ("PATH", "${std.path.join(root, "platform-tools")}:${std.path.join(root, "emulator")}:${env_or("PATH")}")]
+}
+
+priv fn platform_reason(platform: contracts.DevicePlatform) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if platform is .Ios {
+        if std.os.linux() { return .Some("iOS Simulators need macOS with Xcode.") }
+        if find_command("xcrun", env_or("PATH")).is_none() { return .Some("Xcode command line tools were not found.") }
+        return .None
+    }
+    let sdk = android_sdk()
+    let .Some(root) = sdk.root else { return .Some("Android SDK was not found. Install it with Android Studio or set ANDROID_HOME to your SDK directory.") }
+    // Connected phones need only adb; emulator tooling gates AVD listing alone.
+    if !sdk.adb { return .Some("Android SDK Platform-Tools are missing from $root. Install them in Android Studio's SDK Manager.") }
+    .None
+}
+
+priv fn availability(platform: contracts.DevicePlatform) -> contracts.DevicePlatformAvailability needs { std.sys.Env, std.sys.Fs } {
+    let reason = platform_reason(platform)
+    contracts.DevicePlatformAvailability { platform, available: reason.is_none(), reason }
+}
+
+priv fn mentions(text: str, word: str) -> bool {
+    for piece in text.replace("\n", " ").replace("\t", " ").replace("|", " ").replace(",", " ").replace("<", " ").replace(">", " ").replace("'", " ").replace("\"", " ").replace(".", " ").replace(":", " ").split(" ") {
+        if piece == word { return true }
+    }
+    false
+}
+
+/// The hub wires imagefile cameras unconditionally; older SDK emulators reject that mode.
+priv fn camera_overrides(root: str, env: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock } {
+    let emulator = std.path.join(root, "emulator/emulator")
+    let found: Vec<str> = []
+    for facing in ["front", "back"] {
+        let ran = exec(Exec { program: emulator.clone(), args: ["-help-camera-$facing"], env: .Some(env.clone()), timeout_ms: 5_000 })
+        let help = "${ran.out.stdout}\n${ran.out.stderr}"
+        if ran.out.code == 0 && mentions(help, "emulated") && !mentions(help, "imagefile") { found.push("-camera-$facing emulated") }
+    }
+    std.text.join(found, " ")
+}
+
+/// The hub's environment and the emulator arguments in it.
+priv fn hub_environment() -> (Vec<str>, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let sdk = android_sdk()
+    let set = sdk_variables(sdk)
+    set.push(("FORCE_COLOR", "0"))
+    set.push(("NO_COLOR", "1"))
+    let extra: str = env_or("EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS")
+    let android_home: str = sdk.root ?? env_or("ANDROID_HOME")
+    if !android_home.is_empty() {
+        let overrides = camera_overrides(android_home, environment(set.view_of()))
+        if !overrides.is_empty() {
+            extra = if extra.is_empty() { overrides } else { "$overrides $extra" }
+            set.push(("EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS", extra.clone()))
+        }
+    }
+    // SSH sessions may omit the directory where the emulator publishes its gRPC token.
+    if std.os.linux() && std.sys.Env.var("XDG_RUNTIME_DIR").is_none() && std.sys.Env.var("UID") is .Some(uid) {
+        let dir = "/run/user/$uid"
+        if (try std.sys.Fs.stat(dir)) is .Ok(s) && s.kind is .Dir { set.push(("XDG_RUNTIME_DIR", dir)) }
+    }
+    (environment(set.view_of()), extra)
+}
+
+/// The camera probe starts the emulator, so it runs again only when the binary changed.
+priv fn emulator_stamp() -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(root) = android_sdk().root else { return "" }
+    let .Ok(s) = try std.sys.Fs.stat(std.path.join(root, "emulator/emulator")) else { return "" }
+    "${s.modified.ns}:${s.len}"
+}
+
+priv fn node_of(feature: str) -> str needs { std.sys.Env, std.sys.Fs } fails { HostFault } {
+    let search: str = match android_sdk().root { .Some(root) => "${std.path.join(root, "platform-tools")}:${std.path.join(root, "emulator")}:${env_or("PATH")}", .None => env_or("PATH") }
+    let .Some(node) = find_command("node", search) else { fail .NodeMissing { feature: feature.clone() } }
+    node
+}
+
+priv fn alive(pid: u64) -> bool needs { std.sys.Process } {
+    pid > 0 && (try std.sys.Process.kill(pid, 0)) is .Ok(_)
+}
+
+priv fn hub_state_path(state_dir: str) -> str { std.path.join(agent_state_dir(state_dir), "hub.json") }
+
+/// A server that was killed leaves its hub listening. The PID may have been recycled, so its command
+/// line must still name the hub.
+priv fn reap_stale_hub(state_dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.Log } {
+    let path = hub_state_path(state_dir)
+    let .Ok(raw) = try std.sys.Fs.read_text(path) else { return }
+    let .Some(v) = settings.parse(raw) else { return }
+    let .Some(pid) = settings.get(v, "pid").as_u64() else { return }
+    let .Some(entry) = settings.get(v, "entryPath").as_str() else { return }
+    if alive(pid) {
+        let ran = exec(Exec { program: "ps", args: ["-o", "command=", "-p", "$pid"], timeout_ms: 5_000 })
+        if ran.out.stdout.contains(entry) {
+            std.Log.warn("Stopping a device hub left behind by a previous server", [std.log.Field.U64("pid", pid)])
+            let _ = try std.sys.Process.kill(pid, std.os.SIGTERM)
+        }
+    }
+    remove_file_quietly(path)
+}
+
+priv fn record_hub(state_dir: str, pid: u64, port: u16, entry: str) needs { std.sys.Fs, std.sys.Random } {
+    let _ = try settings.write_atomically(hub_state_path(state_dir), "{\"pid\":$pid,\"port\":$port,\"entryPath\":${std.json.encode<str>(entry)}}")
+}
+
+/// `\btoken=([\w.~-]+)` in the hub's startup link.
+priv fn announced_token(line: str) -> Option<str> {
+    let .Ok(at) = try line.find("token=") else { return .None }
+    if at > 0 {
+        let before = std.bytes.of_str(line)[at - 1]
+        if (before >= 'A' && before <= 'Z') || (before >= 'a' && before <= 'z') || (before >= '0' && before <= '9') || before == '_' { return .None }
+    }
+    let bytes = std.bytes.of_str(line)
+    let end = at + 6
+    while end < bytes.len() {
+        let b = bytes[end]
+        if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '~' || b == '-') { break }
+        end += 1
+    }
+    if end == at + 6 { .None } else { .Some(line[at + 6..end].clone()) }
+}
+
+// ---- the hub's process ------------------------------------------------------------------------------
+
+priv struct Spawn { node: str, entry: str, state_dir: str, port: u16, env: Vec<str>, cwd: str }
+
+priv fn set_starting_token(mut b: Book, token: str) {
+    let next: Option<Hub> = .None
+    if b.starting is .Some(h) {
+        let copy = copy_hub(h)
+        copy.token = token.clone()
+        next = .Some(copy)
+    }
+    b.starting = next
+}
+
+/// Runs one hub until it exits or is no longer wanted. The server prints nothing of its output,
+/// which holds the session token. A replacement is published here once it answers; `start_hub`
+/// does that for the first.
+priv fn run_hub(book: std.sync.Shared<std.sync.Mutex<Book>>, generation: u64, spawn: Spawn, publishes: bool) needs { HubNet, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log, std.tasks.Tasks } {
+    let c = std.sys.command(spawn.node)
+    let args: Vec<str> = [spawn.entry.clone(), "--port", "${spawn.port}", "--host", "127.0.0.1", "--require-token", "--hide-sidebar", "--hide-boot-device"]
+    if std.os.linux() {
+        args.push("--platform")
+        args.push("android")
+    }
+    c.args = args
+    c.cwd = spawn.cwd.clone()
+    let env = spawn.env.clone()
+    env.push("EXPO_DEVICE_HUB_STATE_DIR=${std.path.join(spawn.state_dir, "device/hub")}")
+    c.env = .Some(env)
+    let child = match move (try std.sys.spawn_io(c, std.sys.SpawnOptions.piped())) {
+        .Ok(started) => started,
+        .Err(e) => {
+            std.Log.warn("could not start the device hub", [std.log.Field.Str("error", "${e.kind}")])
+            std.sync.Shared.with_mutex(book, { mut b => b.starting_exited = true })
+            return
+        }
+    }
+    child.close_stdin()
+    let pid = child.pid().to_u64()
+    std.sync.Shared.with_mutex(book, { mut b => {
+        if b.starting is .Some(h) {
+            let copy = copy_hub(h)
+            copy.pid = pid
+            b.starting = .Some(copy)
+        }
+    } })
+    record_hub(spawn.state_dir, pid, spawn.port, spawn.entry)
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let out_open = true
+    let err_open = true
+    let announced = false
+    let published = false
+    while (out_open || err_open) && !std.tasks.scope_cancelled() {
+        if std.sync.Shared.with_mutex(book, { mut b => b.wanted != generation }) { break }
+        if out_open { out_open = still_open(try child.read_stdout_within(out, 100_000_000)) }
+        if err_open { err_open = still_open(try child.read_stderr_within(err, if out_open { 0 } else { 100_000_000 })) }
+        if !announced {
+            let token: Option<str> = first_token(out.view_of())
+            let found: Option<str> = match token { .Some(t) => .Some(t.clone()), .None => first_token(err.view_of()) }
+            if found is .Some(t) {
+                announced = true
+                std.sync.Shared.with_mutex(book, { mut b => set_starting_token(mut b, t) })
+            }
+        }
+        if publishes && announced && !published {
+            if (try HubNet.send(HubAsk { url: "http://127.0.0.1:${spawn.port}/readyz", timeout_ms: 1_000 })) is .Ok(r) && r.ok() {
+                published = true
+                std.sync.Shared.with_mutex(book, { mut b => publish_started(mut b) })
+            }
+        }
+        // Only the token is wanted; the rest must not grow or block the hub.
+        if announced { out.clear(); err.clear() } else {
+            if out.len() > 1_048_576 { out.clear() }
+            if err.len() > 1_048_576 { err.clear() }
+        }
+    }
+    core.stop_child(mut child, 2_000)
+    child.abort()
+}
+
+priv fn still_open(got: Result<u64, std.sys.IoError>) -> bool {
+    match got { .Ok(n) => n > 0, .Err(e) => e.kind is .TimedOut }
+}
+
+/// Only whole lines: a token split across two reads is not one yet.
+priv fn first_token(bytes: [u8]) -> Option<str> {
+    let text = std.text.from_utf8_lossy(bytes)
+    let lines = text.split("\n")
+    if lines.len() < 2 { return .None }
+    for i in 0..lines.len() - 1 {
+        if announced_token(lines[i].trim()) is .Some(t) { return .Some(t.clone()) }
+    }
+    .None
+}
+
+// ---- the agent daemon -------------------------------------------------------------------------------
+
+priv struct Daemon { port: u16, token: str, pid: u64 = 0, version: Option<str> = .None }
+
+priv fn read_daemon(state_dir: str) -> Option<Daemon> needs { std.sys.Fs } {
+    let .Ok(raw) = try std.sys.Fs.read_text(std.path.join(agent_state_dir(state_dir), "daemon.json")) else { return .None }
+    let .Some(v) = settings.parse(raw) else { return .None }
+    let .Some(port) = settings.get(v, "httpPort").as_u64() else { return .None }
+    let .Some(token) = settings.get(v, "token").as_str() else { return .None }
+    if port > 65_535 { return .None }
+    .Some(Daemon { port: (try port.to_u16()).ok() ?? 0, token, pid: settings.get(v, "pid").as_u64() ?? 0, version: settings.get(v, "version").as_str() })
+}
+
+priv fn answers_health(port: u16) -> bool needs { HubNet } {
+    match (try HubNet.send(HubAsk { url: "http://127.0.0.1:$port/health", timeout_ms: 2_000 })) {
+        .Ok(r) => r.status == 200
+        .Err(_) => false
+    }
+}
+
+priv fn endpoint(d: Daemon, entry: str) -> AgentDevice { AgentDevice { base_url: "http://127.0.0.1:${d.port}", token: d.token.clone(), entry_path: entry.clone() } }
+
+priv fn start_failure(state_dir: str, ran: Executed) -> HostFault {
+    let details = match settings.parse(ran.out.stdout) { .Some(v) => settings.get(settings.get(v, "error"), "details"), .None => std.json.Value.Null }
+    let reason: str = settings.str_at(details, "reason")
+    let exit: str = if ran.spawn_failed { "" } else { " (exit code ${ran.out.code})" }
+    let detail: str = if reason == "daemon_registration_unproven" {
+        if settings.str_at(settings.get(details, "inspection"), "reason") == "non-directory" { "Daemon registration ownership could not be verified: daemon.lock is not a directory." } else { "Daemon registration ownership could not be verified." }
+    } else if reason == "daemon_retirement_unconfirmed" { "Daemon replacement could not be confirmed." } else { "The AgentDevice startup command failed." }
+    let command_failed = reason != "daemon_registration_unproven" && reason != "daemon_retirement_unconfirmed"
+    let recovery: str = if command_failed { "Inspect daemon diagnostics in $state_dir." } else { "Inspect daemon.lock and daemon diagnostics in $state_dir. Stop older clients and daemons with their original CLI before manually repairing retained state." }
+    .AgentStart { message: "Agent tools failed to start$exit. $detail $recovery" }
+}
+
+/// Starts or adopts the daemon of this server's state folder.
+priv fn start_daemon(state_root: str, entry: str, node: str) -> AgentDevice needs { HubNet, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { HostFault } {
+    let state_dir = agent_state_dir(state_root)
+    let _ = try std.sys.Fs.make_dir_all(state_dir)
+    let existing = read_daemon(state_root)
+    let set = sdk_variables(android_sdk())
+    set.push(("AGENT_DEVICE_STATE_DIR", state_dir.clone()))
+    set.push(("AGENT_DEVICE_DAEMON_SERVER_MODE", "http"))
+    // The server owns shutdown.
+    set.push(("AGENT_DEVICE_DAEMON_IDLE_TIMEOUT_MS", "0"))
+    set.push(("AGENT_DEVICE_NO_UPDATE_NOTIFIER", "1"))
+    set.push(("FORCE_COLOR", "0"))
+    set.push(("NO_COLOR", "1"))
+    if existing is .Some(d) {
+        let up = answers_health(d.port)
+        let same = d.version == .None || d.version == .Some(AGENT_VERSION)
+        if up && same { return endpoint(d, entry) }
+        // A live daemon from another pin keeps its registration so the pinned CLI retires it.
+        if !up { remove_file_quietly(std.path.join(state_dir, "daemon.json")) }
+    }
+    // There is no `daemon start`; `devices` is the cheapest command that starts and awaits it.
+    let ran = exec(Exec { program: node.clone(), args: [entry.clone(), "devices", "--json"], env: .Some(environment(set.view_of())), timeout_ms: DAEMON_READY_MS })
+    // A failed run can stop the previous daemon and leave its file: keep it only if it answers.
+    if read_daemon(state_root) is .Some(d) {
+        if (!ran.spawn_failed && !ran.timed_out && ran.out.code == 0) || answers_health(d.port) { return endpoint(d, entry) }
+    }
+    if ran.spawn_failed { fail .Failed { step: "starting agent tools", actionable: .None } }
+    if ran.timed_out { fail .Timeout { timeout_ms: DAEMON_READY_MS } }
+    if ran.out.code != 0 { fail start_failure(state_dir, ran) }
+    let deadline = core.now_ms() + DAEMON_READY_MS.to_i64()
+    loop {
+        if read_daemon(state_root) is .Some(d) { return endpoint(d, entry) }
+        if core.now_ms() > deadline { fail .Timeout { timeout_ms: DAEMON_READY_MS } }
+        let _ = try std.tasks.sleep(std.time.millis(100))
+    }
+}
+
+/// The daemon may predate this process, so it is stopped with the CLI of its recorded version.
+priv fn stop_daemon(base: str, state_root: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let file = std.path.join(agent_state_dir(state_root), "daemon.json")
+    if !exists(file) { return }
+    let recorded = read_daemon(state_root)
+    if recorded is .Some(d) && d.pid > 0 && !alive(d.pid) {
+        remove_file_quietly(file)
+        return
+    }
+    let versions: Vec<str> = []
+    if recorded is .Some(d) && d.version is .Some(v) { versions.push(v.clone()) }
+    versions.push(AGENT_VERSION)
+    for v in versions {
+        let spec = ToolSpec { name: "agent-device", version: v.clone(), entry: agent_spec().entry.clone() }
+        if !is_installed(base, spec) { continue }
+        let .Some(node) = find_command("node", env_or("PATH")) else { return }
+        let set = sdk_variables(android_sdk())
+        set.push(("AGENT_DEVICE_NO_UPDATE_NOTIFIER", "1"))
+        let _ = exec(Exec { program: node.clone(), args: [entry_path(base, spec), "daemon", "stop", "--state-dir", agent_state_dir(state_root)], env: .Some(environment(set.view_of())), timeout_ms: 10_000 })
+        return
+    }
+}
+
+/// `pruneTools`, the script the TypeScript server runs.
+priv fn prune_tools(base: str, node: str, spec: ToolSpec) needs { std.sys.Process, std.sys.Clock } {
+    let script = "$DEVICE_MAINTENANCE\npruneTools(${std.json.encode<str>(std.path.join(base, "tools"))}, [[${std.json.encode<str>(spec.name)},${std.json.encode<str>(spec.version)}]], false).catch(error => { console.error(error.message); process.exitCode = 1; });"
+    let _ = exec(Exec { program: node.clone(), args: ["-e", script], timeout_ms: 60_000 })
+}
+
+priv fn ready_of(b: Book) -> Option<Ready> {
+    let .Some(h) = b.hub else { return .None }
+    let agent: Option<AgentDevice> = .None
+    if b.agent is .Some(a) { agent = .Some(AgentDevice { base_url: a.base_url.clone(), token: a.token.clone(), entry_path: a.entry_path.clone() }) }
+    .Some(Ready {
+        host_id: LOCAL_ID, kind: .Local, node_path: h.node_path.clone(), hub_origin: h.origin.clone(), hub_token: h.token.clone(),
+        agent, serve_sim_ax: b.serve_sim_ax.clone(), serve_sim_cli: b.serve_sim_cli.clone(),
+    })
+}
+
+priv fn begin_start(mut b: Book, origin: str, node: str, emulator_args: str, stamp: str) {
+    b.starting = .Some(Hub { origin: origin.clone(), node_path: node.clone(), emulator_args: emulator_args.clone(), emulator_stamp: stamp.clone() })
+    b.starting_exited = false
+}
+
+priv fn starting_state(mut b: Book) -> (str, str, bool) {
+    let origin: str = ""
+    let token: str = ""
+    if b.starting is .Some(h) {
+        origin = h.origin.clone()
+        token = h.token.clone()
+    }
+    (origin, token, b.starting_exited)
+}
+
+priv fn publish_started(mut b: Book) {
+    if b.starting is .Some(h) {
+        b.hub = .Some(copy_hub(h))
+        b.alive = true
+    }
+    b.starting = .None
+}
+
+priv struct Sites { base: str, state_dir: str, cwd: str }
+
+/// Starts a hub in its own loop and waits for it to answer and print its token.
+priv fn start_hub(book: std.sync.Shared<std.sync.Mutex<Book>>, sites: Sites, node: str) needs { core.Spawner, HubNet, ssh.Link, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { HostFault } {
+    let generation = std.sync.Shared.with_mutex(book, { mut b => {
+        let g = b.next
+        b.next += 1
+        b.wanted = g
+        b.starting = .None
+        g
+    } })
+    reap_stale_hub(sites.state_dir)
+    let stamp = emulator_stamp()
+    let _ = try std.sys.Fs.make_dir_all(agent_state_dir(sites.state_dir))
+    let _ = try std.sys.Fs.make_dir_all(std.path.join(sites.state_dir, "device/hub"))
+    let port: u16 = ssh.Link.reserve_port() catch { _ => fail .Failed { step: "reserving a port for the device hub", actionable: .None } }
+    let (env, emulator_args) = hub_environment()
+    std.sync.Shared.with_mutex(book, { mut b => {
+        begin_start(mut b, "http://127.0.0.1:$port", node, emulator_args, stamp)
+        b.running += 1
+    } })
+    core.Spawner.start(HUB_LOOP, "$generation\n$port")
+    let deadline = core.now_ms() + HUB_READY_MS
+    let answered = false
+    loop {
+        let (origin, token, exited) = std.sync.Shared.with_mutex(book, { mut b => starting_state(mut b) })
+        if !answered {
+            match (try HubNet.send(HubAsk { url: "$origin/readyz", timeout_ms: 1_000 })) {
+                .Ok(r) => answered = r.ok()
+                .Err(_) => {}
+            }
+        }
+        if answered && !token.is_empty() { break }
+        if exited || core.now_ms() > deadline {
+            std.sync.Shared.with_mutex(book, { mut b => b.wanted = 0 })
+            if answered { fail .Failed { step: "reading the device hub's session token", actionable: .None } }
+            fail .Failed { step: "waiting for the device hub to answer", actionable: .None }
+        }
+        let _ = try std.tasks.sleep(std.time.millis(50))
+    }
+    std.sync.Shared.with_mutex(book, { mut b => publish_started(mut b) })
+    std.Log.info("Device hub started", [std.log.Field.U64("port", port.to_u64())])
+}
+
+priv fn stop_hub(book: std.sync.Shared<std.sync.Mutex<Book>>) needs { std.sys.Clock, std.tasks.Tasks } {
+    std.sync.Shared.with_mutex(book, { mut b => b.wanted = 0 })
+    let deadline = core.now_ms() + 10_000
+    while core.now_ms() < deadline && std.sync.Shared.with_mutex(book, { mut b => b.running > 0 }) {
+        let _ = try std.tasks.sleep(std.time.millis(20))
+    }
+}
+
+pub layer LocalHost.Live: LocalHost needs { DeviceState, DeviceLocks, HubNet, ssh.Link, core.Config, core.Spawner, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+    let book: std.sync.Shared<std.sync.Mutex<Book>> = no_book()
+    let sites: (str, str, str) = (core.Config.paths().base_dir.clone(), core.Config.paths().state_dir.clone(), core.Config.info().cwd.clone())
+
+    fn summary() -> contracts.DeviceHostSummary { local_summary(book, sites.0, sites.1) }
+    fn platform_availability(platform: contracts.DevicePlatform) -> contracts.DevicePlatformAvailability { availability(platform) }
+    fn has_emulator() -> bool { android_sdk().emulator }
+    fn current() -> Option<Ready> { std.sync.Shared.with_mutex(book, { mut b => ready_of(b) }) }
+
+    fn ensure_ready() -> Ready fails { HostFault } {
+        DeviceLocks.acquire(HUB_LOCK)
+        defer DeviceLocks.release(HUB_LOCK)
+        ensure_hub(book, Sites { base: sites.0.clone(), state_dir: sites.1.clone(), cwd: sites.2.clone() })?
+    }
+
+    fn ensure_agent_ready() -> Ready fails { HostFault } {
+        DeviceLocks.acquire(HUB_LOCK)
+        defer DeviceLocks.release(HUB_LOCK)
+        ensure_agent(book, Sites { base: sites.0.clone(), state_dir: sites.1.clone(), cwd: sites.2.clone() })?
+    }
+
+    fn stop_agent() {
+        DeviceLocks.acquire(HUB_LOCK)
+        stop_daemon(sites.0, sites.1)
+        std.sync.Shared.with_mutex(book, { mut b => b.agent = .None })
+        DeviceLocks.release(HUB_LOCK)
+    }
+
+    fn stop() {
+        DeviceLocks.acquire(HUB_LOCK)
+        let had = std.sync.Shared.with_mutex(book, { mut b => b.wanted != 0 || b.running > 0 })
+        stop_hub(book)
+        std.sync.Shared.with_mutex(book, { mut b => {
+            b.hub = .None
+            b.alive = false
+            b.agent = .None
+        } })
+        if had { remove_file_quietly(hub_state_path(sites.1)) }
+        stop_daemon(sites.0, sites.1)
+        DeviceLocks.release(HUB_LOCK)
+    }
+
+    fn run(args: RunArgs) -> RunOut {
+        let sdk = android_sdk()
+        let program: str = args.command.clone()
+        if program == "emulator" && sdk.root is .Some(root) { program = std.path.join(root, "emulator/emulator") }
+        let set = sdk_variables(sdk)
+        run_exec(args, program, sites.2, if set.is_empty() { .None } else { .Some(environment(set.view_of())) })
+    }
+
+    fn supervise(arg: str) { supervise_hub(book, sites.0, sites.1, sites.2, arg) }
+}
+
+priv fn local_summary(book: std.sync.Shared<std.sync.Mutex<Book>>, base: str, state_dir: str) -> contracts.DeviceHostSummary needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (running, hub_alive) = std.sync.Shared.with_mutex(book, { mut b => (b.agent.is_some(), b.alive) })
+    let daemon: Option<Daemon> = if running { read_daemon(state_dir) } else { .None }
+    let agent_version: Option<str> = .None
+    if daemon is .Some(d) && d.pid > 0 && alive(d.pid) { agent_version = d.version.clone() }
+    .Local(contracts.DeviceHostSummaryLocal {
+        id: LOCAL_ID,
+        label: LOCAL_LABEL,
+        platforms: [availability(.Ios), availability(.Android)],
+        tools: tool_versions(base, if hub_alive { .Some(HUB_VERSION) } else { .None }, agent_version),
+        hub_installed: is_installed(base, hub_spec()),
+        agent_device_installed: is_installed(base, agent_spec()),
+        kind: .Local,
+    })
+}
+
+priv fn install_locked(base: str, spec: ToolSpec, step: str) needs { DeviceLocks, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { HostFault } {
+    DeviceLocks.acquire("install")
+    defer DeviceLocks.release("install")
+    match (try install_tool(base, spec)) {
+        .Ok(_) => {}
+        .Err(e) => fail .Failed { step: step.clone(), actionable: if e.npm_missing { .Some(ToolError.message(e)) } else { .None } }
+    }
+}
+
+priv fn ensure_hub(book: std.sync.Shared<std.sync.Mutex<Book>>, sites: Sites) -> Ready needs { DeviceState, DeviceLocks, HubNet, ssh.Link, core.Spawner, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { HostFault } {
+    let (published, up) = std.sync.Shared.with_mutex(book, { mut b => (hub_of(b), b.alive) })
+    if published is .Some(hub) && up {
+        let stamp = emulator_stamp()
+        if stamp == hub.emulator_stamp { return std.sync.Shared.with_mutex(book, { mut b => ready_of(b) }) ?? fail .Failed { step: "starting the device hub", actionable: .None } }
+        // An updated emulator can change the camera overrides; the hub is replaced only if they did.
+        let (_, args) = hub_environment()
+        if args == hub.emulator_args {
+            std.sync.Shared.with_mutex(book, { mut b => {
+                if b.hub is .Some(h) {
+                    let next = copy_hub(h)
+                    next.emulator_stamp = stamp.clone()
+                    b.hub = .Some(next)
+                }
+            } })
+            return std.sync.Shared.with_mutex(book, { mut b => ready_of(b) }) ?? fail .Failed { step: "starting the device hub", actionable: .None }
+        }
+        stop_hub(book)
+    }
+    let node = node_of("Local device support")?
+    if !is_installed(sites.base, hub_spec()) {
+        let tools = tool_versions(sites.base, .None, .None)
+        DeviceState.set_status(LOCAL_ID, .Installing, .Some(tool_install_message("device hub", match tools { .Some(t) => .Some(t.hub.clone()), .None => .None })))
+    }
+    install_locked(sites.base, hub_spec(), "installing device support")?
+    DeviceState.set_status(LOCAL_ID, .Starting, .None)
+    start_hub(book, sites, node)?
+    prune_tools(sites.base, node, hub_spec())
+    let dist = std.path.join(install_dir(sites.base, hub_spec()), "node_modules/expo-device-hub/vendor/serve-sim/dist")
+    let ax = std.path.join(dist, "simax/serve-sim-ax-settings")
+    let cli = std.path.join(dist, "serve-sim.js")
+    let ax_found = exists(ax)
+    let cli_found = exists(cli)
+    std.sync.Shared.with_mutex(book, { mut b => {
+        b.serve_sim_ax = if ax_found { .Some(ax.clone()) } else { .None }
+        b.serve_sim_cli = if cli_found { .Some(cli.clone()) } else { .None }
+    } })
+    std.sync.Shared.with_mutex(book, { mut b => ready_of(b) }) ?? fail .Failed { step: "starting the device hub", actionable: .None }
+}
+
+priv fn ensure_agent(book: std.sync.Shared<std.sync.Mutex<Book>>, sites: Sites) -> Ready needs { DeviceState, DeviceLocks, HubNet, ssh.Link, core.Spawner, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { HostFault } {
+    let ready = ensure_hub(book, Sites { base: sites.base.clone(), state_dir: sites.state_dir.clone(), cwd: sites.cwd.clone() })?
+    let entry: str = match ready.agent { .Some(a) => a.entry_path.clone(), .None => "" }
+    if entry.is_empty() {
+        if !is_installed(sites.base, agent_spec()) {
+            let tools = tool_versions(sites.base, .None, .None)
+            DeviceState.set_status(LOCAL_ID, .Installing, .Some(tool_install_message("agent tools", match tools { .Some(t) => .Some(t.agent.clone()), .None => .None })))
+        }
+        install_locked(sites.base, agent_spec(), "installing agent tools")?
+        DeviceState.set_status(LOCAL_ID, .Starting, .None)
+        entry = entry_path(sites.base, agent_spec())
+    }
+    let fresh = ready.agent.is_none()
+    let agent = start_daemon(sites.state_dir, entry, ready.node_path)?
+    if fresh { prune_tools(sites.base, ready.node_path, agent_spec()) }
+    std.sync.Shared.with_mutex(book, { mut b => b.agent = .Some(AgentDevice { base_url: agent.base_url.clone(), token: agent.token.clone(), entry_path: agent.entry_path.clone() }) })
+    std.sync.Shared.with_mutex(book, { mut b => ready_of(b) }) ?? fail .Failed { step: "starting agent tools", actionable: .None }
+}
+
+/// The hub's loop: run it, and while it is still wanted start a replacement with a growing delay.
+priv fn supervise_hub(book: std.sync.Shared<std.sync.Mutex<Book>>, base: str, state_dir: str, cwd: str, arg: str) needs { HubNet, ssh.Link, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+    defer std.sync.Shared.with_mutex(book, { mut b => {
+        if b.running > 0 { b.running -= 1 }
+    } })
+    let parts = arg.split("\n")
+    if parts.len() != 2 { return }
+    let .Ok(generation) = try std.num.parse_u64(parts[0]) else { return }
+    let .Ok(first) = try std.num.parse_u64(parts[1]) else { return }
+    let port: u16 = (try first.to_u16()).ok() ?? 0
+    let entry = entry_path(base, hub_spec())
+    let delay: u64 = 0
+    let replacing = false
+    loop {
+        if std.sync.Shared.with_mutex(book, { mut b => b.wanted != generation }) { break }
+        let node: str = std.sync.Shared.with_mutex(book, { mut b => starting_node(b) })
+        let (env, emulator_args) = hub_environment()
+        if replacing {
+            let stamp = emulator_stamp()
+            port = ssh.Link.reserve_port() catch { _ => break }
+            std.sync.Shared.with_mutex(book, { mut b => begin_start(mut b, "http://127.0.0.1:$port", node, emulator_args, stamp) })
+        }
+        let started = core.now_ms()
+        run_hub(book, generation, Spawn { node: node.clone(), entry: entry.clone(), state_dir: state_dir.clone(), port, env, cwd: cwd.clone() }, replacing)
+        std.sync.Shared.with_mutex(book, { mut b => {
+            b.starting_exited = true
+            b.alive = false
+        } })
+        if std.sync.Shared.with_mutex(book, { mut b => b.wanted != generation }) || std.tasks.scope_cancelled() { break }
+        let stable = core.now_ms() - started >= HUB_STABLE_MS
+        let wait: u64 = if stable { 0 } else { delay }
+        delay = if stable { 0 } else if delay == 0 { 1_000 } else { std.num.min(delay * 2, HUB_MAX_DELAY_MS) }
+        std.Log.warn("Device hub exited; restarting", [std.log.Field.U64("delayMs", wait)])
+        if (try std.tasks.sleep(std.time.millis(wait))) is .Err(_) { break }
+        replacing = true
+    }
+    // Shutting the server down also ends the detached daemon.
+    if std.tasks.scope_cancelled() { stop_daemon(base, state_dir) }
+}
+
+priv fn starting_node(b: Book) -> str {
+    if b.starting is .Some(h) { return h.node_path.clone() }
+    if b.hub is .Some(h) { return h.node_path.clone() }
+    ""
+}

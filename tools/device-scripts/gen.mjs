@@ -13,9 +13,11 @@ import { pathToFileURL } from "node:url";
 const [root, out] = process.argv.slice(2).map((path) => resolve(path));
 const device = join(root, "apps/server/src/device");
 const host = pathToFileURL(join(device, "SshDeviceHost.ts")).href;
+const shim = pathToFileURL(join(device, "AgentDeviceShim.ts")).href;
 registerHooks({
   load(url, context, next) {
     const loaded = next(url, context);
+    if (url === shim) return { ...loaded, source: `${loaded.source}\nexport { launcherSource, STALE_RUNTIME };\n` };
     if (url !== host) return loaded;
     return { ...loaded, source: `${loaded.source}\nexport { commandArgs, FORWARDS_HELD };\n` };
   },
@@ -53,3 +55,23 @@ writeFileSync(
   `${from}/// Length and SHA-256 of what the TypeScript builders return.\npriv fn ssh_golden(name: str) -> str {\n    match name {\n${lines.join("\n")}\n        _ => ""\n    }\n}\n`,
 );
 console.log(lines.length, "goldens");
+
+// The agent-device launcher and the tool maintenance script, which this server writes and runs on
+// its own machine.
+const { launcherSource, STALE_RUNTIME } = await import(shim);
+const { deviceToolMaintenanceScript } = await import(pathToFileURL(join(device, "deviceToolMaintenance.ts")).href);
+const template = launcherSource("@node@", "@entry@", ["@bound@"]);
+const cut = template.split(/"@entry@"|\["@bound@"\]|"@node@"/);
+if (cut.length !== 4) throw Error("The launcher's holes changed.");
+const local = {
+  LAUNCHER_HEAD: cut[0],
+  LAUNCHER_AFTER_ENTRY: cut[1],
+  LAUNCHER_AFTER_BOUND: cut[2],
+  LAUNCHER_TAIL: cut[3],
+  STALE_RUNTIME,
+  MAINTENANCE: deviceToolMaintenanceScript,
+};
+writeFileSync(
+  join(out, "shim_scripts.blood"),
+  from + Object.entries(local).map(([name, text]) => `const DEVICE_${name}: str = ${raw(text)}\n`).join("\n"),
+);
