@@ -302,9 +302,15 @@ export class Side {
     this.sent.delete(method);
     let exit: Exit | undefined;
     try {
-      const request = (await this.openUnprivileged()).request(method, payload);
-      exit = await Promise.race([request.done, sleep(1500).then(() => undefined)]);
-      if (!exit) request.interrupt();
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const request = (await this.openUnprivileged()).request(method, payload);
+        exit = await Promise.race([request.done, sleep(1500).then(() => undefined)]);
+        if (!exit) request.interrupt();
+        // A connection that had idled out answers every request with its closing; that is not a refusal.
+        const closed = exit?._tag === "Failure" && String(exit.cause[0]?.defect ?? "").startsWith("socket closed");
+        if (!closed) break;
+        this.memo.delete("unprivileged");
+      }
     } catch (error) {
       this.record(method, label, "error", { transport: (error as Error).message }, {});
       return;
