@@ -1,0 +1,201 @@
+/// The event log, `orchestration_events`. Every function runs on the caller's connection, so a write
+/// is part of the caller's transaction.
+///
+/// Covers [[append]], [[Encoded]], [[events]], [[latest_agent_sequence]], [[latest_application_sequence]].
+namespace orch_core
+
+/// A stored value this build cannot read. SQLite itself never uses code 0 for a failure.
+pub const UNREADABLE: i64 = 0
+
+priv fn unreadable(what: str) -> db.SqlError { db.SqlError { code: UNREADABLE, message: "A stored $what does not decode." } }
+
+/// An event with the JSON its log row, projection row and subscribers all share.
+pub struct Encoded {
+    pub id: str,
+    pub thread_id: str,
+    pub type_: str,
+    pub occurred_at: str,
+    /// The payload as stored.
+    pub payload: str,
+    pub metadata: str,
+    pub run_id: Option<str>,
+    pub from_provider: bool,
+    /// The whole event.
+    pub json: str,
+}
+
+/// Rows still holding each subagent prompt in full, by `type:id`, so progress updates store a
+/// reference instead of the prompt again. Only a hint: the insert checks the row it names.
+pub struct PromptHints { priv rows: std.OrderedMap<str, i64> = std.OrderedMap.new<str, i64>() }
+const MAX_HINTS: u64 = 4096
+
+pub fn encode_event(event: contracts.OrchestrationV2DomainEvent) -> Encoded fails { db.SqlError } {
+    let json: str = contracts.encode(event)
+    // Wire projections mark text they left out; the stored form has no such field.
+    if event is .TurnItemUpdated(_) && json.contains("Omitted\":true") {
+        let stored: contracts.OrchestrationV2DomainEventJson = contracts.decode(json) catch { contracts.DecodeError { .. } => fail unreadable("event") }
+        json = contracts.encode(stored)
+    }
+    try { read_encoded(json)? } catch { std.json.Bad { .. } => fail unreadable("event") }
+}
+
+priv fn read_encoded(json: str) -> Encoded fails { std.json.Bad } {
+    let c = std.json.Cursor.new(json)
+    let metadata: std.bytes.Bytes = std.bytes.Bytes.new()
+    metadata.push_byte('{')
+    for key in ["runId", "nodeId", "driver", "providerInstanceId", "rawEventId"] {
+        if c.get_field(key)? is .Some(v) {
+            if metadata.len() > 1 { metadata.push_byte(',') }
+            metadata.push_str("\"$key\":")
+            metadata.push_bytes(v.raw()?)
+        }
+    }
+    metadata.push_byte('}')
+    Encoded {
+        id: c.field("id")?.as_str()?,
+        thread_id: c.field("threadId")?.as_str()?,
+        type_: c.field("type")?.as_str()?,
+        occurred_at: c.field("occurredAt")?.as_str()?,
+        payload: std.text.from_utf8_lossy(c.field("payload")?.raw()?),
+        metadata: metadata.to_str() ?? "{}",
+        run_id: c.opt_str("runId")?,
+        from_provider: c.get_field("rawEventId")?.is_some(),
+        json: json.clone(),
+    }
+}
+
+/// The subagent whose prompt the event repeats: `(hint key, prompt)`.
+priv fn repeated_prompt(e: Encoded) -> Option<(str, str)> fails { std.json.Bad } {
+    let subagent = e.type_ == "subagent.updated"
+    if !subagent && e.type_ != "turn-item.updated" { return .None }
+    let c = std.json.Cursor.new(e.payload)
+    if !subagent && (c.opt_str("type")? ?? "") != "subagent" { return .None }
+    .Some(("${e.type_}:${c.field("id")?.as_str()?}", c.field("prompt")?.as_str()?))
+}
+
+const INSERT_HEAD: str = "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json, application_event_version) VALUES (?1, 'thread', ?2, COALESCE((SELECT MAX(stream_version) + 1 FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ?2), 0), ?3, ?4, ?5, NULL, ?5, ?6, "
+
+/// Appends one event and returns its sequence.
+pub fn append(mut d: db.Db, mut hints: PromptHints, command_id: Option<str>, e: Encoded) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let prompt: Option<(str, str)> = repeated_prompt(e) catch { std.json.Bad { .. } => fail unreadable("subagent") }
+    let actor: str = if e.from_provider { "provider" } else { "server" }
+    let args: Vec<db.Value> = [db.text(e.id), db.text(e.thread_id), db.text(e.type_), db.text(e.occurred_at), db.opt_text(command_id), db.text(actor), db.text(e.payload), db.text(e.metadata)]
+    let hint: Option<i64> = match prompt { .Some(p) => hints.rows.get_cloned(p.0), .None => .None }
+    let rows = match hint {
+        .None => db.query(mut d, "$INSERT_HEAD?7, ?8, 2) RETURNING sequence, 1", args)?
+        .Some(at) => {
+            args.push(db.int(at))
+            args.push(db.text(match prompt { .Some(p) => p.1.clone(), .None => "" }))
+            db.query(mut d, "${INSERT_HEAD}CASE WHEN EXISTS (SELECT 1 FROM orchestration_events WHERE sequence = ?9 AND json_type(payload_json, '$$.promptSequence') IS NULL AND json_extract(payload_json, '$$.prompt') = ?10) THEN json_set(?7, '$$.prompt', '', '$$.promptSequence', CAST(?9 AS INTEGER)) ELSE ?7 END, ?8, 2) RETURNING sequence, json_type(payload_json, '$$.promptSequence') IS NULL", args)?
+        }
+    }
+    let sequence = rows.int(0, 0)
+    if prompt is .Some(p) {
+        // Taken out first so the newest use is last in line for eviction.
+        let _ = hints.rows.remove(p.0)
+        hints.rows.insert(p.0.clone(), if rows.int(0, 1) == 1 { sequence } else { hint ?? sequence })
+        if hints.rows.len() > MAX_HINTS {
+            let oldest: Option<str> = match hints.rows.key_view_at(0) { .Some(k) => .Some(k.to_owned()), .None => .None }
+            if oldest is .Some(k) { let _ = hints.rows.remove(k) }
+        }
+    }
+    sequence
+}
+
+// ---- reading -----------------------------------------------------------------------------------
+
+pub struct EventQuery {
+    pub after: i64 = 0,
+    pub through: i64 = std.i64.MAX,
+    pub thread_id: Option<str> = .None,
+    pub command_id: Option<str> = .None,
+    pub event_type: Option<str> = .None,
+    pub limit: u64 = 500,
+}
+
+/// The payload with a shared prompt put back.
+const PAYLOAD: str = "CASE WHEN orchestration_events.event_type IN ('subagent.updated', 'turn-item.updated') AND json_type(orchestration_events.payload_json, '$$.promptSequence') = 'integer' THEN json_set(json_remove(orchestration_events.payload_json, '$$.promptSequence'), '$$.prompt', (SELECT json_extract(anchor.payload_json, '$$.prompt') FROM orchestration_events AS anchor WHERE anchor.sequence = json_extract(orchestration_events.payload_json, '$$.promptSequence'))) ELSE orchestration_events.payload_json END"
+
+/// One stored thread event as the JSON of `OrchestrationV2StoredEvent`.
+pub struct RawEvent { pub sequence: i64, pub type_: str, pub json: str }
+
+/// Thread events in sequence order, not decoded.
+pub fn raw_events(mut d: db.Db, q: EventQuery) -> Vec<RawEvent> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let sql: str = "SELECT sequence, event_id, command_id, stream_id, event_type, occurred_at, $PAYLOAD AS payload_json, metadata_json FROM orchestration_events"
+    // Otherwise the sequence index wins and a command lookup scans every event.
+    if q.command_id.is_some() { sql.push(" INDEXED BY idx_orch_events_command_id") }
+    sql.push(" WHERE sequence > ? AND sequence <= ? AND application_event_version = 2 AND aggregate_kind = 'thread'")
+    let args: Vec<db.Value> = [db.int(q.after), db.int(q.through)]
+    if q.thread_id is .Some(v) {
+        sql.push(" AND stream_id = ?")
+        args.push(db.text(v))
+    }
+    if q.command_id is .Some(v) {
+        sql.push(" AND command_id = ?")
+        args.push(db.text(v))
+    }
+    if q.event_type is .Some(v) {
+        sql.push(" AND event_type = ?")
+        args.push(db.text(v))
+    }
+    sql.push(" ORDER BY sequence ASC LIMIT ?")
+    args.push(db.int(q.limit.to_i64()))
+    let rows = db.query(mut d, sql, args)?
+    let out: Vec<RawEvent> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str("{\"id\":")
+        contracts.encode_into(rows.text(i, 1), mut b)
+        b.push_str(",\"threadId\":")
+        contracts.encode_into(rows.text(i, 3), mut b)
+        b.push_str(",\"type\":")
+        contracts.encode_into(rows.text(i, 4), mut b)
+        b.push_str(",\"occurredAt\":")
+        contracts.encode_into(rows.text(i, 5), mut b)
+        let meta = rows.text(i, 7)
+        if meta.len() > 2 {
+            b.push_byte(',')
+            b.push_str(meta[1..meta.len() - 1])
+        }
+        b.push_str(",\"payload\":")
+        b.push_str(rows.text_view(i, 6))
+        b.push_byte('}')
+        out.push(RawEvent { sequence: rows.int(i, 0), type_: rows.text(i, 4), json: stored_json(rows.int(i, 0), rows.opt_text(i, 2), b.to_str() ?? "") })
+    }
+    out
+}
+
+/// `OrchestrationV2StoredEvent` around an event's JSON.
+pub fn stored_json(sequence: i64, command_id: Option<str>, event: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(event.len() + 96)
+    b.push_str("{\"sequence\":")
+    b.push_i64(sequence)
+    b.push_str(",\"commandId\":")
+    if command_id is .Some(c) { contracts.encode_into(c, mut b) } else { b.push_str("null") }
+    b.push_str(",\"event\":")
+    b.push_str(event)
+    b.push_byte('}')
+    b.to_str() ?? ""
+}
+
+pub fn events(mut d: db.Db, q: EventQuery) -> Vec<contracts.OrchestrationV2StoredEvent> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let out: Vec<contracts.OrchestrationV2StoredEvent> = []
+    for r in raw_events(mut d, q)? {
+        out.push(contracts.decode(r.json) catch { contracts.DecodeError { .. } => fail unreadable("event") })
+    }
+    out
+}
+
+pub fn latest_agent_sequence(mut d: db.Db, thread_id: Option<str>) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    match thread_id {
+        .Some(t) => db.query(mut d, "SELECT MAX(sequence) FROM orchestration_events INDEXED BY idx_orchestration_events_agent_stream_sequence WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ?", [db.text(t)])?.int(0, 0)
+        .None => db.query(mut d, "SELECT MAX(sequence) FROM orchestration_events INDEXED BY idx_orchestration_events_application_sequence WHERE application_event_version = 2 AND aggregate_kind = 'thread'", [])?.int(0, 0)
+    }
+}
+
+pub fn latest_application_sequence(mut d: db.Db) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    db.query(mut d, "SELECT MAX(sequence) FROM orchestration_events INDEXED BY idx_orchestration_events_application_high_water WHERE aggregate_kind = 'project' OR (application_event_version = 2 AND aggregate_kind = 'thread')", [])?.int(0, 0)
+}
+
+/// Runs a statement for its effect alone.
+pub fn exec(mut d: db.Db, sql: str, args: [db.Value]) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } { let _ = db.run(mut d, sql, args)? }

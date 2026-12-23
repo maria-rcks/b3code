@@ -1,0 +1,304 @@
+/// Commits events, projections, receipts and effects in one transaction, then publishes. One lane
+/// covers both steps, so subscribers see sequences in order.
+///
+/// Covers [[EventSink.Live]], [[Lane]], [[commit_command]], [[write_in]].
+namespace orch_core
+
+/// The committed log's progress and everything a commit needs besides the database. Commands and the
+/// sink share it.
+pub shareable service Lane {
+    /// Runs the writes of one transaction, publishes them and answers what each did.
+    fn commit(work: Work) -> Outcome fails { db.SqlError }
+    fn latest() -> i64
+    fn wait(after: i64, timeout_ms: u64) -> i64
+}
+
+pub enum Work {
+    Writes(Vec<orch_model.Write>),
+    Command(CommandCommit),
+    Reject(Receipt),
+}
+
+/// A decided command (`EventSink.commitCommand`).
+pub struct CommandCommit {
+    pub receipt: Receipt,
+    pub events: Vec<contracts.OrchestrationV2DomainEvent> = [],
+    pub effects: Vec<orch_model.PendingEffect> = [],
+    /// `(effect types, reason)` to cancel on the command's thread.
+    pub cancel: Option<(Vec<str>, str)> = .None,
+    /// For this run, `run.updated` replaces only `delegatedCompletion`.
+    pub delegated_completion_only_run: Option<str> = .None,
+}
+
+pub struct Outcome {
+    pub written: Vec<orch_model.Written> = [],
+    /// The command's receipt: the stored one when the id was used before.
+    pub receipt: Option<Receipt> = .None,
+    pub cancelled: Vec<str> = [],
+}
+
+/// What a transaction leaves to do after it commits.
+priv struct Pending {
+    publish: Vec<(i64, str, str)> = [],
+    last: i64 = 0,
+    effects: u64 = 0,
+    touches: Touches = Touches {},
+}
+
+pub layer Lane.Live: Lane needs { store.Store, core.Bus, Effected, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let bell: std.sync.Shared<std.sync.Mutex<Bell>> = start_bell()?
+    defer Bell.close(move bell)
+    let hints: std.sync.Shared<std.sync.Mutex<PromptHints>> = std.sync.Shared.new_mutex<PromptHints>(PromptHints {})
+
+    fn commit(work: Work) -> Outcome fails { db.SqlError } {
+        std.sync.Shared.with_mutex(hints, { mut h => commit_now(bell, mut h, work)? })
+    }
+    fn latest() -> i64 { Bell.count(bell) }
+    fn wait(after: i64, timeout_ms: u64) -> i64 { Bell.wait(bell, after, timeout_ms) }
+}
+
+priv fn start_bell() -> std.sync.Shared<std.sync.Mutex<Bell>> needs { store.Store, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    Bell.new(store.read { mut d => latest_application_sequence(mut d)? }?)
+}
+
+priv fn commit_now(bell: std.sync.Shared<std.sync.Mutex<Bell>>, mut hints: PromptHints, work: Work) -> Outcome needs { store.Store, core.Bus, Effected, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let (out, pending): (Outcome, Pending) = store.write { mut d => transact(mut d, mut hints, work)? }?
+    if !out.cancelled.is_empty() { Effected.cancelled(out.cancelled) }
+    if pending.effects > 0 { Effected.available() }
+    for p in pending.publish {
+        core.Bus.publish(core.Event { topic: orch_model.EVENTS_TOPIC, seq: p.0.to_u64(), json: p.2.clone() })
+        core.Bus.publish(core.Event { topic: orch_model.thread_topic(p.1), seq: p.0.to_u64(), json: p.2.clone() })
+    }
+    if pending.last > 0 { Bell.ring(bell, .Some(pending.last)) }
+    out
+}
+
+priv fn transact(mut d: db.Db, mut hints: PromptHints, work: Work) -> (Outcome, Pending) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let pending = Pending {}
+    let out = Outcome {}
+    match work {
+        .Writes(all) => for w in all { out.written.push(write_in(mut d, mut hints, mut pending, w)?) }
+        .Command(c) => out = commit_command(mut d, mut hints, mut pending, c)?
+        .Reject(r) => out.receipt = .Some(reject(mut d, r)?)
+    }
+    write_touches(mut d, mut pending.touches)?
+    if pending.last > 0 { record_sequence(mut d, pending.last)? }
+    (out, pending)
+}
+
+priv fn record_sequence(mut d: db.Db, sequence: i64) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    exec(mut d, "INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at) VALUES ('thread-projections', 2, ?, ?) ON CONFLICT(projection_name) DO UPDATE SET schema_version = excluded.schema_version, last_sequence = excluded.last_sequence, updated_at = excluded.updated_at", [db.int(sequence), db.text(core.now_iso())])?
+}
+
+priv fn write_in(mut d: db.Db, mut hints: PromptHints, mut pending: Pending, w: orch_model.Write) -> orch_model.Written needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    if !holds(mut d, mut pending, w.guard)? { return orch_model.Written { committed: false } }
+    let events: Vec<contracts.OrchestrationV2DomainEvent> = w.events.clone()
+    if w.delegated_completion_only { events = completion_only(mut d, events, .None)? }
+    if w.keep_answered_questions { events = without_stale_cancellations(mut d, events)? }
+    let stored = append_all(mut d, mut hints, mut pending, w.command_id, events, w.move_turn_item_to_end)?
+    enqueue(mut d, w.effects)?
+    pending.effects += w.effects.len()
+    orch_model.Written { committed: true, events: stored }
+}
+
+/// Places, appends and projects events in order.
+priv fn append_all(mut d: db.Db, mut hints: PromptHints, mut pending: Pending, command_id: Option<str>, events: Vec<contracts.OrchestrationV2DomainEvent>, to_end: Option<str>) -> Vec<contracts.OrchestrationV2StoredEvent> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let ordinals: Map<str, i64> = Map.new()
+    for e in events {
+        match e {
+            .RunCreated(x) => ordinals.insert(x.payload.id.value.clone(), x.payload.ordinal)
+            .RunUpdated(x) => ordinals.insert(x.payload.id.value.clone(), x.payload.ordinal)
+            _ => {}
+        }
+    }
+    // Every item is placed before the first event lands, as in the TypeScript server.
+    let placed: Vec<contracts.OrchestrationV2DomainEvent> = []
+    for e in events {
+        if e is .TurnItemUpdated(x) {
+            let id = orch_model.item_id(x.payload)
+            let run = orch_model.item_run_id(x.payload)
+            let run_ordinal: Option<i64> = match run { .Some(r) => ordinals.get_cloned(r), .None => .None }
+            let at = place(mut d, orch_model.item_thread_id(x.payload), id, run, run_ordinal, orch_model.item_status(x.payload) is .Pending, to_end is .Some(m) && m == id)?
+            if at != orch_model.item_ordinal(x.payload) {
+                placed.push(.TurnItemUpdated(contracts.OrchestrationV2DomainEventTurnItemUpdated { payload: orch_model.item_with_ordinal(x.payload, at), ..x.clone() }))
+                continue
+            }
+        }
+        placed.push(e.clone())
+    }
+    let encoded: Vec<Encoded> = []
+    for e in placed { encoded.push(encode_event(e)?) }
+    let sequences: Vec<i64> = []
+    for e in encoded { sequences.push(append(mut d, mut hints, command_id, e)?) }
+    let out: Vec<contracts.OrchestrationV2StoredEvent> = []
+    for i in 0..placed.len() {
+        apply_event(mut d, mut pending.touches, placed[i], encoded[i])?
+        pending.last = sequences[i]
+        pending.publish.push((sequences[i], encoded[i].thread_id.clone(), stored_json(sequences[i], command_id, encoded[i].json)))
+        let id: Option<contracts.CommandId> = match command_id { .Some(c) => .Some(contracts.CommandId { value: c.clone() }), .None => .None }
+        out.push(contracts.OrchestrationV2StoredEvent { sequence: sequences[i], command_id: id, event: placed[i].clone() })
+    }
+    out
+}
+
+// ---- guards ------------------------------------------------------------------------------------
+
+priv fn holds(mut d: db.Db, mut pending: Pending, g: orch_model.Guard) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    match g {
+        .Always => true
+        .RunCurrent { thread_id, run_id, attempt_id, status, unless_interrupt } => {
+            let r = db.query(mut d, "SELECT status, json_extract(payload_json, '$$.activeAttemptId') FROM orchestration_v2_projection_runs WHERE run_id = ? AND thread_id = ? LIMIT 1", [db.text(run_id), db.text(thread_id)])?
+            if r.is_empty() || contracts.encode(status) != "\"${r.text(0, 0)}\"" || r.text(0, 1) != attempt_id { return false }
+            if unless_interrupt is .Some(pair) {
+                let p = db.query(mut d, "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 AND turn_item_id = ?2) AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 AND turn_item_id = ?3)", [db.text(thread_id), db.text(pair.0), db.text(pair.1)])?
+                return p.int(0, 0) != 1
+            }
+            true
+        }
+        .ProviderThreadOwner { provider_thread_id, run_id, attempt_id, last_run_ordinal } => {
+            let r = db.query(mut d, "SELECT json_extract(r.payload_json, '$$.activeAttemptId'), p.last_run_ordinal FROM orchestration_v2_projection_provider_threads p JOIN orchestration_v2_projection_runs r ON r.run_id = ? AND r.thread_id = p.thread_id WHERE p.provider_thread_id = ? LIMIT 1", [db.text(run_id), db.text(provider_thread_id)])?
+            !r.is_empty() && r.text(0, 0) == attempt_id && r.opt_int(0, 1) == .Some(last_run_ordinal)
+        }
+        .ProviderThreadUnchanged(v) => stored_payload(mut d, "provider_threads", "provider_thread_id", v.id.value)? == .Some(contracts.encode(v))
+        .TurnItemUnchanged(v) => stored_payload(mut d, "turn_items", "turn_item_id", orch_model.item_id(v))? == .Some(contracts.encode(v))
+        .SubagentUnchanged(v) => stored_payload(mut d, "subagents", "subagent_id", v.id.value)? == .Some(contracts.encode(v))
+        .NativeThreadUnowned(v) => {
+            let .Some(native) = v.native_thread_ref else { return true }
+            let app: Option<str> = match v.app_thread_id { .Some(t) => .Some(t.value.clone()), .None => .None }
+            db.query(mut d, "SELECT provider_thread_id FROM orchestration_v2_projection_provider_threads WHERE driver = ? AND provider_instance_id = ? AND thread_id IS NOT ? AND json_extract(payload_json, '$$.nativeThreadRef.nativeId') = ? LIMIT 1", [db.text(v.driver.value), db.text(v.provider_instance_id.value), db.opt_text(app), db.opt_text(native.native_id)])?.is_empty()
+        }
+    }
+}
+
+/// A run read before a capture finished must not undo it: keep the stored row, replace one field.
+priv fn completion_only(mut d: db.Db, events: Vec<contracts.OrchestrationV2DomainEvent>, only: Option<str>) -> Vec<contracts.OrchestrationV2DomainEvent> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let out: Vec<contracts.OrchestrationV2DomainEvent> = []
+    for e in events {
+        if e is .RunUpdated(x) && (only.is_none() || only == .Some(x.payload.id.value.clone())) {
+            if stored_payload(mut d, "runs", "run_id", x.payload.id.value)? is .Some(json) {
+                let run: contracts.OrchestrationV2Run = contracts.decode(json) catch { contracts.DecodeError { .. } => fail unreadable("run") }
+                run.delegated_completion = x.payload.delegated_completion.clone()
+                out.push(.RunUpdated(contracts.OrchestrationV2DomainEventRunUpdated { payload: run, ..x.clone() }))
+                continue
+            }
+        }
+        out.push(e.clone())
+    }
+    out
+}
+
+/// The user can answer a question after the cleanup that cancels it was planned. Checked again here, so
+/// a late cancellation never erases an answer.
+priv fn without_stale_cancellations(mut d: db.Db, events: Vec<contracts.OrchestrationV2DomainEvent>) -> Vec<contracts.OrchestrationV2DomainEvent> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let requests: Set<str> = Set.new()
+    let nodes: Set<str> = Set.new()
+    for e in events {
+        let .RuntimeRequestUpdated(x) = e else { continue }
+        if !(x.payload.kind is .UserInput) || !(x.payload.status is .Cancelled) { continue }
+        let json = db.query(mut d, "SELECT payload_json FROM orchestration_v2_projection_runtime_requests WHERE thread_id = ? AND runtime_request_id = ? LIMIT 1", [db.text(x.thread_id.value), db.text(x.payload.id.value)])?.opt_text(0, 0)
+        let live: bool = false
+        if json is .Some(text) {
+            let now: contracts.OrchestrationV2RuntimeRequest = contracts.decode(text) catch { contracts.DecodeError { .. } => fail unreadable("runtime request") }
+            live = now.status is .Pending && now.kind is .UserInput && now.provider_turn_id == x.payload.provider_turn_id && !(now.response_capability is .Message(_))
+        }
+        if !live {
+            let _ = requests.insert(x.payload.id.value.clone())
+            let _ = nodes.insert(x.payload.node_id.value.clone())
+        }
+    }
+    let out: Vec<contracts.OrchestrationV2DomainEvent> = []
+    for e in events {
+        let stale = match e {
+            .RuntimeRequestUpdated(x) => x.payload.status is .Cancelled && requests.contains(x.payload.id.value)
+            .NodeUpdated(x) => x.payload.status is .Cancelled && nodes.contains(x.payload.id.value)
+            .TurnItemUpdated(x) => x.payload is .UserInputRequest(q) && q.status is .Cancelled && requests.contains(q.request_id.value)
+            _ => false
+        }
+        if !stale { out.push(e.clone()) }
+    }
+    out
+}
+
+// ---- commands ----------------------------------------------------------------------------------
+
+priv fn replayed(mut d: db.Db, command_id: str) -> Outcome needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let r = receipt(mut d, command_id)? ?? fail unreadable("command receipt")
+    let past = events(mut d, EventQuery { command_id: .Some(command_id.clone()), limit: 100_000 })?
+    Outcome { receipt: .Some(r), written: [orch_model.Written { committed: false, events: past }] }
+}
+
+priv fn commit_command(mut d: db.Db, mut hints: PromptHints, mut pending: Pending, c: CommandCommit) -> Outcome needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let id = c.receipt.command_id.clone()
+    if !reserve_receipt(mut d, Receipt { sequence: 0, ..c.receipt.clone() })? { return replayed(mut d, id)? }
+    // Once a deletion commits, maintenance may drop the source's checkpoints, so a fork planned before
+    // it must not bring that history back.
+    if c.receipt.command_type == "thread.fork" && forks_deleted_thread(mut d, c.events)? {
+        let refused = Receipt { sequence: latest_agent_sequence(mut d, .Some(c.receipt.aggregate_id.clone()))?, accepted: false, error: .Some("Cannot fork a missing or deleted thread."), ..c.receipt.clone() }
+        put_receipt(mut d, refused)?
+        return Outcome { receipt: .Some(refused), written: [orch_model.Written { committed: false }] }
+    }
+    let planned: Vec<contracts.OrchestrationV2DomainEvent> = if c.delegated_completion_only_run.is_some() { completion_only(mut d, c.events, c.delegated_completion_only_run)? } else { c.events.clone() }
+    let stored = append_all(mut d, mut hints, mut pending, .Some(id.clone()), planned, .None)?
+    let sequence: i64 = 0
+    if stored.is_empty() {
+        // A Stop that changes nothing can still queue the stop of its delegated tasks.
+        if c.effects.is_empty() { fail db.SqlError { code: UNREADABLE, message: "Command $id produced no orchestration events." } }
+        sequence = latest_agent_sequence(mut d, .Some(c.receipt.aggregate_id.clone()))?
+    } else {
+        sequence = stored[stored.len() - 1].sequence
+    }
+    enqueue(mut d, c.effects)?
+    pending.effects += c.effects.len()
+    let done = Receipt { sequence, ..c.receipt.clone() }
+    put_receipt(mut d, done)?
+    let cancelled: Vec<str> = match c.cancel { .Some(x) => cancel_unsettled(mut d, c.receipt.aggregate_id, x.0, x.1)?, .None => [] }
+    Outcome { receipt: .Some(done), written: [orch_model.Written { committed: true, events: stored }], cancelled }
+}
+
+priv fn forks_deleted_thread(mut d: db.Db, events: Vec<contracts.OrchestrationV2DomainEvent>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    for e in events {
+        if e is .ThreadCreated(x) && x.payload.forked_from is .Some(.Run(f)) {
+            if db.query(mut d, "SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ? AND deleted_at IS NULL", [db.text(f.thread_id.value)])?.is_empty() { return true }
+        }
+    }
+    false
+}
+
+/// Records a refusal, or answers the receipt the id already has.
+priv fn reject(mut d: db.Db, r: Receipt) -> Receipt needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let at: i64 = if r.kind == "project" { latest_application_sequence(mut d)? } else { latest_agent_sequence(mut d, .Some(r.aggregate_id.clone()))? }
+    let refused = Receipt { sequence: at, accepted: false, ..r.clone() }
+    if reserve_receipt(mut d, refused)? { refused } else { receipt(mut d, r.command_id)? ?? refused }
+}
+
+// ---- the services ------------------------------------------------------------------------------
+
+/// What the lane tells the effect worker. [[Outbox.Live]] implements it.
+pub shareable service Effected {
+    fn available()
+    fn cancelled(ids: Vec<str>)
+}
+pub layer Effected.None: Effected {
+    fn available() {}
+    fn cancelled(_ids: Vec<str>) {}
+}
+
+pub layer EventSink.Live: orch_model.EventSink needs { Lane } {
+    fn write(w: orch_model.Write) -> orch_model.Written fails { orch_model.SinkError } {
+        let all = write_groups([w.clone()])?
+        all.get_cloned(0) ?? orch_model.Written { committed: false }
+    }
+    fn write_all(ws: Vec<orch_model.Write>) -> Vec<orch_model.Written> fails { orch_model.SinkError } { write_groups(ws.clone())? }
+}
+
+priv fn write_groups(move ws: Vec<orch_model.Write>) -> Vec<orch_model.Written> needs { Lane } fails { orch_model.SinkError } {
+    match (try Lane.commit(.Writes(move ws))) { .Ok(o) => o.written.clone(), .Err(e) => fail orch_model.SinkError { message: e.message.clone(), code: e.code } }
+}
+
+pub layer Commits.Live: orch_model.Commits needs { Lane } {
+    fn latest() -> i64 { Lane.latest() }
+    fn wait(after: i64, timeout_ms: u64) -> i64 { Lane.wait(after, timeout_ms) }
+}
+
+/// What a server lists to include this package.
+pub bundle Live = { Effected.None, Lane.Live, EventSink.Live, Commits.Live }

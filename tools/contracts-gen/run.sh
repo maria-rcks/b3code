@@ -10,3 +10,4 @@ mkdir -p "$work"
 cp "$repo"/tools/contracts-gen/*.ts "$repo"/tools/contracts-gen/*.mjs "$work"/
 cd "$work"
 node --import ./hook.mjs gen.ts "$t3" "$repo"
+cd "$repo" && python3 tools/contracts-gen/access.py

@@ -3,9 +3,9 @@
 The interfaces between the orchestration packages. They are in `pkg/orch_model`: types, services and
 pure functions, no behavior. Later changes are additive and announced in docs/STATUS.md.
 
-**State today:** `orch_model` compiles and is tested. Nothing in `orch_core` exists yet, so
-`Orchestrator`, `EventSink`, `Commits`, `Outbox` and `Records` have no implementation to wire. Test
-against a layer of your own until STATUS.md says they landed.
+**State today:** `orch_core` implements `EventSink` and `Commits` (`orch_core.Live`). `Orchestrator`,
+`Records`, `Outbox` and the effect worker do not exist yet: test against a layer of your own until
+STATUS.md says they landed.
 
 ## Who implements what
 

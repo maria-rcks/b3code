@@ -1,0 +1,119 @@
+/// `orchestration_v2_effect_outbox` as functions over a connection. [[Outbox.Live]] and the worker add
+/// what lives in memory.
+///
+/// Covers [[enqueue]], [[claim_next]], [[next_claimable_at]], [[settle]], [[retry]], [[cancel_unsettled]],
+/// [[reconcile_after_process_loss]], [[prune_settled]].
+namespace orch_core
+
+const RETENTION_MS: i64 = 604_800_000
+const PRUNE_BATCH: u64 = 500
+
+pub fn enqueue(mut d: db.Db, effects: Vec<orch_model.PendingEffect>) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let now = core.now_iso()
+    for e in effects {
+        let at: str = match e.available_at { .Some(t) => core.iso(t.epoch_ms), .None => now.clone() }
+        exec(mut d, "INSERT INTO orchestration_v2_effect_outbox (effect_id, command_id, thread_id, effect_type, payload_json, status, attempt_count, available_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?7, ?7) ON CONFLICT(effect_id) DO NOTHING", [db.text(e.id), db.text(e.command_id), db.text(e.thread_id), db.text(orch_model.effect_type(e.request)), db.text(contracts.encode(e.request)), db.text(at), db.text(now)])?
+    }
+}
+
+const COLUMNS: str = "effect_id, command_id, thread_id, payload_json, status, attempt_count, available_at, created_at, last_error, effect_type"
+
+priv fn status_of(name: str) -> contracts.OrchestrationEffectStatusV2 {
+    match name { "pending" => .Pending, "running" => .Running, "succeeded" => .Succeeded, "failed" => .Failed, _ => .Cancelled }
+}
+
+/// `.None` when this build does not know the request.
+priv fn effect_row(r: db.Rows, i: u64) -> Option<orch_model.Effect> {
+    let request: Option<contracts.OrchestrationEffectRequestV2> = try contracts.decode<contracts.OrchestrationEffectRequestV2>(r.text(i, 3))
+    let .Some(q) = request else { return .None }
+    .Some(orch_model.Effect { id: r.text(i, 0), command_id: r.text(i, 1), thread_id: r.text(i, 2), request: q.clone(), status: status_of(r.text(i, 4)), attempt_count: r.int(i, 5), available_at: r.text(i, 6), created_at: r.text(i, 7), last_error: r.opt_text(i, 8) })
+}
+
+priv fn effect_rows(r: db.Rows) -> Vec<orch_model.Effect> fails { db.SqlError } {
+    let out: Vec<orch_model.Effect> = []
+    for i in 0..r.len() { out.push(effect_row(r, i) ?? fail unreadable("effect")) }
+    out
+}
+
+pub fn effect(mut d: db.Db, id: str) -> Option<orch_model.Effect> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    effect_rows(db.query(mut d, "SELECT $COLUMNS FROM orchestration_v2_effect_outbox WHERE effect_id = ? LIMIT 1", [db.text(id)])?)?.get_cloned(0)
+}
+
+pub fn effects_of_command(mut d: db.Db, command_id: str) -> Vec<orch_model.Effect> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    effect_rows(db.query(mut d, "SELECT $COLUMNS FROM orchestration_v2_effect_outbox WHERE command_id = ? ORDER BY created_at ASC, effect_id ASC", [db.text(command_id)])?)?
+}
+
+/// A message's first steer: it records which runs were queued before the message.
+pub fn first_steer(mut d: db.Db, thread_id: str, message_id: str) -> Option<orch_model.Effect> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    effect_rows(db.query(mut d, "SELECT $COLUMNS FROM orchestration_v2_effect_outbox WHERE thread_id = ? AND effect_type = 'provider-turn.steer' AND json_extract(payload_json, '$$.messageId') = ? ORDER BY rowid ASC LIMIT 1", [db.text(thread_id), db.text(message_id)])?)?.get_cloned(0)
+}
+
+pub fn has_unsettled_capture(mut d: db.Db, thread_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    !db.query(mut d, "SELECT 1 FROM orchestration_v2_effect_outbox WHERE thread_id = ? AND status IN ('pending', 'running') AND effect_type = 'checkpoint.capture' LIMIT 1", [db.text(thread_id)])?.is_empty()
+}
+
+/// What makes a pending row claimable: nothing of its thread runs or waits ahead of it, with titles in a
+/// lane of their own. Backoff blocks later effects too, so a turn cannot race a pending rollback.
+/// A conversation-only rewind may pass a capture, and an interrupt a steer the provider is holding.
+const CLAIMABLE: str = "candidate.status = 'pending' AND NOT EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox AS active WHERE active.thread_id = candidate.thread_id AND (active.status = 'running' OR (active.status = 'pending' AND active.rowid < candidate.rowid AND (?1 = 0 OR active.effect_type != 'provider-runtime.continue'))) AND ((candidate.effect_type = 'thread-title.generate' AND active.effect_type = 'thread-title.generate') OR (candidate.effect_type != 'thread-title.generate' AND active.effect_type != 'thread-title.generate')) AND NOT (candidate.effect_type = 'provider-thread.rollback' AND COALESCE(json_extract(candidate.payload_json, '$$.restoreFiles'), 1) = 0 AND active.effect_type = 'checkpoint.capture') AND NOT (candidate.effect_type = 'provider-turn.interrupt' AND active.effect_type = 'provider-turn.steer')) AND (candidate.effect_type != 'thread-title.generate' OR (SELECT COUNT(*) FROM orchestration_v2_effect_outbox AS running_title WHERE running_title.status = 'running' AND running_title.effect_type = 'thread-title.generate') < ?2)"
+
+pub struct ClaimFilter { pub skip_continuations: bool = false, pub max_titles: i64 = std.i64.MAX }
+
+/// Takes the next claimable effect for `worker`. A row this build cannot read fails, since left alone it
+/// would block its thread forever.
+pub fn claim_next(mut d: db.Db, worker: str, f: ClaimFilter) -> Option<orch_model.Effect> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    loop {
+        let now = core.now_iso()
+        let r = db.query(mut d, "UPDATE orchestration_v2_effect_outbox SET status = 'running', attempt_count = attempt_count + 1, lease_owner = ?3, updated_at = ?4, last_error = NULL WHERE effect_id = (SELECT candidate.effect_id FROM orchestration_v2_effect_outbox AS candidate WHERE candidate.available_at <= ?4 AND $CLAIMABLE AND (?1 = 0 OR candidate.effect_type != 'provider-runtime.continue') ORDER BY candidate.available_at ASC, candidate.created_at ASC, candidate.effect_id ASC LIMIT 1) RETURNING $COLUMNS", [db.bool(f.skip_continuations), db.int(f.max_titles), db.text(worker), db.text(now)])?
+        if r.is_empty() { return .None }
+        if effect_row(r, 0) is .Some(e) { return .Some(e) }
+        let _ = settle(mut d, r.text(0, 0), worker, "failed", .Some("This server build cannot decode the ${r.text(0, 9)} effect."))?
+    }
+}
+
+/// When the next row becomes claimable, in epoch milliseconds.
+pub fn next_claimable_at(mut d: db.Db, f: ClaimFilter) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let r = db.query(mut d, "SELECT MIN(candidate.available_at) FROM orchestration_v2_effect_outbox AS candidate WHERE $CLAIMABLE", [db.int(0), db.int(f.max_titles)])?
+    let .Some(at) = r.opt_text(0, 0) else { return .None }
+    .Some(core.parse_iso(at) catch { std.Malformed { .. } => fail unreadable("effect time") })
+}
+
+/// Ends a claimed effect as `succeeded` or `failed`. `false` when the worker no longer holds it.
+pub fn settle(mut d: db.Db, id: str, worker: str, status: str, error: Option<str>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let now = core.now_iso()
+    db.run(mut d, "UPDATE orchestration_v2_effect_outbox SET status = ?1, lease_owner = NULL, completed_at = ?2, updated_at = ?2, last_error = ?3 WHERE effect_id = ?4 AND status = 'running' AND lease_owner = ?5", [db.text(status), db.text(now), db.opt_text(error), db.text(id), db.text(worker)])?.changes == 1
+}
+
+pub fn retry(mut d: db.Db, id: str, worker: str, error: str, delay_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let now = core.now_ms()
+    db.run(mut d, "UPDATE orchestration_v2_effect_outbox SET status = 'pending', available_at = ?, lease_owner = NULL, updated_at = ?, last_error = ? WHERE effect_id = ? AND status = 'running' AND lease_owner = ?", [db.text(core.iso(now + std.num.max(delay_ms, 0))), db.text(core.iso(now)), db.text(error), db.text(id), db.text(worker)])?.changes == 1
+}
+
+priv fn quoted(types: [str]) -> str {
+    let out: str = ""
+    for t in types { out.push(if out.is_empty() { "'$t'" } else { ", '$t'" }) }
+    out
+}
+
+/// Cancels the thread's waiting and running effects of these types. Answers their ids.
+pub fn cancel_unsettled(mut d: db.Db, thread_id: str, types: [str], reason: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    if types.len() == 0 { return [] }
+    let r = db.query(mut d, "UPDATE orchestration_v2_effect_outbox SET status = 'cancelled', lease_owner = NULL, completed_at = ?1, updated_at = ?1, last_error = ?2 WHERE thread_id = ?3 AND status IN ('pending', 'running') AND effect_type IN (${quoted(types)}) RETURNING effect_id", [db.text(core.now_iso()), db.text(reason), db.text(thread_id)])?
+    [r.text(i, 0) for i in 0..r.len()]
+}
+
+/// At startup: cancels what died with the old process and requeues what can run again.
+/// Answers `(requeued, cancelled)`.
+pub fn reconcile_after_process_loss(mut d: db.Db) -> (i64, i64) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let now = core.now_iso()
+    let cancelled = db.run(mut d, "UPDATE orchestration_v2_effect_outbox SET status = 'cancelled', lease_owner = NULL, completed_at = ?1, updated_at = ?1, last_error = 'Cancelled because the server process ended before the effect completed.' WHERE status IN ('pending', 'running') AND effect_type IN (${quoted(orch_model.PROCESS_BOUND)})", [db.text(now)])?.changes
+    let requeued = db.run(mut d, "UPDATE orchestration_v2_effect_outbox SET status = 'pending', lease_owner = NULL, available_at = ?1, updated_at = ?1, last_error = 'Requeued after the previous server process ended.' WHERE status = 'running' AND effect_type IN (${quoted(orch_model.REPLAY_SAFE)})", [db.text(now)])?.changes
+    (requeued, cancelled)
+}
+
+/// Deletes one batch of week-old settled rows; `true` when there may be more. A live continuation keeps
+/// the intent before it, which carries its crash count.
+pub fn prune_settled(mut d: db.Db) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let done = db.run(mut d, "DELETE FROM orchestration_v2_effect_outbox WHERE rowid IN (SELECT rowid FROM orchestration_v2_effect_outbox WHERE status IN ('succeeded', 'cancelled') AND completed_at < ? AND NOT (effect_type = 'provider-runtime.continue' AND EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS recovery_run WHERE recovery_run.thread_id = orchestration_v2_effect_outbox.thread_id AND recovery_run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting') AND json_extract(recovery_run.payload_json, '$$.restartContinuationOfRunId') = json_extract(orchestration_v2_effect_outbox.payload_json, '$$.sourceRunId'))) LIMIT ?)", [db.text(core.iso(core.now_ms() - RETENTION_MS)), db.int(PRUNE_BATCH.to_i64())])?
+    done.changes == PRUNE_BATCH.to_i64()
+}

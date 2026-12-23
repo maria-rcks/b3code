@@ -130,3 +130,9 @@ method is registered for any of it, so clients get the "not available" defect:
   It needs `fetchMedia` from the forge packages.
 - **Native app icons** (macOS) resolve to 404.
 - **Project favicons** are looked up each time (no cache), and only the common HTML character references are decoded.
+
+## orch_core
+
+- **Pull request identity.** Links are compared by lowercased host, repository and number. TypeScript also maps a forge's
+  aliases (a repository served under two hosts) to one key, which needs the forge packages' URL parsers.
+- **Run outcome metrics** (`RunMetrics`) are not recorded when a run ends.
