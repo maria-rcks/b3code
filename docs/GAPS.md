@@ -935,3 +935,13 @@ TypeScript testkit to run. What is missing:
 - **Memory and CPU gauges** read `/proc`, so they are Linux only.
 - **Model names** come from a copy of the bundled manifest in `pkg/telemetry/models.blood`; regenerate it when
   `model-manifest.json` changes.
+## orch_search (searchThreads, searchThread, searchThreadStream)
+
+- `visible_rows` (find_rows.blood) reads what `readTimelineIndex` reads, for finding text only. Replace it with
+  `orch_read.timeline_index` once that exists.
+- A tool result whose kept metadata passes 8 KB loses its MCP app in TypeScript (`compactDynamicToolOutput`), so an empty
+  reply beside it is found as "(empty response)" there and not here.
+- Where the web renderer's JavaScript throws on a message (see hast), `searchThread` fails in TypeScript and answers here.
+- Snippets are cut with `std.text`'s grapheme clusters, which know Unicode 18; Node's know 17. They differ only at
+  characters Unicode 17 does not have. `jstext`'s tables are Node's own.
+- Half a surrogate pair in a message reads as U+FFFD.
