@@ -54,6 +54,7 @@ TypeScript file on the left, the call that replaces its check on the right. `doc
 
 ## Proof
 
+- `harness/run.sh <vm> 'T3_BLOOD=... node parity/feedback-cross.ts'`: feedback cards an agent opened on the TypeScript server, answered by each.
 - `tools/policy/diff-scrub.sh ~/t3code 100000`: the feedback scrubber, traces and subjects on generated texts.
 - `tools/policy/diff.sh ~/t3code 600`: the TypeScript rules and these on generated policies, files and writes.
 - `harness/run.sh <vm> 'T3_BLOOD=... node policy.ts'`: both servers under the same policies.

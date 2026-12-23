@@ -81,7 +81,6 @@ export const threadGroups: Group[] = [
       await t.call("threadHandoff.adopt", { threadId });
       await t.call("guestShare.create", { threadId }, shaped);
       await t.call("secrets.answerRequest", { threadId, turnItemId: "nope", answer: { type: "decline" } });
-      await t.call("agentFeedback.answerRequest", { threadId, turnItemId: "nope", answer: "decline" });
     },
   },
   {

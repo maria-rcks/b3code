@@ -509,6 +509,9 @@ Gaps in what is ported:
 - **`t3 feedback` and `t3 feedback list`** need `cli`; `feedback.read_reports` reads the table from any connection.
 - **Switching to Off while a report is stored** is caught by reading the mode again and taking the report back, where
   TypeScript holds the settings lock. The outcome is the same.
+- **Input no client can build** (a missing or misspelt field) is refused with the generated decoder's text (`Expected
+  AgentFeedbackAnswerInput.turnItemId at byte 30`), where TypeScript says `Missing key at ["turnItemId"]`. This is so for
+  every method.
 - **Defect details** of a failed write carry the database's text as `cause`; TypeScript nests Effect's `SqlError`.
 
 ## forge_bitbucket

@@ -2,6 +2,7 @@
 // Reply shape is picked by markers in the prompt:
 //   [[edit-files]]      a short reply ending in a Write tool call, then a short answer
 //   [[slow:N:M]]        N one-word paragraphs, one every M ms
+//   [[tool:NAME:JSON]]  a short reply ending in that tool call (base64url JSON input), then a short answer
 // GET /_log?from=K returns request records; /_stats reports this process's own loop delay and CPU.
 import * as http from "node:http";
 import { monitorEventLoopDelay } from "node:perf_hooks";
@@ -90,6 +91,7 @@ const reply = async (
   const slow = [...newest.matchAll(/\[\[slow:(\d+):(\d+)\]\]/g)].at(-1);
   const cwd = /Primary working directory: ([^\\"\n]+)/.exec(raw)?.[1]?.trim();
   const edit = entry.agent && newest.includes("[[edit-files]]") && !entry.toolResult && cwd !== undefined;
+  const tool = entry.agent && !entry.toolResult ? /\[\[tool:([\w-]+):([\w-]+)\]\]/.exec(newest) : null;
   const words = slow ? Number(slow[1]) : edit ? 150 : 40;
   const gap = slow ? Number(slow[2]) : edit ? 10 : 5;
   send("message_start", {
@@ -126,8 +128,13 @@ const reply = async (
     });
     send("content_block_stop", { index: 1 });
   }
+  if (tool) {
+    send("content_block_start", { index: 1, content_block: { type: "tool_use", id: `toolu_bench_${log.length}`, name: tool[1], input: {} } });
+    send("content_block_delta", { index: 1, delta: { type: "input_json_delta", partial_json: Buffer.from(tool[2]!, "base64url").toString() } });
+    send("content_block_stop", { index: 1 });
+  }
   send("message_delta", {
-    delta: { stop_reason: edit ? "tool_use" : "end_turn", stop_sequence: null },
+    delta: { stop_reason: edit || tool ? "tool_use" : "end_turn", stop_sequence: null },
     usage: { output_tokens: words },
   });
   entry.endedAt = now();
