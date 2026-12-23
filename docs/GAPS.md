@@ -276,13 +276,14 @@ does not use is refused with SQLite error 1 and a message, never ignored, except
 
 ## orch_threads
 
-Ported and wired: checkpoint capture, restore, diff, authored paths and the all-or-nothing rewind
-(`tools/checkpointproof/compare.ts`); `orchestration.getTurnDiff` and `getFullThreadDiff`; the `checkpoint.capture`
-effect with per-folder locks; `agentSessions.scan` and `import` (`compare-sessions.ts`, parity); the V1 thread
-importer at startup, in the background, before commands and before history reads (`tools/legacyproof`,
-`harness/legacy.ts`); its registry lines wait in STATUS.md for `weave`.
-Written but nothing calls them yet: `capture_baseline` and `root_scope` (orch_run at turn start), `rewind`,
-the title failure text.
+Ported and wired: checkpoints of a thread's folder and of every tracked repository and submodule it reaches
+(baselines, captures, diffs, rewind), the kept capture index, the time budgets and git's object publishing.
+`tools/checkpointproof/run.sh` compares them with the TypeScript services: refs, commits, trees, object modes, recorded
+events, diffs and the folders after a rewind; both servers can take over each other's kept index.
+`harness/checkpoint-turns.ts` compares what a client reads after Replay turns. Also `agentSessions.scan` and `import`
+(`compare-sessions.ts`, parity); the V1 thread importer at startup, in the background, before commands and before
+history reads (`tools/legacyproof`, `harness/legacy.ts`); its registry lines wait in STATUS.md for `weave`.
+Written but nothing calls it yet: the title failure text.
 
 Not ported. Nothing below is blocked by a missing interface; it is unwritten. In the order to do it:
 
@@ -302,21 +303,18 @@ Not ported. Nothing below is blocked by a missing interface; it is unwritten. In
 
 Gaps in what is ported:
 
-- Checkpoints cover the thread's own folder only: tracked repositories inside a workspace get no scopes, so
-  they have no checkpoints, diffs or rewind.
-- No kept capture index (`vcs/checkpointCaptureIndex.ts`): every untracked and modified file is hashed again
-  each capture. Same trees; slower on large dirty workspaces. No `copyCheckpointRefIfUnchanged` either.
-- The baseline budget bounds only the staging command (5 s), and embedded-repository recovery has no 5 s limit.
-- Publishing objects renames them into the store (TypeScript hard-links first) and does not copy a new fanout
-  folder's mode, so `core.sharedRepository` can end up narrower. git 2.31 or newer is required. LFS publication
-  is untested.
+- Checkpoint git commands are not capped server-wide (TypeScript runs at most eight git processes at once); one
+  thread runs at most six repositories at a time.
+- The first capture of a very large dirty workspace can take longer than the 30 seconds git gets, since each new
+  object is flushed: 50,000 new files gave up on the test VM. The TypeScript server gives up there too.
+- git older than 2.31 is handled as in TypeScript but was only exercised through paths that make newer git answer
+  the same way. The retry on macOS volumes that refuse a full flush is tested as a function only.
 - Session import: compressed rollouts over 512 MiB expanded are skipped (TypeScript allows 4 GiB); Linux file
   birth times are not read, so they are not compared; a message sent to an imported thread while the import
   refreshes it is not serialized against that refresh; titles are cut at approximate grapheme boundaries.
 - V1 import: a stored time that names a zone only inside an unclosed parenthesis is read as UTC, in TypeScript as
   the server's local time.
 - Diff file order follows the root collation for ASCII only.
-- Turn diff parity is blocked until threads can be created over RPC; `diff_query_tests.blood` covers them.
 
 ## assets
 
