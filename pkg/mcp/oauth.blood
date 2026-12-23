@@ -1,0 +1,679 @@
+/// T3 signs agents' MCP servers in itself and keeps the tokens in its secret store. Only the gateway
+/// reads them, to add them to the upstream request: `McpClientOAuth.ts`.
+///
+/// Covers [[OAuth]], [[OAuth.Live]], [[SignInError]], [[SignInState]].
+namespace mcp
+
+/// Safe to show: never carries a URL with a code, a token or a secret.
+@derive(Eq, Show)
+pub struct SignInError {
+    pub server: str,
+    pub detail: str,
+    pub untrusted: bool = false,
+    pub rejected: bool = false,
+}
+
+@derive(Eq, Show, Copy)
+pub enum SignInState { Local, SignedIn, SignedOut, NoSignIn, Unreachable }
+
+pub shareable service OAuth {
+    /// The page to approve on. Its redirect is a loopback address the user pastes back.
+    fn start(server: Server) -> str fails { SignInError }
+    fn complete(server: Server, callback_url: str) fails { SignInError }
+    fn status(server: Server) -> SignInState
+    /// A fresh access token; `.None` when T3 holds no usable sign-in for the server's URL.
+    fn access_token(server: Server, refused: Option<str>) -> Option<str>
+    fn holds_token(server: Server) -> bool
+    fn sign_out(server: Server) fails { SignInError }
+}
+
+@derive(std.Json)
+priv struct StoredToken {
+    @std.Json(rename: "accessToken") access_token: str,
+    @std.Json(rename: "refreshToken", omit_empty) refresh_token: Option<str> = .None,
+    @std.Json(rename: "expiresAt", omit_empty) expires_at: Option<i64> = .None,
+    @std.Json(rename: "tokenEndpoint") token_endpoint: str,
+    @std.Json(rename: "clientId") client_id: str,
+    @std.Json(rename: "issuedClientSecret", omit_empty) issued_client_secret: Option<str> = .None,
+    @std.Json(rename: "configuredClient", omit_empty) configured_client: Option<bool> = .None,
+    issuer: str,
+    @std.Json(rename: "basicAuth", omit_empty) basic_auth: Option<bool> = .None,
+    resource: str,
+    url: str,
+}
+
+@derive(Eq, Show)
+priv struct Discovery {
+    issuer: str,
+    authorization_endpoint: str,
+    token_endpoint: str,
+    registration_endpoint: Option<str> = .None,
+    scopes: Vec<str> = [],
+    basic_auth_only: bool = false,
+}
+
+priv struct Pending {
+    started_at: i64,
+    configured_client: bool,
+    state: str,
+    verifier: str,
+    redirect_uri: str,
+    client_id: str,
+    issued_client_secret: Option<str>,
+    discovery: Discovery,
+    url: str,
+}
+
+priv struct Cached { at: i64, value: Option<Discovery> }
+
+priv struct Memory {
+    pending: Map<str, Pending> = Map.new(),
+    discovered: Map<str, Cached> = Map.new(),
+    /// Grants a refresh rotated that couldn't be saved; they stay authoritative until saved.
+    unsaved: Map<str, str> = Map.new(),
+    sign_outs: Map<str, u64> = Map.new(),
+    /// Keys a refresh, sign-in or sign-out is working on.
+    busy: Vec<str> = [],
+}
+
+priv fn fresh_memory() -> std.sync.Shared<std.sync.Mutex<Memory>> { std.sync.Shared.new_mutex<Memory>(Memory {}) }
+
+const REFRESH_MARGIN_MS: i64 = 300_000
+const PENDING_TTL_MS: i64 = 600_000
+const DISCOVERY_TTL_MS: i64 = 600_000
+
+pub layer OAuth.Live: OAuth needs { Outbound, core.Secrets, std.sys.Clock, std.sys.Random } {
+    let mind: std.sync.Shared<std.sync.Mutex<Memory>> = fresh_memory()
+
+    fn start(server: Server) -> str fails { SignInError } { start_sign_in(mind, server)? }
+    fn complete(server: Server, callback_url: str) fails { SignInError } { complete_sign_in(mind, server, callback_url)? }
+    fn status(server: Server) -> SignInState {
+        if !server.is_http() { return .Local }
+        if fresh_token(mind, server, .None).is_some() { return .SignedIn }
+        if discover(mind, server.url).is_some() { return .SignedOut }
+        if answers(server.url) { return .NoSignIn }
+        forget_discovery(mind, server.url)
+        .Unreachable
+    }
+    fn access_token(server: Server, refused: Option<str>) -> Option<str> {
+        match fresh_token(mind, server, refused) { .Some(t) => .Some(t.access_token.clone()), .None => .None }
+    }
+    fn holds_token(server: Server) -> bool {
+        let .Some(stored) = read_stored(mind, server) else { return false }
+        stored.refresh_token.is_some() || match stored.expires_at { .Some(at) => at > core.now_ms(), .None => true }
+    }
+    fn sign_out(server: Server) fails { SignInError } { sign_out_of(mind, server)? }
+}
+
+priv fn err(server: Server, detail: str) -> SignInError { SignInError { server: server.name.clone(), detail: detail.clone() } }
+
+priv fn untrusted(server: Server) -> SignInError {
+    SignInError { server: server.name.clone(), detail: "${server.name} sends its sign-in to a server it doesn't trust. Set its OAuth issuer and token endpoint to trust them.", untrusted: true }
+}
+
+/// Name and URL: two projects can give one name different servers, each with its own grant.
+pub fn token_key(name: str, url: str) -> str {
+    let input = std.bytes.of_str(name)
+    input.push(0)
+    for i in 0..url.len() { input.push(url.byte(i)) }
+    let digest = std.crypto.sha256(input)
+    let hex = std.enc.hex_str(digest)
+    "mcp-client-oauth-${hex[0..32]}"
+}
+
+priv fn key_of(server: Server) -> str { token_key(server.name, server.url) }
+
+priv fn configured_secret(server: Server) -> Option<str> {
+    match server.oauth { .Some(o) => if o.client_secret.is_empty() { .None } else { .Some(o.client_secret.clone()) }, .None => .None }
+}
+
+priv fn strip_slash(s: str) -> str { if s.ends_with("/") { s[0..s.len() - 1].clone() } else { s.clone() } }
+
+/// RFC 8414 and 9728 compare identifiers exactly, a trailing slash aside.
+priv fn same_identifier(a: str, b: str) -> bool { strip_slash(a) == strip_slash(b) }
+
+priv fn origin_of(url: str) -> str {
+    match (try std.url.parse(url)) { .Ok(u) => u.origin(), .Err(_) => "" }
+}
+
+priv fn href_of(url: str) -> Option<str> {
+    match (try std.url.parse(url)) { .Ok(u) => .Some(u.href()), .Err(_) => .None }
+}
+
+priv fn configured_issuer_allowed(server: Server, issuer: str) -> bool {
+    if server.oauth is .Some(o) && !o.issuer.is_empty() { return same_identifier(o.issuer, issuer) }
+    if configured_secret(server).is_none() || !server.is_http() { return true }
+    origin_of(issuer) == origin_of(server.url)
+}
+
+/// A client secret from settings goes only to the issuer's own origin or the exact endpoint pinned
+/// in settings.
+priv fn token_endpoint_trusted(server: Server, issuer: str, endpoint: str) -> bool {
+    if server.oauth is .Some(o) && !o.token_endpoint.is_empty() {
+        return match href_of(o.token_endpoint) { .Some(h) => h == endpoint, .None => false }
+    }
+    if configured_secret(server).is_none() { return true }
+    origin_of(endpoint) == origin_of(issuer)
+}
+
+/// A settings change of client, issuer or token endpoint retires a grant before anything is sent.
+priv fn grant_matches(server: Server, configured_client: bool, client_id: str, issuer: str, endpoint: str) -> bool {
+    if !token_endpoint_trusted(server, issuer, endpoint) { return false }
+    if !configured_client { return server.oauth.is_none() }
+    match server.oauth {
+        .Some(o) => o.client_id == client_id && configured_issuer_allowed(server, issuer)
+        .None => false
+    }
+}
+
+priv fn object_of(text: str) -> Option<std.json.Value> {
+    match (try std.json.Value.parse(text)) {
+        .Ok(v) => if v.is_object() { .Some(v.clone()) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+priv fn member_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) { .Some(x) => match x.as_str() { .Some(s) => .Some(s.clone()), .None => .None }, .None => .None }
+}
+
+priv fn strings(v: std.json.Value, key: str) -> Option<Vec<str>> {
+    let list = value_at(v, key)
+    if !list.is_array() { return .None }
+    let out: Vec<str> = []
+    for x in value_list(list) { if x.as_str() is .Some(s) { out.push(s) } }
+    .Some(out)
+}
+
+/// A metadata or token request. Status and a JSON object body.
+priv struct Said { status: u16, body: std.json.Value }
+
+priv fn send(ask: Ask) -> Option<Said> needs { Outbound } {
+    let .Some(got) = Outbound.send(ask) else { return .None }
+    .Some(Said { status: got.status, body: object_of(got.body) ?? .Null })
+}
+
+priv fn metadata(url: str) -> Option<std.json.Value> needs { Outbound } {
+    let ask = Ask { method: "GET", url: url.clone(), headers: [Header { name: "accept", value: "application/json" }] }
+    let .Some(said) = send(ask) else { return .None }
+    if said.status != 200 || !said.body.is_object() { return .None }
+    .Some(said.body.clone())
+}
+
+/// A server may name its resource metadata only in the challenge to an unauthenticated request
+/// (RFC 9728 §5.1). Only an address on the server's own origin is followed.
+priv fn challenged_metadata(url: str) -> Option<std.json.Value> needs { Outbound } {
+    let .Some(got) = Outbound.send(Ask { method: "GET", url: url.clone() }) else { return .None }
+    if got.status != 401 { return .None }
+    let challenge = got.header("www-authenticate") ?? ""
+    let lower = std.text.ascii_lower_str(challenge)
+    let marker = "resource_metadata=\""
+    let found: Option<u64> = try lower.find(marker)
+    let .Some(at) = found else { return .None }
+    let from = at + marker.len()
+    let closing: Option<u64> = try challenge.find_from("\"", from)
+    let .Some(to) = closing else { return .None }
+    let .Some(named) = destination(challenge[from..to].clone()) else { return .None }
+    if named.origin() != origin_of(url) { return .None }
+    metadata(named.href())
+}
+
+priv fn path_part(u: std.url.Url) -> str {
+    let origin = u.origin()
+    let href = u.href()
+    if !href.starts_with(origin) { return "" }
+    let rest = href[origin.len()..href.len()].clone()
+    let cut: u64 = first_of(rest, "?#")
+    let path = rest[0..cut].clone()
+    if path == "/" { "" } else { path }
+}
+
+priv fn first_of(s: str, any: str) -> u64 {
+    for i in 0..s.len() {
+        for j in 0..any.len() { if s.byte(i) == any.byte(j) { return i } }
+    }
+    s.len()
+}
+
+priv fn endpoint_in(server_metadata: std.json.Value, key: str) -> Option<str> {
+    let .Some(text) = member_str(server_metadata, key) else { return .None }
+    match destination(text) { .Some(u) => .Some(u.href()), .None => .None }
+}
+
+priv fn discovery_from(issuer: str, resource: std.json.Value, server: std.json.Value) -> Option<Discovery> {
+    // The metadata must name the issuer it was fetched for (RFC 8414 §3.3).
+    let .Some(named) = member_str(server, "issuer") else { return .None }
+    if !same_identifier(named, issuer) { return .None }
+    let .Some(authorization_endpoint) = endpoint_in(server, "authorization_endpoint") else { return .None }
+    let .Some(token_endpoint) = endpoint_in(server, "token_endpoint") else { return .None }
+    let methods = strings(server, "token_endpoint_auth_methods_supported")
+    let listed = server.get_view("token_endpoint_auth_methods_supported").is_some()
+    .Some(Discovery {
+        issuer: issuer.clone(),
+        authorization_endpoint,
+        token_endpoint,
+        registration_endpoint: endpoint_in(server, "registration_endpoint"),
+        scopes: strings(resource, "scopes_supported") ?? [],
+        // RFC 8414 §2: without the list, the server takes `client_secret_basic`.
+        basic_auth_only: !listed || match methods { .Some(m) => m.contains("client_secret_basic") && !m.contains("client_secret_post"), .None => false },
+    })
+}
+
+priv fn cached_discovery(mind: std.sync.Shared<std.sync.Mutex<Memory>>, url: str, now: i64) -> Option<Cached> {
+    std.sync.Shared.with_mutex(mind, { mut m =>
+        match m.discovered.lookup(url) { .Some(c) => if now - c.at < DISCOVERY_TTL_MS { .Some(Cached { at: c.at, value: c.value.clone() }) } else { .None }, .None => .None }
+    })
+}
+
+priv fn keep_discovery(mind: std.sync.Shared<std.sync.Mutex<Memory>>, url: str, at: i64, value: Option<Discovery>) {
+    std.sync.Shared.with_mutex(mind, { mut m => m.discovered.insert(url.clone(), Cached { at, value: value.clone() }) })
+}
+
+priv fn forget_discovery(mind: std.sync.Shared<std.sync.Mutex<Memory>>, url: str) {
+    std.sync.Shared.with_mutex(mind, { mut m => let _ = m.discovered.remove(url) })
+}
+
+/// RFC 9728 resource metadata, then RFC 8414 server metadata; `.None` when it takes no OAuth.
+priv fn discover(mind: std.sync.Shared<std.sync.Mutex<Memory>>, url: str) -> Option<Discovery> needs { Outbound, std.sys.Clock } {
+    let now = core.now_ms()
+    if cached_discovery(mind, url, now) is .Some(c) { return c.value.clone() }
+    let .Some(resource) = destination(url) else { return .None }
+    let origin = resource.origin()
+    let path = path_part(resource)
+    let protected: std.json.Value = metadata("$origin/.well-known/oauth-protected-resource$path")
+        ?? metadata("$origin/.well-known/oauth-protected-resource")
+        ?? challenged_metadata(resource.href())
+        ?? .Null
+    // A resource document naming another resource describes some other server (RFC 9728 §3.3).
+    if member_str(protected, "resource") is .Some(named) && !same_identifier(named, url) {
+        keep_discovery(mind, url, now, .None)
+        return .None
+    }
+    let listed = strings(protected, "authorization_servers") ?? []
+    let issuer_text: str = if listed.is_empty() { origin.clone() } else { listed[0].clone() }
+    let .Some(issuer) = destination(issuer_text) else { return .None }
+    let issuer_origin = issuer.origin()
+    let issuer_path = path_part(issuer)
+    let found: Option<std.json.Value> = metadata("$issuer_origin/.well-known/oauth-authorization-server$issuer_path")
+    if found.is_none() { found = metadata("$issuer_origin/.well-known/openid-configuration$issuer_path") }
+    // OpenID Connect Discovery appends to an issuer's path instead.
+    if found.is_none() && !issuer_path.is_empty() { found = metadata("$issuer_origin$issuer_path/.well-known/openid-configuration") }
+    let value: Option<Discovery> = discovery_from(issuer.href(), protected, found ?? .Null)
+    keep_discovery(mind, url, now, value)
+    value
+}
+
+priv fn held(mind: std.sync.Shared<std.sync.Mutex<Memory>>, key: str) -> Option<str> {
+    std.sync.Shared.with_mutex(mind, { mut m => m.unsaved.get_cloned(key) })
+}
+
+priv fn hold(mind: std.sync.Shared<std.sync.Mutex<Memory>>, key: str, text: str) {
+    std.sync.Shared.with_mutex(mind, { mut m => m.unsaved.insert(key.clone(), text.clone()) })
+}
+
+priv fn release_held(mind: std.sync.Shared<std.sync.Mutex<Memory>>, key: str) {
+    std.sync.Shared.with_mutex(mind, { mut m => let _ = m.unsaved.remove(key) })
+}
+
+priv fn read_stored(mind: std.sync.Shared<std.sync.Mutex<Memory>>, server: Server) -> Option<StoredToken> needs { core.Secrets } {
+    let key = key_of(server)
+    let text: str = match held(mind, key) {
+        .Some(t) => t.clone()
+        .None => match (try core.Secrets.get(key)) {
+            .Ok(found) => match found { .Some(bytes) => std.bytes.to_str(bytes) ?? return .None, .None => return .None }
+            .Err(_) => return .None
+        }
+    }
+    let token = match (try std.json.decode<StoredToken>(text)) { .Ok(t) => t.clone(), .Err(_) => return .None }
+    if token.url != server.url || !grant_matches(server, token.configured_client == .Some(true), token.client_id, token.issuer, token.token_endpoint) { return .None }
+    .Some(token.clone())
+}
+
+priv fn write_stored(key: str, text: str) -> bool needs { core.Secrets } {
+    (try core.Secrets.set(key, std.bytes.of_str(text))) is .Ok(_)
+}
+
+priv fn forget(mind: std.sync.Shared<std.sync.Mutex<Memory>>, server: Server) needs { core.Secrets } {
+    let key = key_of(server)
+    release_held(mind, key)
+    let _ = try core.Secrets.remove(key)
+}
+
+priv fn claim(mind: std.sync.Shared<std.sync.Mutex<Memory>>, key: str) -> bool {
+    std.sync.Shared.with_mutex(mind, { mut m =>
+        if m.busy.contains(key) { false } else {
+            m.busy.push(key.clone())
+            true
+        }
+    })
+}
+
+/// One refresh, sign-in or sign-out per server at a time; others wait their turn.
+priv fn lock(mind: std.sync.Shared<std.sync.Mutex<Memory>>, key: str) needs { std.sys.Clock } {
+    while !claim(mind, key) { std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 }) }
+}
+
+priv fn unlock(mind: std.sync.Shared<std.sync.Mutex<Memory>>, key: str) {
+    std.sync.Shared.with_mutex(mind, { mut m =>
+        let kept: Vec<str> = [k.clone() for k in m.busy if k != key]
+        m.busy = kept
+    })
+}
+
+priv struct Granted { access_token: str, refresh_token: Option<str>, expires_at: Option<i64> }
+
+priv fn form_of(fields: Vec<Header>) -> str {
+    let out: str = ""
+    for f in fields {
+        if !out.is_empty() { out.push("&") }
+        std.url.encode_form(mut out, f.name)
+        out.push("=")
+        std.url.encode_form(mut out, f.value)
+    }
+    out
+}
+
+priv fn component(s: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+const OAUTH_ERROR_CODES: str = " invalid_request invalid_client invalid_grant unauthorized_client unsupported_grant_type invalid_scope access_denied server_error temporarily_unavailable "
+
+priv fn token_request(server: Server, endpoint: str, form: Vec<Header>, client_id: str, secret: Option<str>, basic_only: bool) -> Granted needs { Outbound, std.sys.Clock } fails { SignInError } {
+    let fields = form.clone()
+    fields.push(Header { name: "client_id", value: client_id.clone() })
+    let headers: Vec<Header> = [Header { name: "accept", value: "application/json" }, Header { name: "content-type", value: "application/x-www-form-urlencoded" }]
+    if secret is .Some(s) {
+        if basic_only {
+            let pair = std.bytes.of_str("${component(client_id)}:${component(s)}")
+            headers.push(Header { name: "authorization", value: "Basic ${std.enc.base64_str(pair, .Standard)}" })
+        } else {
+            fields.push(Header { name: "client_secret", value: s.clone() })
+        }
+    }
+    let .Some(said) = send(Ask { method: "POST", url: endpoint.clone(), headers, body: form_of(fields) }) else { fail err(server, "Couldn't reach ${server.name}'s sign-in server.") }
+    if said.status == 200 && member_str(said.body, "access_token") is .Some(access_token) {
+        let expires_at: Option<i64> = match said.body.get_view("expires_in") {
+            .Some(x) => match x.as_f64() { .Some(seconds) => .Some(core.now_ms() + (seconds * 1000.0).to_i64()), .None => .None }
+            .None => .None
+        }
+        return Granted { access_token: access_token.clone(), refresh_token: member_str(said.body, "refresh_token"), expires_at }
+    }
+    // The server's error code only: some descriptions echo the request.
+    let sent = member_str(said.body, "error") ?? ""
+    let code: str = if !sent.is_empty() && !sent.contains(" ") && OAUTH_ERROR_CODES.contains(" $sent ") { sent.clone() } else { "" }
+    let suffix: str = if code.is_empty() { "" } else { " ($code)" }
+    let detail: str = if code == "invalid_client" {
+        "${server.name} didn't accept the client. Check its client ID and secret."
+    } else {
+        "${server.name} didn't accept the sign-in$suffix. Start again."
+    }
+    fail SignInError { server: server.name.clone(), detail, rejected: (said.status == 400 || said.status == 401) && code == "invalid_grant" }
+}
+
+priv struct Registered { client_id: str, issued_client_secret: Option<str> }
+
+priv fn register(server: Server, endpoint: str, redirect_uri: str) -> Registered needs { Outbound } fails { SignInError } {
+    let body = "{\"client_name\":\"T3 Code\",\"redirect_uris\":[${std.json.encode(redirect_uri.clone())}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}"
+    let ask = Ask { method: "POST", url: endpoint.clone(), headers: [Header { name: "accept", value: "application/json" }, Header { name: "content-type", value: "application/json" }], body }
+    let .Some(said) = send(ask) else { fail err(server, "Couldn't reach ${server.name}'s sign-in server.") }
+    let .Some(client_id) = member_str(said.body, "client_id") else { fail err(server, "${server.name} didn't register T3 Code as a client.") }
+    Registered { client_id: client_id.clone(), issued_client_secret: member_str(said.body, "client_secret") }
+}
+
+priv fn random_text(bytes: u64) -> str needs { std.sys.Random } {
+    let raw = core.random_bytes(bytes)
+    std.enc.base64_str(raw, .UrlNoPad)
+}
+
+/// `url` with these query parameters set, replacing any it already had.
+priv fn with_params(url: str, params: Vec<Header>) -> str {
+    let hash: u64 = first_of(url, "#")
+    let base = url[0..hash].clone()
+    let mark: u64 = first_of(base, "?")
+    let kept: Vec<str> = []
+    if mark < base.len() {
+        let tail = base[mark + 1..base.len()].clone()
+        for pair in tail.split("&") {
+            let cut: u64 = first_of(pair, "=")
+            let name = pair[0..cut].clone()
+            if !name.is_empty() && !params.any({ p => p.name == name }) { kept.push(pair.clone()) }
+        }
+    }
+    let added = form_of(params)
+    if !added.is_empty() { kept.push(added) }
+    "${base[0..mark]}?${std.text.join(kept, "&")}${url[hash..url.len()]}"
+}
+
+priv fn sign_out_count(mind: std.sync.Shared<std.sync.Mutex<Memory>>, key: str) -> u64 {
+    std.sync.Shared.with_mutex(mind, { mut m => m.sign_outs.lookup(key) ?? 0 })
+}
+
+/// Publishes the attempt unless a sign-out landed meanwhile.
+priv fn publish_pending(mind: std.sync.Shared<std.sync.Mutex<Memory>>, key: str, seen: u64, attempt: Pending) -> bool {
+    std.sync.Shared.with_mutex(mind, { mut m =>
+        if (m.sign_outs.lookup(key) ?? 0) != seen { false } else {
+            m.pending.insert(key.clone(), attempt.clone())
+            true
+        }
+    })
+}
+
+priv fn pending_of(mind: std.sync.Shared<std.sync.Mutex<Memory>>, key: str) -> Option<Pending> {
+    std.sync.Shared.with_mutex(mind, { mut m => m.pending.get_cloned(key) })
+}
+
+priv fn drop_pending(mind: std.sync.Shared<std.sync.Mutex<Memory>>, key: str, state: str) {
+    std.sync.Shared.with_mutex(mind, { mut m =>
+        if m.pending.lookup(key) is .Some(p) && p.state == state { let _ = m.pending.remove(key) }
+    })
+}
+
+priv fn start_sign_in(mind: std.sync.Shared<std.sync.Mutex<Memory>>, server: Server) -> str needs { Outbound, std.sys.Clock, std.sys.Random } fails { SignInError } {
+    let key = key_of(server)
+    let seen = sign_out_count(mind, key)
+    if !server.is_http() { fail err(server, "${server.name} runs locally; it has no sign-in.") }
+    let .Some(discovery) = discover(mind, server.url) else { fail err(server, "${server.name} doesn't offer an OAuth sign-in.") }
+    if !token_endpoint_trusted(server, discovery.issuer, discovery.token_endpoint) { fail untrusted(server) }
+    // Nothing listens here: the user pastes back the address the browser was sent to.
+    let pick = core.random_bytes(4)
+    let number = pick[0].to_u64() * 16_777_216 + pick[1].to_u64() * 65_536 + pick[2].to_u64() * 256 + pick[3].to_u64()
+    let redirect_uri = "http://127.0.0.1:${20_000 + number % 40_001}/callback"
+    let registered: Option<str> = match server.oauth { .Some(o) => .Some(o.client_id.clone()), .None => .None }
+    let client: Registered = match registered {
+        .Some(id) => {
+            if !configured_issuer_allowed(server, discovery.issuer) { fail untrusted(server) }
+            Registered { client_id: id.clone(), issued_client_secret: .None }
+        }
+        .None => match discovery.registration_endpoint {
+            .Some(endpoint) => register(server, endpoint, redirect_uri)?
+            .None => fail err(server, "${server.name} needs a client you register with it. Add its client ID (and secret) to the server.")
+        }
+    }
+    let verifier = random_text(32)
+    let state = random_text(16)
+    let digest = std.crypto.sha256(verifier)
+    let params: Vec<Header> = [
+        Header { name: "response_type", value: "code" },
+        Header { name: "client_id", value: client.client_id.clone() },
+        Header { name: "redirect_uri", value: redirect_uri.clone() },
+        Header { name: "state", value: state.clone() },
+        Header { name: "code_challenge", value: std.enc.base64_str(digest, .UrlNoPad) },
+        Header { name: "code_challenge_method", value: "S256" },
+        Header { name: "resource", value: server.url.clone() },
+    ]
+    if !discovery.scopes.is_empty() { params.push(Header { name: "scope", value: std.text.join(discovery.scopes, " ") }) }
+    // Google issues a refresh token only when asked for offline access.
+    let host: str = match (try std.url.parse(discovery.authorization_endpoint)) { .Ok(u) => u.host.clone(), .Err(_) => "" }
+    if host.ends_with("google.com") {
+        params.push(Header { name: "access_type", value: "offline" })
+        params.push(Header { name: "prompt", value: "consent" })
+    }
+    let attempt = Pending {
+        started_at: core.now_ms(),
+        configured_client: registered.is_some(),
+        state,
+        verifier,
+        redirect_uri,
+        client_id: client.client_id.clone(),
+        issued_client_secret: client.issued_client_secret.clone(),
+        discovery: discovery.clone(),
+        url: server.url.clone(),
+    }
+    let authorization = with_params(discovery.authorization_endpoint, params)
+    if !publish_pending(mind, key, seen, attempt) { fail err(server, "Start the sign-in to ${server.name} again.") }
+    authorization
+}
+
+priv struct Callback { address: str, query: str }
+
+/// A pasted address may lack its scheme.
+priv fn parse_pasted(text: str) -> Option<Callback> {
+    let trimmed = text.trim()
+    let parsed: std.url.Url = match (try std.url.parse(trimmed)) {
+        .Ok(u) => u.clone()
+        .Err(_) => match (try std.url.parse("http://$trimmed")) { .Ok(u) => u.clone(), .Err(_) => return .None }
+    }
+    let href = parsed.href()
+    let hash: u64 = first_of(href, "#")
+    let mark: u64 = first_of(href, "?")
+    let end = std.num.min(hash, mark)
+    let query: str = if mark < hash { href[mark + 1..hash].clone() } else { "" }
+    .Some(Callback { address: href[0..end].clone(), query })
+}
+
+priv fn complete_sign_in(mind: std.sync.Shared<std.sync.Mutex<Memory>>, server: Server, callback_url: str) needs { Outbound, core.Secrets, std.sys.Clock } fails { SignInError } {
+    let key = key_of(server)
+    let again = "Start the sign-in to ${server.name} again."
+    let .Some(attempt) = pending_of(mind, key) else { fail err(server, again) }
+    let fresh = core.now_ms() - attempt.started_at <= PENDING_TTL_MS && attempt.url == server.url && grant_matches(server, attempt.configured_client, attempt.client_id, attempt.discovery.issuer, attempt.discovery.token_endpoint)
+    if !fresh {
+        drop_pending(mind, key, attempt.state)
+        fail err(server, again)
+    }
+    let .Some(callback) = parse_pasted(callback_url) else { fail err(server, "That isn't an address. Paste the whole address from your browser.") }
+    if callback.address != attempt.redirect_uri || rpc.query_param(callback.query, "state") != .Some(attempt.state.clone()) {
+        fail err(server, "That address isn't from this sign-in. Paste the address your browser went to after you approved.")
+    }
+    let .Some(code) = rpc.query_param(callback.query, "code") else {
+        let declined = rpc.query_param(callback.query, "error") == .Some("access_denied")
+        fail err(server, if declined { "The sign-in to ${server.name} was declined." } else { "${server.name} didn't finish the sign-in. Start again." })
+    }
+    let secret: Option<str> = match attempt.issued_client_secret {
+        .Some(s) => .Some(s.clone())
+        .None => if attempt.configured_client { configured_secret(server) } else { .None }
+    }
+    let form: Vec<Header> = [
+        Header { name: "grant_type", value: "authorization_code" },
+        Header { name: "code", value: code.clone() },
+        Header { name: "redirect_uri", value: attempt.redirect_uri.clone() },
+        Header { name: "code_verifier", value: attempt.verifier.clone() },
+        Header { name: "resource", value: attempt.url.clone() },
+    ]
+    let granted = token_request(server, attempt.discovery.token_endpoint, form, attempt.client_id, secret, attempt.discovery.basic_auth_only)?
+    let grant = StoredToken {
+        access_token: granted.access_token.clone(),
+        refresh_token: granted.refresh_token.clone(),
+        expires_at: granted.expires_at,
+        token_endpoint: attempt.discovery.token_endpoint.clone(),
+        client_id: attempt.client_id.clone(),
+        issued_client_secret: attempt.issued_client_secret.clone(),
+        configured_client: if attempt.configured_client { .Some(true) } else { .None },
+        issuer: attempt.discovery.issuer.clone(),
+        basic_auth: if attempt.discovery.basic_auth_only { .Some(true) } else { .None },
+        resource: attempt.url.clone(),
+        url: attempt.url.clone(),
+    }
+    // A refresh already running must not overwrite the new grant, and a sign-out or a newer
+    // sign-in may have come meanwhile.
+    lock(mind, key)
+    defer unlock(mind, key)
+    let current = match pending_of(mind, key) { .Some(p) => p.state == attempt.state, .None => false }
+    if !current { fail err(server, again) }
+    if !write_stored(key, std.json.encode<StoredToken>(grant)) { fail err(server, "Couldn't save the sign-in to ${server.name}.") }
+    release_held(mind, key)
+    drop_pending(mind, key, attempt.state)
+}
+
+/// A token good for a few more minutes, refreshed when it isn't or when the upstream just refused
+/// it; `.None` once it can't be.
+priv fn fresh_token(mind: std.sync.Shared<std.sync.Mutex<Memory>>, server: Server, refused: Option<str>) -> Option<StoredToken> needs { Outbound, core.Secrets, std.sys.Clock } {
+    let key = key_of(server)
+    lock(mind, key)
+    defer unlock(mind, key)
+    refresh_locked_token(mind, server, key, refused)
+}
+
+priv fn refresh_locked_token(mind: std.sync.Shared<std.sync.Mutex<Memory>>, server: Server, key: str, refused: Option<str>) -> Option<StoredToken> needs { Outbound, core.Secrets, std.sys.Clock } {
+    let .Some(token) = read_stored(mind, server) else { return .None }
+    if held(mind, key) is .Some(text) && write_stored(key, text) { release_held(mind, key) }
+    let now = core.now_ms()
+    let rejected: bool = match refused { .Some(r) => r == token.access_token, .None => false }
+    let lasts: bool = match token.expires_at { .Some(at) => at - now > REFRESH_MARGIN_MS, .None => true }
+    if !rejected && lasts { return .Some(token.clone()) }
+    let .Some(refresh_token) = token.refresh_token else {
+        // A token that still works lasts until it expires; then the user signs in again.
+        if !rejected && token.expires_at is .Some(at) && at > now { return .Some(token.clone()) }
+        forget(mind, server)
+        return .None
+    }
+    let secret: Option<str> = match token.issued_client_secret {
+        .Some(s) => .Some(s.clone())
+        .None => if token.configured_client == .Some(true) { configured_secret(server) } else { .None }
+    }
+    let form: Vec<Header> = [
+        Header { name: "grant_type", value: "refresh_token" },
+        Header { name: "refresh_token", value: refresh_token.clone() },
+        Header { name: "resource", value: token.resource.clone() },
+    ]
+    match (try token_request(server, token.token_endpoint, form, token.client_id, secret, token.basic_auth == .Some(true))) {
+        .Err(e) => {
+            // The request took time: the old token must still be good now.
+            let good: bool = !rejected && match token.expires_at { .Some(at) => at > core.now_ms(), .None => false }
+            // Only a refused grant is forgotten; an outage keeps it for the next try.
+            if e.rejected && !good { forget(mind, server) }
+            if good { .Some(token.clone()) } else { .None }
+        }
+        .Ok(granted) => {
+            let next = StoredToken {
+                access_token: granted.access_token.clone(),
+                refresh_token: .Some(granted.refresh_token ?? refresh_token.clone()),
+                expires_at: granted.expires_at,
+                token_endpoint: token.token_endpoint.clone(),
+                client_id: token.client_id.clone(),
+                issued_client_secret: token.issued_client_secret.clone(),
+                configured_client: token.configured_client,
+                issuer: token.issuer.clone(),
+                basic_auth: token.basic_auth,
+                resource: token.resource.clone(),
+                url: token.url.clone(),
+            }
+            let text = std.json.encode<StoredToken>(next)
+            // The issuer may have retired the old refresh token: until saved, this one is used.
+            if write_stored(key, text) { release_held(mind, key) } else { hold(mind, key, text) }
+            .Some(next)
+        }
+    }
+}
+
+/// Whether anything answers at the address. HEAD, since a GET may open a stream nobody reads.
+priv fn answers(url: str) -> bool needs { Outbound } { Outbound.send(Ask { method: "HEAD", url: url.clone() }).is_some() }
+
+priv fn note_sign_out(mind: std.sync.Shared<std.sync.Mutex<Memory>>, key: str) {
+    std.sync.Shared.with_mutex(mind, { mut m =>
+        m.sign_outs.insert(key.clone(), (m.sign_outs.lookup(key) ?? 0) + 1)
+        let _ = m.pending.remove(key)
+    })
+}
+
+priv fn sign_out_of(mind: std.sync.Shared<std.sync.Mutex<Memory>>, server: Server) needs { core.Secrets, std.sys.Clock } fails { SignInError } {
+    let key = key_of(server)
+    lock(mind, key)
+    defer unlock(mind, key)
+    note_sign_out(mind, key)
+    // A sign-out the user asked for must not pretend.
+    if (try core.Secrets.remove(key)) is .Err(_) { fail err(server, "Couldn't sign out of ${server.name}.") }
+    release_held(mind, key)
+}
