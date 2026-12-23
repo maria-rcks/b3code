@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { connect } from "../service/rpc.mjs";
 
 const [binary, port] = process.argv.slice(2);
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "sweep-"));
@@ -18,22 +19,6 @@ const start = async () => {
   for (let i = 0; i < 200 && !/Token: (\S+)/.test(out); i++) await new Promise((r) => setTimeout(r, 50));
   return { child, code: /Token: (\S+)/.exec(out)?.[1], stop: () => new Promise((r) => { child.on("exit", r); child.kill("SIGTERM"); }) };
 };
-export const connect = async (origin, code) => {
-  const token = await (await fetch(`${origin}/oauth/token`, { method: "POST", body: new URLSearchParams({
-    grant_type: "urn:ietf:params:oauth:grant-type:token-exchange", subject_token: code,
-    subject_token_type: "urn:t3:params:oauth:token-type:environment-bootstrap",
-    requested_token_type: "urn:ietf:params:oauth:token-type:access_token" }) })).json();
-  const ticket = await (await fetch(`${origin}/api/auth/websocket-ticket`, { method: "POST", headers: { authorization: `Bearer ${token.access_token}` } })).json();
-  const ws = new WebSocket(`${origin.replace("http", "ws")}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(ticket.ticket)}`);
-  await new Promise((r) => (ws.onopen = r));
-  let id = 0;
-  return { close: () => ws.close(), call: (tag, payload) => new Promise((resolve) => {
-    const mine = String(++id);
-    ws.addEventListener("message", (e) => { for (const m of [JSON.parse(e.data)].flat()) if (m._tag === "Exit" && m.requestId === mine) resolve(m.exit); });
-    ws.send(JSON.stringify({ _tag: "Request", id: mine, tag, payload, headers: [] }));
-  }) };
-};
-
 fs.mkdirSync(repo, { recursive: true });
 git(repo, "init", "-q", "-b", "main");
 fs.writeFileSync(path.join(repo, "a.txt"), "x".repeat(100_000));
