@@ -159,8 +159,7 @@ outcome is not compared: `SessionHost` cannot cancel an operation. Not ported or
   operations back.
 - **MCP credentials** are issued by `Pi.Host` with default capabilities. The TypeScript session manager decides about
   browser tools and subagents; pass its credential in through `OpenSession` when it exists.
-- **Text generation** (`generate_for`) and **workspace commands** (`workspace_commands`) have no caller yet: prompts, JSON
-  replies and the per-folder snapshot belong to `text_generation` and `providers`.
+- **Workspace commands** (`workspace_commands`) have no caller yet: the per-folder snapshot belongs to `providers`.
 - **Compatibility policy and updates.** No check refuses a Pi version the policy rates broken, and there is no version
   advisory or `pi update --self` / npm / mise maintenance: `providers` has no such services yet.
 - **Port discovery** is not told that an agent runs (`trackAgent`).
@@ -195,8 +194,6 @@ OpenCode 2 instances are passed down the chain; `provider_opencode2` answers for
   per-project snapshots, republishes a catalog that OpenCode fills after startup, and keeps the last good one when a check fails.
 - **Updates.** The card has no update advice or command (`openCodeUpdateFor`: native installer, npm, bun, Homebrew paths), so
   `server.updateProvider` cannot update OpenCode.
-- **Text generation has no caller.** `generate_for` runs a prompt on a real server; the package that builds prompts and decodes the
-  JSON reply (`git_actions.TextGen`) still answers "not available". Only 1.x is covered.
 - **Error text.** The cause of a failed resume inside `ensureThread` is one flat string instead of nested causes.
 - **Whitespace.** Trims cover the characters of JavaScript's `trim` that OpenCode output was seen to hold, not all of Unicode's.
 
@@ -214,8 +211,6 @@ by order. Missing:
 - **Status, updates and the model list in Settings.** `providers.Drivers` has no layer for OpenCode 2: `load_catalog`,
   `read_usage_limits` and `Generation` answer its questions, but nothing builds the `ServerProvider` from them, watches the catalog
   or reads per-folder models. OpenCode 1 and 2 are one driver, so `provider_opencode`'s layer is the place to call them.
-- **Text generation has no caller.** `generate_text` and `generate_json` run a prompt; the prompts and clean-up of titles, commit
-  messages and pull requests belong to `text_generation`.
 - **Continuation runs.** When OpenCode starts a turn by itself to report background work, `Host.offer_continuation` only logs it:
   `orch_run` has no request for one. The request is complete.
 - **Results T3's own tools kept.** OpenCode's code mode hides what `send_to_user` and `html_render` returned; TypeScript takes them
@@ -252,8 +247,7 @@ contract round trip is `providerThread.contextUsage.updatedAt`: the TypeScript a
   Usage history (transcripts, Muse's home) is in `pkg/usage`.
 - **Updates.** `update_plan` says how the official launcher updates itself, but `server.updateProvider` has no runner. Installs
   owned by mise are not recognized: they get Meta's release channel instead of mise's answer, and no update command.
-- **Text generation** is `generate_json(prompt, schema, selection)`. The prompts and clean-up of commit messages, titles, branches
-  and pull requests are shared by all providers and belong to `text_generation`. A request cannot be cancelled before its 3 minutes.
+- **A text generation request** (`generate_json`) cannot be cancelled before its 3 minutes.
 - **systemd scopes** (`AgentScope`): not used. `agentproc` stops the process group and the jobs it saw leave it.
 - **AppImage variables** (`stripAppImageRuntimeEnv`) are passed on to Muse.
 - **The provider event log** is off: `Config.log_native` emits the records, nobody writes them.
@@ -315,7 +309,6 @@ events, diffs and the folders after a rewind; both servers can take over each ot
 `harness/checkpoint-turns.ts` compares what a client reads after Replay turns. Also `agentSessions.scan` and `import`
 (`compare-sessions.ts`, parity); the V1 thread importer at startup, in the background, before commands and before
 history reads (`tools/legacyproof`, `harness/legacy.ts`); its registry lines wait in STATUS.md for `weave`.
-Written but nothing calls it yet: the title failure text.
 
 Not ported. Nothing below is blocked by a missing interface; it is unwritten. In the order to do it:
 
@@ -419,26 +412,31 @@ The server's own browser is `pkg/server_browser`. Differences:
 
 ## vcs and git_actions
 
-- **Text generation.** `git_actions.TextGen` fails until `text_generation` provides it, so commits and pull requests made
-  without a typed message answer a `TextGenerationError`.
-- **GitHub pull requests.** `forge_github` has no `forge.Sources` or `forge.Drivers` layer yet, so for a GitHub remote
-  `git.resolvePullRequest`, `git.preparePullRequestThread`, the pull request step of a stacked action and the status
-  badge answer as an unsupported host, and a self-hosted server is not recognised. The `git_actions` side is tested
-  against a scripted host.
-- **`create_pull_request`** is `git_actions.create_pull_request`; the MCP tool does not call it yet. Private pull
-  requests, labels, push-hook approval and drafting an already open one are not ported.
-- **Status pull request** is cached per branch (1 minute, 5 with none). The TypeScript server's longer rules about
-  merged and closed pull requests, `shippedByMergedPr` and `refsRevision` are not ported.
+`harness/runs/textgen.ts` runs commits, pull requests, thread preparation and the agent's `pull_request_create` through
+both servers against a fake GitHub.
+
+- **Push hooks.** `pull_request_create` cannot ask a client to approve a repository's `pre-push` hook, so below full access
+  it refuses such a repository. It needs `McpClientInput` and the approved-hooks guard of `GitVcsDriver` (`RepositoryHooks`).
+- **Private pull requests** are ported but only the refusal is proved: no fake of a host that has them is wired.
+- **Status pull request** is cached per branch (1 minute open, 5 otherwise). Head owners are not compared, so a fork that
+  reuses a branch name can show its pull request; TypeScript's `matchesBranchHeadContext` is not ported.
 - **Worktree removal** is `git worktree remove` and its own refusals. Annexed worktrees and links git leaves behind are
   not handled.
 - **Copy-on-write worktree seeding** (`fastWorktreeCheckout`) is macOS only in the TypeScript server (`clonefile`
   through FFI). Not ported.
 - **Status reads** run the git CLI, so `core.fsmonitor`, filters and ignore rules behave as git's do. `pkg/git`'s status
   was not used. Only the checked-out branch is read from `.git` directly.
-- **Commit conflict check** looks for both marker lines anywhere in an unmerged file, not only the lines
-  `git diff --check` reports.
+- **Conflict markers** are read from the working file, not through `working-tree-encoding` or clean filters.
 - **Ref lists** are kept until a ref or worktree file changes, so a branch made outside the server shows at once;
   the TypeScript server can serve its old list for up to two minutes.
+
+## text_generation
+
+`tools/textgen` holds the prompt extractor and the differentials; `harness/runs/textgen.ts` compares both servers.
+
+- **A model API request** cannot be cancelled before its time limit, and neither can a CLI run whose caller went away.
+- **Cursor, Pi, Muse and OpenCode** generate through their own packages' one-shot calls; those four are not covered by a
+  run on both servers.
 
 ## provider_acp_registry
 
@@ -451,7 +449,6 @@ The server's own browser is `pkg/server_browser`. Differences:
 - **Session closing** before a sign-in or provider change asks `orch_run.Engine` and waits at most 10 s.
 - **Terminal answers.** `provider.auth.respond` returns once the text is queued, so a write that fails shows as the sign-in's failure, not as the call's.
 - **Refreshing models** (`refreshModels`) does not drop the remembered probe: `providers.Drivers` has no such call.
-- **Text generation** goes through `text_generation_agents.Runners.Acp`, which the server does not list yet.
 - **`cause`** is left out of errors.
 - **Archives are read more strictly than `tar` and `unzip` do.** A tar entry with an absolute path, a link that leaves the folder, a device or a sparse file refuses the whole archive; the TypeScript server refuses unsafe names only. Zip archives over 1 GB and encrypted or non-deflate entries are refused. ZIP archives are read into memory, tar archives stream.
 - **`.tar.bz2`** runs `tar`, as the TypeScript server does for every format: Blood has no bzip2 decoder.
@@ -494,9 +491,7 @@ Expo account or Simlock gateway.
 - **Tools.** All have handlers; [MCP.md](MCP.md) says which answers are compared and which differ.
 - **MCP events** (milestones, workflow events, webhooks with their pinned client) and
   `subscriptions/listen` are not ported and not advertised.
-- **`pull_request_create`** cannot ask a client to approve push hooks: below full access it refuses a
-  repository with a `pre-push` hook. Labels and `private` are not passed on (the answer says labels were
-  not added). It needs `git_actions.create_pull_request` to take them and `McpClientInput`.
+- **`pull_request_create`** cannot ask a client to approve push hooks (see "vcs and git_actions").
 - **`t3_thread_launch`** does not move an outside client's default model to the fallback model when the
   default's usage is spent, and does not release claimed attachments when the launch is refused.
 - **`t3_thread_import`** refuses a handoff that carries a git bundle (`HandoffImport` is not ported).
@@ -811,8 +806,7 @@ made-up credentials, the TypeScript token helper and `proper-lockfile`. No real 
 
 - **Sessions in the orchestrator.** Changing an account stops the sessions that hold a lease (`Runtime.open`, or `Accounts.enter`). Sessions
   known only to the orchestrator (`ProviderAuthService.stopSessions`) need a layer over `Sessions.Stopper`; `Sessions.LeasesOnly` stops none.
-- **A managed instance's turns** go through `Runtime` (`codex_session`), tried only with no real account. Its text generation and skills per
-  folder are missing.
+- **A managed instance's turns** go through `Runtime` (`codex_session`), tried only with no real account. Its skills per folder are missing.
 - **Product analytics** go to `Analytics.None`. The events and counts are built and wait for the package that sends them.
 - **Settings changes during a sign-in.** TypeScript ends a sign-in when its instance is rebuilt; here it runs to its end or five minutes.
 - **Windows** is not covered: named pipes for the token listener, `codex.exe`, `.cmd` shims, and `tar.exe`. macOS is written but was not run.
@@ -840,9 +834,6 @@ made-up credentials, the TypeScript token helper and `proper-lockfile`. No real 
 - **Downloads** do not fetch the Silero helper file, which only the engine reads. At most four requests wait for one download; a fifth
   is told `speech_busy`, because each holds one of the eight HTTP workers. Model files, `.verified` marks and partial files are the
   TypeScript server's, so either server resumes and uses what the other downloaded.
-- **Transcript cleanup** (`/api/voice/post-process`) builds the prompt and applies aliases, but `speech.Writer` has no implementation
-  until `text_generation` exists: a non-empty transcript answers 500 with a `detail` saying so. Wire a `Writer` layer that runs
-  `generateTranscriptionPostProcessing` with `resolveSpeechPostProcessingModelSelection`, in place of `Writer.None`.
 - **Cloud requests** go over IPv4, TLS 1.3 and HTTP/1.1 only, without a proxy, because that is what `pkg/http`'s client does. A client
   that hangs up does not stop its upload; the two-minute limit does.
 ## orch_core: effect worker
@@ -967,8 +958,6 @@ TypeScript testkit to run. What is missing:
   `normalize_session_update`, `ReadRepair`, `StepPlans`, `SteerBoundary`, `normalize_tool_call`, `subagent_update`,
   `ask_question_form`, `watch_prompt`, the child work readers and `plan_model_selection`. A session must report to
   `Accounts` and stop when the feed it got from `SignIn.admit` is cancelled, or sign-out waits for it in vain.
-- **Text generation** (`AntigravityTextGeneration.ts`): titles, commit messages and pull request texts. The status says
-  `supportsTextGeneration: false`, where TypeScript says true once `agy` is installed.
 - **Skills** (`Drivers/AntigravitySkills.ts`) are not listed, and `workspaceSnapshots` stays empty, so the composer offers
   no Antigravity skills and only the commands of the last session.
 - **Usage history** (`Drivers/antigravityUsageReader.ts`) is not read for the usage page.
@@ -1117,8 +1106,6 @@ Missing or different:
   is taken from `/etc/passwd`, so on macOS without `SHELL` it is zsh.
 - **Publish** does not fetch before it pushes and does not apply the policy that limits a repository's push hooks
   (`RepositoryHooks`).
-- **`git_actions.hosted`** still recognizes hosts with its own rules, so a self-hosted server known only through a sign-in is not
-  found there. It should call `forge.Registry`.
 - **Lower case** is Unicode's one-to-one mapping: `İ` in a repository name lowers to `i`, in JavaScript to `i` and a combining dot.
 - Windows paths and shells are not handled.
 
