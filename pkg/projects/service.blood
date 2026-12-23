@@ -1,0 +1,527 @@
+/// Creating, changing, deleting and reading projects (`project/ProjectService.ts`). Every way in, RPC,
+/// HTTP, a clone or an agent's tool, comes through here.
+///
+/// Covers [[Projects]], [[Projects.Live]], [[Creation]], [[Bootstrapped]], [[Page]].
+namespace projects
+
+pub struct Creation {
+    pub command_id: str,
+    pub project_id: str,
+    pub title: str,
+    pub workspace_root: str,
+    pub create_root: bool = false,
+    pub default_model_selection: Option<Option<contracts.ModelSelection>> = .None,
+    pub scripts: Option<Vec<contracts.ProjectScript>> = .None,
+    pub tracked_folders: Vec<contracts.ProjectCreatePayloadTrackedFoldersItem> = [],
+}
+
+pub struct Bootstrapped { pub project_id: str, pub created: bool }
+
+pub struct Page { pub projects: Vec<contracts.Project>, pub next_cursor: Option<u64> = .None }
+
+pub shareable service Projects {
+    fn create(input: Creation) -> contracts.Project fails { ProjectError }
+    /// The project that already owns the folder, or a new one.
+    fn bootstrap(input: Creation) -> Bootstrapped fails { ProjectError }
+    /// `only_if_missing` is the folder a repair believes is gone: the update is refused when the project
+    /// moved meanwhile or the folder is there.
+    fn update(input: contracts.ProjectMutationProjectUpdate, only_if_missing: Option<str>) -> contracts.Project fails { ProjectError }
+    /// `force` deletes the project's threads first.
+    fn delete(command_id: str, project_id: str, force: bool) -> contracts.Project fails { ProjectError }
+    fn get(project_id: str, include_deleted: bool) -> Option<contracts.Project> fails { ProjectError }
+    fn at_root(workspace_root: str, include_deleted: bool) -> Option<contracts.Project> fails { ProjectError }
+    /// Where to list `cwd`'s files. A thread's removed managed worktree lists its project, which the
+    /// next turn recreates the worktree from; anything else, or a failure, is `cwd`.
+    fn scan_directory(cwd: str) -> str
+    fn snapshot() -> contracts.ProjectSnapshot fails { ProjectError }
+    /// Live projects in creation order, each with its repository looked up.
+    fn page(cursor: u64, limit: u64) -> Page fails { ProjectError }
+    fn shell(project_id: str) -> Option<contracts.OrchestrationProjectShell> fails { ProjectError }
+    /// `.None` asks for all of them.
+    fn shells(project_ids: Option<Vec<str>>) -> Vec<contracts.OrchestrationProjectShell> fails { ProjectError }
+    /// Brings the stored list of a project's repositories in step with the disk. The background loop
+    /// calls it.
+    fn sync_folders(project_id: str)
+}
+
+pub const FOLDERS_LOOP: str = "projects.folders"
+const FOLDERS_EVERY_MS: i64 = 30_000
+
+priv fn failed(operation: str, project_id: str, why: str) -> ProjectError {
+    .Operation { operation: operation.clone(), project_id: project_id.clone(), why: why.clone() }
+}
+
+priv fn home() -> str needs { core.Config } { core.Config.env("HOME") ?? "/" }
+
+priv fn row_of(project_id: str, include_deleted: bool) -> Option<Row> needs { Ledger } fails { ProjectError } {
+    match (try Ledger.row(project_id, include_deleted)) { .Ok(r) => r.clone(), .Err(e) => fail failed("read-project", project_id, e.message) }
+}
+
+priv fn rows_of(include_deleted: bool) -> Vec<Row> needs { Ledger } fails { ProjectError } {
+    match (try Ledger.rows(include_deleted)) { .Ok(rows) => rows.clone(), .Err(e) => fail failed("list-projects", "", e.message) }
+}
+
+priv fn normalize(project_id: str, root: str, create: bool) -> str needs { core.Config, std.sys.Fs } fails { ProjectError } {
+    match (try workspace.normalize_root(root, home(), create)) { .Ok(r) => r.clone(), .Err(e) => fail failed("normalize-workspace", project_id, e.message()) }
+}
+
+priv fn refuse_container(project_id: str, root: str) needs { core.Config, core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ProjectError } {
+    if is_worktree_container(root) {
+        fail .Invalid { project_id: project_id.clone(), detail: "$root holds a repository's worktrees but is not a checkout itself. Add one of its worktrees as the project instead." }
+    }
+}
+
+// ---- tracked folders ---------------------------------------------------------------------------
+
+/// `normalizeTrackedFolders`: the folders someone added, checked, after the repositories found inside
+/// the project. Folders in `known` may have gone missing since they were added.
+priv fn tracked_of(project_id: str, root: str, asked: Vec<contracts.ProjectTrackedFolder>, known: Vec<contracts.ProjectTrackedFolder>) -> Vec<contracts.ProjectTrackedFolder> needs { core.Config, std.sys.Fs } fails { ProjectError } {
+    let refuse_ = project_id.clone()
+    // Compared by what a link points at, so an alias cannot pass for another folder.
+    let real_root = folders.real(root)
+    let kept: Vec<contracts.ProjectTrackedFolder> = []
+    let seen: Set<str> = Set.new()
+    for f in asked {
+        if f.discovered == .Some(true) { continue }
+        if !f.path.starts_with("/") { fail .Invalid { project_id: refuse_, detail: "Tracked folder '${f.path}' must be an absolute path." } }
+        let path = workspace.resolve_path("/", f.path)
+        let real = folders.real(path)
+        if workspace.is_within(root, path) || workspace.is_within(real_root, real) {
+            let own = path == root || real == real_root
+            fail .Invalid { project_id: refuse_, detail: if own { "The project's own folder is always part of it; track other folders." } else { "Tracked folder '$path' contains the project's own folder." } }
+        }
+        if !seen.insert(real) { fail .Invalid { project_id: refuse_, detail: "Tracked folder '$path' is listed twice." } }
+        kept.push(contracts.ProjectTrackedFolder { path, name: f.name.clone() })
+    }
+    if kept.len() > folders.TRACKED_MAX {
+        fail .Invalid { project_id: refuse_, detail: "A project tracks at most ${folders.TRACKED_MAX} added folders; ${kept.len()} were given." }
+    }
+    for f in kept {
+        let old = false
+        for k in known { if k.path == f.path { old = true } }
+        if !old && !is_folder(f.path) { fail .Invalid { project_id: refuse_, detail: "'${f.path}' is not a folder on this machine." } }
+    }
+    folders.merge(folders.discover(root), kept)
+}
+
+priv fn as_tracked(items: Vec<contracts.ProjectCreatePayloadTrackedFoldersItem>) -> Vec<contracts.ProjectTrackedFolder> {
+    [contracts.ProjectTrackedFolder { path: i.path.clone(), name: i.name.clone() } for i in items]
+}
+
+// ---- committing --------------------------------------------------------------------------------
+
+/// The names a command locks: its project, and the folder it wants when it wants one.
+priv fn lock_keys(project_id: str, root: Option<str>) -> Vec<str> {
+    let keys: Vec<str> = ["p$project_id"]
+    if root is .Some(r) { keys.push("w$r") }
+    keys
+}
+
+priv fn send(command: Command) -> Outcome needs { Ledger } fails { ProjectError } {
+    let (_, project_id) = command.ids()
+    match (try Ledger.commit(command)) { .Ok(o) => o.clone(), .Err(e) => fail failed("dispatch-project-command", project_id, e.message) }
+}
+
+/// A retry decides against its own effects; the first receipt under the command id is the answer.
+priv fn settle(o: Outcome, command: Command) fails { ProjectError } {
+    let (command_id, project_id) = command.ids()
+    if o.project_id != project_id || o.command_type != command.kind() {
+        fail failed("dispatch-project-command", project_id, "Command $command_id was already used by ${o.command_type} for ${o.project_id}.")
+    }
+    match o.rejection {
+        .Some(.WorkspaceConflict { workspace_root, owner_id }) => fail .Conflict { project_id, workspace_root: workspace_root.clone(), owner_id: owner_id.clone() }
+        .Some(.MissingProject) => fail .NotFound { project_id }
+        .Some(.Invariant { detail }) => fail .Invalid { project_id, detail: detail.clone() }
+        .None => if o.error != "" { fail failed("dispatch-project-command", project_id, o.error) }
+    }
+}
+
+/// The project's own values of the settings a machine has defaults for, saved where the app's editor
+/// saves them.
+struct Preferences {
+    scripts: Option<Vec<contracts.ProjectScript>> = .None,
+    model: Option<Option<contracts.ModelSelection>> = .None,
+    env_mode: Option<Option<contracts.ThreadEnvMode>> = .None,
+    auto_pull: Option<bool> = .None,
+}
+
+priv fn json_of<T: contracts.Codec>(value: T) -> std.json.Value { settings.parse(contracts.encode<T>(value)) ?? .Null }
+
+priv fn override_entry(entry: std.json.Value, p: Preferences) -> std.json.Value {
+    let out: std.json.Value = if settings.is_obj(entry) { entry.clone() } else { settings.obj() }
+    if p.scripts is .Some(s) { out = settings.with(out, "defaultProjectScripts", json_of<Vec<contracts.ProjectScript>>(s)) }
+    match p.model {
+        .Some(.Some(m)) => { out = settings.with(out, "defaultModelSelection", json_of<contracts.ModelSelection>(m)) }
+        // A cleared project default inherits the machine's setting again.
+        .Some(.None) => { out = settings.without(out, "defaultModelSelection") }
+        .None => {}
+    }
+    match p.env_mode {
+        .Some(.Some(m)) => { out = settings.with(out, "defaultThreadEnvMode", json_of<contracts.ThreadEnvMode>(m)) }
+        .Some(.None) => { out = settings.without(out, "defaultThreadEnvMode") }
+        .None => {}
+    }
+    if p.auto_pull is .Some(on) { out = settings.with(out, "defaultAutoPull", settings.flag(on)) }
+    out
+}
+
+priv fn save_entry(project_id: str, entry: std.json.Value) needs { settings.Settings } fails { settings.SettingsFault } {
+    let patch = settings.with(settings.obj(), "projectSettingsOverrides", settings.with(settings.obj(), project_id, entry))
+    let _ = settings.Settings.update(patch, .None)?
+}
+
+priv fn save_preferences(project_id: str, p: Preferences) needs { settings.Settings } fails { ProjectError } {
+    if p.scripts.is_none() && p.model.is_none() && p.env_mode.is_none() && p.auto_pull.is_none() { return }
+    let done: Result<(), settings.SettingsFault> = try {
+        let all = settings.get(settings.Settings.current()?, "projectSettingsOverrides")
+        // A patch replaces the project's whole entry, so its other overrides are carried over.
+        save_entry(project_id, override_entry(settings.get(all, project_id), p))?
+    }
+    if done is .Err(e) { fail failed("dispatch-project-command", project_id, "Could not save the project's settings (${e.operation}).") }
+}
+
+/// `deletedProjectOverridePatch`: what a deleted project leaves is only the cleanup rule its threads'
+/// worktrees still need.
+priv fn leftover_entry(entry: std.json.Value) -> std.json.Value {
+    if settings.is_obj(entry) && settings.find(entry, "worktreeCleanup") is .Some(rule) {
+        return settings.with(settings.with(settings.obj(), "worktreeCleanup", rule), "providerInstances", settings.obj())
+    }
+    .Null
+}
+
+priv fn clear_overrides(project_id: str) needs { settings.Settings, std.Log } {
+    let done: Result<(), settings.SettingsFault> = try {
+        let all = settings.get(settings.Settings.current()?, "projectSettingsOverrides")
+        save_entry(project_id, leftover_entry(settings.get(all, project_id)))?
+    }
+    if done is .Err(e) { std.Log.warn("could not clear a deleted project's settings", [std.log.Field.Str("project", project_id), std.log.Field.Str("operation", e.operation)]) }
+}
+
+priv fn commit_create(command: Command, p: Preferences) -> Outcome needs { Ledger, settings.Settings } fails { ProjectError } {
+    let o = send(command)?
+    let (_, project_id) = command.ids()
+    // Only the call that wrote the event saves, so a retry cannot undo a later choice.
+    if o.committed { save_preferences(project_id, p)? }
+    o
+}
+
+/// The update as it stands under the project's lock: another one may have moved the folder or changed
+/// what it tracks since the caller looked.
+priv fn commit_update(input: contracts.ProjectMutationProjectUpdate, root: Option<str>, only_if_missing: Option<str>) -> (Outcome, Command) needs { Ledger, settings.Settings, core.Config, std.sys.Fs } fails { ProjectError } {
+    let id = input.project_id.value.clone()
+    let tracked: Option<Vec<contracts.ProjectTrackedFolder>> = .None
+    if row_of(id, false)? is .Some(now) {
+        if only_if_missing is .Some(expected) { check_missing(id, now.root(), expected)? }
+        tracked = retracked(id, input, now, root ?? now.root())?
+    }
+    let fields = contracts.ProjectMutationProjectUpdate { workspace_root: root.clone(), tracked_folders: .None, track_folders: .None, untrack_folders: .None, ..input.clone() }
+    let command: Command = .Update { command_id: input.command_id.value.clone(), project_id: id.clone(), fields, tracked_folders: tracked }
+    let o = send(command)?
+    if o.committed {
+        save_preferences(id, Preferences { scripts: input.scripts.clone(), model: input.default_model_selection.clone(), env_mode: input.default_thread_env_mode.clone(), auto_pull: input.auto_pull })?
+    }
+    (o, command)
+}
+
+priv fn check_missing(id: str, root: str, expected: str) needs { std.sys.Fs } fails { ProjectError } {
+    let present = false
+    match (try workspace.stat_follow(root)) {
+        .Ok(s) => { present = s.kind is .Dir }
+        .Err(e) => if !(e.kind is .NotFound) { fail .Invalid { project_id: id.clone(), detail: "Could not check the project directory: $root" } }
+    }
+    if root != expected || present { fail .Invalid { project_id: id.clone(), detail: "The project directory is available. Reopen the thread and try again." } }
+}
+
+/// The new list of folders, or `.None` when the update leaves it alone.
+priv fn retracked(id: str, input: contracts.ProjectMutationProjectUpdate, now: Row, root: str) -> Option<Vec<contracts.ProjectTrackedFolder>> needs { core.Config, std.sys.Fs } fails { ProjectError } {
+    let removed: Vec<str> = []
+    if input.untrack_folders is .Some(paths) { for p in paths { removed.push(workspace.resolve_path(workspace.current_dir(), p)) } }
+    let added: Vec<contracts.ProjectTrackedFolder> = if input.track_folders is .Some(items) { as_tracked(items) } else { [] }
+    // Moving the project's folder checks the folders it keeps again.
+    if input.tracked_folders.is_none() && removed.is_empty() && added.is_empty() && root == now.root() { return .None }
+    let listed: Vec<contracts.ProjectTrackedFolder> = if input.tracked_folders is .Some(items) { as_tracked(items) } else { now.tracked() }
+    let next: Vec<contracts.ProjectTrackedFolder> = []
+    let paths: Set<str> = Set.new()
+    for f in listed {
+        let at = workspace.resolve_path("/", f.path)
+        if f.discovered == .Some(true) || removed.contains(at) { continue }
+        let _ = paths.insert(at)
+        next.push(f.clone())
+    }
+    for f in added { if !paths.contains(workspace.resolve_path("/", f.path)) { next.push(f.clone()) } }
+    .Some(tracked_of(id, root, next, now.tracked())?)
+}
+
+// ---- reading -----------------------------------------------------------------------------------
+
+/// Folders being scanned and when each project's may be again.
+priv struct Syncs { due: Map<str, i64>, scanning: Set<str> }
+
+priv fn claim_sync(mut s: Syncs, project_id: str, now: i64) -> bool {
+    if (s.due.get_cloned(project_id) ?? 0) > now { return false }
+    keep(mut s.due, project_id, now + FOLDERS_EVERY_MS)
+    true
+}
+
+priv fn to_project(r: Row, e: Enriched) -> contracts.Project {
+    let s = r.shell.clone()
+    let chosen: Option<str> = s.favicon_path ?? .None
+    contracts.Project {
+        id: s.id,
+        title: s.title,
+        workspace_root: s.workspace_root,
+        repository_identity: .Some(e.repository.clone()),
+        favicon_path: .Some(if chosen.is_some() { chosen } else { e.icon.clone() }),
+        project_icon: s.project_icon,
+        default_model_selection: s.default_model_selection,
+        default_thread_env_mode: s.default_thread_env_mode,
+        auto_pull: s.auto_pull,
+        scripts: s.scripts,
+        tracked_folders: s.tracked_folders,
+        pinned_at: s.pinned_at,
+        archived_at: s.archived_at,
+        created_at: s.created_at,
+        updated_at: s.updated_at,
+        deleted_at: r.deleted_at.clone(),
+    }
+}
+
+/// Clients read the repositories inside a project off its row, so reading a project also asks for the
+/// row to be brought in step with the disk.
+priv fn hydrate(r: Row, syncs: std.sync.Shared<std.sync.Mutex<Syncs>>) -> contracts.Project needs { Enrichment, core.Spawner, std.sys.Clock } {
+    if r.deleted_at.is_some() { return to_project(r, Enrichment.peek(r.root())) }
+    let now = core.now_ms()
+    let id = r.id()
+    if std.sync.Shared.with_mutex(syncs, { mut s => claim_sync(mut s, id, now) }) { core.Spawner.start(FOLDERS_LOOP, id) }
+    to_project(r, Enrichment.available(r.root()))
+}
+
+priv fn committed_project(id: str, syncs: std.sync.Shared<std.sync.Mutex<Syncs>>) -> contracts.Project needs { Ledger, Enrichment, core.Spawner, std.sys.Clock } fails { ProjectError } {
+    let .Some(r) = row_of(id, true)? else { fail failed("read-project", id, "The accepted project command did not produce a project row.") }
+    hydrate(r, syncs)
+}
+
+priv fn enriched_shell(s: contracts.OrchestrationProjectShell) -> contracts.OrchestrationProjectShell needs { Enrichment } {
+    contracts.OrchestrationProjectShell { repository_identity: .Some(Enrichment.available(s.workspace_root).repository.clone()), ..s.clone() }
+}
+
+priv fn row_at(root: str, include_deleted: bool) -> Option<Row> needs { Ledger, core.Config, std.sys.Fs } fails { ProjectError } {
+    let at = normalize("", root, false)?
+    if include_deleted {
+        for r in rows_of(true)? { if r.root() == at { return .Some(r.clone()) } }
+        return .None
+    }
+    match (try Ledger.owner(at)) { .Ok(r) => r.clone(), .Err(e) => fail failed("list-projects", "", e.message) }
+}
+
+/// `isManagedWorktreePath`: `<a worktrees folder>/<repository>/<branch>`, by real location. The path is
+/// a client's, so it must already be normalized: git and a link disagree about `..`.
+pub fn is_managed_worktree(path: str) -> bool needs { settings.Settings, core.Config, std.sys.Fs } {
+    if !path.starts_with("/") || workspace.resolve_path("/", path) != path { return false }
+    let default_dir = core.Config.paths().worktrees_dir
+    let roots: Vec<str> = [default_dir.clone()]
+    if (try settings.Settings.current()) is .Ok(all) {
+        let named: Vec<str> = [settings.str_at(all, "worktreesDirectory")]
+        for v in settings.items(settings.get(all, "previousWorktreesDirectories")) { named.push(settings.str_of(v)) }
+        for n in named {
+            let dir = workspace.expand_home(n, home())
+            if dir.starts_with("/") { roots.push(workspace.resolve_path("/", dir)) }
+        }
+    }
+    let candidate = folders.real_location(path)
+    for r in roots {
+        let root = folders.real_location(r)
+        if root == "/" || root == candidate || !workspace.is_within(candidate, root) { continue }
+        if workspace.relative_path(root, candidate).split("/").len() == 2 { return true }
+    }
+    false
+}
+
+priv fn scan_place(cwd: str) -> str needs { Ledger, Threads, settings.Settings, core.Config, std.sys.Fs } fails { ProjectError, ThreadsError } {
+    if folders.exists(cwd) || !is_managed_worktree(cwd) { return cwd.clone() }
+    for t in Threads.in_folder(cwd)? {
+        if t.branch.is_none() { continue }
+        return if row_of(t.project_id.value, false)? is .Some(r) { r.root() } else { cwd.clone() }
+    }
+    cwd.clone()
+}
+
+// ---- deleting ----------------------------------------------------------------------------------
+
+priv fn delete_threads(command_id: str, project_id: str, force: bool) needs { Threads } fails { ProjectError } {
+    let all: Vec<contracts.OrchestrationV2ThreadShell> = match (try Threads.in_project(project_id)) {
+        .Ok(found) => found.clone()
+        .Err(e) => fail failed("list-threads", project_id, e.why)
+    }
+    if all.is_empty() { return }
+    if !force { fail .NotEmpty { project_id: project_id.clone() } }
+    // Newest first: a source deleted while its fork lives keeps the pages that fork shows.
+    let order: Vec<(i64, str)> = [(t.created_at.epoch_ms, t.id.value.clone()) for t in all]
+    order.sort_by { a, b => b.0.cmp(a.0) }
+    for item in order {
+        let id = item.1.clone()
+        let done: Result<(), ThreadsError> = try {
+            // Deleting one thread may take its children along, and a thread may have moved away.
+            if Threads.shell(id)? is .Some(t) && t.deleted_at.is_none() && t.project_id.value == project_id {
+                Threads.dispatch(.ThreadDelete(contracts.OrchestrationV2CommandThreadDelete {
+                    command_id: contracts.CommandId { value: "$command_id:delete-thread:$id" },
+                    thread_id: contracts.ThreadId { value: id.clone() },
+                }))?
+            }
+        }
+        if done is .Err(e) { fail failed("delete-thread", project_id, e.why) }
+    }
+}
+
+// ---- the service -------------------------------------------------------------------------------
+
+priv fn no_syncs() -> std.sync.Shared<std.sync.Mutex<Syncs>> { std.sync.Shared.new_mutex<Syncs>(Syncs { due: Map.new(), scanning: Set.new() }) }
+
+priv fn take_locks(keys: Vec<str>, command_for: str) needs { Locks, std.tasks.Tasks } fails { ProjectError } {
+    if (try wait_for(keys)) is .Err(_) { fail failed("dispatch-project-command", command_for, "The server is stopping.") }
+}
+
+priv fn hold_create(keys: Vec<str>, command: Command, p: Preferences) needs { Ledger, Locks, settings.Settings, std.tasks.Tasks } fails { ProjectError } {
+    take_locks(keys, command.ids().1)?
+    defer Locks.drop(keys)
+    settle(commit_create(command, p)?, command)?
+}
+
+priv fn hold_send(keys: Vec<str>, command: Command) needs { Ledger, Locks, std.tasks.Tasks } fails { ProjectError } {
+    take_locks(keys, command.ids().1)?
+    defer Locks.drop(keys)
+    settle(send(command)?, command)?
+}
+
+priv fn hold_update(keys: Vec<str>, input: contracts.ProjectMutationProjectUpdate, moved: Option<str>, only_if_missing: Option<str>) needs { Ledger, Locks, settings.Settings, core.Config, std.tasks.Tasks, std.sys.Fs } fails { ProjectError } {
+    take_locks(keys, input.project_id.value)?
+    defer Locks.drop(keys)
+    let (o, command) = commit_update(input, moved, only_if_missing)?
+    settle(o, command)?
+}
+
+priv fn hold_sync(keys: Vec<str>, project_id: str, root: str, found: Vec<contracts.ProjectTrackedFolder>) needs { Ledger, Locks, std.tasks.Tasks, std.sys.Clock } fails { ProjectError } {
+    take_locks(keys, project_id)?
+    defer Locks.drop(keys)
+    commit_sync(project_id, root, found)?
+}
+
+priv fn run_create(input: Creation) needs { Ledger, Locks, Enrichment, settings.Settings, core.Config, core.Bus, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ProjectError } {
+    let root = normalize(input.project_id, input.workspace_root, input.create_root)?
+    refuse_container(input.project_id, root)?
+    let tracked = tracked_of(input.project_id, root, as_tracked(input.tracked_folders), [])?
+    let command: Command = .Create {
+        command_id: input.command_id.clone(), project_id: input.project_id.clone(), title: input.title.clone(), workspace_root: root.clone(),
+        default_model_selection: input.default_model_selection.clone() ?? .None,
+        scripts: if input.scripts is .Some(s) { s.clone() } else { [] },
+        tracked_folders: tracked,
+    }
+    let p = Preferences { scripts: input.scripts.clone(), model: input.default_model_selection.clone() }
+    hold_create(lock_keys(input.project_id, .Some(root.clone())), command, p)?
+    Enrichment.invalidate([root])
+}
+
+priv fn run_update(input: contracts.ProjectMutationProjectUpdate, only_if_missing: Option<str>) needs { Ledger, Locks, Enrichment, settings.Settings, core.Config, core.Bus, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ProjectError } {
+    let id = input.project_id.value.clone()
+    let .Some(before) = row_of(id, false)? else { fail .NotFound { project_id: id } }
+    let old = before.root()
+    let root: str = match input.workspace_root { .Some(asked) => normalize(id, asked, false)?, .None => old.clone() }
+    let moved: Option<str> = if root == old { .None } else { .Some(root.clone()) }
+    if moved.is_some() { refuse_container(id, root)? }
+    hold_update(lock_keys(id, moved), input, moved, only_if_missing)?
+    if moved.is_some() || input.favicon_path.is_some() { Enrichment.invalidate([old, root]) }
+}
+
+priv fn run_delete(command_id: str, project_id: str, force: bool) needs { Ledger, Locks, Threads, Enrichment, settings.Settings, std.Log, std.tasks.Tasks } fails { ProjectError } {
+    // Deleted rows are read too, so a retry finds its receipt and another command id is told the truth.
+    let .Some(before) = row_of(project_id, true)? else { fail .NotFound { project_id: project_id.clone() } }
+    let first = before.deleted_at.is_none()
+    if first { delete_threads(command_id, project_id, force)? }
+    let command: Command = .Delete { command_id: command_id.clone(), project_id: project_id.clone() }
+    hold_send(lock_keys(project_id, .None), command)?
+    if first { clear_overrides(project_id) }
+    Enrichment.invalidate([before.root()])
+}
+
+/// The project may have changed since it was read: another update could have added or removed a folder.
+priv fn commit_sync(project_id: str, root: str, found: Vec<contracts.ProjectTrackedFolder>) needs { Ledger, std.sys.Clock } fails { ProjectError } {
+    let .Some(now) = row_of(project_id, false)? else { return }
+    let next = folders.merge(found, now.tracked())
+    if now.root() != root || folders.same_folders(next, now.tracked()) { return }
+    let command_id: str = "project-folders:$project_id:${core.now_ms()}"
+    let fields = contracts.ProjectMutationProjectUpdate { command_id: contracts.CommandId { value: command_id.clone() }, project_id: contracts.ProjectId { value: project_id.clone() } }
+    let command: Command = .Update { command_id, project_id: project_id.clone(), fields, tracked_folders: .Some(next) }
+    settle(send(command)?, command)?
+}
+
+priv fn run_sync(project_id: str) needs { Ledger, Locks, core.Config, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { ProjectError } {
+    let .Some(r) = row_of(project_id, false)? else { return }
+    let found = folders.discover(r.root())
+    if folders.same_folders(folders.merge(found, r.tracked()), r.tracked()) { return }
+    hold_sync(lock_keys(project_id, .None), project_id, r.root(), found)?
+}
+
+/// Whether this scan may start. A read of a hung network folder can outlive the interval.
+priv fn claim_scan_root(mut s: Syncs, project_id: str) -> bool { s.scanning.insert(project_id.clone()) }
+priv fn end_scan(mut s: Syncs, project_id: str) { let _ = s.scanning.remove(project_id) }
+
+pub layer Projects.Live: Projects needs { Ledger, Locks, Threads, Enrichment, settings.Settings, core.Config, core.Bus, core.Spawner, std.Log, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let syncs: std.sync.Shared<std.sync.Mutex<Syncs>> = no_syncs()
+
+    fn create(input: Creation) -> contracts.Project fails { ProjectError } {
+        run_create(input)?
+        committed_project(input.project_id, syncs)?
+    }
+    fn bootstrap(input: Creation) -> Bootstrapped fails { ProjectError } {
+        if row_at(input.workspace_root, false)? is .Some(r) { return Bootstrapped { project_id: r.id(), created: false } }
+        run_create(input)?
+        Bootstrapped { project_id: input.project_id.clone(), created: true }
+    }
+    fn update(input: contracts.ProjectMutationProjectUpdate, only_if_missing: Option<str>) -> contracts.Project fails { ProjectError } {
+        run_update(input, only_if_missing)?
+        committed_project(input.project_id.value, syncs)?
+    }
+    fn delete(command_id: str, project_id: str, force: bool) -> contracts.Project fails { ProjectError } {
+        run_delete(command_id, project_id, force)?
+        committed_project(project_id, syncs)?
+    }
+    fn get(project_id: str, include_deleted: bool) -> Option<contracts.Project> fails { ProjectError } {
+        match row_of(project_id, include_deleted)? { .Some(r) => .Some(hydrate(r, syncs)), .None => .None }
+    }
+    fn at_root(workspace_root: str, include_deleted: bool) -> Option<contracts.Project> fails { ProjectError } {
+        match row_at(workspace_root, include_deleted)? { .Some(r) => .Some(hydrate(r, syncs)), .None => .None }
+    }
+    fn scan_directory(cwd: str) -> str { scan_place(cwd) ?? cwd.clone() }
+    fn snapshot() -> contracts.ProjectSnapshot fails { ProjectError } {
+        let rows = rows_of(false)?
+        contracts.ProjectSnapshot { projects: [hydrate(r, syncs) for r in rows], updated_at: core.now_iso() }
+    }
+    fn page(cursor: u64, limit: u64) -> Page fails { ProjectError } {
+        let rows = rows_of(false)?
+        let end: u64 = if limit > rows.len() || cursor > rows.len() - limit { rows.len() } else { cursor + limit }
+        let out: Vec<contracts.Project> = []
+        for i in cursor..end {
+            let p = hydrate(rows[i], syncs)
+            if (p.repository_identity ?? .None).is_none() { p.repository_identity = .Some(Enrichment.repository(p.workspace_root)) }
+            out.push(p)
+        }
+        Page { projects: out, next_cursor: if end < rows.len() { .Some(end) } else { .None } }
+    }
+    fn shell(project_id: str) -> Option<contracts.OrchestrationProjectShell> fails { ProjectError } {
+        match row_of(project_id, false)? { .Some(r) => .Some(enriched_shell(r.shell)), .None => .None }
+    }
+    fn shells(project_ids: Option<Vec<str>>) -> Vec<contracts.OrchestrationProjectShell> fails { ProjectError } {
+        let out: Vec<contracts.OrchestrationProjectShell> = []
+        for r in rows_of(false)? {
+            if project_ids is .Some(ids) && !ids.contains(r.id()) { continue }
+            out.push(enriched_shell(r.shell))
+        }
+        out
+    }
+    fn sync_folders(project_id: str) {
+        if !std.sync.Shared.with_mutex(syncs, { mut s => claim_scan_root(mut s, project_id) }) { return }
+        let done = try run_sync(project_id)
+        std.sync.Shared.with_mutex(syncs, { mut s => end_scan(mut s, project_id) })
+        if done is .Err(_) { std.Log.warn("could not bring a project's folders in step with the disk", [std.log.Field.Str("project", project_id)]) }
+    }
+}
