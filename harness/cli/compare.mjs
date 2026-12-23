@@ -114,7 +114,7 @@ const report = (name, ts, bl) => {
   const differs = ["code", "stdout", "stderr"].filter((k) => a[k] !== b[k]);
   if (differs.length === 0) {
     passed += 1;
-    if (verbose) console.log(`same    ${name}`);
+    if (verbose) console.log(`same    ${name}\n          exit ${a.code}  ${JSON.stringify((a.stdout + a.stderr).slice(0, 160))}`);
     return;
   }
   failures.push(name);

@@ -1,5 +1,6 @@
 // The command lines `compare.mjs` runs. A case is `{ name, argv, env?, stdin?, cwd? }`, or
 // `{ name, both() }` when the two sides need more than one command.
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -46,7 +47,7 @@ const session = (context, name, steps) => async () => {
         continue;
       }
       const argv = step.argv.map((a) => a.replace(/<(\w+)>/g, (_, k) => vars[k] ?? `<${k}>`));
-      const result = await context.run(side, argv, step);
+      const result = await context.run(step.by ?? side, argv, { ...step, cwd: step.cwd });
       if (step.keep) step.keep(vars, result.stdout);
       results[side].push({ name: `${name}: ${quote(step.argv)}`, result });
     }
@@ -119,7 +120,74 @@ const verification = (thumbprint) => {
   return `${code.slice(0, 4)}-${code.slice(4)}`.toLowerCase();
 };
 
+const id = (key, at = 0) => (vars, out) => (vars[key] = [...out.matchAll(/[0-9a-f]{8}-[0-9a-f-]{27}/g)][at]?.[0]);
+const replay = ["--provider", "replay", "--model", "replay"];
+
+/** Threads of the Replay (dev) provider, so no agent and no account is involved. */
+const threadSteps = (context) => {
+  const at = ["--base-dir", "<base>"];
+  const project = path.join(context.root, "thread-project");
+  const elsewhere = path.join(context.root, "thread-tree");
+  const git = (cwd, ...argv) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...argv], { cwd, stdio: "ignore" });
+  return [
+    () => {
+      fs.rmSync(project, { recursive: true, force: true });
+      fs.rmSync(elsewhere, { recursive: true, force: true });
+      fs.mkdirSync(path.join(project, "deep"), { recursive: true });
+      fs.writeFileSync(path.join(project, "deep/a.txt"), "a");
+      git(project, "init", "-q", "-b", "main");
+      git(project, "add", ".");
+      git(project, "commit", "-qm", "init");
+      git(project, "worktree", "add", "-q", elsewhere);
+    },
+    step(["thread", "list", ...at]),
+    step(["thread", "list", ...at], { cwd: project }),
+    step(["project", "add", project, "--title", "Proj", ...at], { by: "ts", keep: id("project") }),
+    step(["thread", "list", ...at], { cwd: project }),
+    step(["thread", "list", "--json", ...at], { cwd: path.join(project, "deep") }),
+    step(["thread", "list", "--project", "<project>", ...at]),
+    step(["thread", "list", "--project", elsewhere, ...at]),
+    step(["thread", "list", "--project", path.join(elsewhere, "deep/a.txt"), ...at]),
+    step(["thread", "list", "--project", path.join(project, "gone/below"), ...at]),
+    step(["thread", "list", "--project", "/nowhere/at/all", ...at]),
+    step(["thread", "list", "--project", "/", ...at]),
+    step(["thread", "start", project, "  ", ...at]),
+    step(["thread", "start", project, "-", ...at], { stdin: "" }),
+    step(["thread", "start", project, "hi", "--branch", "b", ...at]),
+    step(["thread", "start", project, "hi", "--provider", "replay", ...at]),
+    step(["thread", "start", project, "hi", "--option", "a=b", ...at]),
+    step(["thread", "start", project, "hi", ...replay, "--option", "a", ...at]),
+    step(["thread", "start", project, "hi", ...replay, "--option", "a=1", "--option", "a=2", ...at]),
+    step(["thread", "start", project, "hi", "--title", " ", ...at]),
+    step(["thread", "start", project, "hi", "--output-schema", "/nope", ...at]),
+    step(["thread", "start", project, "hi", "--output-schema", path.join(project, "deep/a.txt"), ...at]),
+    step(["thread", "start", "/nowhere", "hi", ...replay, ...at]),
+    step(["thread", "start", project, "say hello", ...replay, ...at], { keep: id("thread") }),
+    step(["thread", "start", project, `${"word ".repeat(30)}\nsecond line`, ...replay, "--wait", ...at]),
+    step(["thread", "start", ".", "-", ...replay, "--wait", "--json", ...at], { stdin: "from stdin", cwd: project }),
+    step(["thread", "start", project, "in a tree", ...replay, "--worktree", "main", "--branch", "t3/made", "--title", "Tree", "--wait", ...at]),
+    step(["thread", "send", "<thread>", "again", "--wait", ...at]),
+    step(["thread", "send", "<thread>", "again", "--wait", "--json", ...at]),
+    step(["thread", "send", "<thread>", "", ...at]),
+    step(["thread", "send", "nope", "again", ...at]),
+    step(["thread", "send", " ", "again", ...at]),
+    step(["thread", "show", "<thread>", ...at]),
+    step(["thread", "show", "<thread>", "--messages", "1", ...at]),
+    step(["thread", "show", "<thread>", "--messages", "0", ...at]),
+    step(["thread", "show", "<thread>", "--json", ...at]),
+    step(["thread", "show", "nope", ...at]),
+    step(["thread", "list", ...at], { cwd: project }),
+    step(["thread", "list", "--json", ...at], { cwd: project }),
+  ];
+};
+
 export const groups = {
+  async thread(context) {
+    const s = server(context, "ts", 4930);
+    const none = await session(context, "thread-none", [step(["thread", "list", "--base-dir", "<base>"]), step(["thread", "show", "x", "--json", "--base-dir", "<base>"])])();
+    return [...none, ...(await session(context, "thread-ts", [s.start, ...threadSteps(context), s.stop])())];
+  },
+
   async pair(context) {
     const at = ["--base-dir", "<base>"];
     const steps = [
