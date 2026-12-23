@@ -96,4 +96,7 @@ export const sourceSteps: Step[] = [
   ["starred", "sourceControl.starred", (r) => ({ provider: "github", host: r.host, repository: r.scope })],
   ["app access", "sourceControl.appAccess", (r) => ({ provider: "github", host: r.host, repository: r.scope })],
   ["discovery", "server.discoverSourceControl", () => ({})],
+  ["sign in", "sourceControl.signInStart", (r) => ({ provider: "github", host: r.host })],
+  ["sign-in finishes", "sourceControl.signInWait", (r) => ({ provider: "github", host: r.host })],
+  ["cancel nothing", "sourceControl.signInCancel", (r) => ({ provider: "github", host: r.host })],
 ];

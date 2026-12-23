@@ -506,7 +506,7 @@ export const startFake = async () => {
         response.writeHead(status, { "content-type": type, "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "4900", "x-ratelimit-reset": "4000000000", "x-ratelimit-resource": url.pathname.endsWith("graphql") ? "graphql" : "core" });
         response.end(status === 204 ? undefined : out);
       };
-      const authorized = /^(token|bearer) ghp_fake/i.test(request.headers.authorization ?? "");
+      const authorized = /^(token|bearer) gh[pu]_fake/i.test(request.headers.authorization ?? "");
       const repo = hosts[host];
       if (!repo) return answer(404, { message: "Not Found" });
       if (url.pathname === "/graphql" || url.pathname === "/api/graphql") {
@@ -524,6 +524,13 @@ export const startFake = async () => {
           for (const [k, v] of Object.entries(one)) data[prefix + k] = v;
         }
         return answer(200, { data: select(sent.query, data, sent.variables ?? {}) });
+      }
+      // The app's device flow lives on the web host and posts forms.
+      if (url.pathname === "/login/device/code" || url.pathname === "/login/oauth/access_token") {
+        seen.push({ host, method: request.method!, path: url.pathname, sent: Object.fromEntries(new URLSearchParams(text)), authorized: true });
+        return url.pathname === "/login/device/code"
+          ? answer(200, { device_code: "device", user_code: "ABCD-1234", verification_uri: "https://github.com/login/device", expires_in: 900, interval: 1 })
+          : answer(200, { access_token: "ghu_fake", expires_in: 28800, refresh_token: "ghr_fake", refresh_token_expires_in: 15897600, token_type: "bearer" });
       }
       const body = text === "" ? undefined : JSON.parse(text);
       seen.push({ host, method: request.method!, path: url.pathname + url.search, sent: body ?? null, authorized });
@@ -553,7 +560,7 @@ export const startFake = async () => {
   return {
     seen,
     env: {
-      GH_TOKEN: "ghp_fake_dotcom",
+      T3CODE_FEATURE_FLAGS: "github_app_client_id=Iv1", GH_TOKEN: "ghp_fake_dotcom",
       GITHUB_TOKEN: "",
       GH_HOST: "bench.test",
       GH_ENTERPRISE_TOKEN: "ghp_fake_enterprise",
