@@ -25,6 +25,8 @@ export const target = (name: string): Target => {
     return { name, argv: [process.execPath, path.join(SERVER_DIR, "src/bin.ts")], cwd: SERVER_DIR };
   if (kind === "ts-bundle")
     return { name, argv: [process.execPath, path.join(SERVER_DIR, "dist/bin.mjs")], cwd: SERVER_DIR };
+  // `blood@/tmp/t3-before`: this binary, so two builds compare in one run.
+  if (kind.startsWith("blood@")) return { name, argv: [kind.slice(6)], cwd: os.homedir() };
   if (kind === "blood") {
     const bin = process.env.T3_BLOOD ?? "t3-blood";
     return { name, argv: bin.split(" "), cwd: os.homedir() };

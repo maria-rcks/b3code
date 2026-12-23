@@ -18,7 +18,7 @@ const { values: args } = parseArgs({
     servers: { type: "string", default: "ts-bundle,blood" },
     rounds: { type: "string", default: "3" },
     window: { type: "string", default: "20" },
-    settle: { type: "string", default: "12" },
+    settle: { type: "string", default: "25" },
     threads: { type: "string", default: "20" },
     detail: { type: "boolean", default: false },
     out: { type: "string" },
@@ -43,7 +43,8 @@ const perThread = (pid: number) => {
 };
 
 const measure = async (name: string, state: string, pid: number) => {
-  await sleep(Number(args.settle) * 1000);
+  // Only the start has much to settle; later states follow a small change.
+  await sleep(Number(args.settle) * (state === "alone" ? 1000 : 400));
   const before = perThread(pid);
   const first = sample(pid);
   const from = now();
