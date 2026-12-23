@@ -35,8 +35,10 @@ the workspace glob; packages at the top level are listed in `workspace.blood`.
 2. Export `pub bundle Live = { Thing.Live, Thing.Rpc, Thing.Http, Thing.Loops }`, leaving out what
    it does not have.
 3. Add `thing.Live,` to `Packages` in `registry.blood` and a `Dep` to `pkg/server/package.blood`.
+4. Run `node tools/weave/gen.mjs` and commit `pkg/server/weave/` with it.
 
-That is the whole wiring. The four chains work the same way: a layer wraps the one below it,
+That is the whole wiring. Run step 4 again after changing an operation of a service that another
+package uses, and after a merge that touched `pkg/server/weave/`: never resolve those files by hand. The four chains work the same way: a layer wraps the one below it,
 handles its own names and passes the rest on.
 
 | Chain | For |
@@ -70,6 +72,41 @@ with a defect naming it, and the log says so.
 
 Set a capability flag in `Contrib.capabilities` only when the feature works. Clients hide what is
 not advertised, which is the honest form of "not ported yet".
+
+## Worlds
+
+Blood compiles a layer anew for the exact layers below it and hands it their state as hidden
+arguments, one for each state field on each path. Two services that share a third carry it twice, so
+the cost of one static chain grows exponentially with its depth: with 353 layers one RPC layer took
+22,000 arguments, and the build was killed at 30 GB.
+
+So each line of `Packages` is a **world**: it is built once, on its own thread of `provide`, and
+reaches the others through **gates** (`pkg/gate`). A gate is an address in a table; behind it the
+owner answers with its own layers. The generator writes, for each service that crosses, a layer
+`…Via` with the same operations, so callers and tests see the ordinary service. A call through a gate runs on the caller's
+thread, so lanes, task scopes and cancellation are unchanged.
+
+What a package may put in `needs`:
+
+- **Its own services**, as many as it likes, but they still multiply inside the world. Prefer a few services
+  with state at the bottom over a tower of layers that each need the one before.
+- **The ground** (`Ground` in `registry.blood`: `core.*`, `store.Store`, `policy.Policy`, ...) and
+  `std.*`. These are passed directly. Adding to the ground costs every layer of every world.
+- **A service of another package.** It costs one argument. Its operations cross as values: arguments
+  and results are copied, and an operation that takes a function cannot cross.
+
+Rules that follow:
+
+- A layer that takes a name **another package lists** must say so in `list` with `out.wraps(.Method)` (or
+  `out.wraps("route")`), and pass on what does not concern it. The server otherwise goes straight
+  to the package that listed the name. The later line in the registry is asked first.
+- A `let` step may call another package only if that package's world opens first. The generator orders worlds by
+  their needs; where two need each other, the registry's order decides, and a call that comes too
+  early ends the process with the gate's number.
+- If a layer in a bundle uses a service that a later line of the registry wraps, the generator refuses: split the bundle.
+- `node tools/weave/gen.mjs --list` prints every world with what it carries and where its needs come from.
+
+Tests are not affected: they `provide` layers directly, as before.
 
 ## Commands
 
@@ -246,7 +283,7 @@ On the 8-core VM, Blood 0.0.19:
 |---|---|
 | `blood check`, nothing cached | 13 to 16 s |
 | `blood check` after an edit in `core` / in a leaf | 1.4 s / 0.1 s |
-| `blood build server.main`, nothing cached | 38 s |
+| `blood build server.main`, 16 cores | about 130 s, 8.3 GB |
 | `blood build server.main` after an edit in `core` / in a leaf | 3.9 s / 4.5 s |
 | the same with `--dev`, after an edit in a leaf | 3.0 s (7 s cold) |
 
