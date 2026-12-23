@@ -69,7 +69,10 @@ const normalizer = () => {
   const walk = (value, key) => {
     if (typeof value === "string") {
       if (key === "data" && value.length > 200) {
-        return `bytes sha256:${crypto.createHash("sha256").update(value).digest("hex").slice(0, 12)}`;
+        const hash = crypto.createHash("sha256").update(value).digest("hex").slice(0, 12);
+        // So a differing screenshot can be looked at.
+        if (process.env.E2E_DUMP) fs.writeFileSync(`${process.env.E2E_DUMP}/${hash}.png`, value, "base64");
+        return `bytes sha256:${hash}`;
       }
       return text(value);
     }
