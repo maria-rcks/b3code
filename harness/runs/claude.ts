@@ -23,8 +23,10 @@ const asked = () => fs.readFileSync(apiLog, "utf8").split("\n").filter(Boolean).
 
 const sonnet = { instanceId: "claudeAgent", model: "claude-sonnet-4-6" };
 const haiku = { instanceId: "claudeAgent", model: "claude-haiku-4-5" };
+// `BLOOD_THREADS` sizes the Blood task pool, which every live session takes a thread of.
+const extra: Record<string, string> = process.env.BLOOD_THREADS ? { BLOOD_THREADS: process.env.BLOOD_THREADS } : {};
 
-let server: Server = await start(target(name), apiPort);
+let server: Server = await start(target(name), apiPort, { env: extra });
 let rpc: Rpc;
 const connect = async () => {
   rpc = (await session(server)).rpc;
@@ -135,7 +137,7 @@ const scenarios: Record<string, () => Promise<string>> = {
     await server.stop();
     // `stop` gives the server 10 s and then kills it without waiting for the exit.
     await sleep(1500);
-    server = await start(target(name), apiPort, { root: server.root });
+    server = await start(target(name), apiPort, { root: server.root, env: extra });
     await connect();
     await turn(main, "RESUMED again, after the server restarted");
     expect("the history came back", asked().at(-1)!.sawAlpha);
@@ -219,6 +221,24 @@ const scenarios: Record<string, () => Promise<string>> = {
     const agents = flow?.workflow.agents ?? [];
     expect(`a finished workflow with two agents: ${flow?.status} ${agents.map((a: any) => a.state)}`, flow?.status === "completed" && agents.length === 2 && agents.every((a: any) => a.state === "completed"));
     return `${agents.length} agents; woke with "${summary}"`;
+  },
+  // Every live session holds a task of its own; the next thread must still get one.
+  async many() {
+    const threads: string[] = [];
+    for (let i = 0; i < 24; i++) {
+      const t = await thread();
+      threads.push(t);
+      try {
+        await turn(t, "say hello");
+      } catch (error) {
+        if (process.env.DEBUG_RUN) {
+          const { execSync } = await import("node:child_process");
+          console.log(execSync(`grep Threads /proc/${server.pid}/status; for t in /proc/${server.pid}/task/*; do echo "$(cat $t/wchan) $(cat $t/comm)"; done | sort | uniq -c; ps --ppid ${server.pid} -o pid=,args= | wc -l; ss -tnp 2>/dev/null | grep -c "pid=${server.pid},"`).toString());
+        }
+        throw new Error(`thread ${i + 1} with ${i} sessions open: ${error}`);
+      }
+    }
+    return `${threads.length} threads with a live session each`;
   },
   async background() {
     const t = await thread();
