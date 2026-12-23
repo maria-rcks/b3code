@@ -34,7 +34,7 @@ const operation = (op: string, args: any, cwd: string): Effect.Effect<any, any, 
     }
     if (op.startsWith("issues.")) {
       const tracker: any = yield* Issues.make;
-      const result = yield* tracker[op.slice(7)]({ cwd, ...args }).pipe(Effect.mapError((error: any) => ({ ...error, provider: error.tracker, tracker: undefined })));
+      const result = yield* tracker[op.slice(7)]({ cwd, ...args });
       const placed = (row: any) => ({ ...row, tracker: "gitcafe", host: args.host, scope: args.scope });
       return op === "issues.listIssues" ? { ...result, items: result.items.map(placed) } : op === "issues.getIssue" ? placed(result) : result;
     }
