@@ -79,6 +79,18 @@ const step = async (label: string, run: () => Promise<string>) => {
 };
 
 let first = "";
+if (driver === "kiro" || driver === "fx") {
+  await step("status", async () => {
+    let found: any;
+    for (const end = Date.now() + 30_000; Date.now() < end; await sleep(200)) {
+      found = (await rpc.call("server.getConfig", {})).providers.find((p: any) => p.instanceId === driver);
+      if (found?.status === "ready") break;
+    }
+    expect("status", [found?.status, found?.version, found?.auth.status], ["ready", "1.0.0", "authenticated"]);
+    expect("models", found.models.map((m: any) => m.slug), driver === "kiro" ? ["default", "claude-sonnet-5"] : ["default", "gateway:scripted", "codex:scripted", "grok:scripted"]);
+    return `ready, ${found.version}, ${found.models.length} models`;
+  });
+}
 await step("reply", async () => {
   first = await thread("full-access");
   const m = await send(first, "hello");
