@@ -1,0 +1,181 @@
+namespace orch_shell
+
+priv const AT: str = "2026-10-01T00:00:00.000Z"
+
+priv fn thread_payload(id: str, title: str, extra: str, relation: str) -> str {
+    "{\"createdBy\":\"user\",\"creationSource\":\"web\",\"id\":\"$id\",\"projectId\":\"p\",\"title\":\"$title\",\"providerInstanceId\":\"codex\",\"modelSelection\":{\"instanceId\":\"codex\",\"model\":\"m\"},\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"branch\":null,\"worktreePath\":null,\"activeProviderThreadId\":null,\"lineage\":{\"parentThreadId\":null,\"relationshipToParent\":$relation,\"rootThreadId\":\"$id\"},\"forkedFrom\":null,\"createdAt\":\"$AT\",\"updatedAt\":\"$AT\",\"archivedAt\":null$extra,\"deletedAt\":null}"
+}
+
+priv fn put_thread(mut d: db.Db, id: str, title: str, archived: bool, subagent: bool) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let payload = thread_payload(id, title, "", if subagent { "\"subagent\"" } else { "null" })
+    if archived { payload = payload.replace("\"archivedAt\":null", "\"archivedAt\":\"$AT\"") }
+    let _ = db.run(mut d, "INSERT OR REPLACE INTO orchestration_v2_projection_threads (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, archived_at, payload_json, provider_instance_id) VALUES (?, 'p', ?, 'codex', 'full-access', 'default', ?, ?, ?, ?, 'codex')", [db.text(id), db.text(title), db.text(AT), db.text(AT), if archived { db.text(AT) } else { db.null() }, db.text(payload)])?
+}
+
+/// Appends an event and returns its sequence.
+priv fn put_event(mut d: db.Db, kind: str, id: str, event_type: str, payload: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let n = db.query(mut d, "SELECT COUNT(*) FROM orchestration_events", [])?.int(0, 0)
+    db.run(mut d, "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, actor_kind, payload_json, metadata_json, application_event_version) VALUES (?, ?, ?, ?, ?, ?, 'server', ?, '{}', 2)", [db.text("event-$n"), db.text(kind), db.text(id), db.int(n), db.text(event_type), db.text(AT), db.text(payload)])?.last_rowid
+}
+
+priv fn call(input: str) -> rpc.Call needs { core.Bus } {
+    let who = core.Session { id: "s", subject: "test", method: "bearer-access-token", scopes: [] }
+    rpc.Call { method: .OrchestrationSubscribeShell, payload: input.clone(), session: who, query: "", feed: core.Bus.feed() }
+}
+
+/// `kind` and `sequence` of each frame, or its title when it carries a thread.
+priv fn told(values: Vec<str>) -> Vec<str> fails { contracts.DecodeError } {
+    let out: Vec<str> = []
+    for v in values {
+        let item: contracts.OrchestrationV2ShellStreamItem = contracts.decode(v)?
+        out.push(match item {
+            .Synchronized(_) => "synchronized"
+            .SnapshotRequired(_) => "snapshot-required"
+            .Snapshot(s) => "snapshot@${s.snapshot.snapshot_sequence} threads=${s.snapshot.threads.len()} projects=${s.snapshot.projects.len()}"
+            .ProjectUpdated(p) => "project ${p.project.id.value}@${p.sequence}"
+            .ProjectRemoved(p) => "no project ${p.project_id.value}@${p.sequence}"
+            .ThreadUpdated(t) => "thread ${t.thread.id.value} ${t.thread.title}@${t.sequence}"
+            .ThreadRemoved(t) => "no thread ${t.thread_id.value}@${t.sequence}"
+        })
+    }
+    out
+}
+
+/// Both pulls of one window, and what they sent.
+priv fn pull(c: rpc.Call) -> Vec<str> needs { Streams, Identities, store.Store, core.Bus, std.sys.Fs, std.sys.Clock } fails { contracts.DecodeError } {
+    assert core.Bus.take(c.feed).dirty
+    assert pull_shell(c) == .Open
+    core.Bus.settle(c.feed)
+    let window = core.Bus.take(c.feed)
+    assert window.values.is_empty() && window.dirty && window.settled && window.rest_ms == 50
+    assert pull_shell(c) == .Open
+    core.Bus.settle(c.feed)
+    let sent = core.Bus.take(c.feed)
+    assert !sent.dirty
+    told(sent.values)?
+}
+
+priv fn change(kind: str, id: str, event_type: str, payload: str) -> orch_read.Change needs { store.Store, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let sequence = store.write { mut d => put_event(mut d, kind, id, event_type, payload)? }?
+    orch_read.Change { sequence, thread_id: if kind == "thread" { .Some(id.clone()) } else { .None } }
+}
+
+priv fn save(id: str, title: str, archived: bool, subagent: bool) needs { store.Store, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    store.write { mut d => put_thread(mut d, id, title, archived, subagent)? }?
+}
+
+/// Folders are resolved when a test writes them down.
+priv layer Identities.Written: Identities needs { store.Store, std.sys.Fs, std.sys.Clock } {
+    fn available(_root: str) -> Identity { Identity {} }
+    fn position() -> u64 { 0 }
+    fn since(cursor: u64) -> Vec<(str, Identity)> {
+        let found = try store.read { mut d => db.query(mut d, "SELECT root FROM found ORDER BY rowid LIMIT -1 OFFSET ?", [db.int(cursor.to_i64())])? }
+        let .Ok(rows) = found else { return [] }
+        [(rows.text(i, 0), Identity { resolved: true }) for i in 0..rows.len()]
+    }
+}
+
+priv fn find_repository() needs { store.Store, core.Bus, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let _ = store.write { mut d => db.run(mut d, "INSERT INTO found (root) VALUES ('/p')", [])? }?
+    core.Bus.publish(core.Event { topic: IDENTITIES_TOPIC, json: "" })
+}
+
+test "subscribeShell sends a snapshot, then coalesced changes, and skips what a client already has" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("shell")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { store.Store.Open(dir.join("s.sqlite")?, 2), core.Bus.Live, Streams.Live, Identities.Pending } {
+            save("a", "A", false, false)?
+            save("sub", "Sub", false, true)?
+            let _ = change("thread", "a", "thread.created", "{}")?
+            let c = call("{\"requestCompletionMarker\":true}")
+            assert open_shell(c) == .Open
+            core.Bus.open(c.feed)
+            assert told(core.Bus.take(c.feed).values)? == ["snapshot@1 threads=2 projects=0", "synchronized"]
+
+            // Two changes of one thread are one frame, at the newer sequence.
+            save("a", "A2", false, false)?
+            save("b", "B", false, false)?
+            orch_read.committed([change("thread", "a", "run.created", "{}")?, change("thread", "b", "thread.created", "{}")?, change("thread", "a", "run.updated", "{}")?])
+            assert pull(c)? == ["thread b B@3", "thread a A2@4"]
+
+            // The shell did not change, so only an acknowledged command is answered.
+            orch_read.committed([change("thread", "a", "turn-item.updated", "{}")?])
+            assert pull(c)?.is_empty()
+            orch_read.committed([change("thread", "a", "thread.unpinned", "{}")?, change("thread", "a", "message.updated", "{}")?])
+            assert pull(c)? == ["thread a A2@7"]
+
+            // A subagent's transcript stays out unless it can start or end a wait for the user.
+            orch_read.committed([change("thread", "sub", "message.updated", "{}")?, change("thread", "sub", "turn-item.updated", "{\"type\":\"command_execution\"}")?])
+            assert pull(c)?.is_empty()
+            orch_read.committed([change("thread", "sub", "turn-item.updated", "{\"type\":\"secret_request\"}")?])
+            assert pull(c)? == ["thread sub Sub@10"]
+
+            // Archived and unknown threads are gone; an event type of a newer build is nothing.
+            save("b", "B", true, false)?
+            orch_read.committed([change("thread", "b", "thread.archived", "{}")?, change("thread", "ghost", "thread.deleted", "{}")?, change("thread", "a", "thread.from-the-future", "{}")?])
+            assert pull(c)? == ["no thread b@11", "no thread ghost@12"]
+
+            store.write { mut d => db.run(mut d, "INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at) VALUES ('p', 'P', '/w', '[]', ?, ?)", [db.text(AT), db.text(AT)])? }?
+            orch_read.committed([change("project", "p", "project.created", "{}")?, change("project", "q", "project.deleted", "{}")?])
+            assert pull(c)? == ["project p@14", "no project q@15"]
+        }
+    }
+}
+
+test "a resume replays what it missed, or asks for a snapshot it cannot replay" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("shell")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { store.Store.Open(dir.join("s.sqlite")?, 2), core.Bus.Live, Streams.Live, Identities.Pending } {
+            save("a", "A", false, false)?
+            for _i in 0..4 { let _ = change("thread", "a", "run.updated", "{}")? }
+            let c = call("{\"afterSequence\":2,\"requestCompletionMarker\":true}")
+            assert open_shell(c) == .Open
+            assert told(core.Bus.take(c.feed).values)? == ["thread a A@4", "synchronized"]
+            let level = call("{\"afterSequence\":4,\"requestCompletionMarker\":true}")
+            assert open_shell(level) == .Open
+            assert told(core.Bus.take(level.feed).values)? == ["synchronized"]
+            let ahead = call("{\"afterSequence\":9,\"httpSnapshotFallback\":true}")
+            assert open_shell(ahead) == rpc.Exit.void()
+            assert told(core.Bus.take(ahead.feed).values)? == ["snapshot-required"]
+            let old = call("{\"afterSequence\":9}")
+            assert open_shell(old) == .Open
+            assert told(core.Bus.take(old.feed).values)? == ["snapshot@4 threads=1 projects=0"]
+
+            // Pruning passed the cursor: events are missing, unless the cursor is at the head.
+            let _ = store.write { mut d => db.run(mut d, "INSERT OR REPLACE INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at) VALUES ('event-log-pruned-through', 1, 4, ?)", [db.text(AT)])? }?
+            assert !(reading { mut d => can_resume(mut d, 3, 4)? }?)
+            assert reading { mut d => can_resume(mut d, 4, 4)? }?
+        }
+    }
+}
+
+test "a repository found later goes out once, as projects marked with their folder" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("shell")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { store.Store.Open(dir.join("s.sqlite")?, 2), core.Bus.Live, Streams.Live, Identities.Written } {
+            let _ = store.write { mut d => db.run(mut d, "CREATE TABLE found (root TEXT NOT NULL)", [])? }?
+            for id in ["p", "q"] { let _ = store.write { mut d => db.run(mut d, "INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at) VALUES (?, 'P', ?, '[]', ?, ?)", [db.text(id), db.text("/$id"), db.text(AT), db.text(AT)])? }? }
+            let c = call("{}")
+            assert open_shell(c) == .Open
+            core.Bus.open(c.feed)
+            assert told(core.Bus.take(c.feed).values)? == ["snapshot@0 threads=0 projects=2"]
+            find_repository()?
+            find_repository()?
+            assert pull(c)? == ["snapshot@0 threads=0 projects=1"]
+            find_repository()?
+            assert pull(c)?.is_empty()
+        }
+    }
+}
+
+test "path_key compares folders as normalizeProjectPathForComparison does" {
+    assert path_key(" /home/a// ") == "/home/a" && path_key("/") == "/" && path_key("/home/A") == "/home/A"
+    assert path_key("C:/Work/Repo/") == "c:\\work\\repo" && path_key("C:\\") == "c:\\" && path_key("\\\\Host\\Share\\") == "\\\\host\\share"
+}
+
+test "resumeFrom takes the numbers JavaScript takes" {
+    assert js_integer("12") == 12 && js_integer("") == 0 && js_integer("1e3") == 1000 && js_integer("-1") == -1 && js_integer("1.5") == -1 && js_integer("x") == -1
+}
