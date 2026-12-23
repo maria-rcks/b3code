@@ -343,13 +343,24 @@ Launch gaps:
 - A cancel does not interrupt the model call that names the branch; its result is dropped.
 - `scheduled.Launcher.consume_secret` answers an error: `workflows` owns that layer.
 
-2. **Rollback**: the `provider-thread.rollback` effect (`CheckpointRollbackService.ts`), the isolation rule
-   (`CheckpointRestoreSafety.ts`), worktree recreation, the `checkpoint.rollback.fail` report. It needs a
-   provider-session rollback from orch_run: declare a service here for it.
-3. **Settlement** (`ThreadSettlementService.ts`, `PendingSettleScripts.ts`), **fork** and **context handoff /
-   provider switching** (`ThreadForkService.ts`, `ContextHandoff*.ts`, `ProviderSwitchService.ts`), **deletion
-   and cleanup** (`ThreadDeletion.ts`, `ResourceCleanupService.ts`), **thread import** (`ThreadImportService.ts`)
-   and the native history import of `AgentSessionImporter.ts` (ACP sessions).
+Rollback, settlement, fork, context handoff and provider switching, deletion, resource cleanup, thread import and
+native history import are in. `harness/lifecycle-cross.ts` runs them through `server.main` and the TypeScript server
+from the same database and repository and compares rows, files, refs and the prompts the model got.
+
+Gaps there:
+
+- Turn start does not do two recoveries of the TypeScript server: Codex refusing a stored native history, and a native
+  session found gone only when the prompt is sent (ACP agents that restart under a loaded thread).
+- A handoff's size budget takes no model window from the adapter (`getModelContextWindow`), and the prompt does not
+  carry `inlineContextLength`.
+- A turn after a server restart is not told what background work the restart cancelled.
+- A rewind on a provider instance that was turned off is accepted by both servers; no shipped provider refuses a rewind
+  by capability, so that refusal has no run.
+- `provider_replay` differs from the ACP adapter in item ids, tool output, plan status and turn token usage; a new
+  session in the same agent process also goes on in its recorded turns instead of starting over.
+- `contracts` writes `null` for a provider thread's unset `contextUsage`, `nativeMetadata`, `goal` and an empty
+  `pendingBackgroundTasks`.
+
 4. **Pull request** sync and watch reactors and `ThreadPullRequestService.ts`, `NotificationMailbox.ts`,
    `DelegatedTaskQuestionReactor.ts`, `delegated-tasks.stop`, `WorktreeBranchSync.ts`,
    **title generation** (`thread-title.generate`).

@@ -13,8 +13,8 @@ import { DatabaseSync } from "node:sqlite";
 
 import { sleep } from "./lib/clock.ts";
 import { createProject, launchThread, modelSelection, session, watchThread } from "./lib/client.ts";
-import { startFakeApi } from "./lib/fakeApi.ts";
-import { git, makeRepo, start, target, type Server } from "./lib/server.ts";
+import { startFakeApi, type FakeApi } from "./lib/fakeApi.ts";
+import { git, makeRepo, SERVER_DIR, start, target, type Server } from "./lib/server.ts";
 
 const only = process.argv.includes("--only") ? process.argv[process.argv.indexOf("--only") + 1] : undefined;
 const verbose = process.argv.includes("--verbose");
@@ -58,7 +58,7 @@ interface State {
   threads: Record<string, string>;
 }
 
-const turn = async (rpc: any, threadId: string, text: string) => {
+const turn = async (rpc: any, threadId: string, text: string, selection?: object) => {
   const watch = await watchThread(rpc, threadId);
   const messageId = randomUUID();
   await rpc.call("orchestration.dispatchCommand", {
@@ -71,6 +71,7 @@ const turn = async (rpc: any, threadId: string, text: string) => {
     createdBy: "user",
     creationSource: "web",
     dispatchMode: { type: "start_immediately" },
+    ...(selection === undefined ? {} : { modelSelection: selection }),
   });
   await watch.runDone(messageId);
   watch.interrupt?.();
@@ -97,6 +98,14 @@ const build = async (apiPort: number): Promise<State> => {
       textGenerationModelSelection: modelSelection,
       sidebarAutoSettleAfterDays: null,
       sidebarAutoSettleOnMerge: false,
+      // A free provider that cannot truncate its conversation, to switch to.
+      providerInstances: {
+        devReplay: {
+          driver: "acpRegistry",
+          displayName: "Replay (dev)",
+          config: { source: "local", commandPath: process.execPath, commandArgs: [path.join(SERVER_DIR, "scripts/dev-replay-agent.ts")] },
+        },
+      },
     }),
   );
   const server = await start(target("ts-src"), apiPort, { root: ROOT });
@@ -265,7 +274,26 @@ interface Scenario {
   /** Changes the restored state before the server starts. */
   before?: (state: State) => void;
   run: (c: Ctx) => Promise<unknown>;
+  /** Start the server once more afterwards, so its startup sweep runs with nothing pending. */
+  restart?: boolean;
 }
+
+const replay = { instanceId: "devReplay", model: "todo-list" };
+
+/** One more turn on a thread, on another provider when asked. */
+const say = async (c: Ctx, threadId: string, text: string, selection?: object) => {
+  await turn(c.rpc, threadId, text, selection);
+  await idle(1);
+};
+
+const fork = (c: Ctx, source: string, target: string) =>
+  c.dispatch("thread.fork", {
+    sourceThreadId: source,
+    targetThreadId: target,
+    sourcePoint: { type: "latest_stable" },
+    createdBy: "user",
+    creationSource: "web",
+  });
 
 const snapWorktree = (state: State, name: string) => worktreeOf(state.threads[name]!);
 
@@ -322,20 +350,133 @@ const scenarios: Scenario[] = [
     run: rollback("removed", 1),
   },
   {
+    name: "switch a thread to another provider",
+    run: async (c) => {
+      await say(c, c.state.threads.shared!, "what did we do so far?", replay);
+      return "switched";
+    },
+  },
+  {
+    name: "switch to another provider and back",
+    run: async (c) => {
+      await say(c, c.state.threads.shared!, "what did we do so far?", replay);
+      await say(c, c.state.threads.shared!, "and now? bench-run-7", modelSelection);
+      return "switched back";
+    },
+  },
+  {
+    name: "rewind a provider that cannot truncate, then go on",
+    run: async (c) => {
+      const threadId = c.state.threads.shared!;
+      await say(c, threadId, "first on the replay provider", replay);
+      await say(c, threadId, "second on the replay provider", replay);
+      const answer = await c.dispatch("checkpoint.rollback", { threadId, ...checkpointOf(threadId, 3), restoreFiles: false });
+      await idle(1);
+      await say(c, threadId, "after the rewind", replay);
+      return answer;
+    },
+  },
+  {
+    name: "a fork takes its first turn",
+    run: async (c) => {
+      const answer = await fork(c, c.state.threads.own!, "forked-thread");
+      await idle(1);
+      await say(c, "forked-thread", "carry on bench-run-8");
+      return answer;
+    },
+  },
+  {
+    name: "a fork onto another provider takes its history",
+    run: async (c) => {
+      const answer = await fork(c, c.state.threads.own!, "forked-thread");
+      await idle(1);
+      await say(c, "forked-thread", "carry on", replay);
+      await say(c, "forked-thread", "back again bench-run-9", modelSelection);
+      return answer;
+    },
+  },
+  {
+    name: "a fork merges back",
+    run: async (c) => {
+      await fork(c, c.state.threads.own!, "forked-thread");
+      await idle(1);
+      await say(c, "forked-thread", "carry on bench-run-8");
+      const answer = await c.dispatch("thread.merge_back", {
+        sourceThreadId: "forked-thread",
+        targetThreadId: c.state.threads.own,
+        sourcePoint: { type: "latest_stable" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      await idle(1);
+      await say(c, c.state.threads.own!, "use what the fork found bench-run-9");
+      return answer;
+    },
+  },
+  {
+    name: "a slash command holds the history back one turn",
+    run: async (c) => {
+      const threadId = c.state.threads.shared!;
+      await say(c, threadId, "first on the replay provider", replay);
+      await say(c, threadId, "/context", modelSelection);
+      await say(c, threadId, "now tell me bench-run-9", modelSelection);
+      return "told";
+    },
+  },
+  {
     name: "delete a worktree thread",
+    restart: true,
     run: (c) => c.dispatch("thread.delete", { threadId: c.state.threads.own }),
   },
   {
     name: "delete a root thread",
+    restart: true,
     run: (c) => c.dispatch("thread.delete", { threadId: c.state.threads.shared }),
   },
   {
     name: "delete a thread whose worktree is the user's folder",
+    restart: true,
     before: (state) =>
       exec(
         `UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.worktreePath', '${path.join(ROOT, "precious")}') WHERE thread_id = '${state.threads.own}'`,
       ),
     run: (c) => c.dispatch("thread.delete", { threadId: c.state.threads.own }),
+  },
+  {
+    name: "delete a thread whose worktree is a link to the user's folder",
+    restart: true,
+    before: (state) => {
+      const folder = snapWorktree(state, "removed");
+      git(state.project, "worktree", "remove", "--force", folder);
+      fs.symlinkSync(path.join(ROOT, "precious"), folder);
+    },
+    run: (c) => c.dispatch("thread.delete", { threadId: c.state.threads.removed }),
+  },
+  {
+    name: "delete a thread whose attachments point outside",
+    restart: true,
+    before: (state) => {
+      const folder = path.join(ROOT, "base/userdata/attachments");
+      fs.mkdirSync(path.join(folder, "nested"), { recursive: true });
+      fs.writeFileSync(path.join(folder, "own-image.png"), "png");
+      fs.writeFileSync(path.join(folder, "nested/kept.txt"), "kept");
+      fs.symlinkSync(path.join(ROOT, "precious"), path.join(folder, "link"));
+      const image = (id: string) => ({ type: "image", id, name: "a.png", mimeType: "image/png", sizeBytes: 3 });
+      const bad = ["own-image", "../../../precious/mine", path.join(ROOT, "precious/mine"), "link/mine", "nested", "..", "."];
+      exec(
+        `UPDATE orchestration_v2_projection_messages SET payload_json = json_set(payload_json, '$.attachments', json('${JSON.stringify(bad.map(image))}')) WHERE thread_id = '${state.threads.own}' AND role = 'user'`,
+      );
+    },
+    run: (c) => c.dispatch("thread.delete", { threadId: c.state.threads.own }),
+  },
+  {
+    name: "refused: the thread's provider is turned off",
+    before: () => {
+      const settings = path.join(ROOT, "base/userdata/settings.json");
+      const current = JSON.parse(fs.readFileSync(settings, "utf8"));
+      fs.writeFileSync(settings, JSON.stringify({ ...current, providers: { claudeAgent: { enabled: false } } }));
+    },
+    run: rollback("own", 1),
   },
   {
     name: "settle runs the settle script",
@@ -394,7 +535,18 @@ const scenarios: Scenario[] = [
   },
 ];
 
-const runOne = async (name: string, scenario: Scenario, state: State, apiPort: number) => {
+const runOne = async (name: string, scenario: Scenario, state: State) => {
+  // Its own fake API, so both servers' replies carry the same numbers.
+  const api: FakeApi = await startFakeApi();
+  try {
+    return await runWith(name, scenario, state, api);
+  } finally {
+    api.stop();
+  }
+};
+
+const runWith = async (name: string, scenario: Scenario, state: State, api: FakeApi) => {
+  const apiPort = api.port;
   restore();
   scenario.before?.(state);
   const server: Server = await start(target(name), apiPort, { root: ROOT });
@@ -421,8 +573,15 @@ const runOne = async (name: string, scenario: Scenario, state: State, apiPort: n
     await server.stop();
     if (verbose) console.log(server.output().slice(-3000));
   }
+  if (scenario.restart) {
+    const again: Server = await start(target(name), apiPort, { root: ROOT });
+    await sleep(8000);
+    await again.stop();
+  }
   const settled = repository(state.project);
-  return { answer: normal(String(answer)), ...settled, rows: dumped };
+  const prompts = (await api.log()).flatMap((entry: any) => (entry.prompt === undefined ? [] : [normal(entry.prompt)]));
+  const requests = (await api.log()).map((entry: any) => `agent=${entry.agent} toolResult=${entry.toolResult}`);
+  return { answer: normal(String(answer)), ...settled, prompts, requests, rows: dumped };
 };
 
 const differences = (a: any, b: any) => {
@@ -433,6 +592,8 @@ const differences = (a: any, b: any) => {
     ["refs", a.refs, b.refs],
     ["worktrees", a.worktrees, b.worktrees],
     ["status", a.status, b.status],
+    ["prompts", a.prompts, b.prompts],
+    ["requests", a.requests, b.requests],
     ...[...new Set([...Object.keys(a.rows), ...Object.keys(b.rows)])].map(
       (t) => [t, a.rows[t] ?? [], b.rows[t] ?? []] as [string, string[], string[]],
     ),
@@ -468,9 +629,10 @@ try {
   for (const scenario of scenarios) {
     if (only && !scenario.name.includes(only)) continue;
     try {
-      const ts = await runOne("ts-src", scenario, state, api.port);
-      const blood = await runOne("blood", scenario, state, api.port);
+      const ts = await runOne("ts-src", scenario, state);
+      const blood = await runOne("blood", scenario, state);
       const found = differences(ts, blood);
+      if (verbose) fs.writeFileSync(path.join(os.homedir(), "lc-result.json"), JSON.stringify({ ts, blood }));
       if (found.length) failed++;
       console.log(`${found.length ? "DIFFER" : "same  "} ${scenario.name} [${ts.answer}]`);
       for (const line of found) console.log(`  ${line}`);
