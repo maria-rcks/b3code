@@ -11,6 +11,34 @@ Tooling that treats a T3 Code server as a black box started by a command. Server
 Each is run as `<command> serve --base-dir <dir> --port <n> --host 127.0.0.1 <project>` and is ready
 when it prints `Token: <pairing credential>` and answers `/.well-known/t3/environment`.
 
+## Check your methods
+
+```sh
+harness/parity.sh <vm> --only 'vcs.*'          # about 15 s
+harness/parity.sh <vm>                         # all 274 RPC methods and the HTTP routes, about 40 s
+```
+
+Set `T3_BLOOD=/path/in/vm/t3-blood` if the binary is not on the VM's PATH. The VM needs `~/t3code`
+at the pinned commit with dependencies installed. `--verbose` prints every differing step,
+`--out <file>` writes the JSON, `--help` lists the groups.
+
+Each method ends as one of:
+
+| status | meaning |
+| --- | --- |
+| `pass` | same answer, and at least one step really succeeded on TypeScript |
+| `pass-error` | same answer, but TypeScript only ever errored here, so only the error path is proved |
+| `differ` | a step answered differently; the first difference is printed |
+| `not-implemented` | the candidate said it does not implement it |
+| `blocked` | the group stopped before reaching it, usually because setup such as creating a project failed |
+
+The `scope` column replays each payload from a session that lacks the permission and compares the
+refusal. Ids, times, ports, paths and hashes are normalized; values that describe the machine or the
+moment compare by keys and types (`shape` in the step). Errors always compare by value.
+
+Steps are in `parity/steps/`; add one beside its neighbors. Methods that would update the server,
+download software or reach the public network are only called without permission.
+
 ## Benchmark
 
 ```sh

@@ -146,7 +146,10 @@ export class Rpc {
   /** Starts a request; `done` resolves with its exit. */
   request(tag: string, payload: unknown, values?: Pending["values"]) {
     const id = String(this.nextId++);
-    const done = new Promise<Exit>((resolve) => this.pending.set(id, { values, done: resolve }));
+    const done = new Promise<Exit>((resolve) => {
+      if (this.socket.readyState === WebSocket.OPEN) this.pending.set(id, { values, done: resolve });
+      else resolve({ _tag: "Failure", cause: [{ _tag: "Die", defect: "socket closed" }] });
+    });
     this.write({ _tag: "Request", id, tag, payload, headers: [] });
     return {
       id,
