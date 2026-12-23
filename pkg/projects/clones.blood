@@ -1,0 +1,340 @@
+/// The clones in progress and what each project's page shows of them (`project/ProjectCloneTracker.ts`).
+/// They live in memory: a restart forgets them, and cloning again adopts the project left behind.
+///
+/// Covers [[Clones]], [[Clones.Live]], [[Clones.Watch]], [[CloneBook]], [[CLONES_TOPIC]].
+namespace projects
+
+/// Fires when the list changed; a stream reads the whole list again.
+pub const CLONES_TOPIC: str = "projects.clones"
+pub const CLONE_LOOP: str = "projects.clone"
+/// How long a finished clone stays in the list.
+const DONE_NS: u64 = 30_000_000_000
+
+/// Why a clone could not start.
+pub enum StartError { Host(contracts.SourceControlRepositoryError), Dispatch { message: str, why: str } }
+
+pub struct Started { pub project_id: str, pub prepared: Prepared }
+
+pub shareable service Clones {
+    /// Makes the project and starts cloning. The answer names another project when one already owned
+    /// the folder.
+    fn start(input: contracts.ProjectCloneStartInput) -> Started fails { StartError }
+    /// Stops a running clone and removes what it left. `false` when none runs.
+    fn cancel(project_id: str) -> bool
+    fn retry(project_id: str) -> bool fails { contracts.SourceControlRepositoryError }
+    /// Forgets the clone of a deleted project, stopping it first.
+    fn discard(project_id: str)
+    fn list() -> Vec<contracts.ProjectCloneSnapshot>
+    /// Why no thread may start in the project now, or `.None`. Every way to dispatch a command asks
+    /// before it creates a thread, so none starts on an empty tree.
+    fn refusal(project_id: str) -> Option<str>
+    /// One clone from start to end. The background loop calls it.
+    fn run(project_id: str)
+}
+
+/// The shared list, below [[Clones]] so that the running clone can report into it.
+pub shareable service CloneBook {
+    /// Adds the clone unless one is running for its project or folder; earlier ones are replaced.
+    fn claim(snapshot: contracts.ProjectCloneSnapshot, clone_url: str, protocol: str) -> bool
+    /// Hands the claim to the project that owns the folder.
+    fn adopt(from_id: str, to_id: str) -> bool
+    fn find(project_id: str) -> Option<Tracked>
+    fn all() -> Vec<contracts.ProjectCloneSnapshot>
+    /// Marks a clone as started. `false` when it is gone.
+    fn begin(project_id: str) -> bool
+    fn restart(project_id: str, started_at: str)
+    fn progress(project_id: str, step: Step)
+    fn stall(project_id: str)
+    fn finish(project_id: str, phase: contracts.ProjectClonePhase, error: Option<str>, ended_at: str)
+    fn ask_to_stop(project_id: str)
+    fn is_stopping(project_id: str) -> bool
+    fn remove(project_id: str)
+}
+
+pub struct Tracked {
+    pub snapshot: contracts.ProjectCloneSnapshot,
+    pub clone_url: str,
+    pub protocol: str,
+    /// A worker has it.
+    pub active: bool = false,
+    pub stopping: bool = false,
+    /// Tells one use of a project id from the next.
+    pub claim: u64 = 0,
+}
+
+priv struct Listing { items: Vec<Tracked> = [], sequence: i64 = 0, claims: u64 = 0 }
+
+priv fn copy_tracked(t: Tracked) -> Tracked {
+    Tracked { snapshot: t.snapshot.clone(), clone_url: t.clone_url.clone(), protocol: t.protocol.clone(), active: t.active, stopping: t.stopping, claim: t.claim }
+}
+
+priv fn index_of(l: Listing, id: str) -> Option<u64> {
+    for i in 0..l.items.len() { if l.items[i].snapshot.project_id.value == id { return .Some(i) } }
+    .None
+}
+
+priv fn next_sequence(mut l: Listing) -> i64 { l.sequence += 1; l.sequence }
+
+priv fn claim_entry(mut l: Listing, snapshot: contracts.ProjectCloneSnapshot, clone_url: str, protocol: str) -> bool {
+    let kept: Vec<Tracked> = []
+    for t in l.items {
+        let same = t.snapshot.project_id.value == snapshot.project_id.value || t.snapshot.destination_path == snapshot.destination_path
+        // Only a running clone owns its folder; a failed or stopped one left nothing behind.
+        if same && t.snapshot.phase is .Running { return false }
+        if !same { kept.push(copy_tracked(t)) }
+    }
+    l.claims += 1
+    let sequence = next_sequence(mut l)
+    kept.push(Tracked { snapshot: contracts.ProjectCloneSnapshot { sequence, ..snapshot.clone() }, clone_url: clone_url.clone(), protocol: protocol.clone(), claim: l.claims })
+    l.items = kept
+    true
+}
+
+priv fn adopt_entry(mut l: Listing, from_id: str, to_id: str) -> bool {
+    let .Some(at) = index_of(l, from_id) else { return false }
+    if index_of(l, to_id).is_some() { return false }
+    l.items[at].snapshot.project_id = contracts.ProjectId { value: to_id.clone() }
+    true
+}
+
+/// Replaces the snapshot at `id` with what `f` makes of it, numbered; answers whether there was one.
+priv fn change(mut l: Listing, id: str, f: (mut Tracked) -> ()) -> bool {
+    let .Some(at) = index_of(l, id) else { return false }
+    f(mut l.items[at])
+    let sequence = next_sequence(mut l)
+    l.items[at].snapshot.sequence = sequence
+    true
+}
+
+priv fn drop_entry(mut l: Listing, id: str) -> bool {
+    let .Some(at) = index_of(l, id) else { return false }
+    let _ = try l.items.remove(at)
+    true
+}
+
+priv fn stage_of(name: str) -> contracts.ProjectCloneStage {
+    match name { "counting" => .Counting, "receiving" => .Receiving, "resolving" => .Resolving, "checkout" => .Checkout, _ => .Connecting }
+}
+
+priv fn set_restarted(mut t: Tracked, started_at: str) {
+    t.stopping = false
+    t.snapshot = contracts.ProjectCloneSnapshot {
+        phase: .Running, stage: .Connecting, percent: .None, detail: .None, stalled: .Some(false), error: .None,
+        started_at: started_at.clone(), ended_at: .None, ..t.snapshot.clone()
+    }
+}
+
+priv fn set_progress(mut t: Tracked, step: Step) {
+    t.snapshot.stage = stage_of(step.stage)
+    t.snapshot.percent = step.percent
+    t.snapshot.detail = match step.detail { .Some(d) => .Some(clamp_text(d, 200)), .None => .None }
+    t.snapshot.stalled = .Some(false)
+}
+
+priv fn set_finished(mut t: Tracked, phase: contracts.ProjectClonePhase, error: Option<str>, ended_at: str) {
+    t.active = false
+    t.snapshot.phase = phase
+    t.snapshot.ended_at = .Some(ended_at.clone())
+    if phase is .Done { t.snapshot.percent = .Some(100) }
+    t.snapshot.stalled = .Some(false)
+    t.snapshot.error = match error { .Some(e) => .Some(clamp_text(e, 1000)), .None => .None }
+}
+
+priv fn set_flags(mut l: Listing, id: str, active: Option<bool>, stopping: Option<bool>) -> bool {
+    let .Some(at) = index_of(l, id) else { return false }
+    if active is .Some(on) { l.items[at].active = on }
+    if stopping is .Some(on) { l.items[at].stopping = on }
+    true
+}
+
+pub layer CloneBook.Live: CloneBook needs { core.Bus } {
+    let held: std.sync.Shared<std.sync.Mutex<Listing>> = std.sync.Shared.new_mutex<Listing>(Listing {})
+
+    fn claim(snapshot: contracts.ProjectCloneSnapshot, clone_url: str, protocol: str) -> bool {
+        std.sync.Shared.with_mutex(held, { mut l => claim_entry(mut l, snapshot, clone_url, protocol) })
+    }
+    fn adopt(from_id: str, to_id: str) -> bool { std.sync.Shared.with_mutex(held, { mut l => adopt_entry(mut l, from_id, to_id) }) }
+    fn find(project_id: str) -> Option<Tracked> {
+        std.sync.Shared.with_mutex(held, { mut l => match index_of(l, project_id) { .Some(at) => .Some(copy_tracked(l.items[at])), .None => .None } })
+    }
+    fn all() -> Vec<contracts.ProjectCloneSnapshot> { std.sync.Shared.with_mutex(held, { mut l => [t.snapshot.clone() for t in l.items] }) }
+    fn begin(project_id: str) -> bool {
+        let there = std.sync.Shared.with_mutex(held, { mut l => set_flags(mut l, project_id, .Some(true), .None) })
+        tell(there)
+        there
+    }
+    fn restart(project_id: str, started_at: str) { tell(std.sync.Shared.with_mutex(held, { mut l => change(mut l, project_id) { mut t => set_restarted(mut t, started_at) } })) }
+    fn progress(project_id: str, step: Step) { tell(std.sync.Shared.with_mutex(held, { mut l => change(mut l, project_id) { mut t => set_progress(mut t, step) } })) }
+    fn stall(project_id: str) { tell(std.sync.Shared.with_mutex(held, { mut l => change(mut l, project_id) { mut t => t.snapshot.stalled = .Some(true) } })) }
+    fn finish(project_id: str, phase: contracts.ProjectClonePhase, error: Option<str>, ended_at: str) {
+        tell(std.sync.Shared.with_mutex(held, { mut l => change(mut l, project_id) { mut t => set_finished(mut t, phase, error, ended_at) } }))
+    }
+    fn ask_to_stop(project_id: str) { let _ = std.sync.Shared.with_mutex(held, { mut l => set_flags(mut l, project_id, .None, .Some(true)) }) }
+    fn is_stopping(project_id: str) -> bool {
+        // A clone nobody lists any more has no reason to go on.
+        std.sync.Shared.with_mutex(held, { mut l => match index_of(l, project_id) { .Some(at) => l.items[at].stopping, .None => true } })
+    }
+    fn remove(project_id: str) { tell(std.sync.Shared.with_mutex(held, { mut l => drop_entry(mut l, project_id) })) }
+}
+
+priv fn tell(changed: bool) needs { core.Bus } { if changed { core.Bus.publish(core.Event { topic: CLONES_TOPIC, json: "null" }) } }
+
+/// The running clone's reports, into the list.
+pub layer Clones.Watch: CloneWatch needs { CloneBook } {
+    fn progress(key: str, step: Step) { CloneBook.progress(key, step) }
+    fn stalled(key: str) { CloneBook.stall(key) }
+    fn is_cancelled(key: str) -> bool { CloneBook.is_stopping(key) }
+}
+
+/// Refreshing what clients see of a checkout. `vcs` answers it.
+pub shareable service Checkouts { fn refresh(cwd: str) }
+
+/// Until `vcs` is wired in, a clone's status shows with the client's next status request.
+pub layer Checkouts.Unavailable: Checkouts { fn refresh(_cwd: str) {} }
+
+// Starts, stops and retries of one folder must not cross, so they take one lock.
+const ACTIONS: str = "clones"
+
+priv fn no_claim(input: contracts.ProjectCloneStartInput) -> StartError {
+    let provider: str = if input.provider is .Some(k) { k.value.clone() } else { "unknown" }
+    .Host(repository_error("cloneRepository", provider, "A clone into this destination is already in progress."))
+}
+
+priv fn begin_clone(input: contracts.ProjectCloneStartInput) -> Started needs { CloneBook, CloneHost, Projects, core.Spawner, std.sys.Clock } fails { StartError } {
+    let id = input.project_id.value.clone()
+    let p: Prepared = match (try CloneHost.prepare(input)) {
+        .Ok(found) => Prepared { destination: found.destination.clone(), remote_url: found.remote_url.clone(), clone_url: found.clone_url.clone(), repository: found.repository.clone() }
+        .Err(e) => fail .Host(e.clone())
+    }
+    let snapshot = contracts.ProjectCloneSnapshot {
+        project_id: input.project_id.clone(), remote_url: p.remote_url.clone(), destination_path: p.destination.clone(), repository: p.repository.clone(),
+        phase: .Running, stage: .Connecting, percent: .None, detail: .None, stalled: .Some(false), error: .None,
+        started_at: core.now_iso(), ended_at: .None, sequence: 0,
+    }
+    let protocol: str = match input.protocol { .Some(.Ssh) => "ssh", .Some(.Https) => "https", _ => "auto" }
+    if !CloneBook.claim(snapshot, p.clone_url, protocol) { fail no_claim(input) }
+    // Listed before the project exists, so a racing thread or deletion sees the clone.
+    let made = try Projects.create(Creation {
+        command_id: "project-clone-create:$id", project_id: id.clone(), title: input.title.clone(), workspace_root: p.destination.clone(), create_root: true,
+    })
+    let owner: str = id.clone()
+    match made {
+        .Ok(_) => {}
+        // A failed clone's project still owns its empty folder after a restart forgot the clone.
+        .Err(.Conflict { owner_id, .. }) => {
+            if !CloneBook.adopt(id, owner_id) {
+                CloneBook.remove(id)
+                fail no_claim(input)
+            }
+            owner = owner_id.clone()
+        }
+        .Err(e) => {
+            CloneBook.remove(id)
+            fail .Dispatch { message: "Failed to create clone project.", why: e.message() }
+        }
+    }
+    let _ = CloneBook.begin(owner)
+    core.Spawner.start(CLONE_LOOP, owner)
+    Started { project_id: owner, prepared: p }
+}
+
+/// Asks the running clone to stop and waits until it has.
+priv fn stop_clone(id: str) needs { CloneBook, std.tasks.Tasks } {
+    CloneBook.ask_to_stop(id)
+    loop {
+        let .Some(t) = CloneBook.find(id) else { return }
+        if !t.active { return }
+        if (try std.tasks.sleep(std.time.millis(10))) is .Err(_) { return }
+    }
+}
+
+/// What follows a finished clone. The folder was empty when the project was made, so everything known
+/// about it is stale.
+priv fn after_clone(id: str, root: str) needs { Projects, Identities, Enrichment, Checkouts, std.Log } {
+    let _ = Identities.resolve(root, true)
+    let touch = contracts.ProjectMutationProjectUpdate { command_id: contracts.CommandId { value: "project-clone-done:$id" }, project_id: contracts.ProjectId { value: id.clone() } }
+    if (try Projects.update(touch, .None)) is .Err(e) { std.Log.warn("could not update a cloned project", [std.log.Field.Str("project", id), std.log.Field.Str("error", e.message())]) }
+    Checkouts.refresh(root)
+    Enrichment.invalidate([root.clone()])
+    Enrichment.request(root)
+}
+
+priv fn run_clone(id: str) needs { CloneBook, CloneHost, Projects, Identities, Enrichment, Checkouts, std.Log, std.tasks.Tasks, std.sys.Clock } {
+    let .Some(t) = CloneBook.find(id) else { return }
+    let p = Prepared { destination: t.snapshot.destination_path.clone(), remote_url: t.snapshot.remote_url.clone(), clone_url: t.clone_url.clone(), repository: t.snapshot.repository.clone() }
+    match CloneHost.run(id, p, t.protocol) {
+        .Cancelled => CloneBook.finish(id, .Cancelled, .None, core.now_iso())
+        .Failed { detail } => CloneBook.finish(id, .Failed, .Some(detail.clone()), core.now_iso())
+        .Done => {
+            // Done before what follows, so a late Cancel cannot remove a complete checkout.
+            CloneBook.finish(id, .Done, .None, core.now_iso())
+            after_clone(id, p.destination)
+            if (try std.tasks.sleep(std.time.nanos(DONE_NS))) is .Err(_) { return }
+            if CloneBook.find(id) is .Some(now) && now.claim == t.claim && now.snapshot.phase is .Done { CloneBook.remove(id) }
+        }
+    }
+}
+
+priv fn finish_cancel(id: str) -> bool needs { CloneBook, CloneHost, std.tasks.Tasks, std.sys.Clock } {
+    let .Some(t) = CloneBook.find(id) else { return false }
+    if !(t.snapshot.phase is .Running) || !t.active { return false }
+    stop_clone(id)
+    if CloneBook.find(id) is .Some(after) {
+        // Git finished while the stop was on its way; the checkout is complete.
+        if after.snapshot.phase is .Done { return true }
+        if after.snapshot.phase is .Running { CloneBook.finish(id, .Cancelled, .None, core.now_iso()) }
+    }
+    let _ = try CloneHost.discard(t.snapshot.destination_path)
+    true
+}
+
+priv fn begin_retry(id: str) -> bool needs { CloneBook, CloneHost, core.Spawner, std.sys.Clock } fails { contracts.SourceControlRepositoryError } {
+    let .Some(t) = CloneBook.find(id) else { return false }
+    if !(t.snapshot.phase is .Failed || t.snapshot.phase is .Cancelled) { return false }
+    CloneHost.discard(t.snapshot.destination_path)?
+    CloneBook.restart(id, core.now_iso())
+    let _ = CloneBook.begin(id)
+    core.Spawner.start(CLONE_LOOP, id)
+    true
+}
+
+priv fn forget_clone(id: str) needs { CloneBook, CloneHost, std.tasks.Tasks } {
+    let .Some(t) = CloneBook.find(id) else { return }
+    if t.active { stop_clone(id) }
+    // The project is going away, but a complete checkout is the user's.
+    if CloneBook.find(id) is .Some(after) && !(after.snapshot.phase is .Done) { let _ = try CloneHost.discard(t.snapshot.destination_path) }
+    CloneBook.remove(id)
+}
+
+pub layer Clones.Live: Clones needs { CloneBook, CloneHost, Projects, Identities, Enrichment, Checkouts, Locks, core.Spawner, std.Log, std.tasks.Tasks, std.sys.Clock } {
+    fn start(input: contracts.ProjectCloneStartInput) -> Started fails { StartError } {
+        if (try wait_for([ACTIONS])) is .Err(_) { fail .Dispatch { message: "The server is stopping.", why: "" } }
+        defer Locks.drop([ACTIONS])
+        begin_clone(input)?
+    }
+    fn cancel(project_id: str) -> bool {
+        if (try wait_for([ACTIONS])) is .Err(_) { return false }
+        defer Locks.drop([ACTIONS])
+        finish_cancel(project_id)
+    }
+    fn retry(project_id: str) -> bool fails { contracts.SourceControlRepositoryError } {
+        if (try wait_for([ACTIONS])) is .Err(_) { return false }
+        defer Locks.drop([ACTIONS])
+        begin_retry(project_id)?
+    }
+    fn discard(project_id: str) {
+        if (try wait_for([ACTIONS])) is .Err(_) { return }
+        defer Locks.drop([ACTIONS])
+        forget_clone(project_id)
+    }
+    fn list() -> Vec<contracts.ProjectCloneSnapshot> { CloneBook.all() }
+    fn refusal(project_id: str) -> Option<str> {
+        let .Some(t) = CloneBook.find(project_id) else { return .None }
+        match t.snapshot.phase {
+            .Done => .None
+            .Running => .Some("The repository is still being cloned.")
+            _ => .Some("The repository was not cloned. Retry the clone first.")
+        }
+    }
+    fn run(project_id: str) { run_clone(project_id) }
+}
