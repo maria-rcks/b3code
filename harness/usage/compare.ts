@@ -5,6 +5,7 @@ import * as assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import { exchange, Rpc } from "../lib/rpc.ts";
 import { start, target, type Server } from "../lib/server.ts";
@@ -83,7 +84,8 @@ interface Asked {
 }
 
 /** What may differ between two servers, or between two moments. */
-const settled = (answer: any) => {
+const settled = (raw: any, side: Side) => {
+  const answer = JSON.parse(JSON.stringify(raw ?? null).replaceAll(side.root, "ROOT"));
   if (answer?.buckets === undefined) return answer;
   const { readAt: _a, scanDurationMs: _b, ...rest } = answer;
   return { ...rest, pricing: { ...rest.pricing, fetchedAt: rest.pricing.fetchedAt === null ? null : "set" } };
@@ -186,6 +188,50 @@ if (!quick) {
   }
   for (const file of [claude[42], claude[43], codex[42]]) if (file) fs.rmSync(file);
   for (const side of sides) await phase(side, "grown", list.slice(0, 14).filter((_, i) => i !== 1), "grown");
+  // This server ran some of the turns whose rollouts do not name a tier, so it can say.
+  const turns: { session: string; turn: string; model: string }[] = [];
+  for (const file of codex.filter((f) => fs.existsSync(f)).slice(0, 200)) {
+    let session = "";
+    for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+      if (!line.includes('"session_meta"') && !line.includes('"turn_context"')) continue;
+      try {
+        const { type, payload } = JSON.parse(line);
+        if (type === "session_meta" && session === "") session = payload.id;
+        if (type === "turn_context" && payload.turn_id && payload.model) turns.push({ session, turn: payload.turn_id, model: payload.model });
+      } catch {}
+    }
+  }
+  for (const side of sides) {
+    const db = new DatabaseSync(path.join(side.root, "base/userdata/statev2.sqlite"));
+    const insert = (table: string, row: Record<string, string | number | null>) => db.prepare(`INSERT INTO ${table} (${Object.keys(row).join(", ")}) VALUES (${Object.keys(row).map(() => "?").join(", ")})`).run(...Object.values(row));
+    db.exec("PRAGMA foreign_keys = OFF; BEGIN");
+    for (const [n, { session, turn, model }] of turns.entries()) {
+      if (n % 3 === 0) continue;
+      const tier = [["serviceTier", "priority"], ["serviceTier", "ultrafast"], ["fastMode", true], ["serviceTier", "default"], ["serviceTier", "odd"], undefined][n % 6];
+      const selection = { instanceId: "codex", model: n % 11 === 0 ? "another-model" : model, options: tier ? [{ id: tier[0], value: tier[1] }] : [] };
+      const run = { id: `run-u${n}`, activeAttemptId: `attempt-u${n}`, status: "running", modelSelection: selection };
+      insert("orchestration_v2_projection_run_attempts", { attempt_id: `attempt-u${n}`, thread_id: `thread-u${n}`, run_id: run.id, attempt_ordinal: 1, root_node_id: `node-u${n}`, provider: "codex", provider_thread_id: `pt-u${n}`, provider_turn_id: `turn-u${n}`, status: "completed", payload_json: JSON.stringify({ nativeThreadId: n % 13 === 0 ? "elsewhere" : session }) });
+      insert("orchestration_v2_projection_provider_turns", { provider_turn_id: `turn-u${n}`, thread_id: `thread-u${n}`, provider_thread_id: `pt-u${n}`, node_id: `node-u${n}`, run_attempt_id: `attempt-u${n}`, ordinal: 1, status: "completed", payload_json: JSON.stringify({ nativeTurnRef: { driver: "codex", nativeId: turn, strength: "strong" } }) });
+      const later = { ...run, modelSelection: { ...selection, options: [{ id: "serviceTier", value: "ultrafast" }] } };
+      for (const [index, payload] of [{ ...later, activeAttemptId: "earlier" }, { ...later, status: "queued" }, run, later].entries())
+        insert("orchestration_events", { event_id: `event-u${n}-${index}`, aggregate_kind: "thread", stream_id: `thread-u${n}`, stream_version: index + 1, event_type: "run.updated", occurred_at: "2026-08-01T10:00:00Z", actor_kind: "system", metadata_json: "{}", application_event_version: 2, payload_json: JSON.stringify(payload) });
+    }
+    db.exec("COMMIT");
+    db.close();
+  }
+  for (const side of sides) await phase(side, "known tiers", [list[2]!, list[0]!, list[3]!], "tiers");
+  // The database forgets and the files are written again: what was found out stays.
+  for (const side of sides) {
+    const db = new DatabaseSync(path.join(side.root, "base/userdata/statev2.sqlite"));
+    db.exec("DELETE FROM orchestration_v2_projection_provider_turns WHERE provider_turn_id LIKE 'turn-u%'");
+    db.close();
+  }
+  for (const file of codex.slice(60, 120)) {
+    if (!fs.existsSync(file)) continue;
+    fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(/\n[^\n]*\n?$/, "\n"));
+    touch(file, now + 1000);
+  }
+  for (const side of sides) await phase(side, "forgotten tiers", [list[0]!, list[2]!], "forgot");
   // A server reads the other one's cache file and answers the same.
   if (sides.length === 2) {
     const [a, b] = sides as [Side, Side];
@@ -214,8 +260,8 @@ if (left && right) {
   for (const label of Object.keys(left.phases)) {
     for (const [i, asked] of left.phases[label]!.entries()) {
       const other = right.phases[label]![i]!;
-      const a = settled(asked.answer);
-      const b = settled(other.answer);
+      const a = settled(asked.answer, left);
+      const b = settled(other.answer, right);
       const found = firstDifference(a, b, "");
       if (found) differ++;
       else assert.deepEqual(b, a);
@@ -224,7 +270,8 @@ if (left && right) {
     }
   }
   const compared = Object.values(left.phases).reduce((n, l) => n + l.length, 0);
-  console.log(`${compared} answers compared, ${differ} differ`);
+  const fast = Object.entries(left.phases).map(([label, l]) => `${label} ${l.flatMap((x) => x.answer?.buckets ?? []).reduce((n: number, b: any) => n + (b.fastCostUsd ?? 0) + (b.ultrafastCostUsd ?? 0), 0).toFixed(2)}`);
+  console.log(`${compared} answers compared, ${differ} differ; fast and ultrafast USD: ${fast.join(", ")}`);
 }
 const facts = [...new Set(sides.flatMap((s) => Object.keys(s.facts)))];
 for (const fact of facts) console.log(`${fact.padEnd(24)} ${sides.map((s) => `${s.name} ${(s.facts[fact] ?? NaN).toFixed(1).padStart(9)}`).join("   ")}`);
