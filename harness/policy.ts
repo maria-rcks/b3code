@@ -85,7 +85,7 @@ const observe = async (server: Target, scenario: Scenario) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "t3p-"));
   const port = await freePort();
   const at = (...parts: string[]) => path.join(root, ...parts);
-  for (const dir of ["base/userdata", "home", "bin", "project"]) fs.mkdirSync(at(dir), { recursive: true });
+  for (const dir of ["base/userdata", "home", "bin", "project", "work"]) fs.mkdirSync(at(dir), { recursive: true });
   const policyPath = at("policy.json");
   if (scenario.policy !== undefined) {
     fs.writeFileSync(policyPath, typeof scenario.policy === "string" ? scenario.policy : JSON.stringify(scenario.policy));
@@ -165,6 +165,21 @@ const observe = async (server: Target, scenario: Scenario) => {
         await ask("scheduledTasks.setEnabled", { id: saved.task?.id ?? "nope", enabled: true }),
         await ask("server.prepareAcpRegistryAgent", { agentId: "no such agent" }),
       ];
+      // Commands follow the ceiling whoever sends them.
+      await ask("projects.mutate", { type: "project.create", commandId: "policy-project", projectId: "policy-project", title: "P", workspaceRoot: at("work") });
+      let sent = 0;
+      const command = async (type: string, fields: object) => {
+        const answer = await ask("orchestration.dispatchCommand", { type, commandId: `policy-${sent++}`, ...fields });
+        return answer.error === undefined ? "taken" : answer;
+      };
+      seen.threads = [];
+      for (const runtimeMode of ["approval-required", "auto-accept-edits", "full-access"])
+        (seen.threads as unknown[]).push(await command("thread.create", {
+          threadId: `t-${runtimeMode}`, projectId: "policy-project", title: "T", createdBy: "user", creationSource: "web", modelSelection: { instanceId: "claudeAgent", model: "claude-haiku-4-5" },
+          runtimeMode, interactionMode: "default", branch: null, worktreePath: null,
+        }));
+      for (const runtimeMode of ["auto-accept-edits", "full-access"])
+        (seen.threads as unknown[]).push(await command("thread.runtime-mode.set", { threadId: "t-approval-required", runtimeMode }));
       const url = saved.task?.webhook?.path as string | undefined;
       const hooks = [];
       for (const hookPath of [url, "/api/hooks/nope/token", "/api/hooks/wf-nope/token"]) {
