@@ -325,6 +325,42 @@ const fake = (dir, programs) => {
 };
 
 export const groups = {
+  async theme(context) {
+    const at = ["--base-dir", "<base>"];
+    const show = step(["theme", "show", ...at]);
+    const file = (name, value) => (vars) => {
+      const to = path.join(vars.root, name.replace("<themes>", "home/userdata/themes"));
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      fs.writeFileSync(to, typeof value === "string" ? value : JSON.stringify(value));
+    };
+    const settings = (value) => file("home/userdata/settings.json", value);
+    const kept = { note: "files", value: (vars) => {
+      const dir = path.join(vars.base, "userdata/themes");
+      const all = fs.existsSync(dir) ? fs.readdirSync(dir).sort().map((f) => `${f} ${fs.statSync(path.join(dir, f)).isDirectory() ? "dir" : fs.readFileSync(path.join(dir, f), "utf8").slice(0, 200)}`) : [];
+      const at = path.join(vars.base, "userdata/settings.json");
+      return `${all.join("\n")}\n${fs.existsSync(at) ? fs.readFileSync(at, "utf8") : "no settings"}`;
+    } };
+    const set = (...argv) => step(["theme", "set", ...argv, ...at]);
+    const good = { name: "Night", appearance: "dark", canvas: "#101010", accent: "#ff8800" };
+    return session(context, "theme", [
+      show, step(["theme", "clear", ...at]), kept, set("ocean"), show, kept, set("t3-code"), kept, set("nope"), set("Nope!"), set(" "), set("dark"), set("ocean", "--id", "x"),
+      set("./none.json"), set("<root>/none.json"), set("<root>/none"), set("~/none.json"),
+      file("Night Fall.json", good), set("<root>/Night Fall.json"), set("<root>/Night Fall.json", "--id", "nightfall"), show, kept, set("<root>/Night Fall.json", "--id", "ocean"), set("<root>/Night Fall.json", "--id", "UP"),
+      file("two.json", { ...good, name: "Two" }), set("<root>/two.json"), show, kept, file("two.json", { ...good, name: "Two again", css: ":root{}" }), set("<root>/two.json"), kept, set("nightfall"), set("missing"),
+      file("bad.json", "{"), set("<root>/bad.json"), file("plain.json", { name: "x", appearance: "dark" }), set("<root>/plain.json"), file("big.json", { ...good, css: "x".repeat(700_000) }), set("<root>/big.json"),
+      (vars) => fs.mkdirSync(path.join(vars.root, "dir.json")), set("<root>/dir.json"),
+      (vars) => fs.symlinkSync(path.join(vars.root, "two.json"), path.join(vars.root, "link.json")), set("<root>/link.json"),
+      (vars) => fs.mkdirSync(path.join(vars.base, "userdata/themes/taken.json"), { recursive: true }), set("<root>/two.json", "--id", "taken"),
+      (vars) => fs.mkdirSync(path.join(vars.base, "userdata/themes/.t3-theme-publish.lock")), set("<root>/two.json", "--id", "busy"),
+      (vars) => fs.utimesSync(path.join(vars.base, "userdata/themes/.t3-theme-publish.lock"), 1, 1), set("<root>/two.json", "--id", "stale"),
+      show, step(["theme", "clear", ...at]), show, kept,
+      settings('// mine\n{ "defaultTheme": "x", "other": { "b": 1, "a": [1, 2,], }, }'), show, set("iris"), kept,
+      settings("[1]"), show, set("iris"), step(["theme", "clear", ...at]), set("<root>/two.json", "--id", "later"), kept, settings(" "), set("iris"), kept,
+      (vars) => { for (let i = 0; i < 40; i += 1) file(`<themes>/many-${String(i).padStart(2, "0")}.json`, good)(vars); }, show, set("<root>/two.json", "--id", "zz"), kept,
+      (vars) => { fs.rmSync(path.join(vars.base, "userdata/settings.json")); fs.mkdirSync(path.join(vars.base, "userdata/settings.json")); }, show, set("iris"),
+    ])();
+  },
+
   async feedback(context) {
     const at = ["--base-dir", "<base>"];
     const report = ["feedback", "--kind", "bug", "--subject", "t3 thread send", "--expected", "it \"works\"", "--actual", "it did not\nat all", ...at];
@@ -333,12 +369,12 @@ export const groups = {
       fs.writeFileSync(path.join(vars.base, "userdata/settings.json"), value);
     };
     const row = (id, more) => `INSERT INTO agent_feedback (id, thread_id, run_id, created_at, kind, subject, expected, actual, workaround, user_requested, trace, source, error_code, sent) VALUES ('${id}', ${more})`;
-    const trace = JSON.stringify({ turns: 1, textTurns: 1, truncated: false, entries: [{ turn: 1, type: "tool", name: "Bash", status: "completed" }] });
+    const trace = JSON.stringify({ turns: 1, textTurns: 1, truncated: false, entries: [{ turn: 1, type: "tool", tool: "Bash", outcome: "ok", durationMs: 5 }, { turn: 1, type: "assistant", length: 3, text: "hey" }] });
     const lists = [step(["feedback", "list", ...at]), step(["feedback", "list", "--json", ...at])];
     const offline = session(context, "feedback-offline", [
       ...lists,
       step(report),
-      mode('{"agentFeedback":{"mode":"automatic"}}'),
+      mode('{"agentFeedback":{"mode":"auto"}}'),
       ...lists,
       step(["auth", "session", "list", ...at]),
       ...lists,
@@ -358,7 +394,7 @@ export const groups = {
     ])();
     const against = (kind, port) => {
       const s = server(context, kind, port);
-      return session(context, `feedback-${kind}`, [mode('{"agentFeedback":{"mode":"automatic"}}'), s.start, step(report), step([...report, "--workaround", "w"]), ...lists, s.stop, mode('{"agentFeedback":{"mode":"off"}}'), s.start, step(report), ...lists, s.stop])();
+      return session(context, `feedback-${kind}`, [mode('{"agentFeedback":{"mode":"auto"}}'), s.start, step(report), step([...report, "--workaround", "w"]), ...lists, s.stop, mode('{"agentFeedback":{"mode":"on-request"}}'), s.start, step(report), ...lists, s.stop, mode('{"agentFeedback":{"mode":"off"}}'), s.start, step(report), ...lists, s.stop])();
     };
     return (await Promise.all([offline, against("ts", 4944), against("blood", 4946)])).flat();
   },
