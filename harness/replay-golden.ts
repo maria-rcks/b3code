@@ -17,7 +17,11 @@ const scenarios: Array<[string, number]> = [
   ["question", 1],
   ["multi-turn", 2],
   ["command-output", 1],
+  ["bench-heavy", 1],
+  ["bench-stream", 1],
 ];
+// ONLY=a,b picks scenarios. `bench-stream` streams for many minutes, so it runs only when named.
+const only = process.env.ONLY?.split(",");
 
 const server = await start(target(name), 9, {
   settings: {
@@ -34,7 +38,7 @@ const { rpc } = await session(server);
 const projectId = await createProject(rpc, server.project);
 const result: Record<string, unknown[]> = {};
 
-for (const [model, turns] of scenarios) {
+for (const [model, turns] of scenarios.filter(([name]) => (only ? only.includes(name) : name !== "bench-stream"))) {
   const threadId = randomUUID();
   const items = new Map<string, any>();
   const runs = new Map<string, any>();
@@ -77,6 +81,8 @@ for (const [model, turns] of scenarios) {
   const answered = new Set<string>();
   for (let turn = 1; turn <= turns; turn++) {
     if (turn > 1) {
+      // A finished run is still settling for a moment; a message sent in it would be queued.
+      await sleep(1500);
       await rpc.call("orchestration.dispatchCommand", {
         type: "message.dispatch",
         commandId: randomUUID(),
@@ -92,8 +98,10 @@ for (const [model, turns] of scenarios) {
     for (let waited = 0; ; waited += 50) {
       for (const request of requests.values()) {
         if (request.status !== "pending" || answered.has(request.id)) continue;
-        answered.add(request.id);
         const question = [...items.values()].find((item) => item.type === "user_input_request");
+        // The question's item can arrive after its request; answering needs the question ids.
+        if (request.kind === "user_input" && !question) continue;
+        answered.add(request.id);
         await rpc.call("orchestration.dispatchCommand", {
           type: "runtime-request.respond",
           commandId: randomUUID(),
@@ -110,7 +118,7 @@ for (const [model, turns] of scenarios) {
       }
       const done = [...runs.values()].filter((run) => TERMINAL_RUN.has(run.status)).length;
       if (done >= turn) break;
-      if (waited > 60_000) throw new Error(`${model}: turn ${turn} never ended`);
+      if (waited > 1_500_000) throw new Error(`${model}: turn ${turn} never ended`);
       await sleep(50);
     }
   }
