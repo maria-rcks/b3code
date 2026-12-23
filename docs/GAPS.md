@@ -325,3 +325,15 @@ method is registered for any of it, so clients get the "not available" defect:
 - **Enforcement points in packages that had not landed** are listed with their call in docs/POLICY.md. Until an owner makes
   its call, that limit is not enforced: runtime mode ceiling on threads, webhook tasks, preview tunnel, T3 Connect,
   updates, worktree layout commands, unavailable provider instances.
+
+## forge_bitbucket
+
+Everything `packages/source-control-bitbucket` does is ported. What differs:
+
+- An answer that breaks off after its status line reads as "Failed to send the Bitbucket request.", where TypeScript
+  keeps the status (a cut-off 404 stays "not-found"). `forge.Net` would have to return the status with the failure.
+- When one of several parallel reads fails, the others run to their end before the failure is returned; TypeScript
+  interrupts them. The answer is the same, later by at most the slowest read.
+- A request cancelled while it waits for one of the four shared slots notices once it has the slot.
+- `sanitize_branch_fragment` (a fork's local branch name) folds accented Latin letters only. Full-width and other
+  compatibility letters become `-`, where TypeScript's NFKD makes them ASCII. It needs a Unicode table Blood's `std` lacks.

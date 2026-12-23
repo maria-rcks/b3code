@@ -1,0 +1,293 @@
+/// One authenticated request to Bitbucket: the credential, the shared slots, the pause a 429 starts and
+/// what counts as a trusted URL (`BitbucketApi.ts`).
+///
+/// Covers [[Api]], [[ApiError]], [[Ask]].
+namespace forge_bitbucket
+
+pub const KIND: str = "bitbucket"
+const PUBLIC_HOST: str = "bitbucket.org"
+const DEFAULT_BASE_URL: str = "https://api.bitbucket.org/2.0"
+const TIMEOUT_MS: u64 = 30_000
+const MAX_BYTES: u64 = 8_388_608
+const MAX_REDIRECTS: u64 = 3
+/// `fetch` follows this many itself, without the credential once the origin changes.
+const FETCH_REDIRECTS: u64 = 20
+/// A sweep over many branches would otherwise reach Bitbucket as one burst.
+const CONCURRENCY: u64 = 4
+
+@derive(Eq, Show)
+pub enum ApiError {
+    /// A response-supplied URL that could leak the credential. Host only: a signed query is one too.
+    Untrusted { host: str }
+    Locator
+    Request
+    Response { status: u16, retry_at: Option<i64> }
+    /// The body is not the JSON the schema asks for.
+    Decode
+    /// The same, from an endpoint read as text first.
+    Unreadable { operation: str }
+    NoRemote { cwd: str }
+    Remotes { cwd: str }
+    BodyFile { file: str }
+    Checkout
+    Paused { provider: str, host: str, retry_at: i64 }
+    Secret { message: str }
+    NoViewer
+    BadRepository
+    BadCommit
+}
+
+pub fn ApiError.detail(e: ApiError) -> str {
+    match e {
+        .Untrusted { host } => "The response pointed at $host, outside the configured Bitbucket.",
+        .Locator => LOCATOR_DETAIL,
+        .Request => "Failed to send the Bitbucket request.",
+        .Response { status, .. } => "Bitbucket returned HTTP $status.",
+        .Decode => "Bitbucket returned invalid JSON for the requested resource.",
+        .Unreadable { operation } => "Bitbucket returned an unreadable $operation response.",
+        .NoRemote { cwd } => "No Bitbucket repository remote was detected for $cwd.",
+        .Remotes { cwd } => "Failed to list remotes for $cwd.",
+        .BodyFile { file } => "Failed to read pull request body file $file.",
+        .Checkout => "Failed to check out the Bitbucket pull request.",
+        .Paused { provider, host, .. } => "$provider requests to $host are paused until the rate limit resets.",
+        .Secret { message } => message.clone(),
+        .NoViewer => "Bitbucket returned no account name for the configured credentials.",
+        .BadRepository => "A Bitbucket repository is addressed as workspace/repository.",
+        .BadCommit => "The named commit was not a commit sha.",
+    }
+}
+
+pub const LOCATOR_DETAIL: str = "Bitbucket repositories must be specified as workspace/repository."
+
+pub struct Ask {
+    pub method: str = "GET",
+    /// A path under the API, or a whole URL Bitbucket gave.
+    pub url: str,
+    /// JSON; "" sends none.
+    pub body: str = "",
+    /// Asks for JSON, as the schema-decoded calls do.
+    pub accept_json: bool = false,
+    pub max_bytes: u64 = MAX_BYTES,
+}
+
+pub struct Answer { pub text: str, pub truncated: bool = false }
+
+pub enum Credential {
+    Nothing
+    Bearer { token: str }
+    Basic { email: str, token: str }
+}
+
+pub shareable service Api {
+    fn send(ctx: forge.Ctx, ask: Ask) -> Answer fails { ApiError }
+    /// The stored credential, or the environment's. Read on every call: it can change while the server runs.
+    fn credential() -> Credential fails { ApiError }
+    /// Whether the API in use answers for `host`: Server and Data Center need an explicit base URL.
+    fn serves(host: str) -> bool
+}
+
+pub layer Api.Live: Api needs { core.Config, forge.Net, forge.Settings, forge.RateLimit, std.sys.Clock } {
+    let slots: std.sync.Shared<std.sync.Semaphore> = std.sync.Shared.new(std.sync.Semaphore.new(CONCURRENCY))
+
+    fn send(ctx: forge.Ctx, ask: Ask) -> Answer fails { ApiError } {
+        let answer = std.sync.Shared.with(slots) { s => in_slot(s, ctx, ask) }
+        match answer { .Ok(a) => a.clone(), .Err(e) => fail e.clone() }
+    }
+    fn credential() -> Credential fails { ApiError } { read_credential()? }
+    fn serves(host: str) -> bool {
+        core.Config.env("T3CODE_BITBUCKET_API_BASE_URL").is_some() || host == PUBLIC_HOST || host.ends_with(".$PUBLIC_HOST")
+    }
+}
+
+/// Holds one of the shared slots for the whole request.
+priv fn in_slot(slots: std.sync.Semaphore, ctx: forge.Ctx, ask: Ask) -> Result<Answer, ApiError> needs { core.Config, forge.Net, forge.Settings, forge.RateLimit, std.sys.Clock } {
+    slots.acquire(1)
+    let answer = try throttled(ctx, ask)
+    slots.release(1)
+    answer
+}
+
+// Credentials
+
+/// A value that cannot be a header could come back in an error that quotes it; treat it as unset.
+priv fn header_safe(value: str) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..value.len() { if value.byte(i) < 0x21 || value.byte(i) > 0x7E { return false } }
+    true
+}
+
+priv fn usable(access: str, email: str, token: str) -> Credential {
+    if header_safe(access) { return .Bearer { token: access.clone() } }
+    if header_safe(email) && header_safe(token) { return .Basic { email: email.clone(), token: token.clone() } }
+    .Nothing
+}
+
+priv fn unresolved(reference: std.json.Value) -> ApiError needs { forge.Settings } {
+    let provider = forge.jtext(reference, "provider")
+    let label = provider.clone()
+    if (try forge.Settings.server()) is .Ok(s) {
+        let all = forge.parse_json(contracts.encode(s)) ?? .Null
+        let named = forge.jpath(all, "secretProviders")
+        let shown: str = forge.jtext(forge.jget(named, provider), "label").trim()
+        if !shown.is_empty() { label = shown }
+    }
+    .Secret { message: "Could not read the credential from the secret provider \"$label\". Unlock or fix it in Settings, then try again." }
+}
+
+/// `requireSettingsSecretLiteral`. A reference its provider could not read must not pass for a missing
+/// token, or the environment's account would be used in its place.
+priv fn secret(value: std.json.Value) -> str needs { forge.Settings } fails { ApiError } {
+    if value is .Str { value: text } { return text.trim() }
+    if !(value is .Object { .. }) { return "" }
+    let written = value.encode()
+    match (try forge.Settings.secret(written)) {
+        .Ok(found) => if found == written { fail unresolved(value) } else { found.clone() },
+        .Err(_) => fail unresolved(value),
+    }
+}
+
+/// `readSourceControlHostSettings`: one field of the wrong shape leaves every field unset.
+priv fn valid_settings(entry: std.json.Value) -> bool {
+    for key in ["accessToken", "email", "apiToken"] {
+        if entry.get_view(key) is .Some(v) {
+            let reference = key != "email" && v is .Object { .. } && forge.jstr_at(v, "provider").is_some() && forge.jstr_at(v, "reference").is_some()
+            if !(v is .Str { .. }) && !reference { return false }
+        }
+    }
+    true
+}
+
+priv fn read_credential() -> Credential needs { core.Config, forge.Settings } fails { ApiError } {
+    let entry = forge.jobj()
+    let host = forge.Settings.host(KIND)
+    for key in ["accessToken", "email", "apiToken"] {
+        if host.raw.lookup(key) is .Some(found) { entry.v(key, forge.parse_json(found.text) ?? .Null) }
+    }
+    let saved = entry.done()
+    if !valid_settings(saved) { saved = forge.jobj().done() }
+    let access = secret(forge.jget(saved, "accessToken"))?
+    let token: str = if header_safe(access) { "" } else { secret(forge.jget(saved, "apiToken"))? }
+    let stored = usable(access, forge.jtext(saved, "email").trim(), token)
+    if stored is .Nothing {
+        usable(
+            core.Config.env("T3CODE_BITBUCKET_ACCESS_TOKEN") ?? "",
+            core.Config.env("T3CODE_BITBUCKET_EMAIL") ?? "",
+            core.Config.env("T3CODE_BITBUCKET_API_TOKEN") ?? "",
+        )
+    } else { stored }
+}
+
+// Requests
+
+/// Background reads fail at once while paused. A write or an interactive read has a user waiting on it,
+/// so it still goes out.
+priv fn throttled(ctx: forge.Ctx, ask: Ask) -> Answer needs { core.Config, forge.Net, forge.Settings, forge.RateLimit, std.sys.Clock } fails { ApiError } {
+    // The host PullRequestService keys its own backoff under, so both share one pause.
+    let key = forge.RateKey { provider: KIND, host: PUBLIC_HOST, scope: ctx.credential_scope.clone() }
+    let lease: u64 = match (try forge.RateLimit.check(key, ctx.interactive || ask.method != "GET")) {
+        .Ok(n) => n,
+        .Err(p) => fail .Paused { provider: p.provider.clone(), host: p.host.clone(), retry_at: p.retry_at },
+    }
+    match (try exchange(ctx, ask)) {
+        .Ok(answer) => {
+            forge.RateLimit.record_success(key, lease)
+            answer.clone()
+        }
+        .Err(e) => {
+            if e is .Response { status, retry_at } && status == 429 { forge.RateLimit.record_rate_limit(key, lease, retry_at) }
+            fail e.clone()
+        }
+    }
+}
+
+priv fn base_url() -> str needs { core.Config } {
+    forge.trim_slashes_end(core.Config.env("T3CODE_BITBUCKET_API_BASE_URL") ?? DEFAULT_BASE_URL)
+}
+
+/// What `new URL(url)` escapes in a path and in a query.
+priv fn escaped(text: str, also: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let digits: str = "0123456789ABCDEF"
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let bad = c <= 0x20 || c >= 0x7F
+        for k in 0..also.len() { if also.byte(k) == c { bad = true } }
+        if bad {
+            out.push_byte('%')
+            out.push_byte(digits.byte((c / 16).to_u64()))
+            out.push_byte(digits.byte((c % 16).to_u64()))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// The URL to ask, or the host it wrongly names.
+priv fn trusted(url: str) -> str needs { core.Config } fails { ApiError } {
+    let base = base_url()
+    let absolute = url.starts_with("http://") || url.starts_with("https://")
+    let target: forge.Url = match forge.parse_url(if absolute { url } else { "$base$url" }) {
+        .Some(u) => u.clone(),
+        .None => fail if absolute { ApiError.Untrusted { host: "an unreadable url" } } else { ApiError.Request },
+    }
+    if absolute {
+        let home: str = match forge.parse_url(base) { .Some(b) => b.origin(), .None => "" }
+        if target.origin() != home { fail .Untrusted { host: target.origin() } }
+    }
+    target.path = escaped(target.path, "\"<>`{}^")
+    target.query = escaped(target.query, "\"<>'")
+    target.fragment = ""
+    target.href()
+}
+
+/// `new URL(location, url)` for the forms a redirect takes.
+priv fn resolve_location(location: str, from: str) -> str {
+    if location.contains("://") { return location.clone() }
+    let at = forge.parse_url(from) ?? return location.clone()
+    if location.starts_with("//") { return "${at.scheme}:$location" }
+    if location.starts_with("/") { return "${at.origin()}$location" }
+    let slash: u64 = at.path.rfind("/") ?? 0
+    "${at.origin()}${at.path[0..slash].clone()}/$location"
+}
+
+priv fn authorization(credential: Credential) -> Option<str> {
+    match credential {
+        .Nothing => .None,
+        .Bearer { token } => .Some("Bearer $token"),
+        .Basic { email, token } => .Some("Basic ${forge.base64(std.bytes.of_str("$email:$token").view_of())}"),
+    }
+}
+
+priv fn exchange(ctx: forge.Ctx, ask: Ask) -> Answer needs { core.Config, forge.Net, forge.Settings, std.sys.Clock } fails { ApiError } {
+    let url: str = ask.url.clone()
+    let hops: u64 = 0
+    let deadline: i64 = core.now_ms() + TIMEOUT_MS.to_i64()
+    loop {
+        let target = trusted(url)?
+        let headers: Vec<forge.Header> = []
+        if ask.accept_json { headers.push(forge.Header { name: "accept", value: "application/json" }) }
+        if !ask.body.is_empty() { headers.push(forge.Header { name: "content-type", value: "application/json" }) }
+        if authorization(read_credential()?) is .Some(value) { headers.push(forge.Header { name: "authorization", value }) }
+        // One limit for every hop: no request can answer its headers and then stall its body.
+        let left: i64 = deadline - core.now_ms()
+        if left <= 0 { fail .Request }
+        let request = forge.HttpRequest {
+            method: ask.method.clone(), url: target.clone(), headers, body: ask.body.clone(),
+            timeout_ms: left.to_u64(), max_bytes: ask.max_bytes, cancel: ctx.cancel, redirects: FETCH_REDIRECTS,
+        }
+        let response = match (try forge.Net.send(request)) { .Ok(r) => r.clone(), .Err(_) => fail .Request }
+        let status = response.status
+        if status >= 300 && status < 400 && hops < MAX_REDIRECTS && response.header("location") is .Some(location) {
+            url = resolve_location(location, target)
+            hops += 1
+            continue
+        }
+        if status < 200 || status >= 300 {
+            fail .Response { status, retry_at: forge.retry_at_from_header(response.header("retry-after"), core.now_ms()) }
+        }
+        // TypeScript reads a 2xx answer without a body as a failed read, even after a write that worked.
+        if status == 204 || status == 205 { fail .Response { status, retry_at: .None } }
+        return Answer { text: std.text.from_utf8_lossy(response.body.view_of()), truncated: response.truncated }
+    }
+}
