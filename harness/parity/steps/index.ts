@@ -1,5 +1,6 @@
 import type { Side } from "../core.ts";
 import { assetGroups } from "./assets.ts";
+import { previewGroups } from "./preview.ts";
 import { forgeGroups } from "./forge.ts";
 import { httpGroups } from "./http.ts";
 import { scheduledGroups } from "./scheduled.ts";
@@ -16,6 +17,7 @@ export interface Group {
 export const groups: Group[] = [
   ...serverGroups,
   ...assetGroups,
+  ...previewGroups,
   ...workspaceGroups,
   ...forgeGroups,
   ...threadGroups,

@@ -1,0 +1,406 @@
+/// Local web servers a preview can open (`PortScanner.ts`): loopback listeners started by a
+/// thread's agent or terminal, and configured URLs that answer with a page. Linux only: it reads
+/// `/proc`.
+///
+/// Covers [[Ports]], [[Ports.Live]], [[Server]], [[parse_listeners]], [[stoppable_group]],
+/// [[StopError]], [[ProcessRow]].
+namespace preview
+
+const FD_BUDGET: u64 = 50_000
+const PROBE_CACHE_MS: i64 = 15_000
+const SCAN_REUSE_MS: i64 = 1_000
+const STOP_GRACE_MS: i64 = 3_000
+const AGENT_THREAD_ENV: str = "T3CODE_THREAD_ID="
+const MAX_CONFIGURED: u64 = 32
+
+/// One discovered server.
+pub struct Server {
+    pub host: str,
+    pub port: u16,
+    pub url: str,
+    pub process_name: Option<str> = .None,
+    pub pid: Option<u64> = .None,
+    pub terminal: Option<(str, str)> = .None,
+    pub agent: Option<str> = .None,
+}
+
+priv fn owned(s: Server) -> bool { s.terminal.is_some() || s.agent.is_some() }
+
+priv fn copy(s: Server) -> Server {
+    Server { host: s.host.clone(), port: s.port, url: s.url.clone(), process_name: s.process_name.clone(), pid: s.pid, terminal: s.terminal.clone(), agent: s.agent.clone() }
+}
+
+@derive(Eq, Show)
+pub enum StopError {
+    NotFound
+    SharedGroup
+    SignalFailed
+}
+
+pub shareable service Ports {
+    /// What this caller sees; `configured` are the URLs it asks about.
+    fn scan(configured: [str]) -> Vec<Server>
+    fn stop(pid: u64, port: u16) fails { StopError }
+    /// The processes of a terminal's job: their servers belong to it.
+    fn register_terminal(thread_id: str, terminal_id: str, pids: [u64])
+}
+
+// ─── /proc ──────────────────────────────────────────────────────────────
+
+priv fn hex_value(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 8 { return .None }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() } else if b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 } else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else { return .None }
+        n = n * 16 + d
+    }
+    .Some(n)
+}
+
+/// Loopback or wildcard, as `/proc/net/tcp*` prints addresses.
+priv fn local_address(hex: str) -> bool {
+    if hex.len() == 8 { return hex == "00000000" || hex == "0100007F" }
+    if hex.len() != 32 { return false }
+    if hex == "00000000000000000000000000000000" || hex == "00000000000000000000000001000000" { return true }
+    hex.starts_with("0000000000000000FFFF0000") && local_address(hex[24..32].clone())
+}
+
+/// `(port, socket inode)` of each local listener in one table.
+pub fn parse_listeners(table: str, mut out: Vec<(u16, str)>) {
+    let first = true
+    for line in table.split("\n") {
+        if first { first = false; continue }
+        let fields: Vec<str> = []
+        for f in line.split(" ") { if !f.is_empty() { fields.push(f.clone()) } }
+        if fields.len() < 10 || fields[3] != "0A" { continue }
+        let address: str = fields[1].clone()
+        let .Ok(colon) = try address.find(":") else { continue }
+        if !local_address(address[0..colon].clone()) { continue }
+        let .Some(port) = hex_value(address[colon + 1..address.len()].clone()) else { continue }
+        if port == 0 || port >= 65536 { continue }
+        out.push((port.to_u16(), fields[9].clone()))
+    }
+}
+
+/// `/proc` files report no size, so they are read until they end.
+priv fn proc_text(path: str) -> str needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .ReadNonBlock) else { return "" }
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    while into.len() < 4_194_304 {
+        let got: Option<u64> = (try std.sys.Fs.read_some(fd, mut into)).ok()
+        match got { .Some(n) => if n == 0 { break }, .None => break }
+    }
+    let _ = try std.sys.Fs.close(move fd)
+    std.text.from_utf8_lossy(into.view_of())
+}
+
+priv fn is_pid(name: str) -> bool {
+    for i in 0..name.len() { if name.byte(i) < '0' || name.byte(i) > '9' { return false } }
+    !name.is_empty()
+}
+
+priv struct Owner { pid: u64, name: Option<str> }
+
+/// Which process holds each socket, by walking `/proc/<pid>/fd`.
+priv fn socket_owners(wanted: Vec<str>) -> Map<str, Owner> needs { std.sys.Fs } {
+    let owners: Map<str, Owner> = Map.new()
+    let .Ok(entries) = try std.sys.Fs.list("/proc") else { return owners }
+    let budget = FD_BUDGET
+    for entry in entries {
+        if owners.len() >= wanted.len() || budget == 0 { break }
+        let pid_text: str = entry.name.clone()
+        if !is_pid(pid_text) { continue }
+        let .Ok(fds) = try std.sys.Fs.list("/proc/$pid_text/fd") else { continue }
+        for fd in fds {
+            if budget == 0 { break }
+            budget -= 1
+            let .Ok(link) = try std.sys.Fs.read_link("/proc/$pid_text/fd/${fd.name}") else { continue }
+            if !link.starts_with("socket:[") { continue }
+            let inode: str = link[8..link.len() - 1].clone()
+            if !wanted.contains(inode) || owners.contains(inode) { continue }
+            let comm: str = proc_text("/proc/$pid_text/comm").trim().clone()
+            let parsed: Option<u64> = try std.num.parse_u64(pid_text)
+            let .Some(pid) = parsed else { continue }
+            owners.insert(inode, Owner { pid, name: if comm.is_empty() { .None } else { .Some(comm) } })
+        }
+    }
+    owners
+}
+
+pub struct ProcessRow { pub pid: u64, pub ppid: u64, pub pgid: u64 }
+
+/// `/proc/<pid>/stat`, whose command field can hold spaces.
+priv fn stat_row(pid: u64, stat: str) -> Option<ProcessRow> {
+    let at = stat.len()
+    while at > 0 && stat.byte(at - 1) != ')' { at -= 1 }
+    if at == 0 { return .None }
+    let fields = stat[at..stat.len()].trim().split(" ")
+    if fields.len() < 3 { return .None }
+    let ppid: Option<u64> = try std.num.parse_u64(fields[1])
+    let pgid: Option<u64> = try std.num.parse_u64(fields[2])
+    match (ppid, pgid) { (.Some(p), .Some(g)) => .Some(ProcessRow { pid, ppid: p, pgid: g }), _ => .None }
+}
+
+priv fn process_table() -> Map<u64, ProcessRow> needs { std.sys.Fs } {
+    let table: Map<u64, ProcessRow> = Map.new()
+    let .Ok(entries) = try std.sys.Fs.list("/proc") else { return table }
+    for entry in entries {
+        if !is_pid(entry.name) { continue }
+        let found: Option<u64> = try std.num.parse_u64(entry.name)
+        let .Some(pid) = found else { continue }
+        if stat_row(pid, proc_text("/proc/$pid/stat")) is .Some(row) { table.insert(pid, ProcessRow { pid: row.pid, ppid: row.ppid, pgid: row.pgid }) }
+    }
+    table
+}
+
+/// The group stopping `pid` signals. `.None` when it also holds this server, one of its direct
+/// children (agent CLIs, terminal shells) or one of its ancestors.
+pub fn stoppable_group(table: Map<u64, ProcessRow>, pid: u64, server: u64) -> Option<u64> {
+    let .Some(row) = table.get_view(pid) else { return .None }
+    let group = row.pgid
+    if group <= 1 { return .None }
+    let guarded: Vec<u64> = [server]
+    let at = server
+    loop {
+        let .Some(one) = table.get_view(at) else { break }
+        if one.ppid <= 1 || guarded.contains(one.ppid) { break }
+        guarded.push(one.ppid)
+        at = one.ppid
+    }
+    for k in table.keys() {
+        let .Some(other) = table.get_view(k) else { continue }
+        if other.pgid == group && (guarded.contains(other.pid) || other.ppid == server) { return .None }
+    }
+    .Some(group)
+}
+
+/// The thread whose agent started a listener. A browser an agent drives listens only for DevTools,
+/// and an agent CLI's own ports are not servers it started.
+priv fn agent_of(pid: u64, server: u64) -> Option<str> needs { std.sys.Fs } {
+    let environ = proc_text("/proc/$pid/environ")
+    let thread: str = ""
+    for entry in environ.split("\0") {
+        if entry.starts_with(AGENT_THREAD_ENV) { thread = entry[AGENT_THREAD_ENV.len()..entry.len()].trim().clone(); break }
+    }
+    if thread.is_empty() { return .None }
+    if proc_text("/proc/$pid/cmdline").contains("--remote-debugging-port=") { return .None }
+    if stat_row(pid, proc_text("/proc/$pid/stat")) is .Some(row) && row.ppid == server { return .None }
+    .Some(thread)
+}
+
+// ─── Configured URLs ────────────────────────────────────────────────────
+
+priv struct Configured { raw: str, href: str, host: str, port: u16, probe: str }
+
+priv fn server_key(host: str, port: u16) -> str { if is_loopback_host(host) { "loopback:$port" } else { "${host}:$port" } }
+
+/// Loopback `http(s)` URLs, without duplicates.
+priv fn configured_urls(urls: [str]) -> Vec<Configured> {
+    let out: Vec<Configured> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..std.num.min(urls.len(), MAX_CONFIGURED) {
+        let raw: str = urls[i].clone()
+        if raw.len() > PREVIEW_URL_MAX { continue }
+        let .Some(u) = parse_url(raw) else { continue }
+        if u.host == "0.0.0.0" { u.host = "localhost" }
+        if !is_loopback_host(u.host) { continue }
+        let href = u.href()
+        if href.len() > PREVIEW_URL_MAX || !seen.insert(href.clone()) { continue }
+        let port: u16 = u.port ?? (if u.scheme == "http:" { 80 } else { 443 })
+        let probe: str = if href.contains("#") { href.split("#")[0].clone() } else { href.clone() }
+        out.push(Configured { raw: href.clone(), href: href.clone(), host: u.host.clone(), port, probe })
+    }
+    out
+}
+
+/// Whether a `GET` answers with a page: a redirect, or 2xx HTML. Only configured URLs are asked;
+/// HTTP bytes break the binary protocols some other listeners speak.
+priv fn is_page(url: str) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots } {
+    // Only loopback addresses are probed, over plain HTTP too.
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { ask_page(url) }
+}
+
+priv fn ask_page(url: str) -> bool needs { http.Client } {
+    let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: 1000 }).with_max_response_bytes(1_048_576)
+    let .Ok(response) = try http.Client.execute(req) else { return false }
+    let status = response.status
+    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && response.header("location").is_some() { return true }
+    if status < 200 || status >= 300 || status == 204 || status == 205 { return false }
+    let .Some(kind) = response.header("content-type") else { return false }
+    let bare: str = kind.split(";")[0].trim().clone()
+    std.text.eq_ignore_ascii_case(bare, "text/html") || std.text.eq_ignore_ascii_case(bare, "application/xhtml+xml")
+}
+
+priv struct Probe { pid: u64, page: bool, until: i64 }
+
+priv struct Scanned { at: i64 = 0, discovered: Vec<Server> = [] }
+
+priv struct Scanner {
+    terminals: Map<str, (str, str, Vec<u64>)>,
+    probes: Map<str, Probe>,
+    last: Scanned,
+}
+
+priv fn empty_scanner() -> std.sync.Shared<std.sync.Mutex<Scanner>> { std.sync.Shared.new_mutex<Scanner>(Scanner { terminals: Map.new(), probes: Map.new(), last: Scanned {} }) }
+
+priv fn terminal_owners(s: Scanner) -> Map<u64, (str, str)> {
+    let out: Map<u64, (str, str)> = Map.new()
+    s.terminals.for_each({ _, t => for p in t.2 { out.insert(p, (t.0.clone(), t.1.clone())) } })
+    out
+}
+
+/// Every local listener, with its owner when it has one.
+priv fn listeners(terminals: Map<u64, (str, str)>) -> Vec<Server> needs { std.sys.Fs, std.sys.Process } {
+    let found: Vec<(u16, str)> = []
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] { parse_listeners(proc_text(path), mut found) }
+    let inodes: Vec<str> = [f.1.clone() for f in found]
+    let owners = socket_owners(inodes)
+    let me = std.sys.Process.pid().to_u64()
+    found.sort_by({ a, b => a.0.cmp(b.0) })
+    let out: Vec<Server> = []
+    for f in found {
+        if out.len() > 0 && out[out.len() - 1].port == f.0 { continue }
+        let pid: Option<u64> = .None
+        let name: Option<str> = .None
+        let terminal: Option<(str, str)> = .None
+        let agent: Option<str> = .None
+        if owners.get_view(f.1) is .Some(owner) {
+            pid = .Some(owner.pid)
+            name = owner.name.clone()
+            terminal = terminals.get_cloned(owner.pid)
+            if terminal is .None { agent = agent_of(owner.pid, me) }
+        }
+        out.push(Server { host: "localhost", port: f.0, url: "http://localhost:${f.0}", process_name: name, pid, terminal, agent })
+    }
+    out
+}
+
+priv fn cached_probe(s: Scanner, url: str, pid: u64, now: i64) -> Option<bool> {
+    match (s.probes.get_view(url)) { .Some(p) => if p.pid == pid && p.until > now { .Some(p.page) } else { .None }, .None => .None }
+}
+
+priv fn keep_probe(mut s: Scanner, url: str, pid: u64, page: bool, now: i64) {
+    if s.probes.len() > 128 { s.probes = Map.new() }
+    s.probes.insert(url.clone(), Probe { pid, page, until: now + PROBE_CACHE_MS })
+}
+
+/// Configured pages first, at the caller's address; then owned listeners, at a configured address
+/// when one names them.
+priv fn project(discovered: Vec<Server>, urls: Vec<Configured>, pages: Set<str>) -> Vec<Server> {
+    let visible: Map<str, Server> = Map.new()
+    let first: Map<str, str> = Map.new()
+    for u in urls {
+        let k = server_key(u.host, u.port)
+        if !first.contains(k) { first.insert(k.clone(), u.href.clone()) }
+        if visible.contains(k) || !pages.contains(u.probe) { continue }
+        let server = Server { host: u.host.clone(), port: u.port, url: u.href.clone() }
+        for d in discovered { if server_key(d.host, d.port) == k { server = copy(d); server.url = u.href.clone() } }
+        visible.insert(k, server)
+    }
+    for d in discovered {
+        let k = server_key(d.host, d.port)
+        if !owned(d) || visible.contains(k) { continue }
+        let server = copy(d)
+        if first.get_cloned(k) is .Some(href) { server.url = href.clone() }
+        visible.insert(k, server)
+    }
+    let out: Vec<Server> = []
+    for k in visible.keys() { if visible.get_view(k) is .Some(s) { out.push(copy(s)) } }
+    out.sort_by({ a, b => a.port.cmp(b.port) })
+    out
+}
+
+priv fn keep_scan(mut s: Scanner, at: i64, found: Vec<Server>) {
+    s.last = Scanned { at, discovered: [copy(f) for f in found] }
+}
+
+priv fn reuse_scan(s: Scanner, now: i64) -> Option<Vec<Server>> {
+    if now - s.last.at >= SCAN_REUSE_MS { return .None }
+    .Some([copy(f) for f in s.last.discovered])
+}
+
+/// Signals each member of the group: `Process.kill` takes a single pid. `false` when none took it.
+priv fn signal_all(members: Vec<u64>, sig: i32) -> bool needs { std.sys.Process } {
+    let any = false
+    for pid in members { if (try std.sys.Process.kill(pid, sig)) is .Ok(_) { any = true } }
+    any
+}
+
+priv fn group_running(members: Vec<u64>, group: u64) -> bool needs { std.sys.Fs } {
+    for pid in members {
+        if stat_row(pid, proc_text("/proc/$pid/stat")) is .Some(row) && row.pgid == group { return true }
+    }
+    false
+}
+
+pub layer Ports.Live: Ports needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots } {
+    let state: std.sync.Shared<std.sync.Mutex<Scanner>> = empty_scanner()
+
+    fn scan(configured: [str]) -> Vec<Server> {
+        let now = core.now_ms()
+        let discovered: Vec<Server> = match (std.sync.Shared.with_mutex(state, { s => reuse_scan(s, now) })) {
+            .Some(found) => found
+            .None => {
+                let terminals = std.sync.Shared.with_mutex(state, { s => terminal_owners(s) })
+                let found = listeners(terminals)
+                std.sync.Shared.with_mutex(state, { mut s => keep_scan(mut s, now, found) })
+                found
+            }
+        }
+        let urls = configured_urls(configured)
+        let pages: Set<str> = Set.new()
+        for u in urls {
+            let pid: u64 = 0
+            for d in discovered { if d.port == u.port { pid = d.pid ?? 0 } }
+            let page: bool = match (std.sync.Shared.with_mutex(state, { s => cached_probe(s, u.probe, pid, now) })) {
+                .Some(p) => p
+                .None => {
+                    let p = is_page(u.probe)
+                    std.sync.Shared.with_mutex(state, { mut s => keep_probe(mut s, u.probe, pid, p, now) })
+                    p
+                }
+            }
+            if page { let _ = pages.insert(u.probe.clone()) }
+        }
+        project(discovered, urls, pages)
+    }
+
+    fn stop(pid: u64, port: u16) fails { StopError } {
+        // The pid comes from a client, so only a server a fresh scan attributes to a thread is signaled.
+        let terminals = std.sync.Shared.with_mutex(state, { s => terminal_owners(s) })
+        let listed = false
+        for s in listeners(terminals) { if s.pid == .Some(pid) && s.port == port && owned(s) { listed = true } }
+        if !listed { fail .NotFound }
+        let table = process_table()
+        // It exited after the scan: nothing left to stop.
+        if !table.contains(pid) { return }
+        let .Some(group) = stoppable_group(table, pid, std.sys.Process.pid().to_u64()) else { fail .SharedGroup }
+        let members: Vec<u64> = []
+        for k in table.keys() { if table.get_view(k) is .Some(row) && row.pgid == group { members.push(row.pid) } }
+        std.sync.Shared.with_mutex(state, { mut s => s.last.at = 0 })
+        if !signal_all(members, 15) {
+            if group_running(members, group) { fail .SignalFailed }
+            return
+        }
+        let deadline = core.now_ms() + STOP_GRACE_MS
+        while core.now_ms() < deadline {
+            std.sys.Clock.sleep(std.time.millis(100))
+            // A zombie still holds its group until reaped; its listener is what matters.
+            if !group_running(members, group) { return }
+        }
+        let _ = signal_all(members, std.sys.SIGKILL)
+    }
+
+    fn register_terminal(thread_id: str, terminal_id: str, pids: [u64]) {
+        let k = "$thread_id\n$terminal_id"
+        let list: Vec<u64> = [p for p in pids]
+        std.sync.Shared.with_mutex(state, { mut s =>
+            if list.is_empty() {
+                let _ = s.terminals.remove(k)
+            } else {
+                s.terminals.insert(k.clone(), (thread_id.clone(), terminal_id.clone(), list.clone()))
+            }
+        })
+    }
+}
