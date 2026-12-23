@@ -339,6 +339,9 @@ Gaps there:
   by capability, so that refusal has no run.
 - `provider_replay` differs from the ACP adapter in item ids, tool output, plan status and turn token usage; a new
   session in the same agent process also goes on in its recorded turns instead of starting over.
+- After a turn's checkpoint Blood stores no `checkpoint.capture` command receipt; TypeScript does. Claude sessions also
+  report `provider-session.updated` once less on a turn after a switch or fork.
+- `contracts` leaves out `opens` on a thread where TypeScript writes `null`.
 - `contracts` writes `null` for a provider thread's unset `contextUsage`, `nativeMetadata`, `goal` and an empty
   `pendingBackgroundTasks`.
 
