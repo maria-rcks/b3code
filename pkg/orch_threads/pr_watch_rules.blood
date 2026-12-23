@@ -1,0 +1,695 @@
+/// What a read of a watched pull request says is new, and the messages that tell the agent
+/// (`pullRequestWatch.ts`). Pure: the reactor is in pr_watch.blood.
+///
+/// Covers [[evaluate_watch]], [[WatchChange]], [[WatchReport]], [[watch_message]], [[watch_end_message]],
+/// [[combine_wakes]], [[WatchWake]].
+namespace orch_threads
+
+/// Bounds consecutive comment-only wakes to stop bot reply loops.
+pub const WATCH_WAKE_LIMIT: i64 = 10
+/// How long a head may go without any check before the agent is told none reported.
+pub const WATCH_NO_CHECKS_MS: i64 = 900_000
+const WATCH_LISTED_ITEMS: u64 = 10
+const WATCH_SNIPPET_LENGTH: u64 = 200
+
+pub enum WatchChange {
+    ChecksFailed { failed: Vec<contracts.PullRequestCheck> }
+    ChecksPassed { count: u64, required: bool }
+    ChecksFinished { passed: u64, failing: Vec<contracts.PullRequestCheck> }
+    ChecksAwaitingApproval { checks: Vec<contracts.PullRequestCheck> }
+    Remarks { remarks: Vec<contracts.PullRequestComment> }
+    NoChecks { minutes: i64 }
+    Conflicting
+    NeedsRebase
+    MergeQueueRemoved { reason: Option<str> }
+}
+
+pub struct WatchReport {
+    pub changes: Vec<WatchChange>,
+    pub next: contracts.ThreadPullRequestWatch,
+    pub exhausted: bool,
+}
+
+/// The parts of `PullRequestDetail` a watch reads.
+pub struct WatchedDetail {
+    pub state: contracts.PullRequestState,
+    pub head_sha: Option<str>,
+    pub base_branch: str,
+    pub checks: Vec<contracts.PullRequestCheck>,
+    pub mergeability: contracts.PullRequestMergeability,
+    pub rebase_required: Option<bool> = .None,
+    pub viewer: Option<str> = .None,
+    pub author: Option<contracts.IssueActor> = .None,
+    pub checks_always_report: bool = false,
+    pub removal: Option<contracts.PullRequestMergeQueueRemoval> = .None,
+    pub merge_commit_sha: Option<str> = .None,
+    pub merged_by: Option<contracts.IssueActor> = .None,
+}
+
+pub struct WatchWake {
+    pub text: str,
+    pub notification: contracts.OrchestrationV2Notification,
+    pub includes_remarks: bool = false,
+}
+
+pub fn iso_ms(text: str) -> i64 { core.parse_iso(text) catch { std.Malformed { .. } => 0 } }
+
+priv fn is_failed_check(c: contracts.PullRequestCheck) -> bool { c.status is .Failure | .Cancelled }
+priv fn check_status(c: contracts.PullRequestCheck) -> str { orch_core.wire_name(c.status) }
+
+/// A GitHub Actions job's URL extends its workflow run's URL; their names need not match.
+priv fn workflow_run_of(url: Option<str>) -> Option<str> {
+    let .Some(u) = url else { return .None }
+    let found: Option<str> = .None
+    let from: u64 = 0
+    while from < u.len() {
+        let .Ok(at) = try u.find_from("/actions/runs/", from) else { break }
+        let end = at + 14
+        while end < u.len() && std.text.is_ascii_digit(u.byte(end)) { end += 1 }
+        // The pattern is greedy: the last run segment wins.
+        if end > at + 14 { found = .Some(u[0..end].clone()) }
+        from = at + 1
+    }
+    found
+}
+
+priv fn approval_key(c: contracts.PullRequestCheck) -> str { workflow_run_of(c.url) ?? c.name.clone() }
+
+priv fn login_of(actor: Option<contracts.IssueActor>) -> Option<str> {
+    match actor { .Some(a) => .Some(a.login.clone()), .None => .None }
+}
+
+/// CodeRabbit's "review triggered" reply to a command.
+priv fn is_review_acknowledgement(remark: contracts.PullRequestComment) -> bool {
+    let .Some(login) = login_of(remark.author) else { return false }
+    let name = jstext.lower(login)
+    if name.ends_with("[bot]") { name = name[0..name.len() - 5].clone() }
+    if name != "coderabbitai" { return false }
+    let units = jstext.units(remark.body)
+    let body = if units.len() > 1000 { jstext.from_units(units.slice(0, 1000)) } else { remark.body.clone() }
+    let .Ok(marker) = try body.find("<!-- This is an auto-generated reply by CodeRabbit -->") else { return false }
+    let from = marker
+    while from < body.len() {
+        let .Ok(at) = try body.find_from("<summary>", from) else { return false }
+        if acknowledged_after(body, at + 9) { return true }
+        from = at + 1
+    }
+    false
+}
+
+priv fn skip_js_space(s: str, at: u64) -> u64 {
+    let p = at
+    while p < s.len() && (s.byte(p) == ' ' || (s.byte(p) >= 9 && s.byte(p) <= 13)) { p += 1 }
+    p
+}
+
+/// `[^\p{L}<]*Actions? performed</summary>\s*(?:<dl>\s*<dd>\s*<br>\s*)?(?:Full review|Review) triggered\.`
+priv fn acknowledged_after(s: str, at: u64) -> bool {
+    let p = at
+    loop {
+        if std.text.matches_at(s, p, "Action") { break }
+        if p >= s.len() { return false }
+        let c = s.byte(p)
+        if c == '<' || std.text.is_ascii_alpha(c) { return false }
+        p += 1
+        while p < s.len() && !s.is_char_boundary(p) { p += 1 }
+    }
+    p += 6
+    if std.text.matches_at(s, p, "s") { p += 1 }
+    if !std.text.matches_at(s, p, " performed</summary>") { return false }
+    p = skip_js_space(s, p + 20)
+    if std.text.matches_at(s, p, "<dl>") {
+        let q = skip_js_space(s, p + 4)
+        if std.text.matches_at(s, q, "<dd>") {
+            let r = skip_js_space(s, q + 4)
+            if std.text.matches_at(s, r, "<br>") { p = skip_js_space(s, r + 4) }
+        }
+    }
+    std.text.matches_at(s, p, "Full review triggered.") || std.text.matches_at(s, p, "Review triggered.")
+}
+
+priv fn names_of(checks: Vec<contracts.PullRequestCheck>) -> Vec<str> { [c.name.clone() for c in checks] }
+
+priv fn active_at(r: contracts.PullRequestComment) -> str {
+    match r.edited_at { .Some(.Some(at)) => at.clone(), _ => r.created_at.clone() }
+}
+
+priv fn name_unfinished(checks: Vec<contracts.PullRequestCheck>, name: str) -> bool {
+    let matching = false
+    for c in checks {
+        if c.name != name { continue }
+        matching = true
+        if c.status is .Pending | .ActionRequired { return true }
+    }
+    !matching
+}
+
+priv fn unique(values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in values { if !out.contains(v) { out.push(v.clone()) } }
+    out
+}
+
+/// `evaluatePullRequestWatch`.
+pub fn evaluate_watch(watch: contracts.ThreadPullRequestWatch, detail: WatchedDetail, remarks: Option<Vec<contracts.PullRequestComment>>, now: i64) -> WatchReport {
+    let changes: Vec<WatchChange> = []
+    // A read without a head says nothing about pushes, so it keeps the last known one.
+    let head_sha: Option<str> = if detail.head_sha.is_some() { detail.head_sha.clone() } else { watch.head_sha.clone() }
+    let head_moved = watch.head_sha.is_some() && head_sha != watch.head_sha
+    let checks_baseline = watch.awaiting_baseline.is_some() && !head_moved
+
+    let failed_checks: Vec<str> = if head_moved { [] } else { watch.failed_checks.clone() }
+    let passed: bool = if head_moved { false } else { watch.passed }
+    let passed_checks: Vec<str> = if head_moved { [] } else { watch.passed_checks.clone() }
+    let owed_checks: Vec<str> = if head_moved { [] } else { watch.owed_checks.clone() ?? [] }
+    let owed_before: Vec<str> = owed_checks.clone()
+    let awaiting_approval: Vec<str> = if head_moved { [] } else { watch.awaiting_approval.clone() ?? [] }
+    let approval_announced: bool = if head_moved { false } else { watch.approval_announced ?? false }
+    let awaited_known: bool = match watch.checks_awaited_since { .Some(.Some(_)) => true, _ => false }
+    let checks_pending: bool = if head_moved { false } else { watch.checks_pending ?? awaited_known }
+    // An unavailable approval read cannot establish success or that no checks exist.
+    let unread = detail.checks.any({ c => c.placeholder == .Some(true) })
+    let checks: Vec<contracts.PullRequestCheck> = [c.clone() for c in detail.checks if c.placeholder != .Some(true)]
+    let failed: Vec<contracts.PullRequestCheck> = [c.clone() for c in checks if is_failed_check(c)]
+    let awaiting: Vec<contracts.PullRequestCheck> = [c.clone() for c in checks if c.status is .ActionRequired]
+    let failed_before: Vec<str> = failed_checks.clone()
+    let newly_failed: Vec<contracts.PullRequestCheck> = [c.clone() for c in failed if !failed_before.contains(c.name)]
+    let told_failed = false
+    if checks.len() > 0 {
+        checks_pending = checks.any({ c => c.status is .Pending }) || (checks_baseline && unread && watch.checks_pending == .Some(true))
+        told_failed = newly_failed.len() > 0 && (!checks_baseline || watch.checks_pending == .Some(true))
+        if told_failed { changes.push(.ChecksFailed { failed: newly_failed.clone() }) }
+        if !approval_announced && awaiting.len() > 0 {
+            if !checks_baseline { changes.push(.ChecksAwaitingApproval { checks: awaiting.clone() }) }
+            approval_announced = true
+        }
+        failed_checks = names_of(failed)
+        let awaiting_now = unique([approval_key(c) for c in awaiting])
+        let jobs_pending = checks.any({ c => c.status is .Pending && (c.url.is_none() || workflow_run_of(c.url).is_some()) })
+        let finished: Vec<str> = []
+        if !jobs_pending {
+            for c in checks {
+                if c.status is .ActionRequired | .Pending { continue }
+                if workflow_run_of(c.url) is .Some(run) { finished.push(run.clone()) }
+            }
+        }
+        let next_awaiting: Vec<str> = awaiting_now.clone()
+        for key in awaiting_approval {
+            if awaiting_now.contains(key) { continue }
+            let is_run = workflow_run_of(.Some(key.clone())) == .Some(key.clone())
+            let keep = if is_run { !finished.contains(key) } else { name_unfinished(checks, key) }
+            if keep { next_awaiting.push(key.clone()) }
+        }
+        awaiting_approval = next_awaiting
+    }
+    let required: Vec<contracts.PullRequestCheck> = [c.clone() for c in checks if c.required == .Some(true)]
+    let gate: Vec<contracts.PullRequestCheck> = if required.len() > 0 { required.clone() } else { checks.clone() }
+    let passed_now = awaiting_approval.len() == 0 && !gate.any({ c => c.status is .Pending || is_failed_check(c) })
+    if checks.len() > 0 && !(unread && passed_now) {
+        let gate_names = names_of(gate)
+        let told: Vec<str> = if passed && passed_checks.len() == 0 { gate_names.clone() } else { passed_checks.clone() }
+        // Checks can start and finish between sweeps; a new name in the gate is news.
+        let gate_grew = gate_names.any({ n => !told.contains(n) })
+        let owed: Vec<str> = []
+        if passed_now && passed {
+            for c in checks { if c.required != .Some(true) && owed_checks.contains(c.name) { owed.push(c.name.clone()) } }
+        }
+        let settled = failed.len() == 0 && awaiting_approval.len() == 0 && !checks.any({ c => c.status is .Pending })
+        owed_checks = owed.clone()
+        if passed_now && (!passed || gate_grew) {
+            if !checks_baseline || (watch.checks_pending == .Some(true) && settled) {
+                changes.push(.ChecksPassed { count: gate.len(), required: required.len() > 0 })
+            }
+            owed_checks = []
+            if required.len() > 0 {
+                for c in checks { if c.required != .Some(true) && c.status is .Pending { owed_checks.push(c.name.clone()) } }
+            }
+        } else if settled && owed.len() > 0 {
+            changes.push(.ChecksPassed { count: checks.len(), required: false })
+            owed_checks = []
+        } else if gate.any({ c => is_failed_check(c) }) {
+            let rerun = failed_before.any({ n => !failed_checks.contains(n) })
+            let running = unread || awaiting_approval.len() > 0 || checks.any({ c => c.status is .Pending | .ActionRequired })
+            if running {
+                if owed_before.len() > 0 || rerun || newly_failed.len() > 0 { owed_checks = failed_checks.clone() }
+            } else if owed_before.len() > 0 || rerun || (told_failed && failed.len() < checks.len()) {
+                let ok: u64 = 0
+                for c in checks { if c.status is .Success { ok += 1 } }
+                changes.push(.ChecksFinished { passed: ok, failing: failed.clone() })
+            }
+        }
+        passed = passed_now
+        // Without required checks, told names add up, so a varying check list cannot wake twice.
+        passed_checks = []
+        if passed_now {
+            if required.len() > 0 {
+                passed_checks = gate_names.clone()
+            } else {
+                passed_checks = told.clone()
+                for n in gate_names { passed_checks.push(n.clone()) }
+                passed_checks = unique(passed_checks)
+            }
+        }
+    }
+
+    // Only a head never read with checks waits for them; a legacy watch's clock starts at its next push.
+    let awaited_before: Option<str> = .None
+    if head_moved || watch.awaiting_baseline is .Some(.All) {
+        awaited_before = .Some(core.iso(now))
+    } else if watch.checks_awaited_since is .Some(.Some(since)) {
+        awaited_before = .Some(since.clone())
+    }
+    let checks_awaited_since: Option<str> = if checks.len() > 0 { .None } else { awaited_before }
+    let awaited_ms: i64 = match checks_awaited_since { .Some(since) => now - iso_ms(since), .None => 0 }
+    if !unread && awaited_ms >= WATCH_NO_CHECKS_MS {
+        if detail.checks_always_report { changes.push(.NoChecks { minutes: (awaited_ms + 30_000) / 60_000 }) }
+        checks_awaited_since = .None
+        checks_pending = false
+    } else if checks_awaited_since.is_some() {
+        checks_pending = true
+    }
+
+    let own: Option<str> = match detail.viewer {
+        .Some(v) => .Some(jstext.lower(v))
+        .None => match login_of(detail.author) { .Some(l) => .Some(jstext.lower(l)), .None => .None }
+    }
+    let through = iso_ms(watch.remarks_through)
+    // Hosts can stamp remarks to the second, so remarks at the boundary time are told apart by ID.
+    let fresh: Vec<contracts.PullRequestComment> = []
+    for r in remarks.clone() ?? [] {
+        let at = iso_ms(active_at(r))
+        let author: Option<str> = match login_of(r.author) { .Some(l) => .Some(jstext.lower(l)), .None => .None }
+        if (at > through || (at == through && !watch.remark_ids.contains(r.id))) && author != own { fresh.push(r.clone()) }
+    }
+    let actionable: Vec<contracts.PullRequestComment> = [r.clone() for r in fresh if !is_review_acknowledgement(r)]
+    if actionable.len() > 0 { changes.push(.Remarks { remarks: actionable }) }
+    let latest = through
+    for r in fresh { latest = std.num.max(latest, iso_ms(active_at(r))) }
+    let at_latest: Vec<contracts.PullRequestComment> = [r.clone() for r in fresh if iso_ms(active_at(r)) == latest]
+    let remarks_through: str = if latest == through { watch.remarks_through.clone() } else { active_at(at_latest[0]) }
+    let remark_ids: Vec<str> = if latest == through { watch.remark_ids.clone() } else { [] }
+    for r in at_latest { remark_ids.push(r.id.clone()) }
+
+    // Like a failed check, a conflict or rebase a push did not resolve is news for the new head.
+    let told_conflict = !head_moved && watch.conflicting
+    let baseline_all = watch.awaiting_baseline is .Some(.All)
+    if !baseline_all && detail.mergeability is .Conflicting && !told_conflict { changes.push(.Conflicting) }
+    let told_rebase = !head_moved && watch.rebase_required == .Some(true)
+    if !baseline_all && detail.rebase_required == .Some(true) && !told_rebase { changes.push(.NeedsRebase) }
+    let rebase_required: Option<bool> = if detail.rebase_required.is_some() { detail.rebase_required } else { watch.rebase_required }
+    // "unknown" is a host still computing after a push; only a clean answer clears a conflict.
+    let conflicting = if detail.mergeability is .Unknown { told_conflict } else { detail.mergeability is .Conflicting }
+
+    let known_removal: Option<str> = match watch.merge_queue_removal_id { .Some(.Some(id)) => .Some(id.clone()), _ => .None }
+    if detail.removal is .Some(removal) {
+        // Merging also records a removal, up to a second before the pull request reads as merged.
+        let seen_before = match watch.merge_queue_removal_id { .Some(.Some(id)) => id == removal.id, _ => false }
+        let recorded = watch.merge_queue_removal_id.is_some()
+        if removal.reason != .Some("merged") && !seen_before && (recorded || iso_ms(removal.removed_at) >= (iso_ms(watch.started_at) / 1000) * 1000) {
+            changes.push(.MergeQueueRemoved { reason: removal.reason.clone() })
+        }
+    }
+    // Null records an empty baseline; historical IDs are saved without waking the watch.
+    let removal_id: Option<str> = match detail.removal { .Some(r) => .Some(r.id.clone()), .None => known_removal }
+
+    let comments_only = changes.len() > 0 && !changes.any({ c => !(c is .Remarks { .. }) })
+    let progress = head_moved || (changes.len() > 0 && !comments_only)
+    let wakes: i64 = (if progress { 0 } else { watch.wakes }) + (if comments_only { 1 } else { 0 })
+    let baseline: Option<contracts.ThreadPullRequestWatchAwaitingBaseline> = .None
+    // Only a read that cannot be trusted to show the checks leaves the baseline to the next one.
+    if checks_baseline && (unread || (detail.head_sha.is_none() && checks.len() == 0)) { baseline = .Some(.Checks) }
+    let next = contracts.ThreadPullRequestWatch {
+        started_at: watch.started_at.clone(),
+        head_sha,
+        failed_checks,
+        passed,
+        passed_checks,
+        owed_checks: .Some(owed_checks),
+        awaiting_approval: .Some(awaiting_approval),
+        approval_announced: .Some(approval_announced),
+        remarks_through,
+        remark_ids,
+        conflicting,
+        rebase_required,
+        merge_queue_removal_id: .Some(removal_id),
+        wakes,
+        awaiting_baseline: baseline,
+        checks_awaited_since: .Some(checks_awaited_since),
+        checks_pending: .Some(checks_pending),
+        until: watch.until,
+    }
+    WatchReport { changes, next, exhausted: comments_only && wakes >= WATCH_WAKE_LIMIT }
+}
+
+// ---- markup ------------------------------------------------------------------------------------
+
+priv const TAG_NAMES: str = "a|abbr|b|blockquote|br|caption|cite|code|dd|del|details|div|dl|dt|em|h1|h2|h3|h4|h5|h6|hr|i|img|ins|kbd|li|mark|ol|p|picture|pre|q|s|samp|small|source|span|strike|strong|sub|summary|sup|table|tbody|td|tfoot|th|thead|tr|tt|ul|var"
+
+priv fn is_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+priv struct Markup { priv end: u64, priv closing: bool = false, priv name: str = "" }
+
+/// A run of backticks and the matching run before a blank line: a code span, whose tags stay literal.
+priv fn code_span(s: str, at: u64) -> Option<u64> {
+    if s.byte(at) != '`' || (at > 0 && s.byte(at - 1) == '`') { return .None }
+    let ticks: u64 = 0
+    while at + ticks < s.len() && s.byte(at + ticks) == '`' { ticks += 1 }
+    let p = at + ticks
+    while p < s.len() {
+        let c = s.byte(p)
+        if c == '\n' {
+            let q = p + 1
+            while q < s.len() && (s.byte(q) == ' ' || s.byte(q) == '\t' || s.byte(q) == '\r') { q += 1 }
+            if q < s.len() && s.byte(q) == '\n' { return .None }
+        }
+        if c == '`' {
+            let n: u64 = 0
+            while p + n < s.len() && s.byte(p + n) == '`' { n += 1 }
+            if n == ticks { return .Some(p + n) }
+            p += n
+            continue
+        }
+        p += 1
+    }
+    .None
+}
+
+priv fn html_tag(s: str, at: u64) -> Option<Markup> {
+    if s.byte(at) != '<' { return .None }
+    let p = at + 1
+    let closing = false
+    if p < s.len() && s.byte(p) == '/' {
+        closing = true
+        p += 1
+    }
+    let from = p
+    while p < s.len() && std.text.is_ascii_alnum(s.byte(p)) { p += 1 }
+    if p == from || p >= s.len() { return .None }
+    let name = s[from..p].clone()
+    let c = s.byte(p)
+    if !TAG_NAMES.split("|").contains(name) || !(c == ' ' || (c >= 9 && c <= 13) || c == '/' || c == '>') { return .None }
+    // A tag stops at the next `<`, which keeps unclosed openers from rescanning the rest of the body.
+    while p < s.len() {
+        let d = s.byte(p)
+        if d == '>' { return .Some(Markup { end: p + 1, closing, name }) }
+        if d == '<' { return .None }
+        if d == '"' || d == '\'' {
+            let q = p + 1
+            while q < s.len() && s.byte(q) != d { q += 1 }
+            if q >= s.len() { return .None }
+            p = q + 1
+            continue
+        }
+        p += 1
+    }
+    .None
+}
+
+priv fn without_tags(prose: str) -> str {
+    // An opener glued to an identifier is a type argument (`Vec<code>`); it and its closer stay.
+    let kept: Map<str, i64> = Map.new()
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < prose.len() {
+        if code_span(prose, i) is .Some(end) {
+            i = end
+            continue
+        }
+        let .Some(tag) = html_tag(prose, i) else {
+            i += 1
+            continue
+        }
+        let held = kept.lookup(tag.name) ?? 0
+        if tag.closing {
+            if held > 0 {
+                kept.insert(tag.name.clone(), held - 1)
+                i = tag.end
+                continue
+            }
+        } else if i > 0 && is_word(prose.byte(i - 1)) {
+            kept.insert(tag.name.clone(), held + 1)
+            i = tag.end
+            continue
+        }
+        out.push_str(prose[from..i])
+        out.push_byte(' ')
+        from = tag.end
+        i = tag.end
+    }
+    out.push_str(prose[from..prose.len()])
+    out.to_str() ?? ""
+}
+
+/// The fence a line opens or closes: up to three spaces, then three or more backticks or tildes.
+priv fn fence_of(line: str) -> Option<(str, str)> {
+    let p: u64 = 0
+    while p < 3 && p < line.len() && line.byte(p) == ' ' { p += 1 }
+    if p >= line.len() { return .None }
+    let c = line.byte(p)
+    if c != '`' && c != '~' { return .None }
+    let q = p
+    while q < line.len() && line.byte(q) == c { q += 1 }
+    if q - p < 3 { return .None }
+    .Some((line[p..q].clone(), line[q..line.len()].clone()))
+}
+
+priv fn indented_code(line: str) -> bool {
+    let p: u64 = 0
+    if line.starts_with("    ") {
+        p = 4
+    } else {
+        while p < 3 && p < line.len() && line.byte(p) == ' ' { p += 1 }
+        if p >= line.len() || line.byte(p) != '\t' { return false }
+        p += 1
+    }
+    !line[p..line.len()].trim().is_empty()
+}
+
+priv fn flush_prose(mut parts: Vec<str>, mut prose: Vec<str>) {
+    if prose.len() > 0 { parts.push(without_tags(std.text.join(prose.clone(), "\n"))) }
+    prose.clear()
+}
+
+/// Drops HTML tags from Markdown prose. Fenced and indented code blocks pass through untouched.
+pub fn without_markup(body: str) -> str {
+    let parts: Vec<str> = []
+    let prose: Vec<str> = []
+    let fence: str = ""
+    let after_text = false
+    for line in body.split("\n") {
+        if !fence.is_empty() {
+            if fence_of(line) is .Some(closer) {
+                let rest = closer.1.clone()
+                if rest.ends_with("\r") { rest = rest[0..rest.len() - 1].clone() }
+                let blank = true
+                for i in 0..rest.len() { if rest.byte(i) != ' ' && rest.byte(i) != '\t' { blank = false } }
+                if blank && closer.0.byte(0) == fence.byte(0) && closer.0.len() >= fence.len() { fence = "" }
+            }
+            flush_prose(mut parts, mut prose)
+            parts.push(line.clone())
+            after_text = false
+            continue
+        }
+        let opener = fence_of(line)
+        if opener is .Some(o) && !(o.0.starts_with("`") && o.1.contains("`")) {
+            fence = o.0.clone()
+            flush_prose(mut parts, mut prose)
+            parts.push(line.clone())
+            after_text = false
+        } else if !after_text && indented_code(line) {
+            // Indented code needs a blank line before it; after text the indent is a continuation.
+            flush_prose(mut parts, mut prose)
+            parts.push(line.clone())
+            after_text = false
+        } else {
+            prose.push(line.clone())
+            after_text = !line.trim().is_empty()
+        }
+    }
+    flush_prose(mut parts, mut prose)
+    std.text.join(parts, "\n")
+}
+
+priv fn without_comments(body: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    while from < body.len() {
+        let .Ok(at) = try body.find_from("<!--", from) else { break }
+        let .Ok(end) = try body.find_from("-->", at + 4) else { break }
+        out.push_str(body[from..at])
+        out.push_byte(' ')
+        from = end + 3
+    }
+    out.push_str(body[from..body.len()])
+    out.to_str() ?? ""
+}
+
+/// A remark's first words, at most 200 UTF-16 units.
+pub fn remark_snippet(body: str) -> str {
+    let units = jstext.units(without_markup(without_comments(body)))
+    let squeezed: Vec<u16> = []
+    let pending = false
+    for u in units {
+        if jstext.is_space(u.to_u32()) {
+            pending = !squeezed.is_empty()
+            continue
+        }
+        if pending { squeezed.push(' ') }
+        pending = false
+        squeezed.push(u)
+    }
+    if squeezed.len() <= WATCH_SNIPPET_LENGTH { return jstext.from_units(squeezed) }
+    // Half an emoji serializes to a lone surrogate escape, which provider JSON parsers reject.
+    let end = if jstext.is_high(squeezed[WATCH_SNIPPET_LENGTH - 4]) { WATCH_SNIPPET_LENGTH - 4 } else { WATCH_SNIPPET_LENGTH - 3 }
+    "${jstext.from_units(squeezed.slice(0, end))}..."
+}
+
+// ---- messages ----------------------------------------------------------------------------------
+
+priv fn push_more(mut lines: Vec<str>, total: u64) {
+    if total > WATCH_LISTED_ITEMS { lines.push("  - and ${total - WATCH_LISTED_ITEMS} more") }
+}
+
+priv fn push_failed(mut lines: Vec<str>, checks: Vec<contracts.PullRequestCheck>) {
+    for i in 0..std.num.min(checks.len(), WATCH_LISTED_ITEMS) {
+        let c = checks[i].clone()
+        let status: str = if c.status is .Failure { "" } else { " (${check_status(c)})" }
+        let url: str = match c.url { .Some(u) => if u.is_empty() { "" } else { " $u" }, .None => "" }
+        lines.push("  - ${c.name}$status$url")
+    }
+    push_more(mut lines, checks.len())
+}
+
+priv fn change_lines(mut lines: Vec<str>, change: WatchChange, base_branch: str, commit: str) {
+    match change {
+        .ChecksFailed { failed } => {
+            lines.push("- Checks failed$commit:")
+            push_failed(mut lines, failed)
+        }
+        .ChecksFinished { passed, failing } => {
+            lines.push("- Every check has finished$commit: $passed passed, ${failing.len()} still failing:")
+            push_failed(mut lines, failing)
+        }
+        .ChecksAwaitingApproval { checks } => {
+            lines.push("- Checks are waiting for approval or action from a maintainer$commit:")
+            for i in 0..std.num.min(checks.len(), WATCH_LISTED_ITEMS) {
+                let c = checks[i].clone()
+                let url: str = match c.url { .Some(u) => if u.is_empty() { "" } else { " $u" }, .None => "" }
+                lines.push("  - ${c.name}$url")
+            }
+            push_more(mut lines, checks.len())
+        }
+        .ChecksPassed { count, required } => {
+            let word: str = if required { "required " } else { "" }
+            let noun: str = if count == 1 { "check" } else { "checks" }
+            lines.push("- All $count $word$noun passed$commit.")
+        }
+        .Remarks { remarks } => {
+            let noun: str = if remarks.len() == 1 { "comment" } else { "comments" }
+            lines.push("- ${remarks.len()} new $noun:")
+            for i in 0..std.num.min(remarks.len(), WATCH_LISTED_ITEMS) {
+                let r = remarks[i].clone()
+                let at: str = match r.path { .Some(p) => " on $p", .None => "" }
+                let body = remark_snippet(r.body)
+                let said: str = if body.is_empty() { r.review_state.clone() ?? "reviewed" } else { "\"$body\"" }
+                let url: str = match r.url { .Some(u) => if u.is_empty() { "" } else { " $u" }, .None => "" }
+                let who: str = login_of(r.author) ?? "someone"
+                lines.push("  - $who$at: $said$url")
+            }
+            push_more(mut lines, remarks.len())
+        }
+        .NoChecks { minutes } => lines.push("- No checks have reported$commit after $minutes minutes. None may be configured to run on this change.")
+        .NeedsRebase => lines.push("- The branch requires a rebase onto $base_branch.")
+        .Conflicting => lines.push("- The branch now conflicts with $base_branch.")
+        .MergeQueueRemoved { reason } => {
+            let why: str = match reason { .Some(r) => ": $r", .None => "" }
+            lines.push("- It was removed from the merge queue without merging$why.")
+        }
+    }
+}
+
+priv fn change_word(c: WatchChange) -> str {
+    match c {
+        .ChecksFailed { .. } => "checks failed"
+        .ChecksPassed { .. } => "checks passed"
+        .ChecksFinished { .. } => "checks finished"
+        .ChecksAwaitingApproval { .. } => "checks await approval"
+        .Remarks { .. } => "new comments"
+        .NoChecks { .. } => "no checks reported"
+        .Conflicting => "merge conflict"
+        .NeedsRebase => "rebase required"
+        .MergeQueueRemoved { .. } => "removed from merge queue"
+    }
+}
+
+priv const WATCHING_CLOSING: str = "Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox."
+priv const WATCHING_CLOSING_PLURAL: str = "Look into each item and act on it as your task requires. Each PR T3 Code still watches stays linked and watched, so do not link, watch, or list them again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request for each first so the thread returns to their inbox."
+
+pub fn monitor_notification(outcome: contracts.OrchestrationV2NotificationOutcome, summary: str) -> contracts.OrchestrationV2Notification {
+    contracts.OrchestrationV2Notification {
+        source: .Monitor(contracts.OrchestrationV2NotificationSourceMonitor {}),
+        outcome,
+        summary: summary.clone(),
+    }
+}
+
+/// `pullRequestWatchMessage`.
+pub fn watch_message(number: i64, url: str, base_branch: str, head_sha: Option<str>, report: WatchReport) -> WatchWake {
+    let commit: str = match head_sha { .Some(sha) => " on ${sha[0..sha.floor_char_boundary(std.num.min<u64>(sha.len(), 7))]}", .None => "" }
+    let lines: Vec<str> = ["Update on pull request #$number ($url), which T3 Code is watching for you:"]
+    for c in report.changes { change_lines(mut lines, c, base_branch, commit) }
+    lines.push("")
+    let closing: str = if report.exhausted { "T3 Code stopped watching after $WATCH_WAKE_LIMIT comment-only updates in a row. Call watch_pull_request to watch it again." } else { WATCHING_CLOSING }
+    lines.push(closing)
+    let failed = report.changes.any({ c => c is .ChecksFailed { .. } | .ChecksFinished { .. } | .Conflicting | .NeedsRebase | .MergeQueueRemoved { .. } })
+    let words: Vec<str> = [change_word(c) for c in report.changes]
+    if report.exhausted { words.push("stopped watching") }
+    let outcome: contracts.OrchestrationV2NotificationOutcome = .Updated
+    if failed {
+        outcome = .Failed
+    } else if !report.changes.any({ c => !(c is .ChecksPassed { .. }) }) {
+        outcome = .Completed
+    }
+    WatchWake {
+        text: std.text.join(lines, "\n"),
+        notification: monitor_notification(outcome, "#$number: ${std.text.join(words, ", ")}"),
+        includes_remarks: report.changes.any({ c => c is .Remarks { .. } }),
+    }
+}
+
+/// `pullRequestWatchEndMessage`.
+pub fn watch_end_message(number: i64, url: str, state: contracts.PullRequestState, base_branch: str, merged_by: Option<contracts.IssueActor>, merge_commit_sha: Option<str>) -> WatchWake {
+    let merged = state is .Merged
+    let how: str = "was closed without merging"
+    if merged {
+        how = "was merged into $base_branch"
+        if login_of(merged_by) is .Some(login) { how.push(" by $login") }
+        if merge_commit_sha is .Some(sha) && !sha.is_empty() { how.push(" as ${sha[0..sha.floor_char_boundary(std.num.min<u64>(sha.len(), 7))]}") }
+    }
+    let lines: Vec<str> = ["Pull request #$number ($url) $how, so T3 Code stopped watching it."]
+    if !merged { lines.push("If it is reopened, call watch_pull_request to watch it again.") }
+    let word: str = if merged { "merged" } else { "closed" }
+    WatchWake {
+        text: std.text.join(lines, " "),
+        notification: monitor_notification(if merged { .Completed } else { .Updated }, "#$number: $word, stopped watching"),
+    }
+}
+
+/// One wake for news on several pull requests, with the closing instructions said once.
+pub fn combine_wakes(wakes: Vec<WatchWake>) -> WatchWake {
+    if wakes.len() == 1 { return wakes[0].clone() }
+    let closing: str = "\n\n$WATCHING_CLOSING"
+    let watching = wakes.any({ w => w.text.ends_with(closing) })
+    let texts: Vec<str> = []
+    for w in wakes { texts.push(if w.text.ends_with(closing) { w.text[0..w.text.len() - closing.len()].clone() } else { w.text.clone() }) }
+    if watching { texts.push(WATCHING_CLOSING_PLURAL.clone()) }
+    let outcome: contracts.OrchestrationV2NotificationOutcome = .Updated
+    if wakes.any({ w => w.notification.outcome is .Failed }) {
+        outcome = .Failed
+    } else if !wakes.any({ w => !(w.notification.outcome is .Completed) }) {
+        outcome = .Completed
+    }
+    let summaries: Vec<str> = [w.notification.summary.clone() for w in wakes]
+    WatchWake { text: std.text.join(texts, "\n\n"), notification: monitor_notification(outcome, std.text.join(summaries, "; ")) }
+}

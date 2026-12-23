@@ -34,6 +34,7 @@ const settings = {
   textGenerationModelSelection: { instanceId: "claudeAgent", model: "claude-haiku-4-5" },
   enableProviderUpdateChecks: false,
   linkedEnvironmentsEnabled: true,
+  agentFeedback: { mode: "auto" },
 };
 const first = await start(target("ts-src"), api.port, { settings });
 const PROJECT = await (async () => {
@@ -279,6 +280,7 @@ agents.narrowed = await Promise.all(servers.map(async (server, side) => new Mcp(
 // ---- comparing ----------------------------------------------------------------------------------
 
 /** What each server makes up for itself: ids, times, ports and folders. Numbered in order of appearance. */
+const masks: Array<[string, string]> = [];
 const normalize = (side: number, value: unknown) => {
   const seen = new Map<string, string>();
   const named = (kind: string) => (m: string) => {
@@ -286,11 +288,14 @@ const normalize = (side: number, value: unknown) => {
     return seen.get(m)!;
   };
   const server = servers[side]!;
-  return JSON.stringify(value)
+  return masks
+    .reduce((text, [made, shown]) => text.replaceAll(made, shown), JSON.stringify(value))
     // The seeded rows name the folder of the server that made them.
     .replaceAll(servers[0]!.root, "<root>")
     .replaceAll(server.root, "<root>")
     .replaceAll(`127.0.0.1:${server.port}`, "<origin>")
+    // How far a slow reply had come.
+    .replace(/(para\d+(\\+n)*)+/g, "<paragraphs>")
     .replace(/msg_bench_\d+/g, "<reply>")
     .replace(/(secret-ref:|secrets\/files\/)[0-9a-f]{32}/g, "$1<ref>")
     .replace(/\beyJ[\w-]+(\.[\w-]+)+/g, "<signed>")
@@ -348,6 +353,8 @@ const compare = async (who: Who, tool: string, input: object | ((side: number) =
       a.structured.providers = a.structured.providers.filter((p: any) => ["claudeAgent", "muse"].includes(p.driverKind));
       a.text = JSON.stringify(a.value);
     }
+  // Whether the turn already runs when the answer is made is a race.
+  if (tool === "t3_thread_send") for (const a of answers) if (a.structured?.status === "running") [a.text, a.structured] = [a.text.replace('"status":"running"', '"status":"starting"'), { ...a.structured, status: "starting" }];
   // The text is the exact JSON an agent reads, member order included.
   report(tool, name, answers, answers.map((a, side) => normalize(side, { isError: a.isError, text: a.text, structured: a.structured, error: a.error, unreadable: a.unreadable })));
   return answers;
@@ -381,6 +388,7 @@ for (const itemId of ["i:t:items:1", "i:t:items:2", "i:t:items:31", "i:t:items:3
     await compare("full-access", "t3_thread_read", { threadId: "t:items", itemId, ...more });
 await compare("full-access", "t3_thread_read", { threadId: MAIN, environmentId: "elsewhere" });
 
+for (const more of [{ query: "bench" }, { query: "word7" }, { query: "PIN" }, { query: "plan", limit: 1 }, { query: "zzzz" }, { query: "supervised", projectId: PROJECT }, { query: "bench", projectId: "nope" }, { query: "x", environmentId: "elsewhere" }]) await compare("read-only", "t3_thread_search", more);
 for (const action of ["list", "read"]) for (const more of [{}, { cursor: 1, limit: 1 }, { queuedRunId: "r:queue:3" }, { queuedRunId: "nope" }]) await compare("read-only", "t3_queue", { action, threadId: "t:queue", ...more });
 await compare("read-only", "t3_queue", { action: "list" });
 await compare("read-only", "t3_queue", { action: "list", threadId: "nope" });
@@ -404,10 +412,14 @@ const writes: Array<[string, object]> = [
   ["t3_queue", { action: "cancel", threadId: "t:queue", queuedRunId: "r:queue:2" }],
   ["t3_pending_request", { action: "respond", threadId: "t:question", requestId: "req:1", answers: { q1: "A" } }],
   ["t3_thread_transfer", { action: "fork", threadId: "t:idle" }],
+  ["t3_workflow_stop", { threadId: "t:idle", subagentId: "nope" }],
+  ["t3_thread_handoff", { environmentId: "elsewhere" }],
+  ["t3_environment_link", { environmentId: "elsewhere" }],
+  ["t3_environment_unlink", { environmentId: "elsewhere" }],
   ["t3_attachment_prepare_upload", { upload: { type: "file", name: "a.txt", mimeType: "text/plain", sizeBytes: 3 } }],
 ];
 for (const [tool, input] of writes) await compare("read-only", tool, input, "refused");
-for (const [tool, input] of writes.slice(0, 8)) await compare("approval-required", tool, input, "above its modes");
+for (const [tool, input] of [...writes.slice(0, 9), ...writes.slice(10, 12)]) await compare("approval-required", tool, input, "above its modes");
 for (const [tool, input] of writes.slice(0, 4)) await compare("narrowed", tool, input, "above its limit");
 for (const tool of ["delegate_task", "create_threads", "task_status", "task_cancel", "t3_submit_output", "request_secret", "send_to_user", "t3_background_wait"]) await compare("full-access", tool, {}, "needs a thread");
 
@@ -418,6 +430,7 @@ for (const input of [
 ])
   await compare("full-access", "t3_thread_organize", input);
 await compare("full-access", "t3_thread_list", all, "after organizing");
+for (const input of [{ threadId: MAIN, subagentId: "nope" }, { threadId: "nope", subagentId: "nope" }]) await compare("full-access", "t3_workflow_stop", input);
 for (const input of [{ action: "rename", title: "  New name\nsecond line", clientRequestId: "k1" }, { action: "rename", title: "  New name\nsecond line", clientRequestId: "k1" }, { action: "rename" }, { action: "regenerate_title", title: "x" }]) await compare("full-access", "t3_thread_update", { threadId: "t:idle", ...input });
 await compare("full-access", "t3_thread_update", { threadId: "nope", action: "rename", title: "x" });
 for (const modelSelection of [{ instanceId: "claudeAgent", model: "claude-sonnet-4-5" }, { instanceId: "claudeAgent", model: "claude-haiku-4-5", options: [] }, { instanceId: "nope", model: "x" }]) {
@@ -460,6 +473,40 @@ await compare("full-access", "t3_thread_wait", { threadId: "t:careful", timeoutM
 await compare("full-access", "t3_thread_send", { threadId: "t:careful", message: "Queued. bench-run-5", mode: "queue" }, "behind it");
 await compare("full-access", "t3_queue", { action: "list", threadId: "t:careful" }, "a live queue");
 await waitFor("t:careful", "the queued turn");
+// Claude asks, a client answers.
+const question = Buffer.from(JSON.stringify({ questions: [{ question: "Which one?", header: "Which", options: [{ label: "A", description: "first" }, { label: "B", description: "second" }], multiSelect: false }] })).toString("base64url");
+await compare("full-access", "t3_thread_send", { threadId: MAIN, message: `[[tool:AskUserQuestion:${question}]] bench-run-30` }, "a question");
+await sleep(4000);
+const asked = (await compare("full-access", "t3_pending_request", { action: "list", threadId: MAIN }, "a live question")) ?? [];
+if (asked[0]?.value.requestIds?.[0] && asked[1]?.value.requestIds?.[0]) {
+  const requestOf = (side: number) => asked[side].value.requestIds[0];
+  for (const side of [0, 1]) masks.push([requestOf(side), "<request>"]);
+  await compare("full-access", "t3_pending_request", (side) => ({ action: "read", threadId: MAIN, requestId: requestOf(side) }), "a live question's text");
+  await compare("full-access", "t3_thread_wait", { threadId: MAIN, timeoutMs: 100 }, "while it asks");
+  await compare("full-access", "t3_pending_request", (side) => ({ action: "respond", threadId: MAIN, requestId: requestOf(side), answers: { "Which one?": "A", q1: "A" } }), "answers it");
+  await waitFor(MAIN, "the answered turn");
+  await compare("full-access", "t3_thread_read", { threadId: MAIN, limit: 50 }, "after the answer");
+}
+const slowly = async (label: string, run: string) => {
+  await compare("full-access", "t3_thread_send", { threadId: "t:careful", message: `[[slow:400:50]] ${run}` }, label);
+  await sleep(3000);
+};
+await slowly("to steer", "bench-run-20");
+await compare("full-access", "t3_thread_send", { threadId: "t:careful", message: "Go left. bench-run-21", mode: "steer" }, "a steer");
+await sleep(1500);
+await compare("full-access", "t3_thread_interrupt", { threadId: "t:careful" }, "a running turn");
+await waitFor("t:careful", "the interrupted turn");
+await slowly("to restart", "bench-run-22");
+await compare("full-access", "t3_thread_send", { threadId: "t:careful", message: "Start over. bench-run-23", mode: "restart" }, "a restart");
+await waitFor("t:careful", "the restarted turn");
+await slowly("to stop", "bench-run-24");
+await compare("full-access", "t3_thread_interrupt", { threadId: "t:careful", stop: true }, "stops the thread");
+await waitFor("t:careful", "the stopped turn");
+await compare("full-access", "t3_thread_read", { threadId: "t:careful", limit: 50 }, "after all that");
+await compare("full-access", "t3_thread_send", { threadId: "t:fork", message: "In the fork. bench-run-25" }, "the fork");
+await waitFor("t:fork", "the fork");
+await compare("full-access", "t3_thread_transfer", { action: "merge_back", threadId: "t:fork", targetThreadId: MAIN }, "merges back");
+await compare("full-access", "t3_thread_transfer", { action: "status", threadId: "t:fork" }, "after merging");
 await compare("full-access", "t3_thread_interrupt", { threadId: "t:careful" }, "nothing runs");
 await compare("full-access", "t3_thread_interrupt", { threadId: "t:careful", runId: "nope" });
 
@@ -494,9 +541,9 @@ const credentialOf = (server: Server) => {
   }
 };
 const AGENT = "t:parent";
-const agentTurn = async (text: string) => {
-  const ids = [randomUUID(), randomUUID()];
-  await Promise.all(people.map(({ rpc }, side) => dispatch(rpc, AGENT, ids[side]!, text)));
+/** Takes the credential of the turn `begin` starts. */
+const agentTurn = async (begin: () => Promise<unknown>) => {
+  await begin();
   for (const deadline = now() + 40_000; now() < deadline; await sleep(200)) {
     const tokens = servers.map(credentialOf);
     if (tokens.every((t) => t.length > 0)) {
@@ -515,16 +562,39 @@ const agentTurn = async (text: string) => {
 
 if (!args.only || args.only.includes("agent")) {
   try {
-    await agentTurn("[[slow:1200:100]] bench-run-7");
+    const say = (text: string) => () => Promise.all(people.map(({ rpc }) => dispatch(rpc, AGENT, randomUUID(), text)));
+    // A turn that owes a structured answer.
+    const outputSchema = { type: "object", properties: { n: { type: "integer", minimum: 1 } }, required: ["n"], additionalProperties: false };
+    await agentTurn(() => compare("full-access", "t3_thread_send", { threadId: "t:pinned", message: "[[slow:300:100]] bench-run-26", outputSchema }, "asks for a structured answer"));
+    for (const json of ["nope", "[]", '{"n":0}', '{"n":1.5}', '{"n":2,"x":1}', '{"n":2}', '{"n":3}']) await compare("agent", "t3_submit_output", { json });
+    await compare("full-access", "t3_thread_interrupt", { threadId: "t:pinned" }, "after its answer");
+    await waitFor("t:pinned", "after its answer");
+    await compare("full-access", "t3_thread_read", { threadId: "t:pinned" }, "with a structured answer");
+    // A background command: the turn runs it and goes on talking.
+    const command = Buffer.from(JSON.stringify({ command: "sleep 60", description: "Waits", run_in_background: true })).toString("base64url");
+    await agentTurn(say(`[[tool:Bash:${command}]] bench-run-27`));
+    await sleep(6000);
+    const tasks = [0, 1].map((side) => {
+      const db = new DatabaseSync(databaseOf(servers[side]!.root), { readOnly: true });
+      const rows = db.prepare("SELECT payload_json FROM orchestration_v2_projection_provider_threads").all().map((r: any) => JSON.parse(r.payload_json));
+      db.close();
+      return rows.filter((r) => r.appThreadId === AGENT).flatMap((r) => r.pendingBackgroundTasks ?? []);
+    });
+    report("t3_background_wait", "the task it started", [{}, {}], tasks.map((t) => JSON.stringify(t.map(({ taskId, id, ...rest }: any) => Object.keys(rest).sort()))));
+    const taskOf = (side: number) => tasks[side]![0]?.taskId ?? tasks[side]![0]?.id ?? "none";
+    for (const side of [0, 1]) masks.push([taskOf(side), "<task>"]);
+    await compare("agent", "t3_background_wait", (side) => ({ taskIds: [taskOf(side), "other"] }), "a running command");
+    await compare("full-access", "t3_thread_read", { threadId: AGENT }, "with an awaited command");
+    await compare("agent", "t3_background_wait", (side) => ({ taskIds: [taskOf(side)], waiting: false }), "no longer");
+    await agentTurn(say("[[slow:1500:100]] bench-run-7"));
     await compare("agent", "send_to_user", { message: 'Hi "there"\n👍' });
     await compare("agent", "orchestrator_capabilities", {});
     await compare("agent", "t3_thread_list", { limit: 50 });
-    await compare("agent", "t3_thread_read", { threadId: AGENT });
     await compare("agent", "t3_thread_configure", {});
     await compare("agent", "t3_queue", { action: "list" });
     await compare("agent", "t3_background_wait", { taskIds: ["nope"] });
     await compare("agent", "t3_submit_output", { json: "{}" });
-    await compare("agent", "t3_feedback", { kind: "bug", subject: "x", expected: "a", actual: "b", workaround: "c" });
+    for (const more of [{}, { subject: "task_status" }, { subject: "t3_thread_read", kind: "confusing" }]) await compare("agent", "t3_feedback", { kind: "bug", subject: "x", expected: "a", actual: "b", workaround: "c", ...more });
     await compare("agent", "task_status", { taskId: "nope" });
     await compare("agent", "task_cancel", { taskId: "nope" });
     for (const target of [{ driverKind: "nope" }, { providerInstanceId: "nope" }, { model: "gpt-nope" }, { providerInstanceId: "claudeAgent", driverKind: "codex" }, { options: [{ id: "nope", value: true }] }, { environmentId: "elsewhere" }, { projectId: "elsewhere" }])
@@ -538,7 +608,7 @@ if (!args.only || args.only.includes("agent")) {
     const task = (await compare("agent", "delegate_task", { task: "Say hi. bench-run-9", title: "Greets\nmore", role: "review", clientRequestId: "d1" }))!;
     if (task[0].value.childThreadId && task[1].value.childThreadId) {
       await compare("agent", "t3_thread_wait", (side) => ({ threadId: task[side].value.childThreadId, timeoutMs: 40_000 }), "a child");
-      await sleep(1500);
+      await sleep(4000);
       await compare("agent", "t3_thread_read", (side) => ({ threadId: task[side].value.childThreadId }), "a child's result");
       await compare("agent", "task_status", (side) => ({ taskId: task[side].value.taskId }), "done");
       await compare("agent", "t3_thread_send", (side) => ({ threadId: task[side].value.childThreadId, message: "Again. bench-run-10" }), "a follow-up task");
@@ -590,6 +660,7 @@ console.log(`total: ${[...tally.values()].reduce((n, t) => n + t.same, 0)} same,
 for (const { rpc } of people) (rpc as Rpc).close();
 for (const server of servers) {
   await server.stop();
+  if (args.keep) fs.writeFileSync(path.join(server.root, "output"), server.output());
   if (args.keep) console.log(server.target.name, server.root);
   else removeRoot(server);
 }

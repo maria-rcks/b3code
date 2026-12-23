@@ -1,0 +1,221 @@
+/// The loop that follows the committed log for the background reactors: what each event asks of the
+/// pull request loops, the pull request links a shell command leaves behind, and the delegated task
+/// question and branch reactors. One loop reads in batches, so a burst about a thread makes one request,
+/// and streaming output is never read (`PullRequestSyncReactor.ts` and `PullRequestWatchReactor.ts`
+/// event streams, `ThreadPullRequestService.ts` events).
+///
+/// Covers [[ReactionMemory]], [[react]], [[Reactors]], [[Reactors.Loops]].
+namespace orch_threads
+
+priv const REACT_LOOP: str = "orch_threads.reactions"
+priv const SYNC_LOOP: str = "orch_threads.pr-sync"
+priv const WATCH_LOOP: str = "orch_threads.pr-watch"
+priv const LINKS_LOOP: str = "orch_threads.pr-links"
+/// Refreshes of linked-thread views that only reorder them, at the cadence clients used to poll at.
+const REORDER_EVERY_MS: i64 = 10_000
+
+/// What the event loop carries from one batch to the next.
+pub struct ReactionMemory {
+    /// Merge and close commands seen, by thread: a run that ends rereads the thread's links.
+    pub close_commands: Map<str, Set<str>>,
+    /// Command items whose end was already handled.
+    pub finished: Set<str>,
+    pub linked: pull_requests.LinkWatch,
+    pub reorder_owed: bool,
+    pub reordered_at: i64,
+}
+
+pub fn new_reaction_memory() -> ReactionMemory {
+    ReactionMemory { close_commands: Map.new(), finished: Set.new(), linked: pull_requests.LinkWatch.new(), reorder_owed: false, reordered_at: 0 }
+}
+
+priv fn request_link(link: contracts.ThreadPullRequestLink) needs { ReactorMail } {
+    ReactorMail.post(.Sync, "k${forge.thread_link_key(link)}")
+}
+
+/// Links without a snapshot, asked for unless the host could not find them.
+priv fn request_unsynced(thread_id: str, links: Vec<contracts.ThreadPullRequestLink>) needs { ReactorMail } {
+    for l in links { if l.snapshot.is_none() { ReactorMail.post(.Sync, "u$thread_id\u{1}${forge.thread_link_key(l)}") } }
+}
+
+/// An agent can merge or close its pull request from a shell, which sends no notification, so its
+/// unmerged links are read once that command ends and again when the run does.
+priv fn refresh_unmerged(thread_id: str) needs { ReactorMail, store.Store, std.Log, std.sys.Fs, std.sys.Clock } {
+    for t in pr_threads(.Some(thread_id.clone())) {
+        for l in links_in(t) {
+            let .Some(snap) = l.snapshot else { continue }
+            if snap.state is .Open | .Closed { request_link(l) }
+        }
+    }
+}
+
+priv fn command_item(thread_id: str, item: contracts.OrchestrationV2TurnItemCommandExecution, mut m: ReactionMemory) needs { ReactorMail, orch_model.Orchestrator, store.Store, std.Log, std.sys.Fs, std.sys.Clock } {
+    let active = orch_core.is_work_active(item.status)
+    if !active {
+        // An agent that opens a pull request from a shell gets it linked as link_pull_request would.
+        for created in change_requests_created_by(item.input, item.output.clone() ?? "") {
+            let key = forge.thread_key_text(created.host, created.repository, created.number)
+            let _ = send_reaction("linking a pull request a command created failed", .ThreadPullRequestLink(contracts.OrchestrationV2CommandThreadPullRequestLink {
+                // Stable per command, so a repeated settlement cannot relink one the user unlinked.
+                command_id: contracts.CommandId { value: "server:pr-created-link:$thread_id:${item.id.value}:$key" },
+                thread_id: thread_id_of(thread_id), host: created.host.clone(), repository: created.repository.clone(), number: created.number, url: created.url.clone(), source: .Created,
+            }))
+        }
+        // A push can start new checks, so the thread's watches forget whether checks were running and
+        // hold the thread until they read the pull request again.
+        if is_push_command(item.input) && pr_threads(.Some(thread_id.clone())).any({ t => (t.pull_requests.clone() ?? []).any({ l => match l.watch { .Some(w) => w.checks_pending.is_some(), .None => false } }) }) {
+            let _ = send_reaction("reopening a watch's checks after a push failed", .ThreadPullRequestWatchChecksReopen(contracts.OrchestrationV2InternalCommandThreadPullRequestWatchChecksReopen {
+                command_id: contracts.CommandId { value: "server:pr-push-checks:$thread_id:${item.id.value}" }, thread_id: thread_id_of(thread_id),
+            }))
+        }
+    }
+    if !forge.is_change_request_close_command(item.input) { return }
+    let ended: Set<str> = m.close_commands.remove(thread_id) ?? Set.new()
+    if !active && ended.insert(item.id.value.clone()) { refresh_unmerged(thread_id) }
+    m.close_commands.insert(thread_id.clone(), ended)
+    // The agent needs no wake for a merge or close it made itself.
+    if m.finished.contains(item.id.value) { return }
+    let numbers: Option<Vec<i64>> = match forge.change_requests_closed_by(item.input) { .Any => .None, .Numbers { numbers } => .Some(numbers.clone()) }
+    ReactorMail.agent_ends(thread_id, item.id.value, numbers)
+    if active { return }
+    if m.finished.len() > 4096 { m.finished = Set.new() }
+    let _ = m.finished.insert(item.id.value.clone())
+    // Some providers report a command that failed as completed.
+    if !(item.status is .Completed) || command_failed(item.exit_code, item.output_indicates_failure, item.output) { ReactorMail.agent_ended(thread_id, item.id.value) }
+    ReactorMail.post(.Watch, "c$thread_id\u{1}${item.id.value}")
+}
+
+priv fn note_linked(mut m: ReactionMemory, event: pull_requests.ThreadEvent) needs { PrHost } {
+    match m.linked.note(event) {
+        .Changed => PrHost.notify_linked_threads_changed()
+        .Reordered => m.reorder_owed = true
+        .Nothing => {}
+    }
+}
+
+/// What one committed event asks of the pull request loops.
+pub fn react(event: contracts.OrchestrationV2DomainEvent, mut m: ReactionMemory) needs { ReactorMail, PrHost, orch_model.Orchestrator, store.Store, std.Log, std.sys.Fs, std.sys.Clock } {
+    let id = orch_model.event_thread_id(event)
+    match event {
+        .ThreadCreated(e) => {
+            note_linked(mut m, .Thread { thread: e.payload.clone(), created: true, deleted: false })
+            ReactorMail.post(.Links, "f$id")
+        }
+        .ThreadArchived(e) => {
+            note_linked(mut m, .Thread { thread: e.payload.clone(), created: false, deleted: e.type_ is .ThreadDeleted })
+            match e.type_ {
+                .ThreadUnarchived | .ThreadMetadataUpdated => ReactorMail.post(.Links, "f$id")
+                .ThreadUnsettled => ReactorMail.post(.Links, "t$id")
+                // Settled threads are not swept, so their links are read once to settle with fresh status.
+                .ThreadSettled => refresh_unmerged(id)
+                .ThreadPullRequestSynced => {
+                    let links = forge.visible_thread_pull_requests(e.payload.pull_requests.clone() ?? [])
+                    request_unsynced(id, links)
+                    if links.any({ l => l.watch.is_some() }) { ReactorMail.post(.Watch, "s$id") }
+                }
+                _ => {}
+            }
+        }
+        .ThreadPullRequestLinkUpdated(e) => {
+            note_linked(mut m, .Partial)
+            request_unsynced(id, [e.payload.clone()])
+        }
+        .ThreadVisitRecorded(_) => note_linked(mut m, .Partial)
+        .CheckpointCaptured(_) => ReactorMail.post(.Links, "t$id")
+        .TurnItemUpdated(e) => {
+            if e.payload is .CommandExecution(item) { command_item(id, item, mut m) }
+        }
+        .RunUpdated(e) => {
+            if e.payload.status is .Completed | .Failed | .Cancelled | .Interrupted | .RolledBack {
+                if !(e.payload.status is .RolledBack) { ReactorMail.post(.Links, "t$id") }
+                if m.close_commands.remove(id) is .Some(_) { refresh_unmerged(id) }
+                // A run can stop before its command reports that it ended.
+                ReactorMail.agent_run_ended(id, m.finished)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The threads' other events of a batch reorder linked-thread views.
+priv fn note_activity(mut m: ReactionMemory, activity: Vec<(str, i64)>) needs { PrHost } {
+    for a in activity { note_linked(mut m, .Other { thread_id: a.0.clone(), at_ms: a.1 }) }
+}
+
+priv struct Feeds_ { priv branches: core.Feed, priv requests: core.Feed }
+
+/// Pull request state changes and client writes ask for a read; branch changes move threads.
+priv fn take_published(feeds: Feeds_) needs { ReactorMail, orch_model.Orchestrator, core.Bus, vcs.Lines, store.Store, std.Log, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    for json in core.Bus.take(feeds.requests).values {
+        let .Ok(key) = try contracts.decode<contracts.ThreadPullRequestKey>(json) else { continue }
+        ReactorMail.post(.Sync, "k${forge.thread_key_text(key.host, key.repository, key.number)}")
+    }
+    let changes: Vec<str> = core.Bus.take(feeds.branches).values
+    // The newest branch of a checkout is the one to record.
+    let latest: Map<str, str> = Map.new()
+    for json in changes {
+        let .Ok(change) = try std.json.decode<BranchChange>(json) else { continue }
+        latest.insert(change.cwd.clone(), change.ref_name.clone())
+    }
+    for cwd in latest.keys() { reconcile_branch(cwd, latest.lookup(cwd) ?? "") }
+}
+
+priv fn follow_reactions() needs { ReactorMail, PrHost, orch_model.Commits, orch_model.Orchestrator, orch_model.Records, core.Bus, vcs.Lines, store.Store, std.Log, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let feeds = Feeds_ { branches: core.Bus.feed(), requests: core.Bus.feed() }
+    core.Bus.follow(feeds.branches, vcs.BRANCHES_TOPIC)
+    core.Bus.follow(feeds.requests, pull_requests.STATES)
+    core.Bus.follow(feeds.requests, pull_requests.SYNC)
+    let m = new_reaction_memory()
+    let after = orch_model.Commits.latest()
+    while !std.tasks.scope_cancelled() {
+        // Woken by the next commit; the timeout covers what is only published.
+        let latest = orch_model.Commits.wait(after, 500)
+        take_published(feeds)
+        if m.reorder_owed && core.now_ms() - m.reordered_at >= REORDER_EVERY_MS {
+            m.reorder_owed = false
+            m.reordered_at = core.now_ms()
+            PrHost.notify_linked_threads_changed()
+        }
+        if latest <= after { continue }
+        let .Some(batch) = reaction_events(after, latest, 500) else {
+            if (try std.tasks.sleep(std.time.millis(500))) is .Err(_) { break }
+            continue
+        }
+        after = batch.through
+        note_activity(mut m, batch.activity)
+        for event in batch.events {
+            react(event, mut m)
+            react_to_question(event)
+        }
+    }
+    core.Bus.close(feeds.branches)
+    core.Bus.close(feeds.requests)
+}
+
+pub layer Reactors.Loops: core.Loops needs {
+    core.Loops, ReactorMail, PrHost, PrLookup, orch_model.Commits, orch_model.Orchestrator, orch_model.Records, core.Bus, core.Spawner, vcs.Lines, store.Store, std.Log,
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks,
+} {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: REACT_LOOP })
+        out.push(core.Loop { name: SYNC_LOOP })
+        out.push(core.Loop { name: WATCH_LOOP })
+        out.push(core.Loop { name: LINKS_LOOP })
+        out.push(core.Loop { name: FOLLOW_LOOP, on_demand: true })
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) {
+        match name {
+            "orch_threads.reactions" => follow_reactions()
+            "orch_threads.pr-sync" => sync_forever()
+            "orch_threads.pr-watch" => watch_forever()
+            "orch_threads.pr-links" => links_forever()
+            "orch_threads.pr-follow" => follow_pull_request(arg)
+            _ => core.Loops.run(name, arg)
+        }
+    }
+}
+
+/// What the server wires for the background reactors and the effects that go with them, above
+/// `pull_requests`, `text_generation` and `orch_core`.
+pub bundle Background = { ReactorMail.Live, PrHost.Live, PrLookup.Live, Reactors.Loops, TitleWriter.Live, Titles.Effects, DelegatedStop.Effects }

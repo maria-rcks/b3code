@@ -17,6 +17,8 @@ import { freePort, git, makeRepo, removeRoot, start, target } from "../lib/serve
 
 const only = process.argv.includes("--only") ? process.argv[process.argv.indexOf("--only") + 1]! : "";
 const verbose = process.argv.includes("--verbose");
+/** `T3_BLOOD=<t3-blood>` compares the server itself instead of tools/mcp-home. */
+const server = process.env.T3_BLOOD ?? "";
 const binary = process.env.MCP_HOME ?? "/tmp/t3-blood-forge/mcp-home";
 
 const startForge = async () => {
@@ -169,16 +171,33 @@ try {
   db.close();
 
   const port = await freePort();
-  home = spawn(binary, [copy, `${port}`, `${threads.agent}:claudeAgent`, `${threads.plain}:claudeAgent`], {
-    env: { HOME: ts.home, USER: "user", LANG: "C.UTF-8", ANTHROPIC_BASE_URL: "http://127.0.0.1:9", ...env },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const given: string[] = [];
   let said = "";
-  home.stdout!.on("data", (d) => (said += d));
-  home.stderr!.on("data", (d) => (said += d));
-  for (let i = 0; i < 400 && !said.includes("Listening"); i++) await sleep(50);
-  const given = [...said.matchAll(/^(\S+) Bearer (\S+)$/gm)].map((m) => m[2]!);
-  if (given.length !== 2) throw new Error(`mcp-home did not start:\n${said}`);
+  const run = (argv: string[], ready: string) => {
+    home = spawn(argv[0]!, argv.slice(1), {
+      env: { HOME: ts.home, USER: "user", LANG: "C.UTF-8", SHELL: "/bin/bash", T3CODE_TELEMETRY_ENABLED: "false", ANTHROPIC_BASE_URL: `http://127.0.0.1:${api.port}`, ANTHROPIC_API_KEY: "sk-bench", ...env },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    home.stdout!.on("data", (d) => (said += d));
+    home.stderr!.on("data", (d) => (said += d));
+    return (async () => {
+      for (let i = 0; i < 400 && !said.includes(ready); i++) await sleep(50);
+      if (!said.includes(ready)) throw new Error(`the Blood side did not start:\n${said}`);
+    })();
+  };
+  if (server) {
+    // The server itself: its own threads in the same projects, with the credentials it gives Claude.
+    await run([server, "serve", "--base-dir", copy, "--port", `${port}`, "--host", "127.0.0.1", ts.project], "Token: ");
+    const other = await Rpc.connect(`http://127.0.0.1:${port}`, token);
+    for (const project of [forgeProject, plainProject]) {
+      await launchThread(other, project, `Wait. [[slow:900:1000]] bench-run-${100 + given.length}`);
+      given.push(await credential());
+    }
+    await sleep(1500);
+  } else {
+    await run([binary, copy, `${port}`, `${threads.agent}:claudeAgent`, `${threads.plain}:claudeAgent`], "Listening");
+    given.push(...[...said.matchAll(/^(\S+) Bearer (\S+)$/gm)].map((m) => m[2]!));
+  }
 
   const sides: Side[] = [
     { name: "ts", origin: ts.origin, tokens: { ...tokens }, sessions: new Map(), id: 0 },

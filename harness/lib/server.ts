@@ -143,6 +143,8 @@ export const start = async (t: Target, apiPort: number, options: StartOptions = 
     OTEL_SDK_DISABLED: "true",
     T3CODE_TELEMETRY_ENABLED: "false",
     T3CODE_DEV_SEED: "0",
+    // A source checkout has no prebuilt resource monitor; TypeScript needs one for telemetry.
+    ...(process.env.T3CODE_RESOURCE_MONITOR_PATH ? { T3CODE_RESOURCE_MONITOR_PATH: process.env.T3CODE_RESOURCE_MONITOR_PATH } : {}),
     ...options.env,
   };
   const startedAt = now();

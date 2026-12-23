@@ -1,0 +1,656 @@
+/// Reads watched pull requests and wakes their threads (`PullRequestWatchReactor.ts`): a sweep every
+/// two minutes, at once for a new watch, after the agent's own merge or close, and whenever a host's
+/// change feed says so.
+///
+/// Covers [[WatchState]], [[watch_pass]].
+namespace orch_threads
+
+/// Checks take minutes; faster sweeps waste the account's shared host quota.
+const WATCH_EVERY_MS: i64 = 120_000
+const READ_FAILURE_LIMIT: u64 = 8
+/// Group reads in flight at once, inside the host's own request limit.
+const GROUP_READS: u64 = 4
+/// Without fingerprints, reread quiet pull requests on snapshot changes or this often.
+const QUIET_REREAD_MS: i64 = 600_000
+/// Reread despite unchanged fingerprints; they miss review-thread comment edits.
+const FINGERPRINT_REREAD_MS: i64 = 1_800_000
+priv const FOLLOW_LOOP: str = "orch_threads.pr-follow"
+
+priv struct WatchTarget {
+    priv thread: contracts.OrchestrationV2AppThread,
+    priv link: contracts.ThreadPullRequestLink,
+    priv watch: contracts.ThreadPullRequestWatch,
+}
+
+priv struct WatchGroup {
+    priv key: str,
+    priv pull_request: str,
+    priv targets: Vec<WatchTarget>,
+    priv fingerprint: str,
+}
+
+priv struct LastRead {
+    priv at: i64,
+    priv fingerprint: str,
+    priv in_flight: bool,
+    priv remarks_complete: bool,
+    priv watches: Set<str>,
+    priv status: Option<str>,
+    priv remarks: Option<str>,
+}
+
+priv struct Tail { priv count: i64, priv comments: Vec<contracts.PullRequestComment> }
+
+priv struct Tails {
+    priv fetched_at: i64,
+    priv visible_through: i64,
+    priv tails: Map<str, Tail>,
+}
+
+priv struct HeldWake {
+    priv group_key: str,
+    priv target: WatchTarget,
+    priv next: Option<contracts.ThreadPullRequestWatch>,
+    priv ended_watch: Option<contracts.ThreadPullRequestWatch> = .None,
+    priv wake: WatchWake,
+    priv reason: str = "",
+}
+
+/// What passes remember.
+pub struct WatchState {
+    /// Watches seen, by thread, pull request and start: a synced thread with another one reads at once.
+    priv known: Map<str, str>,
+    priv read_failures: Map<str, u64>,
+    priv last_reads: Map<str, LastRead>,
+    priv tails: Map<str, Tails>,
+    /// The last sweep's pull requests, which get host change feeds.
+    priv followed: Vec<(str, contracts.PullRequestRef)>,
+}
+
+pub fn new_watch_state() -> WatchState {
+    WatchState { known: Map.new(), read_failures: Map.new(), last_reads: Map.new(), tails: Map.new(), followed: [] }
+}
+
+priv fn copy_target(t: WatchTarget) -> WatchTarget { WatchTarget { thread: t.thread.clone(), link: t.link.clone(), watch: t.watch.clone() } }
+priv fn copy_targets(ts: Vec<WatchTarget>) -> Vec<WatchTarget> { [copy_target(t) for t in ts] }
+
+priv fn watch_key(t: WatchTarget) -> str { "${t.thread.id.value} ${t.watch.started_at}" }
+priv fn life_key(thread_id: str, link: contracts.ThreadPullRequestLink, started_at: str) -> str { "$thread_id ${forge.thread_link_key(link)} $started_at" }
+
+priv fn snapshot_print(t: WatchTarget) -> str {
+    let .Some(s) = t.link.snapshot else { return "" }
+    let parts: Vec<str> = [
+        orch_core.wire_name(s.state), s.updated_at.clone() ?? "",
+        match s.checks_state { .Some(.Some(c)) => orch_core.wire_name(c), _ => "" },
+        match s.mergeability { .Some(m) => orch_core.wire_name(m), .None => "" },
+        match s.rebase_required { .Some(b) => "$b", .None => "" },
+        match s.review_decision { .Some(.Some(r)) => orch_core.wire_name(r), _ => "" },
+        "${s.is_draft}",
+    ]
+    std.text.join(parts, " ")
+}
+
+priv fn read_plan(group: WatchGroup, last: Option<LastRead>, fp: Option<forge.WatchFingerprint>, now: i64) -> (bool, bool) {
+    let .Some(was) = last else { return (true, true) }
+    if group.targets.any({ t => !was.watches.contains(watch_key(t)) }) { return (true, true) }
+    // Nothing on the host changes when the no-checks deadline passes, or when a push to another
+    // branch clears a watch's answer, so either alone prompts a read.
+    let checks_due = group.targets.any({ t => t.watch.checks_pending.is_none() || (match t.watch.checks_awaited_since { .Some(.Some(since)) => now - iso_ms(since) >= WATCH_NO_CHECKS_MS, _ => false }) })
+    let .Some(print) = fp else {
+        let read = was.in_flight || !was.remarks_complete || was.fingerprint != group.fingerprint || now - was.at >= QUIET_REREAD_MS
+        return (read || checks_due, read)
+    }
+    let activity = was.remarks != .Some(print.remarks.clone()) || !was.remarks_complete || now - was.at >= FINGERPRINT_REREAD_MS
+    (activity || checks_due || was.status != .Some(print.status.clone()) || (was.in_flight && !print.covers_detail), activity)
+}
+
+priv fn same_watch(a: contracts.ThreadPullRequestWatch, b: contracts.ThreadPullRequestWatch) -> bool {
+    a.started_at == b.started_at && a.head_sha == b.head_sha && a.failed_checks == b.failed_checks && a.passed == b.passed && a.passed_checks == b.passed_checks
+        && (a.owed_checks.clone() ?? []) == (b.owed_checks.clone() ?? []) && (a.awaiting_approval.clone() ?? []) == (b.awaiting_approval.clone() ?? [])
+        && (a.approval_announced ?? false) == (b.approval_announced ?? false) && a.remarks_through == b.remarks_through && a.remark_ids == b.remark_ids
+        && a.conflicting == b.conflicting && a.rebase_required == b.rebase_required && a.merge_queue_removal_id == b.merge_queue_removal_id && a.wakes == b.wakes
+        && contracts.encode(a.awaiting_baseline) == contracts.encode(b.awaiting_baseline) && a.checks_awaited_since == b.checks_awaited_since
+        && a.checks_pending == b.checks_pending && a.until == b.until
+}
+
+priv fn watch_host(link: contracts.ThreadPullRequestLink) -> str {
+    forge.normalize_thread_key(link.host, link.repository, link.number, .Some(link.url.clone())).host
+}
+
+/// The orchestrator applies this only while the same watch is on, so a stop or restart that lands
+/// during the host read wins.
+priv fn record(t: WatchTarget, next: Option<contracts.ThreadPullRequestWatch>, wake: Option<WatchWake>, ended_watch: Option<contracts.ThreadPullRequestWatch>) -> bool needs { orch_model.Orchestrator, std.Log, std.sys.Random } {
+    let id: str = core.uuid()
+    let sent: Option<contracts.OrchestrationV2InternalCommandThreadPullRequestWatchSyncWake> = match wake {
+        .Some(w) => .Some(contracts.OrchestrationV2InternalCommandThreadPullRequestWatchSyncWake {
+            message_id: contracts.MessageId { value: "message:pr-watch:$id" }, text: w.text.clone(), notification: w.notification.clone(), includes_remarks: if w.includes_remarks { .Some(true) } else { .None },
+        })
+        .None => .None
+    }
+    send_reaction("pull request watch update failed", .ThreadPullRequestWatchSync(contracts.OrchestrationV2InternalCommandThreadPullRequestWatchSync {
+        command_id: contracts.CommandId { value: "server:pr-watch:${t.thread.id.value}:$id" }, thread_id: t.thread.id.clone(), host: watch_host(t.link), repository: t.link.repository.clone(), number: t.link.number,
+        started_at: t.watch.started_at.clone(), watch: next.clone(), checks_pending_before: t.watch.checks_pending, ended_watch: ended_watch.clone(), wake: sent,
+    }))
+}
+
+priv fn ended(t: WatchTarget, reason: str) needs { std.Log } {
+    std.Log.info("pull request watch ended", [
+        std.log.Field.Str("threadId", t.thread.id.value), std.log.Field.Str("pullRequest", forge.thread_link_key(t.link)), std.log.Field.Str("reason", reason),
+    ])
+}
+
+priv fn give_up(t: WatchTarget, failure: HostFailure) -> bool needs { orch_model.Orchestrator, std.Log, std.sys.Random } {
+    // The message is the host's own setup instruction, never a subprocess's output.
+    let unusable = failure.unavailable && !failure.provider_unsupported
+    let n = t.link.number
+    let text: str = if unusable {
+        "T3 Code stopped watching pull request #$n (${t.link.url}) because the T3 Code server cannot use the host: ${failure.message} Fix that on the server, then call watch_pull_request only if it is still open."
+    } else {
+        "T3 Code stopped watching pull request #$n (${t.link.url}) because it failed to read it from the host $READ_FAILURE_LIMIT times in a row. Check it yourself, and call watch_pull_request only if it is still open."
+    }
+    let why: str = if unusable { "host not set up on the server" } else { "could not read it" }
+    let wake = WatchWake { text, notification: monitor_notification(.Failed, "#$n: stopped watching, $why") }
+    if !record(t, .None, .Some(wake), .None) && !record(t, .None, .None, .None) { return false }
+    ended(t, "unreadable")
+    true
+}
+
+priv fn copy_wake(w: WatchWake) -> WatchWake { WatchWake { text: w.text.clone(), notification: w.notification.clone(), includes_remarks: w.includes_remarks } }
+
+priv fn send_one(mut s: WatchState, item: HeldWake) needs { orch_model.Orchestrator, std.Log, std.sys.Random } {
+    if record(item.target, item.next, .Some(copy_wake(item.wake)), item.ended_watch) {
+        if !item.reason.is_empty() { ended(item.target, item.reason) }
+    } else {
+        let _ = s.last_reads.remove(item.group_key)
+    }
+}
+
+/// One wake for all of a thread's news.
+priv fn send_together(mut s: WatchState, items: Vec<HeldWake>) needs { orch_model.Orchestrator, std.Log, std.sys.Random } {
+    let id: str = core.uuid()
+    let first = copy_target(items[0].target)
+    let others: Vec<contracts.OrchestrationV2InternalCommandThreadPullRequestWatchSyncOthersItem> = []
+    for i in 1..items.len() {
+        others.push(contracts.OrchestrationV2InternalCommandThreadPullRequestWatchSyncOthersItem {
+            host: watch_host(items[i].target.link), repository: items[i].target.link.repository.clone(), number: items[i].target.link.number,
+            started_at: items[i].target.watch.started_at.clone(), watch: items[i].next.clone(), checks_pending_before: items[i].target.watch.checks_pending,
+            ended_watch: items[i].ended_watch.clone(), includes_remarks: if items[i].wake.includes_remarks { .Some(true) } else { .None },
+        })
+    }
+    let combined = combine_wakes([copy_wake(x.wake) for x in items])
+    let sections: Vec<contracts.OrchestrationV2InternalCommandThreadPullRequestWatchSyncWakeSectionsItem> = [
+        contracts.OrchestrationV2InternalCommandThreadPullRequestWatchSyncWakeSectionsItem { text: x.wake.text.clone(), outcome: x.wake.notification.outcome, summary: x.wake.notification.summary.clone() } for x in items
+    ]
+    let command: contracts.OrchestrationV2ServerCommand = .ThreadPullRequestWatchSync(contracts.OrchestrationV2InternalCommandThreadPullRequestWatchSync {
+        command_id: contracts.CommandId { value: "server:pr-watch:${first.thread.id.value}:$id" }, thread_id: first.thread.id.clone(), host: watch_host(first.link), repository: first.link.repository.clone(), number: first.link.number,
+        started_at: first.watch.started_at.clone(), watch: items[0].next.clone(), checks_pending_before: first.watch.checks_pending, ended_watch: items[0].ended_watch.clone(), others: .Some(others),
+        wake: .Some(contracts.OrchestrationV2InternalCommandThreadPullRequestWatchSyncWake {
+            message_id: contracts.MessageId { value: "message:pr-watch:$id" }, text: combined.text.clone(), notification: combined.notification.clone(),
+            includes_remarks: if items[0].wake.includes_remarks { .Some(true) } else { .None }, sections: .Some(sections),
+        }),
+    })
+    // A watch that ended or moved during the pass fails the whole command; each then goes on its own.
+    if (try orch_model.Orchestrator.dispatch(command)) is .Err(_) {
+        for item in items { send_one(mut s, item) }
+        return
+    }
+    for item in items { if !item.reason.is_empty() { ended(item.target, item.reason) } }
+}
+
+priv fn send_held(mut s: WatchState, held: Vec<HeldWake>) needs { orch_model.Orchestrator, std.Log, std.sys.Random } {
+    let threads: Vec<str> = []
+    for h in held { if !threads.contains(h.target.thread.id.value) { threads.push(h.target.thread.id.value.clone()) } }
+    for id in threads {
+        let mine: Vec<HeldWake> = []
+        for h in held {
+            if h.target.thread.id.value != id { continue }
+            mine.push(HeldWake { group_key: h.group_key.clone(), target: copy_target(h.target), next: h.next.clone(), ended_watch: h.ended_watch.clone(), wake: copy_wake(h.wake), reason: h.reason.clone() })
+        }
+        if mine.len() == 1 { send_one(mut s, mine[0]) } else { send_together(mut s, mine) }
+    }
+}
+
+/// A merged or closed pull request: silent when the agent did it, else one last wake.
+priv fn finished(mut held: Vec<HeldWake>, group_key: str, t: WatchTarget, state: contracts.PullRequestState, base_branch: str, merged_by: Option<contracts.IssueActor>, sha: Option<str>) -> bool needs { ReactorMail, orch_model.Orchestrator, std.Log, std.sys.Random } {
+    let reason: str = if state is .Merged { "merged" } else { "closed" }
+    if ReactorMail.ended_by_agent(t.thread.id.value, t.link.number) {
+        let ok = record(t, .None, .None, .None)
+        if ok { ended(t, reason) }
+        return ok
+    }
+    held.push(HeldWake { group_key: group_key.clone(), target: copy_target(t), next: .None, wake: watch_end_message(t.link.number, t.link.url, state, base_branch, merged_by, sha), reason })
+    true
+}
+
+/// A merged pull request's watch holds its thread from settling, so it must not wait out the host.
+/// Answers the targets still to read.
+priv fn end_merged_snapshots(mut s: WatchState, mut held: Vec<HeldWake>, group: WatchGroup) -> Vec<WatchTarget> needs { ReactorMail, orch_model.Orchestrator, std.Log, std.sys.Random } {
+    let rest: Vec<WatchTarget> = []
+    for t in group.targets {
+        let merged = match t.link.snapshot { .Some(x) => x.state is .Merged, .None => false }
+        if !merged {
+            rest.push(copy_target(t))
+            continue
+        }
+        let base: str = match t.link.snapshot { .Some(x) => x.base_branch.clone(), .None => "" }
+        if !finished(mut held, group.key, t, .Merged, base, .None, .None) { let _ = s.last_reads.remove(group.key) }
+    }
+    rest
+}
+
+// ---- reads -------------------------------------------------------------------------------------
+
+priv struct GroupInput {
+    priv index: u64,
+    priv ref: contracts.PullRequestRef,
+    priv activity: bool,
+    priv reread_ms: i64,
+    priv now: i64,
+    priv cached: Option<Tails>,
+}
+
+priv struct GroupRead {
+    priv detail: Option<contracts.PullRequestDetail> = .None,
+    priv failure: Option<HostFailure> = .None,
+    priv activity_failed: Option<HostFailure> = .None,
+    /// `.None` when the activity was not read, or could not be read whole.
+    priv remarks: Option<Vec<contracts.PullRequestComment>> = .None,
+    priv tails: Option<Tails> = .None,
+}
+
+priv fn thread_remark(c: contracts.PullRequestThreadComment, path: str) -> contracts.PullRequestComment {
+    contracts.PullRequestComment { id: c.id.clone(), kind: .ReviewComment, author: c.author.clone(), body: c.body.clone(), created_at: c.created_at.clone(), edited_at: c.edited_at.clone(), url: c.url.clone(), path: .Some(path.clone()), review_state: .None }
+}
+
+/// The remarks of an activity read with every paged review thread's rest, `.None` when some could not
+/// be read. Threads whose count and visible remarks did not move reuse their kept rest.
+priv fn all_remarks(ref: contracts.PullRequestRef, activity: contracts.PullRequestActivity, cached: Option<Tails>, now: i64, reread_ms: i64) -> Option<(Vec<contracts.PullRequestComment>, Tails)> needs { PrHost, std.Log } {
+    // Comment cursors cannot account for missing threads.
+    if activity.comments_truncated && activity.review_threads_truncated != .Some(false) { return .None }
+    let visible: i64 = 0
+    for c in activity.comments { visible = std.num.max(visible, iso_ms(match c.edited_at { .Some(.Some(t)) => t.clone(), _ => c.created_at.clone() })) }
+    let paged: Vec<contracts.PullRequestReviewThread> = [t.clone() for t in activity.review_threads if t.next_comments_cursor.is_some()]
+    let reuse = false
+    if cached is .Some(c) && now - c.fetched_at < reread_ms && c.visible_through == visible && c.tails.len() == paged.len() {
+        reuse = !paged.any({ t => match c.tails.get_cloned(t.id) { .Some(tail) => tail.count != (t.comment_count ?? 0), .None => true } })
+    }
+    let tails: Map<str, Tail> = Map.new()
+    let remarks: Vec<contracts.PullRequestComment> = [c.clone() for c in activity.comments]
+    for t in paged {
+        let count = t.comment_count ?? 0
+        let tail: Option<Tail> = .None
+        if reuse && cached is .Some(c) { tail = c.tails.get_cloned(t.id) }
+        if tail.is_none() {
+            let comments: Vec<contracts.PullRequestComment> = []
+            let at: Map<str, u64> = Map.new()
+            let cursors: Set<str> = Set.new()
+            let hidden: i64 = 0
+            let cursor: Option<str> = t.next_comments_cursor.clone()
+            while cursor is .Some(next) {
+                if !cursors.insert(next.clone()) { return .None }
+                let page = match (try PrHost.thread_comments(ref, t.id, next)) {
+                    .Ok(p) => p.clone()
+                    .Err(e) => {
+                        std.Log.warn("pull request watch comment pagination failed", [std.log.Field.Str("cause", e.message)])
+                        return .None
+                    }
+                }
+                for c in page.comments {
+                    if at.lookup(c.id) is .Some(i) {
+                        comments[i] = thread_remark(c, t.path)
+                    } else {
+                        at.insert(c.id.clone(), comments.len())
+                        comments.push(thread_remark(c, t.path))
+                    }
+                }
+                hidden += page.hidden_count ?? 0
+                cursor = page.next_cursor.clone()
+            }
+            if t.comments.len().to_i64() + comments.len().to_i64() + hidden < count { return .None }
+            tail = .Some(Tail { count, comments })
+        }
+        if tail is .Some(found) {
+            for c in found.comments { remarks.push(c.clone()) }
+            tails.insert(t.id.clone(), Tail { count: found.count, comments: found.comments.clone() })
+        }
+    }
+    let fetched_at: i64 = now
+    if reuse && cached is .Some(c) { fetched_at = c.fetched_at }
+    remarks.sort_by { a, b => a.created_at.cmp(b.created_at) }
+    .Some((remarks, Tails { fetched_at, visible_through: visible, tails }))
+}
+
+priv fn read_group_host(x: GroupInput) -> GroupRead needs { PrHost, std.Log } {
+    let out = GroupRead {}
+    match (try PrHost.detail(x.ref)) {
+        .Ok(d) => out.detail = .Some(d.clone())
+        .Err(e) => {
+            out.failure = .Some(e.clone())
+            return out
+        }
+    }
+    if !x.activity { return out }
+    match (try PrHost.activity(x.ref)) {
+        .Ok(a) => {
+            if all_remarks(x.ref, a, x.cached, x.now, x.reread_ms) is .Some(found) {
+                out.remarks = .Some(found.0.clone())
+                out.tails = .Some(Tails { fetched_at: found.1.fetched_at, visible_through: found.1.visible_through, tails: found.1.tails.clone() })
+            }
+        }
+        .Err(e) => out.activity_failed = .Some(e.clone())
+    }
+    out
+}
+
+priv fn watched_detail(d: contracts.PullRequestDetail) -> WatchedDetail {
+    WatchedDetail {
+        state: d.state, head_sha: d.head_sha.clone(), base_branch: d.base_branch.clone(), checks: d.checks.clone(), mergeability: d.mergeability,
+        rebase_required: d.rebase_required, viewer: d.viewer.clone(), author: d.author.clone(), checks_always_report: d.capabilities.checks_always_report == .Some(true),
+        removal: d.merge_queue_removal.clone(), merge_commit_sha: d.merge_commit_sha.clone(), merged_by: d.merged_by.clone(),
+    }
+}
+
+priv fn apply_group(mut s: WatchState, mut held: Vec<HeldWake>, group: WatchGroup, fp: Option<forge.WatchFingerprint>, plan_activity: bool, read: GroupRead, now: i64) needs { ReactorMail, orch_model.Orchestrator, std.Log, std.sys.Random } {
+    if read.failure is .Some(failure) {
+        let _ = s.last_reads.remove(group.key)
+        let rest = end_merged_snapshots(mut s, mut held, group)
+        if rest.is_empty() {
+            let _ = s.read_failures.remove(group.key)
+            return
+        }
+        if failure.rate_limited { return }
+        std.Log.warn("pull request watch check failed", [std.log.Field.Str("pullRequest", group.pull_request), std.log.Field.Str("cause", failure.message)])
+        // Transport and host failures can outlast the failure limit; keep the watch for recovery.
+        if failure.failed {
+            let _ = s.read_failures.remove(group.key)
+            return
+        }
+        let failures = (s.read_failures.lookup(group.key) ?? 0) + 1
+        s.read_failures.insert(group.key.clone(), failures)
+        if failures >= READ_FAILURE_LIMIT {
+            let all = true
+            for t in rest { if !give_up(t, failure) { all = false } }
+            if all { let _ = s.read_failures.remove(group.key) }
+        }
+        return
+    }
+    let .Some(detail) = read.detail else { return }
+    let _ = s.read_failures.remove(group.key)
+    if !(detail.state is .Open) {
+        let _ = s.last_reads.remove(group.key)
+        for t in group.targets {
+            if !finished(mut held, group.key, t, detail.state, detail.base_branch, detail.merged_by, detail.merge_commit_sha) { let _ = s.last_reads.remove(group.key) }
+        }
+        return
+    }
+    // A failed comments read leaves remarks incomplete, so the next pass reads them again; checks,
+    // head and conflicts from the detail still reach the evaluator.
+    if read.activity_failed is .Some(e) {
+        let _ = s.tails.remove(group.key)
+        if !e.rate_limited { std.Log.warn("pull request watch activity read failed", [std.log.Field.Str("pullRequest", group.pull_request), std.log.Field.Str("cause", e.message)]) }
+    }
+    if plan_activity && read.activity_failed.is_none() {
+        // A retry must refresh every rest before advancing the shared remark watermark.
+        match read.tails {
+            .Some(t) => s.tails.insert(group.key.clone(), Tails { fetched_at: t.fetched_at, visible_through: t.visible_through, tails: t.tails.clone() })
+            .None => { let _ = s.tails.remove(group.key) }
+        }
+    }
+    let last_at: Option<i64> = match s.last_reads.get_view(group.key) { .Some(l) => .Some(l.at), .None => .None }
+    let last_complete: bool = match s.last_reads.get_view(group.key) { .Some(l) => l.remarks_complete, .None => false }
+    let fetched_at: i64 = match s.tails.get_view(group.key) { .Some(t) => t.fetched_at, .None => now }
+    let watches: Set<str> = Set.new()
+    for t in group.targets { let _ = watches.insert(watch_key(t)) }
+    s.last_reads.insert(group.key.clone(), LastRead {
+        at: if plan_activity || last_at.is_none() { fetched_at } else { last_at ?? now },
+        fingerprint: group.fingerprint.clone(),
+        in_flight: detail.mergeability is .Unknown || detail.checks.any({ c => c.status is .Pending }),
+        remarks_complete: if plan_activity { read.remarks.is_some() } else { last_complete },
+        watches,
+        status: match fp { .Some(f) => .Some(f.status.clone()), .None => .None },
+        remarks: match fp { .Some(f) => .Some(f.remarks.clone()), .None => .None },
+    })
+    for t in group.targets {
+        let report = evaluate_watch(t.watch, watched_detail(detail), read.remarks, now)
+        if report.changes.len() > 0 {
+            let wake = watch_message(t.link.number, t.link.url, detail.base_branch, report.next.head_sha, report)
+            // An ending watch keeps what this pass saw, so watching again starts from it.
+            let item = HeldWake { group_key: group.key.clone(), target: copy_target(t), next: .Some(report.next.clone()), wake }
+            if report.exhausted {
+                item.next = .None
+                item.ended_watch = .Some(report.next.clone())
+                item.reason = "comment-limit"
+            }
+            held.push(move item)
+        } else if !same_watch(report.next, t.watch) {
+            if !record(t, .Some(report.next.clone()), .None, .None) { let _ = s.last_reads.remove(group.key) }
+        }
+    }
+}
+
+priv fn ends_without_read(t: contracts.OrchestrationV2AppThread) -> str {
+    if t.handoff is .Some(.Departed(_)) { return "moved" }
+    if !thread_is_unsettled(t) { return "settled" }
+    if t.lineage.relationship_to_parent is .Some(.Subagent) { return "subagent" }
+    ""
+}
+
+priv struct Asked { priv index: u64, priv ref: contracts.PullRequestRef, priv changed: bool }
+
+priv struct Print { priv value: Option<forge.WatchFingerprint> = .None, priv paused: bool = false }
+
+priv fn ask_print(a: Asked) -> Print needs { PrHost } {
+    // The host just reported a change, so a cached fingerprint may predate it.
+    if a.changed { PrHost.invalidate(a.ref, false) }
+    match (try PrHost.fingerprint(a.ref)) {
+        .Ok(v) => Print { value: v.clone() }
+        .Err(e) => Print { paused: e.rate_limited }
+    }
+}
+
+/// Every watch, or with `changed`, only that pull request's after its host reported a change.
+pub fn watch_pass(mut s: WatchState, changed: Option<str>) needs { PrHost, ReactorMail, orch_model.Orchestrator, store.Store, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let held: Vec<HeldWake> = []
+    let targets: Vec<WatchTarget> = []
+    for t in pr_threads(.None) {
+        for l in links_in(t) {
+            let .Some(watch) = l.watch else { continue }
+            if changed is .Some(key) && forge.thread_link_key(l) != key { continue }
+            targets.push(WatchTarget { thread: t.clone(), link: l.clone(), watch: watch.clone() })
+        }
+    }
+    if changed.is_none() {
+        let present: Set<str> = Set.new()
+        for t in targets { let _ = present.insert(life_key(t.thread.id.value, t.link, t.watch.started_at)) }
+        for k in s.known.keys() {
+            if present.contains(k) { continue }
+            let _ = s.known.remove(k)
+        }
+    }
+    for t in targets { s.known.insert(life_key(t.thread.id.value, t.link, t.watch.started_at), t.thread.id.value.clone()) }
+    let at: Map<str, u64> = Map.new()
+    let groups: Vec<WatchGroup> = []
+    let ending: Vec<WatchTarget> = []
+    let reasons: Vec<str> = []
+    for t in targets {
+        let reason = ends_without_read(t.thread)
+        if !reason.is_empty() {
+            ending.push(copy_target(t))
+            reasons.push(reason)
+            continue
+        }
+        // The watch must survive a failed handoff, but it cannot wake the source during the move.
+        if t.thread.handoff is .Some(.Departing(_)) { continue }
+        // Grouped by project because checkout access differs.
+        let key = "${t.thread.project_id.value} ${forge.thread_link_key(t.link)}"
+        let i: u64 = at.lookup(key) ?? groups.len()
+        if i == groups.len() {
+            at.insert(key.clone(), i)
+            groups.push(WatchGroup { key, pull_request: forge.thread_link_key(t.link), targets: [], fingerprint: "" })
+        }
+        groups[i].targets.push(copy_target(t))
+    }
+    for i in 0..groups.len() {
+        let prints: Vec<str> = []
+        for t in groups[i].targets {
+            let p = snapshot_print(t)
+            if !prints.contains(p) { prints.push(p) }
+        }
+        prints.sort()
+        groups[i].fingerprint = std.text.join(prints, "\n")
+    }
+    if changed.is_none() {
+        s.followed = [(g.pull_request.clone(), link_ref(g.targets[0].thread.project_id.value, g.targets[0].link)) for g in groups]
+        for k in s.read_failures.keys() { if !at.contains(k) { let _ = s.read_failures.remove(k) } }
+        for k in s.last_reads.keys() { if !at.contains(k) { let _ = s.last_reads.remove(k) } }
+        for k in s.tails.keys() { if !at.contains(k) { let _ = s.tails.remove(k) } }
+    }
+    for i in 0..ending.len() {
+        if record(ending[i], .None, .None, .None) { ended(ending[i], reasons[i]) }
+    }
+    // Every fingerprint is asked for at once so the host can batch them.
+    let asks: Vec<Asked> = [Asked { index: i, ref: link_ref(groups[i].targets[0].thread.project_id.value, groups[i].targets[0].link), changed: changed.is_some() } for i in 0..groups.len()]
+    let prints: Vec<Print> = []
+    let from: u64 = 0
+    while from < asks.len() {
+        let batch: Vec<Asked> = [Asked { index: a.index, ref: a.ref.clone(), changed: a.changed } for a in asks.slice(from, std.num.min(from + 16, asks.len()))]
+        from += batch.len()
+        for p in std.tasks.par_map(batch, { a => ask_print(a) }) { prints.push(Print { value: p.value.clone(), paused: p.paused }) }
+    }
+    let now = core.now_ms()
+    let inputs: Vec<GroupInput> = []
+    for i in 0..groups.len() {
+        let key: str = groups[i].key.clone()
+        if changed.is_some() && prints[i].value is .Some(f) {
+            let moved = match s.last_reads.get_view(key) { .Some(l) => l.status != .Some(f.status.clone()) || l.remarks != .Some(f.remarks.clone()), .None => true }
+            // Open pull request views refresh only when the host state moved.
+            if moved { PrHost.invalidate(asks[i].ref, true) }
+        }
+        if prints[i].paused {
+            let _ = end_merged_snapshots(mut s, mut held, groups[i])
+            continue
+        }
+        let last: Option<LastRead> = match s.last_reads.get_view(key) {
+            .Some(l) => .Some(LastRead { at: l.at, fingerprint: l.fingerprint.clone(), in_flight: l.in_flight, remarks_complete: l.remarks_complete, watches: l.watches.clone(), status: l.status.clone(), remarks: l.remarks.clone() })
+            .None => .None
+        }
+        let (detail, activity) = read_plan(groups[i], last, prints[i].value, now)
+        if !detail { continue }
+        let fresh = match s.last_reads.get_view(key) {
+            .Some(l) => groups[i].targets.any({ t => !l.watches.contains(watch_key(t)) }) || (match prints[i].value { .Some(f) => l.remarks != .Some(f.remarks.clone()), .None => false })
+            .None => true
+        }
+        // A new watch or changed host remarks needs a fresh view of every paged thread.
+        if fresh { let _ = s.tails.remove(key) }
+        // Invalidate cached reads before using the newer fingerprint; clients get no notification.
+        if prints[i].value.is_some() { PrHost.invalidate(asks[i].ref, false) }
+        let cached: Option<Tails> = match s.tails.get_view(key) { .Some(t) => .Some(Tails { fetched_at: t.fetched_at, visible_through: t.visible_through, tails: t.tails.clone() }), .None => .None }
+        inputs.push(GroupInput { index: i, ref: asks[i].ref.clone(), activity, reread_ms: if prints[i].value.is_none() { QUIET_REREAD_MS } else { FINGERPRINT_REREAD_MS }, now, cached })
+    }
+    let next: u64 = 0
+    while next < inputs.len() && !std.tasks.scope_cancelled() {
+        let batch: Vec<GroupInput> = []
+        while next < inputs.len() && batch.len() < GROUP_READS {
+            let x = inputs[next]
+            let cached: Option<Tails> = match x.cached { .Some(t) => .Some(Tails { fetched_at: t.fetched_at, visible_through: t.visible_through, tails: t.tails.clone() }), .None => .None }
+            batch.push(GroupInput { index: x.index, ref: x.ref.clone(), activity: x.activity, reread_ms: x.reread_ms, now: x.now, cached })
+            next += 1
+        }
+        let indexes: Vec<u64> = [x.index for x in batch]
+        let activities: Vec<bool> = [x.activity for x in batch]
+        let reads = std.tasks.par_map(batch, { x => read_group_host(x) })
+        for j in 0..indexes.len() {
+            let i = indexes[j]
+            apply_group(mut s, mut held, groups[i], prints[i].value, activities[j], reads[j], now)
+        }
+    }
+    send_held(mut s, held)
+}
+
+/// The thread has a watch no pass has seen.
+priv fn unread_watches(s: WatchState, thread_id: str) -> Vec<str> needs { store.Store, std.Log, std.sys.Fs, std.sys.Clock } {
+    let out: Vec<str> = []
+    for t in pr_threads(.Some(thread_id.clone())) {
+        for l in links_in(t) {
+            let .Some(w) = l.watch else { continue }
+            let key = forge.thread_link_key(l)
+            if !s.known.contains(life_key(thread_id, l, w.started_at)) && !out.contains(key) { out.push(key) }
+        }
+    }
+    out
+}
+
+priv struct Feeds { priv open: Map<str, core.Feed> }
+
+/// One feed per pull request: the host keeps one subscription per pull request and account.
+priv fn follow_wanted(s: WatchState, mut f: Feeds) needs { core.Bus, core.Spawner } {
+    let wanted: Set<str> = Set.new()
+    for x in s.followed { let _ = wanted.insert(x.0.clone()) }
+    for k in f.open.keys() {
+        if wanted.contains(k) { continue }
+        if f.open.remove(k) is .Some(feed) { core.Bus.cancel(feed) }
+    }
+    for x in s.followed {
+        if f.open.contains(x.0) { continue }
+        let feed = core.Bus.feed()
+        f.open.insert(x.0.clone(), feed)
+        core.Spawner.start(FOLLOW_LOOP, "${feed.id} ${contracts.encode(x.1)}")
+    }
+}
+
+/// The body of a follow task: blocks until its feed is cancelled, or returns at once where the host
+/// has no feed (and is asked again after the next sweep).
+pub fn follow_pull_request(arg: str) needs { PrHost, core.Bus } {
+    let .Ok(at) = try arg.find(" ") else { return }
+    let id: u64 = std.num.parse_u64(arg[0..at]) catch { std.Malformed { .. } => return, std.Overflow { .. } => return }
+    let ref = match (try contracts.decode<contracts.PullRequestRef>(arg[at + 1..arg.len()])) { .Ok(r) => r.clone(), .Err(_) => return }
+    PrHost.follow(ref, core.Feed { id })
+}
+
+priv fn changed_feeds(f: Feeds) -> Vec<str> needs { core.Bus } {
+    let out: Vec<str> = []
+    for k in f.open.keys() {
+        let .Some(feed) = f.open.lookup(k) else { continue }
+        // Several events landing together make one read.
+        if !core.Bus.take(feed).values.is_empty() { out.push(k.clone()) }
+    }
+    out
+}
+
+/// The loop: a sweep every two minutes and the reads asked for in between.
+pub fn watch_forever() needs { ReactorMail, PrHost, orch_model.Orchestrator, store.Store, core.Bus, core.Spawner, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let s = new_watch_state()
+    let feeds = Feeds { open: Map.new() }
+    let next_sweep: i64 = 0
+    while !std.tasks.scope_cancelled() {
+        let now = core.now_ms()
+        if now >= next_sweep {
+            watch_pass(mut s, .None)
+            follow_wanted(s, mut feeds)
+            next_sweep = core.now_ms() + WATCH_EVERY_MS
+            continue
+        }
+        let step: i64 = if feeds.open.is_empty() { 60_000 } else { 1000 }
+        let mail = ReactorMail.wait(.Watch, std.num.min(next_sweep - now, step).to_u64())
+        let read: Vec<str> = changed_feeds(feeds)
+        for item in mail {
+            if item.starts_with("s") {
+                for key in unread_watches(s, item[1..item.len()].clone()) { if !read.contains(key) { read.push(key.clone()) } }
+                continue
+            }
+            // `c<thread>\u{1}<item>`: the agent's command ended; read its watches in full.
+            let .Ok(at) = try item.find("\u{1}") else { continue }
+            let thread = item[1..at].clone()
+            for t in pr_threads(.Some(thread.clone())) {
+                for l in links_in(t) {
+                    if l.watch.is_none() { continue }
+                    let key = forge.thread_link_key(l)
+                    let _ = s.last_reads.remove("${t.project_id.value} $key")
+                    watch_pass(mut s, .Some(key))
+                }
+            }
+            ReactorMail.agent_ended(thread, item[at + 1..item.len()].clone())
+        }
+        for key in read { watch_pass(mut s, .Some(key.clone())) }
+    }
+}

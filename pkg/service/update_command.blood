@@ -1,0 +1,178 @@
+/// `t3 update` (`cli/update.ts`): installs another release beside this one, points the `t3` command at
+/// it, and moves the background service over when there is one.
+///
+/// Covers [[update_command]], [[repoint_launcher]].
+namespace service
+
+priv fn update_error(reason: str) -> ServiceError { ServiceError { tag: "CliUpdateError", message: reason.clone() } }
+
+/// The managed policy of this machine.
+priv fn policy_document() -> Option<contracts.ManagedPolicyDocument> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { t3cli.Failure } {
+    let loaded: policy.Loaded = provide { policy.Machine.Live } {
+        policy.load(std.sys.Env.var("T3CODE_DEV_MANAGED_POLICY_PATH")) catch { e => fail t3cli.Failure { tag: "ManagedPolicyFileError", code: policy.EXIT_CODE, message: e.message() } }
+    }
+    loaded.document
+}
+
+priv fn track_named(name: str) -> lifecycle.Track { match name { "nightly" => .Nightly, "preview" => .Preview, _ => .Stable } }
+
+/// The same update with a token, for a person to copy.
+priv fn with_token(c: t3cli.Call) -> str {
+    let out = "t3 update"
+    if c.arg("version") is .Some(v) { out.push(" $v") } else if c.text("channel") is .Some(t) { out.push(" --channel $t") }
+    if c.on("allow-downgrade") { out.push(" --allow-downgrade") }
+    if c.on("yes") { out.push(" --yes") }
+    "$out --github-token $$(gh auth token)"
+}
+
+/// Points the `t3` this program was started through at `entry`; one that runs something else stays. It is
+/// written down before it moves, so a prune never meets one it does not know.
+pub fn repoint_launcher(m: Machine, entry: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { ServiceError } {
+    let launcher: str = find_launcher(m, launched_as(m.search) ?? return .None) ?? return .None
+    record_launcher(m.base_dir, launcher) catch { std.sys.IoError { .. } => fail update_error("Could not record the t3 launcher at $launcher.") }
+    lifecycle.write_launcher(launcher, entry, false) catch { std.sys.IoError { .. } => fail update_error("Could not repoint the t3 launcher at $launcher.") }
+    .Some(launcher)
+}
+
+/// Whether the background service's launcher runs `pid`.
+priv fn in_service(m: Machine, pid: i64) -> bool needs { core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if m.linux() { return (text_at("/proc/$pid/cgroup") ?? "").contains("/${lifecycle.SYSTEMD_UNIT}") }
+    let parent = probe(m, "ps", ["-o", "ppid=", "-p", "$pid"]) ?? ""
+    let above: Option<u64> = try std.num.parse_u64(parent)
+    if above.is_none() { return false }
+    (probe(m, "ps", ["-o", "command=", "-p", parent]) ?? "").contains("__service-launcher")
+}
+
+priv fn update_command(c: t3cli.Call) -> t3cli.Exit needs { CliNeeds } fails { ServiceError, t3cli.Failure } {
+    let p = home_paths(c)?
+    let document = policy_document()?
+    provide { core.Bus.Live, core.Leases.Live, Progress.Terminal(screen()), lifecycle.Installer.Live } {
+        // Whatever ends it, no half-drawn line stays.
+        defer Progress.finish()
+        run_update(c, p, document)?
+    }
+    .Done
+}
+
+priv fn newest(document: Option<contracts.ManagedPolicyDocument>, track: lifecycle.Track, token: str, retry: str) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.tasks.Tasks } fails { ServiceError } {
+    let mirror = policy.update_mirror(document)
+    let own = mirror.is_some()
+    provide { http.DnsLookup, http.Client.Reactor(lifecycle.release_client(own)), http.Client.Redirects(lifecycle.release_redirects(own)) } {
+        try { match mirror { .Some(x) => lifecycle.mirror_release(x.0, x.1, track)?, .None => lifecycle.newest_release(track, token, retry)? } } catch { lifecycle.ReleaseError { reason } => fail update_error(reason) }
+    }
+}
+
+priv fn run_update(c: t3cli.Call, p: core.Paths, document: Option<contracts.ManagedPolicyDocument>) needs { Managing, Progress, std.sys.TlsRoots, std.sys.Dns } fails { ServiceError } {
+    let current = core.SERVER_VERSION
+    let here = lifecycle.track_of(current)
+    let wanted = c.arg("version")
+    let track = match c.text("channel") { .Some(t) => track_named(t), .None => here }
+    let asked_for = match wanted { .Some(v) => lifecycle.track_of(v), .None => track }
+    if policy.update_refusal(document, .Some(asked_for.name())) is .Some(why) { fail update_error(why) }
+    if wanted is .Some(v) { if !lifecycle.is_exact_version(v) { fail update_error("'$v' is not an exact t3 version.") } }
+    let m = machine(p.base_dir, p.logs_dir)
+    let token = (c.text("github-token") ?? "").trim()
+    for name in ["GH_TOKEN", "GITHUB_TOKEN"] { if token.is_empty() { token = value_of(m.env, name).trim() } }
+    let retry = with_token(c)
+    Progress.status("Checking for updates...")
+    let target: str = match wanted { .Some(v) => v.clone(), .None => newest(document, track, token, retry)? }
+    Progress.finish()
+    let to = lifecycle.track_of(target)
+    let named = to.name()
+    if to is .Preview && !(here is .Preview) && !agrees_to_preview(target, here)? { t3cli.print("Left as is."); return }
+
+    let s = status(m)?
+    // The unit is one per user, so another home's belongs to another install.
+    let mine = s.supported && s.installed && s.base_dir.is_some() && s.other.is_none()
+    let by_hand = foreground(m, p, mine)
+    let service_version: Option<str> = if mine { s.version.clone() } else { .None }
+    let same = target == current
+    let restart_pending = s.problems.contains(.RestartPending)
+    let settled = !mine || (service_version == .Some(target.clone()) && (if same { s.current } else { s.problems.is_empty() }))
+    let newest_here = if service_version is .Some(v) && lifecycle.compare_versions(v, current) > 0 { v } else { current.clone() }
+    if same && settled {
+        t3cli.print(if service_version.is_some() { "t3 and its background service are already on $target ($named)." } else { "t3 is already on $target ($named)." })
+        return
+    }
+    if !c.on("allow-downgrade") && lifecycle.compare_versions(target, newest_here) < 0 { fail update_error("t3@$target is older than the installed $newest_here. Pass --allow-downgrade to install it anyway.") }
+
+    let on_disk = (text_at(lifecycle.runtime_of(m.base_dir, target).sentinel) ?? "").trim() == target
+    if same && restart_pending { Progress.heading("The background service is still running the version before $target ($named).", "") }
+    else if same { Progress.heading("Updating the background service ${service_version ?? "(unknown version)"} -> $target ($named).", "") }
+    else { Progress.heading(if on_disk { "Switching T3 Code" } else { "Updating T3 Code" }, "$current → $target${if to is .Stable { "" } else { " ($named)" }}") }
+    let restart_it = mine && !settled && agrees_to_restart(c)
+
+    let mirror = policy.update_mirror(document)
+    let base = match mirror { .Some(x) => x.1.clone(), .None => m.release_url.trim() }
+    // The target runs under its own launcher afterwards, so only its database check matters. Older
+    // builds may not know protocol 4; every stable release since 0.0.43 accepts 3.
+    let protocol: i64 = if lifecycle.compare_versions(target, current) < 0 { 3 } else { lifecycle.LAUNCHER_PROTOCOL }
+    let source = lifecycle.ReleaseSource { base, token: if base.is_empty() { token.clone() } else { "" }, listed: mirror.is_some() }
+    let installed = try lifecycle.Installer.ensure(m.base_dir, target, source, .Preflight { database: p.db.clone(), protocol })
+    Progress.finish()
+    let runtime: lifecycle.Runtime = match installed { .Ok(r) => r.clone(), .Err(e) => fail install_failed(e, target, source, mirror, retry) }
+    let repointed = repoint_launcher(m, runtime.entry)?
+
+    // Inside the service this hands over to the target, so stopping this process cannot stop the switch.
+    let moved: Option<lifecycle.Plan> = .None
+    if mine && !settled {
+        t3cli.print(if restart_it { "Restarting the background service..." } else { "Updating the background service..." })
+        let next = m.clone()
+        next.version = target.clone()
+        Progress.stop_watching()
+        match (try install(next, c.on("allow-downgrade"), restart_it)) {
+            .Ok(x) => moved = .Some(x.clone())
+            .Err(e) => fail update_error("t3@$target is installed but the background service could not be ${if restart_it { "updated" } else { "pointed at it" }}: ${e.message}")
+        }
+    }
+    let handed = moved is .Some(x) && x.handed_off
+    // A transient unit still has to rewrite the service's, which names the old runtime until then.
+    if !handed {
+        let references: Vec<str> = match lifecycle.unit_program(text_at(m.unit) ?? "") { .Some(f) => [f], .None => [] }
+        let _ = lifecycle.prune_runtimes(m.base_dir, lifecycle.Uses { keep: [current.clone(), target.clone()], references, home: m.home.clone(), bin: value_of(m.env, "T3CODE_INSTALL_BIN_DIR"), search: m.search.clone() })
+    }
+
+    Progress.success("Installed T3 Code $target")
+    t3cli.print(if repointed.is_some() { "  Run t3 to get started.\n" } else { "  Run ${lifecycle.shell_word(runtime.entry)}\n" })
+    if handed { t3cli.print("  Background service switching to $target outside this session, since this session runs inside it and disconnects when it restarts. Result: ${m.log()}") }
+    else if moved.is_some() && restart_it { t3cli.print("  Background service restarted on $target") }
+    else if mine && settled { t3cli.print("  Background service already on $target") }
+    else if mine {
+        let running = match service_version { .None => "an unknown version", .Some(v) => if restart_pending { "the version before $v" } else { v } }
+        t3cli.print("  Background service still running $running. Run `t3 service restart` when you are ready to switch it to $target.")
+    }
+    else if s.installed && s.base_dir.is_none() { t3cli.print("  A background service definition was found, but its T3 home could not be determined, so it was left unchanged. Check ${m.unit}.") }
+    else if s.installed { t3cli.print("  The background service serves ${s.base_dir ?? ""} and was left unchanged.") }
+    if by_hand is .Some(r) { t3cli.print("  A server started by hand is still running at ${r.origin} (pid ${r.pid}). Stop it and start it again to pick up $target.") }
+}
+
+priv fn agrees_to_preview(target: str, here: lifecycle.Track) -> bool needs { Asked } fails { ServiceError } {
+    t3cli.print("t3@$target is a preview build.\n  Preview builds are cut by maintainers from unreleased branches to exercise the release\n  pipeline. They can be broken, receive no fixes, and are never offered as updates; you\n  will have to switch back to ${here.name()} yourself with `t3 update --channel ${here.name()} --allow-downgrade`.")
+    if !at_terminal() { fail update_error("Refusing to install a preview build without confirmation. Run this from a terminal to confirm, or pass --channel preview from an interactive shell.") }
+    confirm("Install the preview build anyway?", false) ?? false
+}
+
+priv fn agrees_to_restart(c: t3cli.Call) -> bool needs { Asked } {
+    t3cli.print("  A background service is installed for this T3 home. Restarting it interrupts anything running in it: agent turns, terminals, remote clients.")
+    if c.on("yes") { return true }
+    if at_terminal() { return confirm("Restart the background service once the download is verified?", true) ?? false }
+    t3cli.print("  Not a terminal, so the service keeps running its current version. Rerun with --yes to restart it now, or run `t3 service restart` later.")
+    false
+}
+
+/// A server someone started in a terminal.
+priv fn foreground(m: Machine, p: core.Paths, mine: bool) -> Option<t3cli.RuntimeState> needs { core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let r: t3cli.RuntimeState = t3cli.read_runtime(p.runtime_state) ?? return .None
+    if r.service_managed == .Some(true) || !t3cli.process_alive(r.pid) || (mine && in_service(m, r.pid)) { .None } else { .Some(r) }
+}
+
+priv fn install_failed(e: lifecycle.InstallError, target: str, from: lifecycle.ReleaseSource, mirror: Option<(str, str)>, retry: str) -> ServiceError {
+    if e is .Blocked { reason } { return update_error(reason) }
+    if e is .Step { step: "running the staged service preflight", code: .Some(n), .. } { return update_error("t3@$target could not confirm it supports this database (its check exited with code $n), so t3 did not switch to it.") }
+    let refused = e is .Step { status: .Some(n), host: "api.github.com", .. } && (n == 401 || n == 403)
+    if refused && !from.token.is_empty() { return update_error("GitHub rejected the provided token while downloading t3. Check `--github-token` (or GH_TOKEN / GITHUB_TOKEN).") }
+    if !e.is_unpublished() { return ServiceError { tag: "PinnedRuntimeInstallError", message: e.message() } }
+    if mirror is .Some(x) { return update_error("${x.0}'s update mirror has no t3@$target for this machine.") }
+    if from.token.is_empty() { return update_error("No release archive was found for t3@$target. If it's behind auth, run `$retry`.") }
+    update_error("No release archive was found for t3@$target. Make sure the release exists and your GitHub token has access to pingdotgg/t3code.")
+}

@@ -76,7 +76,7 @@ function split(s, sep = ",") {
 }
 const names = (s) => split(s).map((x) => x.replace(/\(.*$/s, "").trim())
 
-const services = new Map(), layers = new Map(), bundles = new Map(), types = new Set()
+const services = new Map(), layers = new Map(), bundles = new Map(), types = new Set(), fields = new Map()
 
 function header(s, i) {
   // After a name: `default Layer` or `(params)`, `: Service`, `needs {..}`, `fails {..}`, in that order, up to the body.
@@ -146,6 +146,10 @@ for (const file of [...walk(path.join(root, "pkg")), ...walk(path.join(root, "ve
     const [, , mods, kind, name] = m
     const full = `${ns}.${name}`
     if (/priv/.test(mods) && (kind === "struct" || kind === "enum" || kind === "type")) continue
+    if (kind === "struct") {
+      const o = s.indexOf("{", head.lastIndex)
+      if (o >= 0) fields.set(full, s.slice(o + 1, closing(s, o)).split(/[,\n]/).map((x) => /^\s*(?:pub\s+)?(\w+)\s*:/.exec(x)?.[1]).filter(Boolean))
+    }
     if (kind === "struct" || kind === "enum" || kind === "type") types.add(full)
     else if (kind === "bundle") {
       const o = s.indexOf("{", head.lastIndex), e = closing(s, o)
@@ -269,6 +273,13 @@ const files = new Map()
 const carried = new Set(worlds.flatMap((w) => w.carries))
 const ids = new Map()
 
+/** A `catch` arm for one error among several: it can only take the error apart, so it is put together again. */
+function again(error, i, service, op) {
+  const parts = fields.get(error)
+  if (!parts) throw new Error(`${service}.${op.name}: ${error} is one of several errors and not a struct, so it cannot cross a gate`)
+  return `${error} { ${parts.join(", ")} } => .Err(.E${i}(${error} { ${parts.map((x) => `${x}: ${x}.clone()`).join(", ")} }))`
+}
+
 for (const s of [...carried].sort()) {
   const svc = services.get(s)
   if (!svc) throw new Error(`no declaration of ${s}`)
@@ -327,7 +338,7 @@ for (const s of [...carried].sort()) {
     const call = `${s}.${o.name}(${ps.map((x) => (x.mode ? `${x.mode} ` : "") + x.name).join(", ")})`
     if (errs.length === 0) answers += `            let end = ${call}\n`
     else if (errs.length === 1) answers += `            let end: ${ending} = try ${call}\n`
-    else answers += `            let end: ${ending} = try { .Ok(${call}?) } catch { ${errs.map((e, i) => `${e} => .Err(.E${i}(e))`).join(", ")} }\n`
+    else answers += `            let end: ${ending} = try { .Ok(${call}?) } catch { ${errs.map((e, i) => again(e, i, s, o)).join(", ")} }\n`
     answers += `            std.hot.box_new<${backType}>(${back.length > 1 ? `(move end, ${muts.map((x) => `move ${x.name}`).join(", ")})` : "move end"})\n        }\n`
   })
   out += calls
