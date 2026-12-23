@@ -51,14 +51,28 @@ contracts.encode_into(error, mut out)
 Where the TypeScript class computes `message` with a getter, it is not a field and the client
 computes it; where `message` is a field, fill it.
 
-## Regenerate
+## Regenerate and prove
 
 On a machine with a T3 Code checkout with dependencies installed, and Blood:
 
 ```sh
 tools/contracts-gen/run.sh ~/t3code     # rewrites pkg/contracts/gen and the round-trip dispatch
 tools/contracts-gen/check.sh            # check, test, lint, build the round-trip binary
+tools/contracts-gen/corpus.sh ~/t3code  # compare with the Effect schemas (VALID, MUTATED set the sample counts)
+tools/contracts-gen/gentests.sh         # rewrite fixtures_tests.blood from the TypeScript tests' values
 ```
+
+The corpus samples every schema with Effect's arbitraries, mutates the samples into mostly invalid
+ones, adds the values the contracts tests decode, and requires Blood to accept, refuse and re-encode
+exactly as TypeScript does. It exits non-zero on any mismatch.
 
 Never edit `gen/`. A new custom filter or regular expression in the TypeScript stops the generator or
 the check until it is written by hand in `pkg/contracts/{checks,pattern,rewrite}.blood`.
+
+## Why generated codecs
+
+`@derive(std.Json)` cannot express what the schemas do: trimming and checks, absent against `null`,
+decoding defaults, unions told apart by a field that may be missing, forward-compatible arrays and
+legacy shapes. It is faster on the same plain struct (100 rows, 25 kB, decode and encode 5000
+times: 92 ms derived, 159 ms generated; decode alone 47 ms against 125 ms, of which 45 ms is the
+validating pass), so a type with none of those needs is better served by `@derive`.

@@ -49,12 +49,15 @@ const sorted = (v: any): any =>
         ? v.toWellFormed()
         : v;
 const canonical = (v: unknown) => JSON.stringify(sorted(v));
-const dropNulls = (v: any): any =>
-  Array.isArray(v)
-    ? v.map(dropNulls)
-    : v && typeof v === "object"
-      ? Object.fromEntries(Object.entries(v).filter(([, x]) => x !== null).map(([k, x]) => [k, dropNulls(x)]))
-      : v;
+/** Equal, except that `got` may leave out members `want` holds as `null`. */
+const onlyOmitsNulls = (got: any, want: any): boolean => {
+  if (got === null || want === null || typeof got !== "object" || typeof want !== "object") return canonical(got) === canonical(want);
+  if (Array.isArray(got) !== Array.isArray(want)) return false;
+  const g = sorted(got);
+  const w = sorted(want);
+  if (Array.isArray(g)) return g.length === w.length && g.every((x: any, i: number) => onlyOmitsNulls(x, w[i]));
+  return Object.keys(g).every((k) => k in w) && Object.keys(w).every((k) => (k in g ? onlyOmitsNulls(g[k], w[k]) : w[k] === null));
+};
 
 const paths = (v: any, at: (string | number)[] = [], out: (string | number)[][] = []) => {
   out.push(at);
@@ -87,7 +90,7 @@ function mutate(json: string): string {
   return JSON.stringify(value);
 }
 
-type Case = { schema: number; kind: "valid" | "mutated" | "fixture"; input: string; expected?: string };
+type Case = { schema: number; kind: "valid" | "mutated" | "fixture"; input: string; expected?: string | null };
 const cases: Case[] = [];
 const names: string[] = [];
 const types: string[] = [];
@@ -115,11 +118,18 @@ for (let i = shard; i < manifest.length; i += shards) {
   if (shape._tag === "Objects" && shape.propertySignatures.length === 0 && shape.indexSignatures.length === 0) emptyStruct.add(entry.type);
   const decode = Schema.decodeUnknownSync(codec);
   const encode = Schema.encodeSync(codec);
-  const oracle = (input: string): string | undefined => {
+  // `undefined`: rejected. `null`: decoded, but to a value TypeScript never sends.
+  const oracle = (input: string): string | null | undefined => {
+    let value: unknown;
     try {
-      return canonical(JSON.parse(JSON.stringify(encode(decode(JSON.parse(input)))) ?? "null"));
+      value = decode(JSON.parse(input));
     } catch {
       return undefined;
+    }
+    try {
+      return canonical(JSON.parse(JSON.stringify(encode(value)) ?? "null"));
+    } catch {
+      return null;
     }
   };
   const id = names.push(entry.key) - 1;
@@ -127,12 +137,27 @@ for (let i = shard; i < manifest.length; i += shards) {
   const add = (kind: Case["kind"], input: string) => cases.push({ schema: id, kind, input, expected: oracle(input) });
 
   const inputs: string[] = [];
-  for (const size of [1, 3, 8]) {
-    let values: readonly unknown[] = [];
+  let sampleFailure = "";
+  const sample = (count: number, size: number, seed: number): readonly unknown[] | undefined => {
     try {
-      values = Effect.runSync(Arbitrary.sampleEffect(Arbitrary.schema(schema), { count: Math.ceil(VALID / 3), size, seed: i * 31 + size, maxDiscards: 2000 }));
+      return Effect.runSync(Arbitrary.sampleEffect(Arbitrary.schema(schema), { count, size, seed, maxDiscards: 2000 }));
     } catch (error) {
-      if (size === 1) unsampled.push(`${entry.key}: ${String((error as any)?._tag ?? (error as Error).message).slice(0, 120)}`);
+      sampleFailure = String((error as any)?._tag ?? (error as Error).message).slice(0, 120);
+      return undefined;
+    }
+  };
+  for (const size of [1, 3, 8]) {
+    const want = Math.ceil(VALID / 3);
+    let values = sample(want, size, i * 31 + size);
+    if (!values) {
+      // One bad draw exhausts a whole batch, so ask one at a time.
+      const one: unknown[] = [];
+      for (let k = 0, misses = 0; k < want && misses < 8; k++) {
+        const got = sample(1, size, i * 1009 + size * 101 + k);
+        if (got) one.push(...got);
+        else misses++;
+      }
+      values = one;
     }
     for (const value of values) {
       try {
@@ -142,6 +167,7 @@ for (let i = shard; i < manifest.length; i += shards) {
       }
     }
   }
+  if (!inputs.length) unsampled.push(`${entry.key}: ${sampleFailure}${fixtures[entry.key] ? " (fixtures only)" : " (no samples)"}`);
   for (const input of inputs) add("valid", input);
   for (const fixture of fixtures[entry.key] ?? []) {
     const input = wellFormed(JSON.stringify(fixture) ?? "null");
@@ -163,7 +189,7 @@ try {
 const answers = crashed ? [] : fs.readFileSync(`${dir}/out`, "utf8").split("\n");
 fs.rmSync(dir, { recursive: true });
 
-const totals = { schemas: names.length, valid: 0, mutated: 0, fixture: 0, accepted: 0, rejected: 0, same: 0, nullVsAbsent: 0, emptyStruct: 0, mismatches: 0, crashed: crashed ? 1 : 0 };
+const totals = { schemas: names.length, valid: 0, mutated: 0, fixture: 0, accepted: 0, rejected: 0, same: 0, nullVsAbsent: 0, emptyStruct: 0, decodeOnly: 0, mismatches: 0, crashed: crashed ? 1 : 0 };
 const failures: { schema: string; type: string; what: string; input: string; expected?: string; got: string }[] = [];
 const perSchema = new Map<string, number>();
 cases.forEach((c, i) => {
@@ -176,6 +202,7 @@ cases.forEach((c, i) => {
     if (verdict === "err") totals.rejected++;
     else what = "blood accepts, typescript rejects";
   } else if (verdict === "err") what = "blood rejects, typescript accepts";
+  else if (c.expected === null) totals.decodeOnly++;
   else {
     let got: any;
     try {
@@ -186,7 +213,8 @@ cases.forEach((c, i) => {
     if (!what) {
       totals.accepted++;
       if (canonical(got) === c.expected) totals.same++;
-      else if (canonical(dropNulls(got)) === canonical(dropNulls(JSON.parse(c.expected)))) totals.nullVsAbsent++;
+      // TypeScript writes `null` for an `optional` key decoded from `null`; Blood leaves it out.
+      else if (onlyOmitsNulls(got, JSON.parse(c.expected))) totals.nullVsAbsent++;
       // `Schema.Struct({})` hands any value back; Blood writes `{}`.
       else if (body === "{}" && emptyStruct.has(types[c.schema]!)) totals.emptyStruct++;
       else what = "different value";
@@ -197,7 +225,7 @@ cases.forEach((c, i) => {
     const name = names[c.schema]!;
     const seen = perSchema.get(`${name} ${what}`) ?? 0;
     perSchema.set(`${name} ${what}`, seen + 1);
-    if (seen < 2) failures.push({ schema: name, type: types[c.schema]!, what, input: c.input.slice(0, 300_000), expected: c.expected?.slice(0, 300_000), got: body.slice(0, 300_000) });
+    if (seen < 2) failures.push({ schema: name, type: types[c.schema]!, what, input: c.input.slice(0, 300_000), expected: c.expected?.slice(0, 300_000) ?? undefined, got: body.slice(0, 300_000) });
   }
 });
 if (crashed) fs.writeFileSync(`/tmp/corpus-crash-${shard}`, cases.map((c) => `${types[c.schema]}\t${c.input}\n`).join(""));

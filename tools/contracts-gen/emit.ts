@@ -769,7 +769,7 @@ export class Emitter {
           finals.push(`        if !${v} { ${missing} }`);
           writes.push(`        out.push_str(${lit(`,${JSON.stringify(f.wire)}:${token}`)})`);
         } else if (f.def !== undefined) {
-          arms.push(`if !contracts.take_null(s, mut at) { contracts.expect(s, mut at, ${lit(token)})? }`);
+          arms.push(f.nullAbsent ? `if !contracts.take_null(s, mut at) { contracts.expect(s, mut at, ${lit(token)})? }` : `contracts.expect(s, mut at, ${lit(token)})?`);
           writes.push(`        out.push_str(${lit(`,${JSON.stringify(f.wire)}:${token}`)})`);
         } else {
           decls.push(`    /// Present on the wire as ${token.replace(/\n/g, " ")} when true.\n    pub ${prop}: bool = false,`);
@@ -922,7 +922,18 @@ export class Emitter {
       const into = target
         ? `.${target.name}(${this.sub("text", target.ir, `${t.name} ${target.name}`)})`
         : `{ contracts.validate(text)?\n                let sub_at: u64 = 0\n                contracts.rd<${name}>(text, mut sub_at)? }`;
-      read.push("        let alias_end: u64 = start", "        contracts.skip(s, mut alias_end)", `        if contracts.${a.dec}(s[start..alias_end]) is .Some(text) {`, "            at = alias_end", `            return ${into}`, "        }");
+      // A legacy shape that fails to decode may still fit a later member.
+      read.push(
+        "        let alias_end: u64 = start",
+        "        contracts.skip(s, mut alias_end)",
+        `        if contracts.${a.dec}(s[start..alias_end]) is .Some(text) {`,
+        `            try {`,
+        `                let found: ${name} = ${into}`,
+        "                at = alias_end",
+        "                return found",
+        "            } catch { contracts.DecodeError { .. } => { at = start } }",
+        "        }",
+      );
     }
     // Literals first: they only match their exact token.
     for (const v of variants.filter((v) => v.token !== undefined)) read.push(`        if contracts.at_tok(s, start, ${lit(v.token!)}) { ${done(v)} }`);

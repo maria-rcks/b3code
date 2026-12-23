@@ -267,7 +267,7 @@ function apply(t: any, cur: IR, target: any, path: string): IR {
   if (has('e._tag === "None"')) {
     const members = (c as Extract<IR, { k: "union" }>).members.map((m) => {
       const member = deref(m) as Extract<IR, { k: "struct" }>;
-      return { ...member, fields: member.fields.map((f) => (f.wire === "value" ? { ...f, ir: withChecks(f.ir, target.typeParameters[0], path) } : f)) } as IR;
+      return { ...member, fields: member.fields.map((f) => (f.wire === "value" ? { ...f, ir: optionValue(f.ir, target.typeParameters[0], path) } : f)) } as IR;
     });
     return { ...(c as Extract<IR, { k: "union" }>), members };
   }
@@ -374,6 +374,12 @@ function effectValue(effect: any): unknown {
   return result?._tag === "Some" ? result.value : result;
 }
 
+/** The wire's value schema drops the type's own transforms and checks. */
+function optionValue(wire: IR, type: any, path: string): IR {
+  if (type.encoding || hasNestedEncoding(type)) return build(type, `${path}.value`);
+  return withChecks(wire, type, path);
+}
+
 function hasNestedEncoding(ast: any, seen = new Set<any>()): boolean {
   if (seen.has(ast)) return false;
   seen.add(ast);
@@ -411,8 +417,7 @@ function dropArray(c: IR, target: any, path: string, mode: "fail" | "tag" | "row
     for (const v of tagValues(mm, "type")) known.add(v);
   }
   if (mode === "tag") return { k: "array", elem: { k: "union", members: kept, checks: [] }, checks, drop: { mode, key: "type", known: [...known] } };
-  // Rows: decode as the row type the projection targets, skipping rows whose item type is unknown.
-  const row = buildBase(target, path) as Extract<IR, { k: "array" }>;
+  // Rows: skip those whose item type is unknown.
   const item = (elem as any).fields.find((f: Field) => f.wire === "item").ir;
   const knownRow = new Set<string>();
   const collect = (ir: IR) => {
@@ -421,7 +426,8 @@ function dropArray(c: IR, target: any, path: string, mode: "fail" | "tag" | "row
     else if (x.k !== "never") for (const v of tagValues(x, "type")) knownRow.add(v);
   };
   collect(item);
-  return { k: "array", elem: row.elem, checks, drop: { mode, key: "type", known: [...knownRow] } };
+  // The wire row keeps the item's transforms.
+  return { k: "array", elem, checks, drop: { mode, key: "type", known: [...knownRow] } };
 }
 const unknownRow = (elem: IR) => (elem.k === "union" ? elem.members : [elem]);
 

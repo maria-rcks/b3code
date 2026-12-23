@@ -21,3 +21,20 @@ The adapter reproduces the TypeScript event stream for the 37 recorded Claude tr
 - Attachments other than images (PDF budget, file paths), skills, app context, session titles, prompt suggestions, usage-limit publishing.
 - Task-list tools (`TaskCreate`/`TaskUpdate`) do not feed the todo list; `TodoWrite` does.
 - Most of `ClaudeAdapterV2.test.ts` (116 cases): ported are the runtime query policy, approval presentation and permission-decision cases; behavior is otherwise pinned by the replay fixtures.
+
+## contracts
+
+Where `pkg/contracts` differs from the Effect schemas, or does not cover something:
+
+- Strings are UTF-8: a lone surrogate (which JavaScript keeps) decodes to U+FFFD.
+- `Schema.Struct({})` hands back whatever non-null value it was given; `contracts.Empty` and the empty structs write `{}`.
+- An `optional` key that arrived as `null` is left out when written again; TypeScript writes `null` if the object still holds the key.
+- `DateTimeUtc` reads ISO-8601 forms only. JavaScript's `Date.parse` also takes forms such as `March 5, 2020`.
+- Speech dictionary uniqueness lowercases but does not apply Unicode NFC. It needs a normalizer in Blood.
+- The URL checks (`http_url`, base URL, https feed URL) split the string by hand instead of running a WHATWG URL parser.
+- Nesting deeper than `std.json.MAX_DEPTH` (128) is refused; the TypeScript codecs have no such limit.
+- Encoders trim as the schemas do but run no checks: an invalid value built in Blood is written as is.
+- `contracts.RpcMethod.scope()` is the base scope. The payload-dependent rules of `requiredScopesForRpcCall` (settings patches, asset resources, sign-out prompts, secret references) belong to the server and are not generated.
+- Effect RPC's envelope (request, chunk, exit) is not a schema here. Provider adapter events are TypeScript-only types in `apps/server`, as are its persistence row schemas: neither is generated.
+- The notification and background-task kind lists in `rewrite.blood` are written by hand; a new kind upstream must be added there (the corpus catches it).
+- Decoding is slower than `@derive(std.Json)` on the same struct (see docs/CONTRACTS.md). One pass could go by making the readers check punctuation themselves instead of validating the text first.
