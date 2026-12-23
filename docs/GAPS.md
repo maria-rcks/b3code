@@ -871,7 +871,6 @@ absence of flaws. Everything else (expiry, one use, revocation, the host check) 
   snapshot, live events, single items, what a fork inherits, and command output work.
 - **T3 Connect.** `Connect.None` reports no tunnel, so `guestShare.create` answers `connect_unavailable`, as the TypeScript server does
   without one. The package that runs the tunnel provides `guest.Connect` with the hostname the tunnel itself reports.
-- **Analytics.** `guest_share.join` and `guest_message.submit` are not recorded.
 - **Document text.** Guests' office files are stored, but no `.txt` is made beside them (`DocumentText.ensure`), so agents do not read them
   as text.
 - **Which images load** is decided by `pkg/md`, not by the clients' Markdown pipeline, and refuses when unsure: images in a reply that
