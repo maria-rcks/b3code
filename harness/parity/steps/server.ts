@@ -20,13 +20,21 @@ export const serverGroups: Group[] = [
       await t.call("server.refreshProviders", { instanceId: "nope" }, { label: "unknown instance", shape: true });
       await t.call("server.getProviderRuntimeModeLimits", { instanceId: "claudeAgent", cwd: t.project });
       await t.call("server.getHostResources", {}, { shape: true });
-      await t.call("server.getProcessDiagnostics", {}, { shape: true });
+      // A shell, so both servers have a child process to list.
+      const shell = { threadId: "diagnostics", terminalId: "term-1" };
+      await t.call("terminal.open", { ...shell, cwd: t.project, cols: 80, rows: 24 }, { shape: true, label: "for diagnostics" });
+      await sleep(1500);
+      // The TypeScript samples through a monitor process of its own; there is none to name here.
+      const sidecar = ["sidecarPid", "sidecarVersion"];
+      // Which process is listed first, and so whether it has children, depends on pids.
+      await t.call("server.getProcessDiagnostics", {}, { shape: true, ignore: ["childPids"] });
       // What was logged and what failed before this differs per server; telemetry/compare.ts has both read
       // the same files and compares these values exactly.
       await t.call("server.getTraceDiagnostics", {}, { shape: true, ignore: ["logLevelCounts", "latestWarningAndErrorLogs", "latestFailures", "commonFailures"] });
       await t.call("server.getProcessResourceHistory", { windowMs: 60_000, bucketMs: 5_000 }, { shape: true });
-      await t.call("server.getResourceTelemetryHistory", { windowMs: 60_000, bucketMs: 5_000 }, { shape: true });
-      await t.call("server.retryResourceTelemetry", {}, { shape: true });
+      await t.call("server.getResourceTelemetryHistory", { windowMs: 60_000, bucketMs: 5_000 }, { shape: true, ignore: sidecar });
+      await t.call("server.retryResourceTelemetry", {}, { shape: true, ignore: sidecar });
+      await t.call("terminal.close", { threadId: shell.threadId, deleteHistory: true }, { label: "after diagnostics" });
       await t.call("server.getUsageSummary", usage, { shape: true });
       await t.call("server.reportClientActivity", {
         clientId: "harness",
@@ -113,7 +121,8 @@ export const serverGroups: Group[] = [
       fs.rmSync(themes, { recursive: true });
       await t.stream("subscribeServerLifecycle", {}, { shape: true });
       await t.stream("subscribeAuthAccess", {}, { shape: true });
-      await t.stream("subscribeResourceTelemetry", {}, { shape: true });
+      // The TypeScript server always has its spawn worker and monitor as children, and names the monitor.
+      await t.stream("subscribeResourceTelemetry", {}, { shape: true, ignore: ["childPids", "sidecarPid", "sidecarVersion"] });
       await t.stream("subscribeHtmlPreviewTheme", { threadId: "nope", theme: { appearance: "dark", colors: {} } }, {});
       await t.stream("subscribeDiscoveredLocalServers", {}, { shape: true });
       await t.stream("subscribeDeviceState", {}, { shape: true });

@@ -1,0 +1,459 @@
+/// The ACP Registry driver: one status per instance, put together from the catalog, a probe that is
+/// remembered for a while, and what running sessions report (`driver.ts`).
+///
+/// Covers [[Memory]], [[Memory.Live]], [[check]], [[sign_in_call]], [[LiveAgents]], [[target_of]].
+namespace provider_acp_registry
+
+pub const DRIVER: str = "acpRegistry"
+const REFRESH: Refresh = Refresh { max_age_ms: .Some(900_000), backoff_ms: .Some(60_000) }
+
+/// What an instance keeps between checks.
+struct Kept {
+    /// Changes when the settings that decide what runs change.
+    stamp: str,
+    learned: Learned,
+    auth: AuthMemory,
+    probed: Option<Enriched> = .None,
+    /// Moves when a session's report or an invalidation makes a running probe out of date.
+    epoch: u64 = 0,
+    /// The last catalog that was settled, for the time before a new probe.
+    models: Option<Vec<contracts.ServerProviderModel>> = .None,
+    /// A local program's version comes only from asking it.
+    local_version: Option<str> = .None,
+    /// Moves with [[last]].
+    turn: u64 = 0,
+    /// The last status before live reports were laid over it.
+    last: Option<contracts.ServerProvider> = .None,
+}
+
+/// The state behind the driver. Every call is short; none waits for an agent.
+pub shareable service Memory {
+    /// Makes room for the instance, forgetting what other settings had learned.
+    fn open(t: Target, variables: Vec<contracts.ProviderInstanceEnvironmentVariable>)
+    /// The remembered probe when it still holds, and the epoch.
+    fn recall(instance: str, version: Option<str>, local: bool, identity: Option<str>) -> (Option<contracts.ServerProvider>, u64)
+    /// Whether another version or command was probed before.
+    fn moved_on(instance: str, version: Option<str>, identity: Option<str>) -> bool
+    /// Keeps a probe unless the epoch moved while it ran. `false` when it did.
+    fn remember(instance: str, p: contracts.ServerProvider, identity: Option<str>, epoch: u64, local: bool) -> bool
+    /// The status with sign-in, commands, models and options as they are known now.
+    fn overlay(instance: str, p: contracts.ServerProvider, custom: Vec<contracts.CustomModelSetting>) -> contracts.ServerProvider
+    /// The last status before the overlay, and a number that moves with it.
+    fn latest(instance: str) -> (Option<contracts.ServerProvider>, u64)
+    /// Takes in what sessions reported since last time.
+    fn absorb(instance: str, custom: Vec<contracts.CustomModelSetting>)
+    fn local_version(instance: str) -> Option<str>
+    fn learn(instance: str, live: LiveConfiguration)
+    fn undiscovered(instance: str, p: contracts.ServerProvider) -> Vec<str>
+    /// Forgets the probe, the models and what sessions reported. `signed_in` also settles the sign-in.
+    fn forget(instance: str, signed_in: Option<bool>)
+    /// Forgets the probe and its models. What is known about each model's options stays.
+    fn forget_probe(instance: str)
+    /// Replaces the catalog a session reported with the one a probe just read.
+    fn settle(instance: str, models: Option<Vec<contracts.ServerProviderModel>>, all: bool)
+}
+
+pub layer Memory.Live: Memory needs { Setup, Coordinator, Instances, std.sys.Fs, std.sys.Clock, std.Log } {
+    let all: std.sync.Shared<std.sync.Mutex<Map<str, Kept>>> = fresh_memory()
+
+    fn open(t: Target, variables: Vec<contracts.ProviderInstanceEnvironmentVariable>) {
+        let stamp = stamp_of(t, variables)
+        if std.sync.Shared.with_mutex(all, { mut m => is_open(m, t.instance_id, stamp) }) { return }
+        let dir = Setup.options().cache_dir
+        let one = Kept { stamp, learned: Learned.load(dir, t.instance_id, t.settings), auth: AuthMemory.load(dir, t.instance_id, t.settings, variables, t.env) }
+        Coordinator.clear_commands(t.instance_id)
+        Coordinator.clear_configuration(t.instance_id)
+        std.sync.Shared.with_mutex(all, { mut m => { m.insert(t.instance_id.clone(), one.clone()) } })
+    }
+    fn recall(instance: str, version: Option<str>, local: bool, identity: Option<str>) -> (Option<contracts.ServerProvider>, u64) {
+        let now = core.now_ms()
+        std.sync.Shared.with_mutex(all, { mut m => match m.get_view(instance) {
+            .Some(k) => (if k.probed is .Some(e) && cache_is_valid(e, version, local, now, identity) { .Some(e.provider.clone()) } else { Option<contracts.ServerProvider>.None }, k.epoch)
+            .None => (Option<contracts.ServerProvider>.None, 0)
+        } })
+    }
+    fn moved_on(instance: str, version: Option<str>, identity: Option<str>) -> bool {
+        std.sync.Shared.with_mutex(all, { mut m => match m.get_view(instance) {
+            .Some(k) => if k.probed is .Some(e) { e.provider.version != version || (identity.is_some() && e.launch_identity != identity) } else { false }
+            .None => false
+        } })
+    }
+    fn remember(instance: str, p: contracts.ServerProvider, identity: Option<str>, epoch: u64, local: bool) -> bool {
+        let now = core.now_ms()
+        std.sync.Shared.with_mutex(all, { mut m => keep_probe(mut m, instance, p, identity, epoch, local, now) })
+    }
+    fn overlay(instance: str, p: contracts.ServerProvider, custom: Vec<contracts.CustomModelSetting>) -> contracts.ServerProvider {
+        let live = Coordinator.configuration(instance)
+        let commands = Coordinator.commands(instance)
+        let link = Coordinator.url_auth_action(instance)
+        let out = std.sync.Shared.with_mutex(all, { mut m => lay_over(mut m, instance, p, custom, live, commands) })
+        out.auth.action = if link.is_some() { link } else if out.auth.status == .Unauthenticated { p.auth.action.clone() } else { .None }
+        out
+    }
+    fn latest(instance: str) -> (Option<contracts.ServerProvider>, u64) {
+        std.sync.Shared.with_mutex(all, { mut m => match m.get_view(instance) { .Some(k) => (k.last.clone(), k.turn), .None => (Option<contracts.ServerProvider>.None, 0) } })
+    }
+    fn absorb(instance: str, custom: Vec<contracts.CustomModelSetting>) {
+        let now = core.now_ms()
+        for live in Coordinator.take_reports(instance) { std.sync.Shared.with_mutex(all, { mut m => absorb_live(mut m, instance, live, custom, now) }) }
+    }
+    fn local_version(instance: str) -> Option<str> {
+        std.sync.Shared.with_mutex(all, { mut m => match m.get_view(instance) { .Some(k) => k.local_version.clone(), .None => Option<str>.None } })
+    }
+    fn learn(instance: str, live: LiveConfiguration) { std.sync.Shared.with_mutex(all, { mut m => learn_options(mut m, instance, live) }) }
+    fn undiscovered(instance: str, p: contracts.ServerProvider) -> Vec<str> {
+        // Without settings the hidden models are unknown, so nothing is opened.
+        let .Ok(doc) = try Instances.document() else { return [] }
+        std.sync.Shared.with_mutex(all, { mut m => still_unknown(mut m, instance, p, doc) })
+    }
+    fn forget(instance: str, signed_in: Option<bool>) {
+        if signed_in != .Some(true) {
+            Coordinator.clear_commands(instance)
+            Coordinator.clear_configuration(instance)
+        }
+        std.sync.Shared.with_mutex(all, { mut m => drop_probe(mut m, instance, signed_in) })
+    }
+    fn forget_probe(instance: str) { std.sync.Shared.with_mutex(all, { mut m => drop_catalog(mut m, instance) }) }
+    fn settle(instance: str, models: Option<Vec<contracts.ServerProviderModel>>, all_state: bool) {
+        if all_state { Coordinator.clear_commands(instance) }
+        std.sync.Shared.with_mutex(all, { mut m => settle_models(mut m, instance, models, all_state) })
+    }
+}
+
+priv fn fresh_memory() -> std.sync.Shared<std.sync.Mutex<Map<str, Kept>>> { std.sync.Shared.new_mutex<Map<str, Kept>>(Map.new()) }
+
+priv fn stamp_of(t: Target, variables: Vec<contracts.ProviderInstanceEnvironmentVariable>) -> str {
+    let s = t.settings.clone()
+    let custom = [contracts.encode(c) for c in s.custom_models]
+    let vars = [contracts.encode(v) for v in variables]
+    let parts: Vec<str> = ["${s.source}", s.agent_id, s.command_path, s.auth_method_id, s.distribution.wire(), std.text.join(s.command_args, "\u{1f}"), std.text.join(custom, "\u{1f}"), std.text.join(vars, "\u{1f}")]
+    sha_hex(std.text.join(parts, "\u{1e}"))
+}
+
+priv fn is_open(m: Map<str, Kept>, instance: str, stamp: str) -> bool { match m.get_view(instance) { .Some(k) => k.stamp == stamp, .None => false } }
+
+/// Runs `f` on the instance's state where it lies.
+priv fn with_kept<R>(mut m: Map<str, Kept>, instance: str, f: (mut Kept) -> R from { f }) -> Option<R> {
+    let .Some(at) = m.index_of_opt(instance) else { return .None }
+    let all: [Kept] = m.values_view_mut()
+    .Some(f(mut all[at]))
+}
+
+priv fn keep_probe(mut m: Map<str, Kept>, instance: str, p: contracts.ServerProvider, identity: Option<str>, epoch: u64, local: bool, now: i64) -> bool {
+    with_kept(mut m, instance, { mut k =>
+        let current = k.epoch == epoch
+        if p.status == .Ready {
+            if local { k.local_version = p.version.clone() }
+            if current { k.probed = .Some(Enriched { provider: p.clone(), launch_identity: identity.clone(), expires: now + ttl_of(p) }) }
+        }
+        current
+    }) ?? false
+}
+
+priv fn only_placeholder(models: Vec<contracts.ServerProviderModel>) -> bool {
+    let own = built_in(models)
+    own.is_empty() || (own.len() == 1 && own[0].slug == "default")
+}
+
+priv fn lay_over(mut m: Map<str, Kept>, instance: str, p: contracts.ServerProvider, custom: Vec<contracts.CustomModelSetting>, live: LiveRevision, commands: Option<Commands>) -> contracts.ServerProvider needs { std.sys.Fs, std.Log } {
+    with_kept(mut m, instance, { mut k => lay_over_kept(mut k, p, custom, live, commands) }) ?? p.clone()
+}
+
+priv fn lay_over_kept(mut k: Kept, p: contracts.ServerProvider, custom: Vec<contracts.CustomModelSetting>, live: LiveRevision, commands: Option<Commands>) -> contracts.ServerProvider needs { std.sys.Fs, std.Log } {
+    k.last = .Some(p.clone())
+    k.turn += 1
+    if p.auth.status == .Unauthenticated {
+        if k.auth.get() { k.auth.set(false) }
+        k.models = .None
+    }
+    if p.installed { k.learned.set_version(p.version) }
+    let out = p.clone()
+    let usable = p.enabled && p.installed
+    if usable && p.auth.status == .Unknown && k.auth.get() { out.auth.status = .Authenticated }
+    if commands is .Some(c) {
+        out.slash_commands = c.slash.clone()
+        out.skills = c.skills.clone()
+    }
+    if k.models is .Some(known) && usable && p.auth.status != .Unauthenticated && only_placeholder(p.models) {
+        let models = known.clone()
+        for x in p.models { if x.is_custom { models.push(x.clone()) } }
+        out.models = models
+    }
+    k.learned.fill(mut out)
+    if live.configuration is .Some(c) {
+        k.learned.take(c, true)
+        out = apply_live(out, c, custom)
+        k.learned.fill(mut out)
+    }
+    out
+}
+
+priv fn absorb_live(mut m: Map<str, Kept>, instance: str, c: LiveConfiguration, custom: Vec<contracts.CustomModelSetting>, now: i64) needs { std.sys.Fs, std.Log } {
+    let _ = with_kept(mut m, instance, { mut k => absorb_kept(mut k, c, custom, now) })
+}
+
+priv fn absorb_kept(mut k: Kept, c: LiveConfiguration, custom: Vec<contracts.CustomModelSetting>, now: i64) needs { std.sys.Fs, std.Log } {
+    k.learned.take(c, true)
+    let next: Option<(Enriched, bool)> = match k.probed { .Some(e) => .Some(after_live(e, c, custom, now)), .None => .None }
+    match next {
+        .Some(n) => {
+            if n.1 { k.epoch += 1 }
+            k.probed = .Some(n.0.clone())
+        }
+        // Only a list of models makes a running probe out of date.
+        .None => if !c.models.is_empty() { k.epoch += 1 }
+    }
+    if c.models.len() > 1 || (c.models.len() == 1 && c.from_select) {
+        let own: Vec<contracts.ServerProviderModel> = match k.last { .Some(p) => built_in(apply_live(p, c, custom).models), .None => [] }
+        if !own.is_empty() { k.models = .Some(own) }
+    }
+}
+
+priv fn learn_options(mut m: Map<str, Kept>, instance: str, live: LiveConfiguration) needs { std.sys.Fs, std.Log } { let _ = with_kept(mut m, instance, { mut k => k.learned.take(live, false) }) }
+
+priv fn still_unknown(mut m: Map<str, Kept>, instance: str, p: contracts.ServerProvider, doc: std.json.Value) -> Vec<str> needs { std.sys.Fs, std.Log } {
+    with_kept(mut m, instance, { mut k =>
+        k.learned.set_version(p.version)
+        models_to_discover(p, doc, k.learned)
+    }) ?? []
+}
+
+priv fn drop_probe(mut m: Map<str, Kept>, instance: str, signed_in: Option<bool>) needs { std.sys.Fs, std.Log } {
+    let _ = with_kept(mut m, instance, { mut k =>
+        k.probed = .None
+        k.epoch += 1
+        k.last = .None
+        if signed_in is .Some(yes) { k.auth.set(yes) }
+        if signed_in != .Some(true) {
+            k.models = .None
+            k.learned.clear()
+        }
+    })
+}
+
+priv fn drop_catalog(mut m: Map<str, Kept>, instance: str) {
+    let _ = with_kept(mut m, instance, { mut k =>
+        k.probed = .None
+        k.epoch += 1
+        k.models = .None
+    })
+}
+
+priv fn settle_models(mut m: Map<str, Kept>, instance: str, models: Option<Vec<contracts.ServerProviderModel>>, all: bool) needs { std.sys.Fs, std.Log } {
+    let _ = with_kept(mut m, instance, { mut k =>
+        if all {
+            k.models = .None
+            k.learned.clear()
+        }
+        if models.is_some() { k.models = models.clone() }
+    })
+}
+
+// ---- the instance
+
+/// The configured instance as this package runs it. The variables keep the order of the settings.
+pub fn target_of(i: orch_model.Instance) -> Target needs { Setup, core.Config } fails { BadSettings } {
+    let s = Settings.decode(json_or_null(i.config_json))?
+    s.enabled = i.enabled
+    let env = Setup.options().env
+    let home = env.get("HOME") ?? ""
+    for v in i.environment { env.set(v.0, expand_home(v.0, v.1, home)) }
+    Target { instance_id: i.instance_id.clone(), settings: s, cwd: core.Config.info().cwd, env }
+}
+
+/// Spawned programs would take `~/` for a folder of that name.
+priv fn expand_home(name: str, value: str, home: str) -> str {
+    if name != "CODEX_HOME" && name != "CLAUDE_CONFIG_DIR" && name != "GROK_HOME" { return value.clone() }
+    if value == "~" { home.clone() } else if value.starts_with("~/") { std.path.join(home, value[2..].clone()) } else { value.clone() }
+}
+
+priv fn variables_of(instance: str) -> Vec<contracts.ProviderInstanceEnvironmentVariable> needs { Instances } {
+    let .Ok(all) = try Instances.all() else { return [] }
+    let config: contracts.ProviderInstanceConfig = all.get_cloned(instance) ?? return []
+    config.environment.clone() ?? []
+}
+
+/// Learns models through [[Memory]], so what a probe finds outlives it.
+pub layer Discovery.Live: Discovery needs { Memory, Coordinator } {
+    fn next(t: Target, probed: Probed) -> Vec<str> {
+        let who = Identity { instance_id: t.instance_id.clone(), continuation_key: "" }
+        // Only the models and the version matter here.
+        let version: Option<str> = if t.settings.source == .Local { probed.agent_version.clone() } else { .None }
+        let ready = Inspection.Ready { agent_id: t.settings.agent_id.clone(), version, distribution: .None, launch_identity: .None, documentation_url: .None }
+        let p = checked_snapshot(who, t.settings, "", .Ok(ready), .Some(.Ok(probed.clone())))
+        let left = Memory.undiscovered(t.instance_id, p)
+        // What the probe found shows first; this only adds options to it.
+        if !left.is_empty() && Memory.latest(t.instance_id).0 is .Some(last) {
+            let early = last.clone()
+            early.models = p.models.clone()
+            early.message = .None
+            let _ = Memory.overlay(t.instance_id, early, t.settings.custom_models)
+            Coordinator.touch(t.instance_id)
+        }
+        left
+    }
+    fn found(instance: str, live: LiveConfiguration) { Memory.learn(instance, live) }
+}
+
+pub bundle DriverHost = { Memory, Discovery, ProbeHost, Coordinator, Instances, Setup, SignIns, providers.Registry, core.Config }
+
+priv fn is_ready(i: Result<Inspection, CatalogError>) -> bool { i is .Ok(.Ready { .. }) }
+
+/// The whole check: what is installed, then what the agent says.
+fn check(ask: providers.Ask) -> contracts.ServerProvider needs { DriverHost } {
+    let t = match (try target_of(ask.instance)) { .Ok(x) => x.clone(), .Err(bad) => return providers.unavailable(ask, "Invalid ACP Registry settings: ${bad.field}.") }
+    let who = Identity { instance_id: t.instance_id.clone(), display_name: ask.display_name.clone(), accent_color: ask.accent_color.clone(), continuation_key: ask.instance.continuation_key.clone() }
+    if !t.settings.enabled { return initial_snapshot(who, t.settings, ask.checked_at) }
+    Memory.open(t, variables_of(t.instance_id))
+    open_account_for(t)
+    Memory.absorb(t.instance_id, t.settings.custom_models)
+    let found = try Catalog.inspect(t.settings, .Some(t.env.clone()))
+    let listed = t.settings.source == .Registry && !t.settings.agent_id.is_empty()
+    let first: Option<str> = match found { .Ok(.Ready { version, .. }) => version.clone(), _ => .None }
+    if listed && (try Catalog.refresh_index(REFRESH)).is_ok() { found = try Catalog.inspect(t.settings, .Some(t.env.clone())) }
+    let out = if is_ready(found) { enriched(t, who, ask.checked_at, found, first) } else { checked_snapshot(who, t.settings, ask.checked_at, found) }
+    Memory.overlay(t.instance_id, out, t.settings.custom_models)
+}
+
+/// The remembered probe, or a new one.
+priv fn enriched(t: Target, who: Identity, checked_at: str, found: Result<Inspection, CatalogError>, before: Option<str>) -> contracts.ServerProvider needs { DriverHost } {
+    let id = t.instance_id.clone()
+    let local = t.settings.source == .Local
+    let (version, identity): (Option<str>, Option<str>) = match found { .Ok(.Ready { version, launch_identity, .. }) => (version.clone(), launch_identity.clone()), _ => (Option<str>.None, Option<str>.None) }
+    let (known, epoch) = Memory.recall(id, version, local, identity)
+    if known is .Some(p) {
+        let same = p.clone()
+        same.checked_at = checked_at.clone()
+        return same
+    }
+    let changed = Memory.moved_on(id, version, identity) || (version.is_some() && before.is_some() && version != before)
+    let waiting = checked_snapshot(who, t.settings, checked_at, found)
+    waiting.message = .Some("Checking ACP authentication, models, and commands in the background...")
+    if local && waiting.version.is_none() { waiting.version = Memory.local_version(id) }
+    show_early(t, waiting)
+    let live = Coordinator.configuration(id).revision
+    let key = t.settings.agent_key(id)
+    // A session that is starting this agent goes first; the next check probes.
+    let .Some(feed) = Coordinator.begin_probe(key) else { return waiting }
+    if changed && Coordinator.clear_configuration_if(id, live) { Memory.settle(id, .None, true) }
+    let got = try probe_agent(t, true, .Some(feed))
+    let stopped = core.Bus.is_cancelled(feed)
+    Coordinator.end_probe(key, feed)
+    if stopped { return waiting }
+    // The agent has just said how to sign in, so nothing starts it again to ask.
+    match got {
+        .Ok(p) => SignIns.learn(id, version, shown_methods(p.auth_methods))
+        .Err(e) => if e.auth_methods is .Some(m) { SignIns.learn(id, version, shown_methods(m)) }
+    }
+    let out = checked_snapshot(who, t.settings, checked_at, found, .Some(match got { .Ok(p) => .Ok(p.clone()), .Err(e) => .Err(e.clone()) }))
+    if !Memory.remember(id, out, identity, epoch, local) {
+        // A session reported a newer catalog meanwhile; the overlay has it.
+        return out
+    }
+    if out.status == .Ready && got is .Ok(p) {
+        let own = built_in(out.models)
+        if (own.len() > 1 || (own.len() == 1 && p.live.from_select)) && Coordinator.clear_configuration_if(id, live) { Memory.settle(id, .Some(own), false) }
+    }
+    out
+}
+
+fn open_account_for(t: Target) needs { SignIns, Instances } { SignIns.open(t.instance_id, stamp_of(t, variables_of(t.instance_id)), t.settings.agent_key(t.instance_id)) }
+
+/// Running sessions of an instance, held by the orchestration adapter.
+pub shareable service LiveAgents {
+    /// Ends them, so the next turn opens the agent with the new sign-in or provider.
+    fn close(instance: str)
+}
+
+pub layer LiveAgents.Engine: LiveAgents needs { orch_run.Engine, std.sys.Clock } {
+    fn close(instance: str) {
+        let ours: Vec<str> = []
+        for id in orch_run.Engine.ids() { if orch_run.Engine.info(id) is .Some(i) && i.instance_id == instance { ours.push(id.clone()) } }
+        for id in ours { let _ = orch_run.Engine.close(id, orch_run.Closing { why: .ManualShutdown, detail: "Provider sign-in changed." }) }
+        let until = tick_ms() + 10_000
+        for id in ours { while orch_run.Engine.last_info(id).is_some() && tick_ms() < until { std.sys.Clock.sleep(std.time.millis(20)) } }
+    }
+}
+
+// ---- sign-in methods
+
+priv fn refuse_setup(instance: str, e: SetupError) -> rpc.Exit {
+    rpc.Exit.fail(contracts.ProviderAuthStartError.ProviderSetupError(contracts.ProviderSetupError { instance_id: contracts.ProviderInstanceId { value: instance.clone() }, operation: e.operation.clone(), detail: e.detail.clone() }))
+}
+
+priv fn done_or(instance: str, owner: str, r: Result<(), SetupError>) -> rpc.Exit needs { SignIns } {
+    match r { .Ok(_) => rpc.Exit.ok(SignIns.state(instance, owner)), .Err(e) => refuse_setup(instance, e) }
+}
+
+/// The `provider.auth.*` methods.
+fn sign_in_call(ask: providers.Ask, c: rpc.Call) -> rpc.Exit needs { SignInHost, Links, core.Spawner } {
+    let id = ask.instance.instance_id.clone()
+    let owner: str = c.session.id.clone()
+    let t = match (try target_of(ask.instance)) { .Ok(x) => x.clone(), .Err(_) => return refuse_setup(id, setup("start", "This provider's settings are invalid.")) }
+    open_account_for(t)
+    match c.method {
+        .ProviderAuthStart => {
+            let input = match (try c.input<contracts.ProviderAuthStartInput>()) { .Ok(i) => i.clone(), .Err(bad) => return bad.exit() }
+            match (try SignIns.start(id, owner)) {
+                .Ok(flow) => {
+                    if flow is .Some(f) { core.Spawner.start("acp-registry.sign-in", "$id\n$f\n${input.method_id ?? ""}") }
+                    rpc.Exit.ok(SignIns.state(id, owner))
+                }
+                .Err(e) => refuse_setup(id, e)
+            }
+        }
+        .ProviderAuthRespond => {
+            let input = match (try c.input<contracts.ProviderAuthRespondInput>()) { .Ok(i) => i.clone(), .Err(bad) => return bad.exit() }
+            let r = try SignIns.respond(id, owner, input)
+            done_or(id, owner, r)
+        }
+        .ProviderAuthComplete => {
+            let input = match (try c.input<contracts.ProviderAuthCompleteInput>()) { .Ok(i) => i.clone(), .Err(bad) => return bad.exit() }
+            refuse_setup(id, SignIns.refuse_redirect(id, owner, input.flow_id))
+        }
+        .ProviderAuthCancel => {
+            let input = match (try c.input<contracts.ProviderAuthCancelInput>()) { .Ok(i) => i.clone(), .Err(bad) => return bad.exit() }
+            let r = try SignIns.cancel(id, owner, input.flow_id)
+            // Until the agent is gone another sign-in cannot start.
+            let until = tick_ms() + 8_000
+            while r.is_ok() && !SignIns.is_idle(id) && tick_ms() < until { std.sys.Clock.sleep(std.time.millis(20)) }
+            done_or(id, owner, r)
+        }
+        .ProviderAuthLogout => {
+            let r = try sign_out(t)
+            core.Spawner.start("providers.probe", id)
+            done_or(id, owner, r)
+        }
+        _ => {
+            core.Bus.follow(c.feed, SignIns.watch(id, owner))
+            c.push_json(contracts.encode(SignIns.state(id, owner)))
+            if SignIns.methods(id).is_none() { core.Spawner.start("acp-registry.methods", id) }
+            .Open
+        }
+    }
+}
+
+/// Lets clients see what is known while the agent is asked for the rest.
+priv fn show_early(t: Target, p: contracts.ServerProvider) needs { Memory, providers.Registry } { providers.Registry.show(Memory.overlay(t.instance_id, p, t.settings.custom_models)) }
+
+/// Sends the status of an instance again when a session reported something. It may race a check, whose
+/// newer status then goes out once more.
+fn send_again(id: str) needs { Memory, providers.Registry } {
+    let ask: providers.Ask = providers.Registry.ask(id) ?? return
+    let custom: Vec<contracts.CustomModelSetting> = match (try Settings.decode(json_or_null(ask.instance.config_json))) { .Ok(s) => s.custom_models.clone(), .Err(_) => return }
+    Memory.absorb(id, custom)
+    for _i in 0u64..4 {
+        let (last, _) = Memory.latest(id)
+        let .Some(p) = last else { return }
+        let shown = Memory.overlay(id, p, custom)
+        let turn = Memory.latest(id).1
+        providers.Registry.show(shown)
+        if Memory.latest(id).1 == turn { return }
+    }
+}
+
+fn target_named(id: str) -> Option<Target> needs { providers.Registry, Setup, core.Config } {
+    let ask: providers.Ask = providers.Registry.ask(id)?
+    if ask.instance.driver != DRIVER { return .None }
+    (try target_of(ask.instance)).ok()
+}

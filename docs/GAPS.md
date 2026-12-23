@@ -420,13 +420,21 @@ Gaps in what is ported:
 
 ## provider_acp_registry
 
-`tools/acp-registry-proof/run.ts` runs the same calls through both servers against a fake registry and compares answers and files.
+`tools/acp-registry-proof/run.ts` runs the same calls through both servers and compares answers, files, stored rows and sign-in states: groups `catalog`, `status`, `sessions` and `account`.
 
+- **Turns** are `provider_acp`'s. `agents.blood`, `forms.blood` and `subagents.blood` hold the per-agent rules its flavor needs, `Coordinator` takes what running sessions report (`publish_commands`, `publish_configuration`, `open_url_auth`), and `Catalog.resolve` gives the launch. Nothing calls these yet.
+- **A client of its own.** `AgentLink` speaks ACP 1 and 2 for work outside turns, because `effect_acp` was not on main. Answers are read leniently where the TypeScript client checks them against the schema.
+- **Version 1 sign-out** sends `logout`. The TypeScript server sends version 2's `auth/logout` to every agent: `AcpSessionRuntime.ts` builds the request before `initialize` has told the version.
+- **Import** reads the history with `AgentLink`, not through `orch_threads.NativeHistory`, which needs the adapter. It writes under no thread lock: a rename in the milliseconds between reading the thread and marking it imported is lost.
+- **Session closing** before a sign-in or provider change asks `orch_run.Engine` and waits at most 10 s.
+- **Terminal answers.** `provider.auth.respond` returns once the text is queued, so a write that fails shows as the sign-in's failure, not as the call's.
+- **Refreshing models** (`refreshModels`) does not drop the remembered probe: `providers.Drivers` has no such call.
+- **Text generation** goes through `text_generation_agents.Runners.Acp`, which the server does not list yet.
+- **`cause`** is left out of errors.
 - **Archives are read more strictly than `tar` and `unzip` do.** A tar entry with an absolute path, a link that leaves the folder, a device or a sparse file refuses the whole archive; the TypeScript server refuses unsafe names only. Zip archives over 1 GB and encrypted or non-deflate entries are refused. ZIP archives are read into memory, tar archives stream.
 - **`.tar.bz2`** runs `tar`, as the TypeScript server does for every format: Blood has no bzip2 decoder.
 - **Linux and macOS only.** Windows rules (`.cmd` refusal, `PATHEXT`, `%TEMP%`, npm's flat prefix) are not ported; the Blood server has no Windows build.
 - **musl.** The machine counts as glibc when its loader exists, because this binary needs it. The TypeScript server asks Node.
-- **Managed policy.** `server.prepareAcpRegistryAgent` does not check whether an administrator disallows the driver: `policy` is not ported.
 
 ## device
 
@@ -602,6 +610,8 @@ Everything `packages/source-control-bitbucket` does is ported. What differs:
   minute. TypeScript also pushes a new snapshot when the refresh found something else; here the next config has it.
 - **Windows.** The launcher, folder rules and WSL share check are for Linux, WSL and macOS. macOS paths were only tested on
   Linux with a described desktop.
+- **Remote identity refinement.** `RepositoryIdentityResolver`'s `refine`, which asks a host's CLI about a remote nobody
+  recognizes, is not wired to `forge.Drivers.refine_unknown_remote`.
 
 ## orch_shell
 
@@ -656,7 +666,7 @@ Everything `packages/source-control-bitbucket` does is ported. What differs:
 Every operation of the two TypeScript trackers is ported. What differs:
 
 - **Not wired yet.** `pkg/server/registry.blood` must list `tracker_linear.Live` and `tracker_jira.Live`. They read the
-  credentials `pkg/issues` saves (`forge.stored_issue_credential`, the same names and format as `issues.secret_name`).
+  credentials `pkg/issues` saves (`forge.stored_issue_credential`, the same names and format as `IssueTrackerConnections.ts`).
 - **Jira markdown** is parsed by `pkg/md`, not micromark. Of 4000 generated documents with ordinary formatting 3980 convert
   to the same Atlassian document. Known differences: runs of four or more `*`, `~` crossing `*`, a table whose
   delimiter row starts with `- |`, a one-column table with no outer pipes, indentation inside a code span that spans lines,
@@ -1070,3 +1080,23 @@ Missing or different:
 - **`tailscale` is looked up on the server's own `PATH`**; nothing reads the login shell's (`fixPath`).
 - **Windows** is not ported (`tailscale.exe`, host-only adapters told by MAC address). **macOS** has not been run.
 - **The cloud check** (`--lan` on a VM) dials 169.254.169.254 as TypeScript does; only its effect on the list is tested.
+## forge (registry, discovery, identity, repositories), source_control
+
+- **Error causes.** `SourceControlRepositoryError.cause` is not sent; TypeScript serializes the underlying error there.
+- **GitHub** has no `Sources` or `Drivers` layer yet, so it is missing from discovery, its lookup, publish and app sign-in answer
+  as an unknown host does, and `sourceControl.signInWait`, `signInCancel` and `server.discoverSourceControl` differ in parity.
+- **Full server build.** `server.main` with every package needs more memory than the VM has (docs/STATUS.md), so parity ran on a
+  build whose registry held only the packages these methods need.
+- **Sign-in wait** holds one of the 24 slow workers until the sign-in ends, and a client that disconnects does not
+  release it. `Drivers.sign_in_wait` would need the request's feed.
+- **Wrong-CPU hint.** On an Apple Silicon Mac an Intel-only tool reads as "failed" rather than "built for another CPU
+  architecture": `core.run` does not pass on the spawn error number.
+- **Login shell.** Discovery reads `PATH` from the login shell again, as TypeScript does, but nothing does so at startup
+  (`fixPath`), and programs started without `core.env_with` or `forge.run_cli` keep the process's `PATH`. The account's shell
+  is taken from `/etc/passwd`, so on macOS without `SHELL` it is zsh.
+- **Publish** does not fetch before it pushes and does not apply the policy that limits a repository's push hooks
+  (`RepositoryHooks`).
+- **`git_actions.hosted`** still recognizes hosts with its own rules, so a self-hosted server known only through a sign-in is not
+  found there. It should call `forge.Registry`.
+- **Lower case** is Unicode's one-to-one mapping: `İ` in a repository name lowers to `i`, in JavaScript to `i` and a combining dot.
+- Windows paths and shells are not handled.

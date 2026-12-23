@@ -8,8 +8,7 @@ import { CLAUDE_MODEL, type Server } from "./server.ts";
 export const TERMINAL_RUN = new Set(["completed", "failed", "interrupted", "cancelled", "rolled_back"]);
 export const modelSelection = { instanceId: "claudeAgent", model: CLAUDE_MODEL };
 
-export const createProject = async (rpc: Rpc, workspaceRoot: string) => {
-  const projectId = randomUUID();
+export const createProject = async (rpc: Rpc, workspaceRoot: string, projectId: string = randomUUID()) => {
   await rpc.call("projects.mutate", {
     type: "project.create",
     commandId: randomUUID(),
