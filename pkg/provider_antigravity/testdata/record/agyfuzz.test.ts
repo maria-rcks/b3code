@@ -11,6 +11,7 @@ import * as A from "./provider/antigravityAuthSupport.ts";
 import * as B from "./provider/antigravityCallback.ts";
 import * as U from "./provider/antigravityUsageLimits.ts";
 import * as V from "./provider/AntigravityProvider.ts";
+import * as D from "./orchestration-v2/Adapters/AntigravityAdapterV2.ts";
 
 let seed = 7;
 const rnd = () => {
@@ -289,4 +290,58 @@ it("models", () => {
         {},
       ] as any[])
         V.buildAntigravityModelsFromSession(setup, new Map([["m2", levels("high")], ["m3", null]]) as any, clean({ defaultModel, authoritative }));
+});
+
+// Last, so the inputs above keep their seeds.
+it("forms", () => {
+  const values = ["1", "2", " 2 ", "", "yes", "yes ", "\"yes\"", "é", "q\n"];
+  const titled = () => Array.from({ length: int(4) }, () => clean({ const: rnd() < 0.05 ? 3 : pick(values), title: maybe(0.8, () => pick(["One", "Two", " One ", "", "\"1\""])), description: maybe(0.3, () => pick(["about", " ", "One"])) }));
+  const plain = () => Array.from({ length: int(4) }, () => (rnd() < 0.04 ? 7 : pick(values)));
+  const field = (): any => clean(pick<any>([
+    { type: "string", title: "Other", description: "Optional free-form answer" },
+    { type: "string", title: "Other" },
+    { type: "string", minLength: maybe(0.5, () => int(2)), title: maybe(0.5, () => " Name "), enum: maybe(0.2, () => null) },
+    { type: "string", oneOf: titled(), title: "Which?" },
+    { type: "string", oneOf: titled(), title: " ", description: maybe(0.5, () => pick(["why", " "])) },
+    { type: "string", enum: plain(), title: "Pick", description: maybe(0.3, () => "of these") },
+    { type: "array", items: { anyOf: titled() }, title: "Many?", minItems: maybe(0.4, () => int(3)), maxItems: maybe(0.3, () => int(3)) },
+    { type: "array", items: { type: "string", enum: plain() }, title: "Many", minItems: maybe(0.4, () => int(3)) },
+    { type: "boolean", title: "Sure?" },
+    { type: "number", description: "How much" },
+    { type: "integer", title: "Count" },
+    ...(rnd() < 0.1 ? [{ type: "object" }, null, "x"] : []),
+  ]));
+  for (let i = 0; i < 500; i++) {
+    const properties: any = {};
+    for (let n = int(5); n >= 0; n--) {
+      const id = pick(["q1", "q2", "q10", "q3", "q2", "10", "9", "name", rnd() < 0.1 ? " x" : "z"]);
+      properties[id] = field();
+      if (rnd() < 0.6) properties[`${id}${pick(["_other", "_other", "__other"])}`] = rnd() < 0.8 ? { type: "string", title: "Other" } : field();
+    }
+    const ids = Object.keys(properties);
+    const request: any = clean({ sessionId: "s", mode: rnd() < 0.03 ? "url" : "form", message: "The agent asks.", requestedSchema: { type: "object", properties, required: maybe(0.4, () => ids.filter(() => rnd() < 0.3)) } });
+    const form = P.extractAntigravityElicitationForm(request);
+    if (form === undefined) continue;
+    for (let k = 0; k < 3; k++) {
+      const answers: any = {};
+      for (const q of form.questions) {
+        if (rnd() < 0.15) continue;
+        const known = q.options.map((o) => o.value ?? o.label);
+        answers[q.id] = pick<any>([
+          known[0] ?? "typed", known.at(-1) ?? "", "typed text", "", " 12 ", "1.5", "0x1F", "1e3", ".5", "5.", "-0", "+7", "Infinity", "1_0", "true", "false", known, known.slice(1), [...known, "typed", "image ref"], ["typed"], [], [known[0] ?? "a", known[0] ?? "a"],
+        ]);
+      }
+      form.respond(answers);
+    }
+  }
+  for (let i = 0; i < 200; i++)
+    (D as any).extractAntigravitySubagentUpdate(clean({
+      toolCallId: `c${i}`, status: pick(statuses), title: pick(titles), detail: maybe(0.3, () => "detail"), kind: "other",
+      data: {
+        rawInput: maybe(0.8, () => pick<any>([{ Role: "r", Prompt: "p" }, { Subagents: [{ Role: "a", Prompt: "b" }, { Role: "c", Prompt: "d" }] }, { action: "add", name: "@w", brief: " b ", n: 2 }, { action: "add", tasks: ["t1", "t2"], role: "worker" }, { action: "status" }])),
+        rawOutput: maybe(0.5, () => pick<any>(["out", { conversation_id: "c1", model: "m" }, { combinedOutput: "text" }])),
+        meta: maybe(0.2, () => pick<any>([{ is_mcp_tool_call: true }, { antigravity: { swarm: { tool: "swarm", action: "add" } } }])),
+        content: maybe(0.3, () => [{ type: "content", content: { type: "text", text: "hello" } }]),
+      },
+    }));
 });

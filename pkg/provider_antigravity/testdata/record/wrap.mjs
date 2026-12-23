@@ -26,10 +26,10 @@ export const normalizeAntigravityToolCall: typeof I.normalizeAntigravityToolCall
 import { readAntigravityPreEditFile } from "./AntigravityEditLocation.ts";
 export const extractAntigravityElicitationForm: typeof I.extractAntigravityElicitationForm = (request, ...rest: any[]) => {
   const form = (I.extractAntigravityElicitationForm as any)(request, ...rest);
-  R.write("protocol", { fn: "extractAntigravityElicitationForm", args: [request], result: form === undefined ? { $undef: true } : form.questions });
+  R.write("forms", { fn: "extractAntigravityElicitationForm", args: [request], result: form === undefined ? { $undef: true } : form.questions });
   return form === undefined ? undefined : { ...form, respond: (answers: any) => {
     const result = form.respond(answers);
-    R.write("protocol", { fn: "elicitationRespond", args: [request, answers], result });
+    R.write("forms", { fn: "elicitationRespond", args: [request, answers], result });
     return result;
   } };
 };
@@ -47,6 +47,7 @@ export const makeAntigravityReadRepair = (() => calls("readRepair", I.makeAntigr
 export const makeAntigravityUpdateStepsPlans = (() => calls("plans", { apply: I.makeAntigravityUpdateStepsPlans() }).apply) as unknown as typeof I.makeAntigravityUpdateStepsPlans;
 export const createAntigravityPromptSteerBoundary = (() => calls("steer", I.createAntigravityPromptSteerBoundary())) as unknown as typeof I.createAntigravityPromptSteerBoundary;
 `);
+wrap("orchestration-v2/Adapters/AntigravityAdapterV2.ts", ["extractAntigravitySubagentUpdate"], pure("forms", ["extractAntigravitySubagentUpdate"]));
 wrap("provider/acp/AntigravityEditLocation.ts", [], `
 export const isAntigravitySnippetPatch = R.pure("edit", "isAntigravitySnippetPatch", I.isAntigravitySnippetPatch);
 export const antigravityEditPatch: typeof I.antigravityEditPatch = R.withFiles("edit", "antigravityEditPatch", (read, [input]) =>

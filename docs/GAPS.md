@@ -883,3 +883,31 @@ absence of flaws. Everything else (expiry, one use, revocation, the host check) 
 
 - **Folder changes** reach clients after 0.25 to 0.5 s, by polling while a client listens; the TypeScript server watches the folder.
 - **`t3_theme_read` and `t3_theme_set`** are not answered: `remote_theme.Themes.read` and `apply` are what they call. `t3 theme` is not ported.
+
+## provider_antigravity
+
+Ported and compared with the TypeScript functions' recorded answers (`testdata/*.ndjson.gz`, `testdata/record/run.sh`),
+and a whole setup compared with the running TypeScript server (`testdata/walk.ts`). Google's real `agy` and a real Google
+account were never used: `testdata/bin/agy` stands in for them. There are no Antigravity replay fixtures in the
+TypeScript testkit to run. What is missing:
+
+- **Chat.** No thread can run on Antigravity: `pkg/provider_acp`, the shared ACP adapter, does not exist yet. What its
+  flavor needs is here: `traits`, `widen_capabilities`, `launch`, `SignIn.admit` and `leave`, `await_mcp_servers`,
+  `normalize_session_update`, `ReadRepair`, `StepPlans`, `SteerBoundary`, `normalize_tool_call`, `subagent_update`,
+  `ask_question_form`, `watch_prompt`, the child work readers and `plan_model_selection`. A session must report to
+  `Accounts` and stop when the feed it got from `SignIn.admit` is cancelled, or sign-out waits for it in vain.
+- **Text generation** (`AntigravityTextGeneration.ts`): titles, commit messages and pull request texts. The status says
+  `supportsTextGeneration: false`, where TypeScript says true once `agy` is installed.
+- **Skills** (`Drivers/AntigravitySkills.ts`) are not listed, and `workspaceSnapshots` stays empty, so the composer offers
+  no Antigravity skills and only the commands of the last session.
+- **Usage history** (`Drivers/antigravityUsageReader.ts`) is not read for the usage page.
+- **Refreshing models by hand** (`server.refreshProviders` with `refreshModels`) checks the status only. Models are read
+  after sign-in and after an installation.
+- **`server.updateProvider`** does not update the managed runtime, so the advisory says `canUpdate: false`; the setup page's
+  Install does.
+- **Installing** does not check free disk space first and reports progress four times a second from the size of the file.
+- **Windows**: links into the profile (TypeScript uses junctions and copies), the browser helper, private folders and the
+  `.exe` layout. `launch` answers a `SetupFault` there, because its helper is `/bin/sh`.
+- **After sign-out** the limits disappear at once. TypeScript shows the old account's until its next health check.
+- **Sorting** subagents with the same start by name compares digits as numbers and letters by code point, not by locale.
+- **Times without an offset** in the agent's records count as unreadable; JavaScript reads them as local time.
