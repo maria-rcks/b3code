@@ -19,7 +19,8 @@ import { git, makeRepo, SERVER_DIR, start, target, type Server } from "./lib/ser
 // `--only a,b` runs the scenarios whose name holds one of them; LC_OUT=<folder> keeps what both servers left.
 const only = process.argv.includes("--only") ? process.argv[process.argv.indexOf("--only") + 1]!.split(",") : undefined;
 const verbose = process.argv.includes("--verbose");
-const ROOT = path.join(os.tmpdir(), "t3-lifecycle");
+// LC_ROOT names another folder, so two of these can run at once.
+const ROOT = path.join(os.tmpdir(), process.env.LC_ROOT ?? "t3-lifecycle");
 const SNAP = `${ROOT}.snap`;
 const dbPath = () => path.join(ROOT, "base/userdata/statev2.sqlite");
 
@@ -59,7 +60,9 @@ interface State {
   threads: Record<string, string>;
 }
 
-const turn = async (rpc: any, threadId: string, text: string, selection?: object) => {
+process.env.FAKE_KEEP_REQUESTS = "1";
+
+const turn = async (rpc: any, threadId: string, text: string, selection?: object, extra: object = {}) => {
   const watch = await watchThread(rpc, threadId);
   const messageId = randomUUID();
   await rpc.call("orchestration.dispatchCommand", {
@@ -73,8 +76,12 @@ const turn = async (rpc: any, threadId: string, text: string, selection?: object
     creationSource: "web",
     dispatchMode: { type: "start_immediately" },
     ...(selection === undefined ? {} : { modelSelection: selection }),
+    ...extra,
   });
-  await watch.runDone(messageId);
+  // Some scenarios want a run that ends badly; its rows are compared like any other's.
+  await watch.runDone(messageId).catch((error: unknown) => {
+    if (!/^Error: run ended /.test(String(error))) throw error;
+  });
   watch.interrupt?.();
 };
 
@@ -171,14 +178,10 @@ const restore = () => {
 
 const normal = (text: string) =>
   text
-    // The Claude adapter writes an empty list of extension statuses on the session, TypeScript none.
-    .replaceAll(/,\\?"extensionStatuses\\?":\[\]/g, "")
-    // orch_run's sessions do not report a startup phase yet; the rewind only opens one.
-    .replaceAll(/,\\?"startupPhase\\?":\\?"launch\\?"/g, "")
     .replaceAll(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, "<time>")
     .replaceAll(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<uuid>")
     // How long a plan's step took.
-    .replaceAll(/\\?"durationMs\\?":\d+/g, "<ms>")
+    .replaceAll(/(\\?"durationMs\\?":)\d+/g, (_, key) => `${key}0`)
     .replaceAll(/settle-settle-[0-9a-f]{8}/g, "settle-settle-<id>");
 
 const TABLES_SKIPPED = new Set([
@@ -212,7 +215,35 @@ const rows = () => {
     });
     out[table] = /events$/.test(table) ? lines : lines.sort();
   }
-  return out;
+  return apart(out);
+};
+
+/**
+ * TypeScript stores a session's start-up phases on another fiber than the turn's events, so where they
+ * land among those varies. They are compared as a list of their own, and the sequences without them.
+ */
+const apart = (tables: Record<string, string[]>) => {
+  const rank = new Map<number, number>();
+  const streams = new Map<string, number>();
+  const events: string[] = [];
+  const phases: string[] = [];
+  for (const line of tables.orchestration_events ?? []) {
+    const row = JSON.parse(line);
+    if (row.event_type === "provider-session.updated") {
+      rank.set(row.sequence, events.length);
+      phases.push(JSON.stringify({ ...row, sequence: 0, stream_version: 0 }));
+      continue;
+    }
+    rank.set(row.sequence, events.length + 1);
+    const version = (streams.get(row.stream_id) ?? 0) + 1;
+    streams.set(row.stream_id, version);
+    events.push(JSON.stringify({ ...row, sequence: events.length + 1, stream_version: version }));
+  }
+  const receipts = (tables.orchestration_command_receipts ?? []).map((line) => {
+    const row = JSON.parse(line);
+    return JSON.stringify({ ...row, result_sequence: rank.get(row.result_sequence) ?? row.result_sequence });
+  });
+  return { ...tables, orchestration_events: events, orchestration_session_events: phases, orchestration_command_receipts: receipts.sort() };
 };
 
 const files = (dir: string, out: string[] = [], base = dir) => {
@@ -252,6 +283,7 @@ const repository = (project: string) => ({
 interface Ctx {
   state: State;
   rpc: any;
+  api: FakeApi;
   dispatch: (type: string, fields: object) => Promise<string>;
 }
 
@@ -284,10 +316,33 @@ interface Scenario {
 const replay = { instanceId: "devReplay", model: "todo-list" };
 
 /** One more turn on a thread, on another provider when asked. */
-const say = async (c: Ctx, threadId: string, text: string, selection?: object) => {
-  await turn(c.rpc, threadId, text, selection);
+const say = async (c: Ctx, threadId: string, text: string, selection?: object, extra?: object) => {
+  await turn(c.rpc, threadId, text, selection, extra);
   await idle(1);
 };
+
+const updateProject = (c: Ctx, fields: object) =>
+  c.rpc.call("projects.mutate", { type: "project.update", commandId: randomUUID(), projectId: c.state.projectId, ...fields });
+
+const lastRun = (threadId: string) =>
+  JSON.parse(query(`SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = '${threadId}' ORDER BY ordinal DESC LIMIT 1`)[0].payload_json);
+
+/** Sends `text` and stops the turn once its reply is under way. */
+const stopHalfway = async (c: Ctx, threadId: string, text: string) => {
+  const running = turn(c.rpc, threadId, text);
+  for (let i = 0; i < 300 && !(lastRun(threadId).status === "running" && (c.api.log ? (await c.api.log()).some((e: any) => e.words?.length > 2) : true)); i++) await sleep(50);
+  await c.rpc.call("orchestration.dispatchCommand", { type: "run.interrupt", commandId: `cmd-stop-${randomUUID()}`, threadId, runId: lastRun(threadId).id });
+  await running;
+  await idle(1);
+};
+
+const fresh = async (c: Ctx, threadId: string) =>
+  c.dispatch("thread.create", {
+    threadId, projectId: c.state.projectId, title: "bench", modelSelection, runtimeMode: "full-access", interactionMode: "default", branch: null, worktreePath: null, createdBy: "user", creationSource: "web",
+  });
+
+const record = (kind: string, contextId: string, fields: object) => ({ version: 1, kind, contextId, label: `the ${kind}`, ...fields });
+const chip = (kind: string, id: string, label = "a [chip]") => `${kind === "image" ? "!" : ""}[${label.replaceAll(/[[\]]/g, " ")}](t3-context://v1/${kind}/${id})`;
 
 const fork = (c: Ctx, source: string, target: string) =>
   c.dispatch("thread.fork", {
@@ -424,6 +479,87 @@ const scenarios: Scenario[] = [
       await say(c, threadId, "/context", modelSelection);
       await say(c, threadId, "now tell me bench-run-9", modelSelection);
       return "told";
+    },
+  },
+  {
+    name: "a prompt with chips, quotes and code",
+    run: async (c) => {
+      const quote = "[Assistant quote](t3-citation://v1/env/thread/message?text=quoted+%3Cb%3E&start=1&end=9&prefix=p&suffix=s&comment=why%3F)";
+      const text = `look at ${chip("terminal", "t1")} and ${chip("review-comment", "r1")} ${chip("thread", "gone")} ${quote}\n\`\`\`\n${chip("file", "x")}\n\`\`\`\n${chip("mention", "m1")} bench-run-7`;
+      const records = [
+        record("terminal", "t1", { terminalId: "x", terminalLabel: "zsh", lineStart: 3, lineEnd: 4, text: "one\ntwo</context>" }),
+        record("review-comment", "r1", { sectionId: "s", sectionTitle: "Changes", filePath: "a.ts", startIndex: 1, endIndex: 2, rangeLabel: "+1", text: "fix this", diff: "@@\n-a\n+b\n" }),
+        record("mention", "m1", { path: "README.md" }),
+      ];
+      await say(c, c.state.threads.shared!, text, undefined, { context: { version: 1, records } });
+      return "said";
+    },
+  },
+  {
+    name: "a project's extra folders reach the agent",
+    run: async (c) => {
+      const extra = makeRepo(path.join(ROOT, "beside"), { "beside.txt": "beside\n" });
+      await updateProject(c, { trackedFolders: [{ path: extra, name: "beside" }] });
+      await say(c, c.state.threads.shared!, "what is beside? bench-run-7");
+      return "said";
+    },
+  },
+  {
+    name: "a turn checks its removed worktree out again",
+    before: (state) => git(state.project, "worktree", "remove", "--force", snapWorktree(state, "removed")),
+    run: async (c) => {
+      await say(c, c.state.threads.removed!, "go on bench-run-7");
+      return "went on";
+    },
+  },
+  {
+    name: "a restored worktree is set up before its turn",
+    run: async (c) => {
+      const script = (command: string) => ({ id: "setup", name: "setup", command, icon: "play", runOnWorktreeCreate: true, async: false });
+      await updateProject(c, { scripts: [script("echo ready > setup.txt")] });
+      git(c.state.project, "worktree", "remove", "--force", snapWorktree(c.state, "removed"));
+      await say(c, c.state.threads.removed!, "go on bench-run-7");
+      await updateProject(c, { scripts: [script("exit 3")] });
+      git(c.state.project, "worktree", "remove", "--force", snapWorktree(c.state, "own"));
+      await say(c, c.state.threads.own!, "go on bench-run-8");
+      return "set up";
+    },
+  },
+  {
+    name: "a branch checked out elsewhere keeps a worktree from coming back",
+    before: (state) => {
+      const branch = git(snapWorktree(state, "removed"), "branch", "--show-current").trim();
+      git(state.project, "worktree", "remove", "--force", snapWorktree(state, "removed"));
+      git(state.project, "checkout", "-q", branch);
+    },
+    run: async (c) => {
+      await turn(c.rpc, c.state.threads.removed!, "go on bench-run-7");
+      return "refused";
+    },
+  },
+  {
+    name: "compacting a thread that said nothing",
+    run: async (c) => {
+      await fresh(c, "quiet-thread");
+      await say(c, "quiet-thread", "/compact");
+      return "refused";
+    },
+  },
+  {
+    name: "a command as the first message",
+    run: async (c) => {
+      await fresh(c, "quiet-thread");
+      await say(c, "quiet-thread", "/logout");
+      return "ran";
+    },
+  },
+  {
+    name: "a stopped turn goes on without a word",
+    run: async (c) => {
+      const threadId = c.state.threads.shared!;
+      await stopHalfway(c, threadId, "count [[slow:60:100]] bench-run-7");
+      await say(c, threadId, "", undefined, { manualContinuationOfRunId: lastRun(threadId).id });
+      return "resumed";
     },
   },
   {
@@ -567,7 +703,7 @@ const runWith = async (name: string, scenario: Scenario, state: State, api: Fake
       }
     };
     await idle(1);
-    answer = await scenario.run({ state, rpc, dispatch });
+    answer = await scenario.run({ state, rpc, api, dispatch });
     await idle();
     // Read while the server runs: what each does to live sessions at shutdown is not the command's.
     dumped = rows();
@@ -583,7 +719,7 @@ const runWith = async (name: string, scenario: Scenario, state: State, api: Fake
   }
   const settled = repository(state.project);
   const prompts = (await api.log()).flatMap((entry: any) => (entry.prompt === undefined ? [] : [normal(entry.prompt)]));
-  const requests = (await api.log()).map((entry: any) => `agent=${entry.agent} toolResult=${entry.toolResult}`);
+  const requests = (await api.log()).map((entry: any) => `agent=${entry.agent} toolResult=${entry.toolResult} ${normal(entry.request ?? "")}`);
   return { answer: normal(String(answer)), ...settled, prompts, requests, rows: dumped };
 };
 
