@@ -70,6 +70,33 @@ JSON answers: `forge.parse_json` and the `jget`/`jtext`/`jint_at`/`jflag`/`jitem
 `Net.Live`, `Settings.Live` and `RateLimit.Live` are in `forge`. In a test, replace `forge.Net` with a
 layer that answers from a table.
 
+## Services over the hosts
+
+`forge.Services`, provided after the hosts' bundles. `source_control` serves them as RPC.
+
+| Call | TypeScript |
+|---|---|
+| `forge.Registry.resolve_context(cwd)` | `resolveHandle({ cwd })`: the checkout's host, cached for 5 s. Use its `provider.kind` as `repo.kind` |
+| `forge.Registry.resolve_remote(cwd, context)` | `resolveHandle({ cwd, context })`: a remote no definition knows is asked about with the hosts' tools, once per server and hour |
+| `forge.Registry.remote_web_host`, `resolve_link`, `discover` | the same names |
+| `forge.Identity.resolve(cwd, refresh)` | `RepositoryIdentityResolver`; pass `true` after a clone, a publish or a change of remotes |
+| `forge.lookup_repository`, `clone_repository`, `publish_repository` | `SourceControlRepositoryService` |
+| `forge.feature_on("tanstack_source")` | `FeatureFlags` |
+
+For a host package:
+
+- `Registry` and `Identity` answer `refineRepositoryIdentity` and `resolveRemoteWebHost` for every host from
+  `refine_unknown_remote`, so a new host does not need those two `Sources` methods for them. `projects.Identities` still
+  asks `Sources.refine_repository_identity`.
+- A failure whose `detail` may be shown to the user (`userFacingDetail`) goes through `forge.with_user_detail(error, detail)`.
+  Any other detail becomes "The source control operation could not be completed." in lookup and publish.
+- A CLI driver that cannot say anything about unknown remotes sets `Driver.refines_remotes: false` (Azure DevOps).
+- A host behind a feature flag forwards every call while its flag is off, so the empty layers answer.
+- `forge.Settings.host(kind)` holds a secret provider reference as JSON text. Always read a token through
+  `forge.Settings.secret`.
+- `core.Config.env("PATH")` can be newer than the process's `PATH`. Start tools through `forge.run_cli` with a path from
+  `forge.executable_on_path`.
+
 ## URL and remote rules
 
 The definitions of all eight hosts live in `pkg/forge`; a host is its kind (`"github"`), and an unknown
