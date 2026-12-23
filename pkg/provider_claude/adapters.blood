@@ -15,6 +15,8 @@ const RETRY_BUDGET_MS: u64 = 600_000
 const CHANGE_LIMIT_MS: u64 = 10_000
 /// How long a wake turn may show nothing.
 const WAKE_START_MS: u64 = 120_000
+/// How long Claude has to confirm that a sub-agent stopped.
+const SUBAGENT_STOP_MS: u64 = 2_000
 /// How long a stopped process gets before it is killed.
 const CLOSE_LIMIT_MS: u64 = 15_000
 
@@ -193,6 +195,18 @@ struct Stopping {
     control: str
 }
 
+/// A `StopTask` or `StopSubagent` waiting for Claude.
+struct TaskStop {
+    ticket: u64
+    task: str
+    /// The control request, "" once it was answered.
+    control: str
+    /// For a sub-agent: when to give up, and the start of the run it stops. 0 for a workflow, whose
+    /// stop is done once Claude took it.
+    deadline_ms: u64 = 0
+    started: str = ""
+}
+
 /// The watchdogs' view of the running turn: what was last seen and since when.
 struct Watch {
     turn_id: str = ""
@@ -235,6 +249,7 @@ struct Runtime {
     provider_thread_id: str = ""
     native_id: str = ""
     stopping: Option<Stopping> = .None
+    task_stops: Vec<TaskStop> = []
     closing: Option<u64> = .None
     wake_offered: bool = false
     flushed_ms: u64 = 0
@@ -288,6 +303,7 @@ fn open_runtime(input: orch_model.OpenSession) -> Runtime needs { SessionWorld, 
         config_dir: if settings.home_path.is_empty() { "" } else { resolve_home(machine, settings.home_path, process_env) }
         model_aliases: aliases
         known_models: [m.model.slug.clone() for m in catalog.models]
+        catalog: catalog.clone()
         idle_compaction_off: settings.idle_compaction is .Off
     }
     let adapter = Adapter.open(open.done(), move config, now_iso())
@@ -402,6 +418,7 @@ fn Runtime.close_live(mut r: Runtime) needs { SessionWorld, orch_model.SessionHo
     }
     if live.cli.finished().is_none() {
         SessionWorld.warn(r.thread_id, "the claude process did not exit")
+        live.cli.supply(mut r.adapter, r.adapter.exit_wants(now_iso()))
         r.adapter.query_exited(now_iso(), mut r.events)
     }
     r.publish()
@@ -650,6 +667,7 @@ fn Runtime.open_cli(mut r: Runtime, launch: Launch, key: str, selection: Selecti
         agentproc.SendError.Full | agentproc.SendError.Closed => fail Failure { tag: .TurnStart, subject, cause: "Claude Code ($binary) exited as it started." }
     }
     cli.follow_output_under(task_output_root(r.env, cwd))
+    cli.read_agents_under(projects)
     r.live = .Some(Live {
         cli
         native: native.clone()
@@ -817,6 +835,7 @@ fn Runtime.start_turn(mut r: Runtime, turn: orch_model.TurnInput, words: str) ne
             .Ok(sent) => if sent.is_null() { message = .Null },
         }
     } else {
+        if r.live is .Some(live) { live.cli.supply(mut r.adapter, r.adapter.wake_wants(now_iso())) }
         let started = try r.adapter.start_turn(record, "", now_iso(), mut r.events)
         if started is .Err(_) { fail Failure { tag: .Protocol, subject, cause: "A turn is still active.", reason: "previous_turn_active" } }
         let thread = r.adapter.thread_record()
@@ -920,6 +939,95 @@ fn Runtime.interrupt(mut r: Runtime, ticket: u64, turn_id: str, restart: bool) -
     }
     r.stopping = .Some(Stopping { ticket, turn_id: turn_id.clone(), deadline_ms: mono_ms() + r.stop_limit_ms, control })
     .None
+}
+
+fn protocol(cause: str) -> Failure { Failure { tag: .Protocol, subject: "", cause: cause.clone() } }
+
+/// Whether the running process holds this provider thread.
+fn Runtime.holds(r: Runtime, thread: contracts.OrchestrationV2ProviderThread) -> bool {
+    let .Some(live) = r.live else { return false }
+    let native = r.native_of(thread)
+    live.cli.finished().is_none() && (live.native == native || r.cleared.lookup(live.native.clone()) == .Some(native))
+}
+
+/// Asks Claude to stop `task`; the request's id.
+fn Runtime.send_stop(mut r: Runtime, task: str) -> Option<str> needs { agentproc.Os } {
+    let .Some(live) = std.mem.take(mut r.live) else { return .None }
+    let sent = try live.cli.stop_task(task)
+    r.live = .Some(live)
+    match sent { .Ok(id) => .Some(id.clone()), .Err(_) => .None }
+}
+
+/// Only a workflow this thread is running can be stopped by itself; it ends with the notification
+/// Claude sends for it. `.None`: answered once Claude took the request.
+fn Runtime.stop_task(mut r: Runtime, ticket: u64, thread: contracts.OrchestrationV2ProviderThread, task: str) -> Option<orch_model.SessionReply> needs { agentproc.Os, std.sys.Clock } fails { Failure } {
+    if !r.holds(thread) || !r.adapter.runs_workflow(task, text(wire(thread), "appThreadId")) { fail protocol("No running workflow task belongs to this provider thread") }
+    r.adapter.stop_requested(task, millis_from_iso(now_iso()))
+    let .Some(control) = r.send_stop(task) else {
+        r.adapter.stop_failed(task)
+        fail protocol("Workflow stop request failed")
+    }
+    r.task_stops.push(TaskStop { ticket, task: task.clone(), control })
+    .None
+}
+
+/// `.None`: answered with the outcome Claude confirms.
+fn Runtime.stop_subagent(mut r: Runtime, ticket: u64, thread: contracts.OrchestrationV2ProviderThread, task: str, requested_at: Option<contracts.DateTime>) -> Option<orch_model.SessionReply> needs { agentproc.Os, std.sys.Clock } fails { Failure } {
+    let .Some(seen) = r.adapter.stop_view(task, text(wire(thread), "appThreadId")) else { fail protocol("Claude subagent has no known owning task to confirm its outcome.") }
+    // It was started again after this stop was asked for.
+    if requested_at is .Some(at) && millis_from_iso(seen.started).to_i64() > at.epoch_ms { return .Some(.Done) }
+    if !seen.outcome.is_null() { return .Some(outcome_reply(seen.outcome)) }
+    if !r.holds(thread) { fail protocol("Claude subagent has no live owning query with task stopping support.") }
+    r.adapter.await_stop(task, true)
+    let .Some(control) = r.send_stop(task) else {
+        r.adapter.await_stop(task, false)
+        fail protocol("Claude subagent Stop was not confirmed by a native outcome.")
+    }
+    r.task_stops.push(TaskStop { ticket, task: task.clone(), control, deadline_ms: mono_ms() + SUBAGENT_STOP_MS, started: seen.started.clone() })
+    .None
+}
+
+fn outcome_reply(outcome: std.json.Value) -> orch_model.SessionReply {
+    let at = contracts.DateTime.parse(text(outcome, "completedAt")) ?? return .Done
+    .Subagent(orch_model.SubagentOutcome { status: text(outcome, "status"), completed_at: at, result: string_at(outcome, "result") })
+}
+
+/// Answers the stops Claude has dealt with.
+fn Runtime.watch_task_stops(mut r: Runtime) needs { orch_model.SessionHost, std.sys.Clock } {
+    if r.task_stops.is_empty() { return }
+    let kept: Vec<TaskStop> = []
+    for t in std.mem.take(mut r.task_stops) {
+        let stop = t.clone()
+        let refused = r.live.is_none()
+        if !stop.control.is_empty() && std.mem.take(mut r.live) is .Some(live) {
+            if live.cli.take_reply(stop.control) is .Some(answer) {
+                stop.control = ""
+                refused = !answer.ok
+            }
+            r.live = .Some(live)
+        }
+        let reply: Option<orch_model.SessionReply> = .None
+        if stop.deadline_ms == 0 {
+            if refused {
+                r.adapter.stop_failed(stop.task)
+                reply = .Some(protocol("Workflow stop request failed").reply())
+            } else if stop.control.is_empty() {
+                reply = .Some(.Done)
+            }
+        } else if refused || mono_ms() >= stop.deadline_ms {
+            reply = .Some(protocol("Claude subagent Stop was not confirmed by a native outcome.").reply())
+        } else if stop.control.is_empty() && r.adapter.stop_view(stop.task, r.app_thread_id) is .Some(seen) {
+            if seen.started != stop.started { reply = .Some(.Done) } else if !seen.outcome.is_null() { reply = .Some(outcome_reply(seen.outcome)) }
+        }
+        if reply is .Some(found) {
+            if stop.deadline_ms != 0 { r.adapter.await_stop(stop.task, false) }
+            // What happened to the task goes first.
+            orch_model.SessionHost.reply(stop.ticket, found.clone())
+        } else {
+            kept.push(stop)
+        }
+    }
+    r.task_stops = kept
 }
 
 /// Claude answers an interrupt and then the process is closed, so nothing it started keeps running.
@@ -1207,17 +1315,8 @@ fn Runtime.run_op(mut r: Runtime, ticket: orch_model.Ticket) -> Option<orch_mode
             if serves { r.apply_title(native, title) }
             .Done
         }
-        .StopTask { task_id, .. } | .StopSubagent { native_task_id: task_id, .. } => {
-            if r.adapter.running_subagent(task_id).is_none() || r.live.is_none() {
-                if ticket.op is .StopSubagent { return .Some(.Done) }
-                fail Failure { tag: .Protocol, subject: task_id.clone(), cause: "No running workflow task belongs to this provider thread" }
-            }
-            if std.mem.take(mut r.live) is .Some(live) {
-                let _ = try live.cli.stop_task(task_id)
-                r.live = .Some(live)
-            }
-            .Done
-        }
+        .StopTask { provider_thread, task_id } => return r.stop_task(ticket.id, provider_thread, task_id)?,
+        .StopSubagent { provider_thread, native_task_id, requested_at } => return r.stop_subagent(ticket.id, provider_thread, native_task_id, requested_at)?,
         .AwaitBackgroundTasks { task_ids, awaited, .. } => {
             let matched = r.adapter.running_tasks(task_ids)
             r.adapter.set_awaited(matched, awaited, now_iso(), mut r.events)
@@ -1272,6 +1371,7 @@ fn Runtime.pump(mut r: Runtime) needs { SessionWorld, orch_model.SessionHost, ag
         r.adapter.report_phase(if live.registering { "mcp" } else { "" }, now_iso(), mut r.events)
     }
     live.cli.poll_tails(mono_ms(), mut r.events)
+    live.cli.poll_forks(mut r.adapter, mono_ms(), now_iso(), mut r.events)
     if r.adapter.cleared_session() is .Some(next) && next != live.native { r.cleared.insert(live.native.clone(), next.clone()) }
     // Compaction and `/clear` drop the app notes with the history that carried them.
     if r.adapter.take_history_dropped() {
@@ -1422,7 +1522,7 @@ fn run_session(input: orch_model.OpenSession, skills: view std.sync.Shared<std.s
     let wake = orch_model.SessionHost.wake_fd(input.provider_session_id)
     while r.closing.is_none() && !r.unwanted {
         let following = if r.live is .Some(live) { live.cli.is_following() } else { false }
-        let busy = r.adapter.is_turn_active() || r.stopping.is_some() || following
+        let busy = r.adapter.is_turn_active() || r.stopping.is_some() || !r.task_stops.is_empty() || following
         r.wait(wake, if busy { FLUSH_MS } else if wake < 0 { 20 } else { IDLE_WAIT_MS })
         while orch_model.SessionHost.next(input.provider_session_id) is .Some(ticket) {
             r.handle(ticket)
@@ -1438,10 +1538,12 @@ fn run_session(input: orch_model.OpenSession, skills: view std.sync.Shared<std.s
         let changes = r.adapter.take_announced()
         if !changes.is_empty() { std.sync.Shared.with_mutex(skills, { mut s => remember_announced(mut s, changes) }) }
         r.publish()
+        r.watch_task_stops()
     }
     r.close_live()
     if r.mcp is .Some(setup) { SessionWorld.end_mcp(setup) }
     r.publish()
+    r.watch_task_stops()
     if r.stopping is .Some(stop) { orch_model.SessionHost.reply(stop.ticket, .Done) }
     if r.closing is .Some(ticket) { orch_model.SessionHost.reply(ticket, .Done) }
 }

@@ -1,0 +1,226 @@
+/// Transcripts of agents that do not stream (`workflowAgentTranscript.ts`, `workflowFileRead.ts`,
+/// `workflowAgentAnswers.ts`): workflow members, forked skills, and what only a sub-agent's file
+/// tells: its model, its effort and the call that launched it.
+///
+/// The [[Adapter]] opens no files. It names what it is about to need as [[Want]]s; the session
+/// reads them and hands them over before the message that uses them.
+///
+/// Covers [[Want]], [[AgentRead]], [[read_want]].
+namespace provider_claude;
+
+const TRANSCRIPT_READ_CAP: u64 = 524_288
+/// Claude Code flushes transcripts every 100 ms, so an agent can settle before its last lines.
+const TRANSCRIPT_FLUSH_MS: u64 = 500
+
+/// Where the last read of a file stopped, and which file that was.
+@derive(Copy, Eq, Show)
+pub struct AgentCursor {
+    offset: u64 = 0
+    dev: u64 = 0
+    inode: u64 = 0
+    known: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum WantKind {
+    /// Every line since `cursor`.
+    Lines
+    /// The effort of the first reply.
+    Effort
+    /// The model of the last reply.
+    Model
+    /// The tool call that launched the agent.
+    Launch
+}
+
+pub struct Want {
+    pub key: str
+    pub kind: WantKind = .Lines
+    /// The folder of the file, or "" for a sub-agent of `session_id`.
+    pub dir: str = ""
+    pub session_id: str = ""
+    pub agent: str
+    pub cursor: AgentCursor = AgentCursor {}
+    /// Until when (epoch ms) to wait for a reply that is not in the file yet; 0 not to wait.
+    pub wait_until: u64 = 0
+    /// Lines read before `cursor` already ended the agent's turn.
+    pub ended: bool = false
+}
+
+pub struct AgentRead {
+    /// The file could be read.
+    pub ok: bool = false
+    pub lines: Vec<std.json.Value> = []
+    pub cursor: AgentCursor = AgentCursor {}
+    /// When the read began, epoch ms.
+    pub at_ms: u64 = 0
+    /// The answer of an `Effort`, `Model` or `Launch` want, "" for none.
+    pub found: str = ""
+}
+
+/// The conversation lines of `contents`. Bookkeeping (attachments, `isMeta` prompts) and lines
+/// without the uuid that makes showing them twice harmless are left out.
+fn agent_lines(contents: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for line in contents.split("\n") {
+        // Most of a transcript is bookkeeping; only parse what can be a message.
+        if !line.contains("\"assistant\"") && !line.contains("\"user\"") { continue }
+        let .Some(entry) = parsed_line(line) else { continue }
+        let kind = trimmed_text(entry, "type")
+        if kind != "assistant" && kind != "user" { continue }
+        if flag(entry, "isMeta") || trimmed_text(entry, "uuid").is_empty() { continue }
+        out.push(entry)
+    }
+    out
+}
+
+/// Claude writes a reply's blocks separately, with `stop_reason` null until the last. Text before a
+/// tool call is not the reply.
+fn ends_agent_turn(entry: std.json.Value) -> bool {
+    if text(entry, "type") != "assistant" { return false }
+    let reason = string_at(get(entry, "message"), "stop_reason") ?? return false
+    reason != "tool_use"
+}
+
+/// What a transcript says about the replies of its agent (`WorkflowAgentMetadata`).
+struct AgentMeta {
+    message_id: str = ""
+    effort: str = ""
+    speed: str = ""
+}
+
+fn AgentMeta.learn(mut m: AgentMeta, lines: Vec<std.json.Value>) {
+    for entry in lines {
+        if text(entry, "type") != "assistant" || flag(entry, "isMeta") || flag(entry, "isApiErrorMessage") { continue }
+        let message = get(entry, "message")
+        let id = trimmed_text(message, "id")
+        let effort = trimmed_text(entry, "effort")
+        let speed = trimmed_text(get(message, "usage"), "speed")
+        if id.is_empty() || id != m.message_id { m = AgentMeta {} }
+        if !id.is_empty() { m.message_id = id }
+        if !effort.is_empty() { m.effort = effort }
+        if !speed.is_empty() { m.speed = speed }
+    }
+}
+
+struct AgentChunk {
+    contents: str
+    cursor: AgentCursor
+    truncated: bool
+}
+
+fn stat_of(fd: std.os.Fd) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let got = try std.sys.Fs.stat_fd(fd)
+    match got { .Ok(s) => .Some(s), .Err(_) => .None }
+}
+
+/// The complete lines after `cursor`, at most [[TRANSCRIPT_READ_CAP]] bytes of them. A shorter or
+/// replaced file is read from its start. The file must lie under `root`.
+fn read_agent_chunk(root: str, path: str, cursor: AgentCursor) -> Option<AgentChunk> needs { std.sys.Fs } {
+    let base = real_path(root) ?? return .None
+    let resolved = real_path(path) ?? return .None
+    if !resolved.starts_with("$base/") || !resolved.ends_with(".jsonl") { return .None }
+    let named = match (try std.sys.Fs.lstat(resolved)) { .Ok(s) => s, .Err(_) => return .None }
+    let opened = try std.sys.Fs.open(resolved, .ReadNonBlock)
+    let .Ok(fd) = move opened else { return .None }
+    let chunk = chunk_of(fd, named, cursor)
+    std.sys.Fs.close_quiet(move fd)
+    chunk
+}
+
+fn chunk_of(fd: std.os.Fd, named: std.sys.Stat, cursor: AgentCursor) -> Option<AgentChunk> needs { std.sys.Fs } {
+    let stat = stat_of(fd) ?? return .None
+    if !(stat.kind is .File) || stat.inode != named.inode || stat.dev != named.dev { return .None }
+    let same = cursor.known && cursor.dev == stat.dev && cursor.inode == stat.inode && cursor.offset <= stat.len
+    let start = if same { cursor.offset } else { 0 }
+    let size = std.num.min<u64>(stat.len - start, TRANSCRIPT_READ_CAP)
+    let bytes = match (try std.sys.Fs.read_exact_at(fd, start, size)) { .Ok(b) => b.clone(), .Err(_) => return .None }
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] != '\n' { end -= 1 }
+    // One line longer than the cap is skipped, so the cursor can move on.
+    let consumed = if end == 0 && bytes.len() == TRANSCRIPT_READ_CAP { bytes.len() } else { end }
+    .Some(AgentChunk {
+        contents: std.text.from_utf8_lossy(bytes.view_of()[0..end])
+        cursor: AgentCursor { offset: start + consumed, dev: stat.dev, inode: stat.inode, known: true }
+        truncated: stat.len - start > TRANSCRIPT_READ_CAP
+    })
+}
+
+/// The folder that holds a sub-agent's transcript. Claude names a project's folder after the
+/// resolved, possibly hashed, cwd, so the session is looked for instead.
+fn subagent_dir(projects: str, session_id: str, agent: str) -> str needs { std.sys.Fs } {
+    if !safe_session_id(session_id) || !safe_session_id(agent) { return "" }
+    for project in sorted_names(projects) {
+        let candidate = "$projects/$project/$session_id/subagents"
+        if path_exists("$candidate/agent-$agent.jsonl") { return candidate }
+    }
+    ""
+}
+
+fn AgentRead.drain(mut r: AgentRead, root: str, path: str) needs { std.sys.Fs, std.sys.Clock } {
+    r.at_ms = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+    loop () {
+        let .Some(chunk) = read_agent_chunk(root, path, r.cursor) else { return }
+        r.ok = true
+        let advanced = chunk.cursor.offset != r.cursor.offset
+        r.cursor = chunk.cursor
+        for line in agent_lines(chunk.contents) { r.lines.push(line.clone()) }
+        if !chunk.truncated || !advanced { return }
+        continue()
+    }
+}
+
+/// Reads until the first chunk that holds a reply.
+fn AgentRead.first_reply(mut r: AgentRead, root: str, path: str, mut meta: AgentMeta) needs { std.sys.Fs } {
+    while meta.message_id.is_empty() {
+        let .Some(chunk) = read_agent_chunk(root, path, r.cursor) else { return }
+        r.ok = true
+        meta.learn(agent_lines(chunk.contents))
+        let advanced = chunk.cursor.offset != r.cursor.offset
+        r.cursor = chunk.cursor
+        if !chunk.truncated || !advanced { return }
+    }
+}
+
+/// Reads one [[Want]]; `projects` is the Claude home's `projects` folder.
+pub fn read_want(w: Want, projects: str) -> AgentRead needs { std.sys.Fs, std.sys.Clock } {
+    let r = AgentRead { cursor: w.cursor }
+    if !safe_session_id(w.agent) { return r }
+    let dir: str = if w.dir.is_empty() { subagent_dir(projects, w.session_id, w.agent) } else { w.dir.clone() }
+    if dir.is_empty() { return r }
+    let path = path_join(dir, "agent-${w.agent}.jsonl")
+    match w.kind {
+        .Lines => {
+            r.drain(projects, path)
+            let ended = w.ended
+            for line in r.lines { ended = ends_agent_turn(line) }
+            if r.ok && !ended && r.at_ms < w.wait_until {
+                pause(w.wait_until - r.at_ms)
+                r.drain(projects, path)
+            }
+        }
+        .Effort => {
+            let meta = AgentMeta {}
+            r.first_reply(projects, path, mut meta)
+            if r.ok && meta.message_id.is_empty() && w.wait_until > 0 {
+                pause(TRANSCRIPT_FLUSH_MS)
+                r.first_reply(projects, path, mut meta)
+            }
+            r.found = meta.effort.clone()
+        }
+        .Model => {
+            r.drain(projects, path)
+            for line in r.lines { if text(line, "type") == "assistant" && !trimmed_text(get(line, "message"), "model").is_empty() { r.found = trimmed_text(get(line, "message"), "model") } }
+            r.lines.clear()
+        }
+        .Launch => {
+            // Claude keeps it beside the transcript.
+            if path_exists(path) && read_text_file(path_join(dir, "agent-${w.agent}.meta.json")) is .Some(raw) {
+                r.found = string_at(parse_json(raw) ?? .Null, "toolUseId") ?? ""
+            }
+        }
+    }
+    r
+}
+
+fn pause(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(std.num.min<u64>(ms, TRANSCRIPT_FLUSH_MS).to_i64())) }

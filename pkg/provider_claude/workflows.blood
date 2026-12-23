@@ -1,0 +1,696 @@
+/// Workflow members as sub-agents of their task, skills that run in a fork of the conversation,
+/// sub-agents resumed after a restart, and who may be stopped.
+///
+/// None of these stream their work: it is read from transcripts. [[Adapter.wants]] names the reads
+/// a message will need, [[Adapter.supply]] takes them, and the message then finds them here.
+namespace provider_claude;
+
+/// One member as last shown.
+struct Member {
+    status: str = ""
+    attempt: u64 = 1
+    /// Reads since it settled, while its workflow still ran.
+    reads: u64 = 0
+    /// Its reply was read after the workflow ended.
+    final_read: bool = false
+    agent: str = ""
+    cursor: AgentCursor = AgentCursor {}
+    meta: AgentMeta = AgentMeta {}
+    next_item: u64 = 100
+    calls: Map<str, Call> = Map.new()
+    text_shown: bool = false
+    turn_ended: bool = false
+    result_shown: bool = false
+    result: str = ""
+    label: str = ""
+    prompt: str = ""
+    model: str = ""
+    created: str = ""
+    started: str = ""
+    completed: str = ""
+}
+
+@derive(Copy, Eq)
+enum ForkStage {
+    /// Its transcript is shown as it grows.
+    Following
+    /// It ended; the stream now sends the frames it withheld.
+    Held
+    Done
+}
+
+/// A `context: fork` skill. The stream withholds its frames until it ends.
+struct Fork {
+    task: str
+    stage: ForkStage = .Following
+    cursor: AgentCursor = AgentCursor {}
+    ended: bool = false
+    /// Uuids shown from the transcript, to skip when the stream sends them.
+    shown: Set<str> = Set.new()
+    /// The `task_notification`, until its frames are in.
+    notice: std.json.Value = .Null
+}
+
+struct Workflows {
+    members: Map<str, Member> = Map.new()
+    /// By the parent id the fork's frames carry.
+    forks: Map<str, Fork> = Map.new()
+    /// When Stop was asked for, by task (epoch ms). Claude reports the members of a stopped workflow as
+    /// failed; this is the only evidence that it was Stop.
+    stops: Map<str, u64> = Map.new()
+    reads: Map<str, AgentRead> = Map.new()
+    /// Tasks the host has to stop.
+    stop_wanted: Vec<str> = []
+}
+
+/// Where the lines of a transcript are shown.
+struct Target {
+    thread: str
+    root: str
+    next: u64
+    calls: Map<str, Call>
+    stop_ms: u64 = 0
+}
+
+pub fn Adapter.take_stop_wanted(mut a: Adapter) -> Vec<str> { std.mem.take(mut a.flows.stop_wanted) }
+
+/// Takes what was read for the next message.
+pub fn Adapter.supply(mut a: Adapter, key: str, move read: AgentRead) { a.flows.reads.insert(key.clone(), read) }
+
+/// The read for `key`. A second look in the same message finds nothing new in the file.
+fn Adapter.read_for(mut a: Adapter, key: str) -> AgentRead {
+    let .Some(read) = a.flows.reads.shift_remove(key) else { return AgentRead {} }
+    a.flows.reads.insert(key.clone(), AgentRead { ok: read.ok, cursor: read.cursor, at_ms: read.at_ms, found: read.found.clone() })
+    read
+}
+
+// Stop.
+
+/// Whether `task` is a workflow this thread is running, which is what `StopTask` stops.
+pub fn Adapter.runs_workflow(a: Adapter, task: str, app_thread: str) -> bool {
+    let .Some(sub) = a.subs.by_task.get_view(task) else { return false }
+    text(sub.task, "threadId") == app_thread && has(sub.task, "workflow") && text(sub.task, "status") == "running"
+}
+
+pub fn Adapter.stop_requested(mut a: Adapter, task: str, now_ms: u64) { a.flows.stops.insert(task.clone(), now_ms) }
+pub fn Adapter.stop_failed(mut a: Adapter, task: str) { let _ = a.flows.stops.shift_remove(task) }
+
+/// What is known about a sub-agent someone wants stopped.
+pub struct StopView {
+    pub started: str
+    /// Its outcome (`status`, `completedAt`, `result`) once Claude confirmed it, else null.
+    pub outcome: std.json.Value
+}
+
+pub fn Adapter.stop_view(a: Adapter, task: str, app_thread: str) -> Option<StopView> {
+    let .Some(sub) = a.subs.by_task.get_view(task) else { return .None }
+    if text(sub.task, "threadId") != app_thread { return .None }
+    .Some(StopView { started: text(sub.task, "startedAt"), outcome: sub.confirmed.clone() })
+}
+
+/// While someone waits for `task` to stop, its outcome applies at once, even between turns.
+pub fn Adapter.await_stop(mut a: Adapter, task: str, waiting: bool) {
+    if waiting { let _ = a.subs.stop_waits.insert(task.clone()) } else { let _ = a.subs.stop_waits.remove(task) }
+}
+
+// Members.
+
+fn member_key(child: str, member: std.json.Value) -> str { "$child:agent:${number_at(member, "index") ?? 0}" }
+
+/// The roster with the thread each member is shown on.
+fn with_member_threads(workflow: std.json.Value, child: str) -> std.json.Value {
+    if workflow.is_null() { return .Null }
+    let agents: Vec<std.json.Value> = []
+    for m in items(get(workflow, "agents")) { agents.push(with(m, "childThreadId", jstr(subagent_thread_id(child, "agent:${number_at(m, "index") ?? 0}")))) }
+    with(workflow, "agents", list(agents))
+}
+
+/// What a member's newest report comes to, against what is already shown.
+struct MemberPlan {
+    key: str
+    status: str
+    settled: bool
+    attempt: u64
+    restarted: bool
+    prompt: str
+    model: str
+    started: str
+    completed: str
+    changed: bool
+    /// Read what it wrote: `live` while it runs, `read` once it settled.
+    read: bool
+    live: bool
+    /// The file is not the one read before.
+    fresh: bool
+}
+
+fn Adapter.plan_member(a: Adapter, task_id: str, child: str, parent_model: str, coordinator: str, workflow: std.json.Value, member: std.json.Value, now: str) -> MemberPlan {
+    let key = member_key(child, member)
+    let known = a.flows.members.contains(key)
+    let was = a.flows.members.lookup(key) ?? Member {}
+    let state = text(member, "state")
+    let open = state == "queued" || state == "running"
+    let status: str = if open && coordinator != "running" {
+        coordinator.clone()
+    } else if state == "queued" {
+        "pending"
+    } else if state == "failed" && a.flows.stops.contains(task_id) && was.status != "failed" {
+        "cancelled"
+    } else {
+        state
+    }
+    let settled = status != "pending" && status != "running"
+    let attempt = number_at(member, "attempt") ?? was.attempt
+    let restarted = known && attempt > was.attempt
+    let label = text(member, "label")
+    let prompt: str = string_at(member, "prompt") ?? label
+    let model: str = string_at(member, "model") ?? parent_model
+    let started: str = if status == "pending" {
+        ""
+    } else if number_at(member, "startedAt") is .Some(ms) {
+        iso_from_millis(ms)
+    } else if !restarted && !was.started.is_empty() {
+        was.started.clone()
+    } else if status == "running" {
+        now.clone()
+    } else {
+        ""
+    }
+    let completed: str = if !settled {
+        ""
+    } else if number_at(member, "completedAt") is .Some(ms) {
+        iso_from_millis(ms)
+    } else if !restarted && !was.completed.is_empty() {
+        was.completed.clone()
+    } else {
+        now.clone()
+    }
+    let changed = !known || restarted || was.status != status || was.started != started || was.completed != completed
+        || was.result != text(member, "result") || was.label != label || was.prompt != prompt || was.model != model
+    let agent = text(member, "agentId")
+    let readable = !agent.is_empty() && !text(get(workflow, "runHandles"), "transcriptDir").is_empty()
+    let due = if coordinator == "running" { restarted || was.reads < 3 } else { restarted || !was.final_read }
+    MemberPlan {
+        key, status: status.clone(), settled, attempt, restarted, prompt, model, started, completed, changed
+        read: settled && readable && due
+        live: status == "running" && readable
+        fresh: !known || restarted || was.agent != agent
+    }
+}
+
+/// Reads the members of `workflow` will need, with `coordinator` as their task's status.
+fn Adapter.member_wants(a: Adapter, task_id: str, workflow: std.json.Value, coordinator: str, now: str, mut out: Vec<Want>) {
+    let .Some(sub) = a.subs.by_task.get_view(task_id) else { return }
+    for member in items(get(workflow, "agents")) {
+        let plan = a.plan_member(task_id, sub.child, thread_model(sub.thread), coordinator, workflow, member, now)
+        if !plan.read && !plan.live { continue }
+        let want = Want { key: plan.key.clone(), dir: text(get(workflow, "runHandles"), "transcriptDir"), agent: text(member, "agentId") }
+        let shown = false
+        if !plan.fresh && a.flows.members.get_view(plan.key) is .Some(m) {
+            want.cursor = m.cursor
+            want.ended = m.turn_ended
+            shown = m.result_shown
+        }
+        // A task that ended sends no more frames, so this read is the last chance for the reply.
+        if plan.settled && coordinator != "running" && !shown && has(member, "result") { want.wait_until = millis_from_iso(plan.completed) + TRANSCRIPT_FLUSH_MS }
+        out.push(want)
+    }
+}
+
+fn thread_model(thread: std.json.Value) -> str { text(get(thread, "modelSelection"), "model") }
+
+/// `projectClaudeWorkflowMembers`: shows each member as a sub-agent of `parent`, the workflow's own
+/// thread. Returns the task, with what the transcripts told about its members.
+fn Adapter.project_members(mut a: Adapter, task_id: str, task: std.json.Value, parent: std.json.Value, parent_root: str, now: str, mut out: Vec<std.json.Value>) -> std.json.Value {
+    let workflow = get(task, "workflow")
+    if parent.is_null() || workflow.is_null() { return task.clone() }
+    let child = text(parent, "id")
+    let coordinator = text(task, "status")
+    let agents = items(get(workflow, "agents"))
+    let told = false
+    for i in 0..agents.len() {
+        let member = agents[i].clone()
+        let plan = a.plan_member(task_id, child, thread_model(parent), coordinator, workflow, member, now)
+        if !plan.changed && !plan.read && !plan.live { continue }
+        let known = a.flows.members.contains(plan.key)
+        let was = a.flows.members.shift_remove(plan.key) ?? Member { created: now.clone() }
+        let label = text(member, "label")
+        let node = node_id(plan.key)
+        let root = node_id("${plan.key}:thread-root")
+        let thread = text(member, "childThreadId")
+        let instance = get(parent, "providerInstanceId")
+
+        if !known || was.label != label || was.model != plan.model {
+            let selection = obj()
+            selection.v("instanceId", instance)
+            selection.s("model", plan.model)
+            out.push(event("app_thread.created", "appThread", nested_thread(parent, thread, node, instance, selection.done(), label, was.created)))
+        }
+        if !known || was.prompt != plan.prompt {
+            a.child_message("${plan.key}:prompt", thread, root, "user", plan.prompt, 100, .None, now, mut out, false)
+        }
+        if plan.changed { push_member(plan, member, child, parent_root, thread, node, root, instance, now, mut out) }
+
+        let target = Target { thread: thread.clone(), root: root.clone(), next: was.next_item, calls: std.mem.take(mut was.calls), stop_ms: a.flows.stops.lookup(task_id.clone()) ?? 0 }
+        if plan.restarted {
+            a.end_target_calls(mut target, now, mut out)
+            was.text_shown = false
+            was.turn_ended = false
+            was.result_shown = false
+            was.reads = 0
+            was.final_read = false
+        }
+        if plan.fresh {
+            was.cursor = AgentCursor {}
+            was.meta = AgentMeta {}
+        }
+        let read = if plan.read || plan.live { a.read_for(plan.key) } else { AgentRead {} }
+        if read.ok {
+            was.cursor = read.cursor
+            was.meta.learn(read.lines)
+            for line in read.lines {
+                if a.show_line(mut target, line, now, mut out) { was.text_shown = true }
+                was.turn_ended = ends_agent_turn(line)
+            }
+            if was.meta.effort != text(member, "effort") || was.meta.speed != text(member, "speed") {
+                member = without(without(member, "effort"), "speed")
+                if !was.meta.effort.is_empty() { member = with(member, "effort", jstr(was.meta.effort)) }
+                if !was.meta.speed.is_empty() { member = with(member, "speed", jstr(was.meta.speed)) }
+                agents[i] = member.clone()
+                told = true
+            }
+        }
+        if plan.settled {
+            // Open calls get no results once their member settled.
+            a.end_target_calls(mut target, now, mut out)
+            let flushed = read.at_ms >= millis_from_iso(plan.completed) + TRANSCRIPT_FLUSH_MS
+            if !was.text_shown && !was.result_shown && has(member, "result") && (!read.ok || flushed) {
+                target.next += 1
+                a.child_message("${plan.key}:result:${plan.attempt}", thread, root, "assistant", "Partial answer from workflow progress:\n\n${text(member, "result")}", target.next, .None, now, mut out)
+                was.result_shown = true
+            }
+        }
+        if plan.read {
+            was.reads += 1
+            if read.ok && was.text_shown && coordinator != "running" { was.final_read = true }
+        }
+        was.status = plan.status.clone()
+        was.attempt = plan.attempt
+        was.agent = text(member, "agentId")
+        was.result = text(member, "result")
+        was.label = label
+        was.prompt = plan.prompt.clone()
+        was.model = plan.model.clone()
+        was.started = plan.started.clone()
+        was.completed = plan.completed.clone()
+        was.next_item = target.next
+        was.calls = std.mem.take(mut target.calls)
+        a.flows.members.insert(plan.key.clone(), was)
+    }
+    if !told { return task.clone() }
+    let updated = with(task, "workflow", with(workflow, "agents", list(agents)))
+    out.push(event("subagent.updated", "subagent", updated.clone()))
+    updated
+}
+
+/// The nodes and the `subagent` record of a member.
+fn push_member(plan: MemberPlan, member: std.json.Value, parent: str, parent_root: str, thread: str, node: str, root: str, instance: std.json.Value, now: str, mut out: Vec<std.json.Value>) {
+    let native = native_ref(plan.key, "strong")
+    let started = if plan.started.is_empty() { null() } else { jstr(plan.started) }
+    let completed = if plan.completed.is_empty() { null() } else { jstr(plan.completed) }
+    for own in [true, false] {
+        let o = obj()
+        o.s("id", if own { node.clone() } else { root.clone() })
+        o.s("threadId", if own { parent.clone() } else { thread.clone() })
+        o.null("runId")
+        if own { o.s("parentNodeId", parent_root) } else { o.null("parentNodeId") }
+        o.s("rootNodeId", if own { parent_root.clone() } else { root.clone() })
+        o.s("kind", if own { "subagent" } else { "root_turn" })
+        o.s("status", plan.status)
+        o.b("countsForRun", false)
+        o.null("providerThreadId")
+        o.null("providerTurnId")
+        o.v("nativeItemRef", native.clone())
+        o.null("runtimeRequestId")
+        o.null("checkpointScopeId")
+        o.v("startedAt", started.clone())
+        o.v("completedAt", completed.clone())
+        out.push(event("node.updated", "node", o.done()))
+    }
+    let s = obj()
+    s.s("id", node)
+    s.s("threadId", parent)
+    s.null("runId")
+    s.s("parentNodeId", parent_root)
+    s.s("origin", "provider_native")
+    s.s("createdBy", "agent")
+    s.s("driver", "claudeAgent")
+    s.v("providerInstanceId", instance)
+    s.null("providerThreadId")
+    s.s("childThreadId", thread)
+    s.v("nativeTaskRef", native)
+    s.s("prompt", plan.prompt)
+    s.s("title", text(member, "label"))
+    s.s("model", plan.model)
+    s.s("status", plan.status)
+    if has(member, "result") { s.v("result", get(member, "result")) } else { s.null("result") }
+    s.v("startedAt", started)
+    s.v("completedAt", completed)
+    s.s("updatedAt", now)
+    out.push(event("subagent.updated", "subagent", s.done()))
+}
+
+/// A workflow reported progress while a later start of it waits for the next turn.
+fn Adapter.progress_without_turn(mut a: Adapter, msg: std.json.Value, now: str, mut out: Vec<std.json.Value>) {
+    let id = text(msg, "task_id")
+    if !has_workflow_snapshot(msg) { return }
+    let .Some(sub) = a.subs.by_task.shift_remove(id) else { return }
+    if has(sub.task, "workflow") && text(sub.task, "status") == "running" {
+        let workflow = with_member_threads(merge_workflow(get(sub.task, "workflow"), "", .Null, msg), sub.child)
+        let task = with(with(sub.task, "workflow", workflow), "updatedAt", jstr(now))
+        let progress = trimmed_text(msg, "description")
+        if !progress.is_empty() { task = with(task, "progress", jstr(progress)) }
+        out.push(event("subagent.updated", "subagent", task.clone()))
+        sub.task = a.project_members(id, task, sub.thread, sub.child_root, now, mut out)
+    }
+    a.subs.by_task.insert(id, sub)
+}
+
+// Transcript lines.
+
+fn Adapter.end_target_calls(a: Adapter, mut t: Target, now: str, mut out: Vec<std.json.Value>) {
+    for id in t.calls.keys() {
+        let .Some(call) = t.calls.shift_remove(id) else { continue }
+        a.emit_call(id, call.name, call.input, call.place, call.started, "interrupted", ToolOutput {}, "", call.presentation, now, mut out)
+    }
+}
+
+fn Target.place(mut t: Target) -> Place {
+    t.next += 1
+    Place { thread: jstr(t.thread), run: .Null, root: t.root.clone(), provider_thread: .Null, turn: .Null, ordinal: t.next }
+}
+
+fn Adapter.open_target_call(a: Adapter, mut t: Target, id: str, name: str, input: std.json.Value, meta: std.json.Value, at: str, mut out: Vec<std.json.Value>) {
+    let place = t.place()
+    let presentation = mcp_presentation(name, meta)
+    a.emit_call(id, name, input, place, at, "running", ToolOutput {}, "", presentation, at, mut out)
+    t.calls.insert(id.clone(), Call { place, presentation, name: name.clone(), input: input.clone(), started: at.clone() })
+}
+
+/// `projectSubagentTranscriptLine`: one line of a transcript as the items it stands for. `true` when it
+/// showed text of the agent.
+fn Adapter.show_line(a: Adapter, mut t: Target, line: std.json.Value, now: str, mut out: Vec<std.json.Value>) -> bool {
+    let kind = text(line, "type")
+    let message = get(line, "message")
+    let content = get(message, "content")
+    if string_at(line, "uuid").is_none() || !(content.is_array() || (kind == "user" && content.is_str())) { return false }
+    let at: str = match (try contracts.DateTime.parse(trimmed_text(line, "timestamp"))) { .Ok(d) => core.iso(d.epoch_ms), .Err(_) => now.clone() }
+    if kind == "assistant" {
+        for block in items(content) {
+            let id = text(block, "id")
+            if !is_tool_use(block) || t.calls.contains(id) { continue }
+            let meta: std.json.Value = .Null
+            for entry in items(get(line, "tool_use_meta")) { if text(entry, "id") == id { meta = entry.clone() } }
+            a.open_target_call(mut t, id, text(block, "name"), get(block, "input"), meta, at, mut out)
+        }
+    }
+    let results = result_blocks(line)
+    for block in results {
+        let id = text(block, "tool_use_id")
+        if !t.calls.contains(id) { a.open_target_call(mut t, id, "tool", obj().done(), .Null, at, mut out) }
+        let .Some(call) = t.calls.shift_remove(id) else { continue }
+        let refused = non_execution_kind(line, id)
+        // A denial written before Stop, such as a declined approval, is not the Stop's.
+        let stopped = t.stop_ms > 0 && has(line, "toolDenialKind") && millis_from_iso(at) >= t.stop_ms
+        let status: str = if refused == "cancelled" || refused == "interrupted" {
+            refused.clone()
+        } else if !result_is_error(block) {
+            "completed"
+        } else if stopped {
+            "interrupted"
+        } else {
+            "failed"
+        }
+        a.emit_call(id, call.name, call.input, call.place, call.started, status, result_output(line, block, results.len()), refused, call.presentation, at, mut out)
+    }
+    if kind != "assistant" { return false }
+    let uuid = text(line, "uuid")
+    let index: u64 = 0
+    let parts = ""
+    for block in items(content) {
+        if text(block, "type") == "text" { parts.push(text(block, "text")) }
+        if text(block, "type") != "thinking" || text(block, "thinking").trim().is_empty() { continue }
+        t.next += 1
+        out.push(child_thinking("$uuid:thinking:$index", t.thread, t.root, t.next, text(block, "thinking"), at))
+        index += 1
+    }
+    if parts.is_empty() { return false }
+    t.next += 1
+    a.child_message(uuid, t.thread, t.root, "assistant", parts, t.next, .None, at, mut out)
+    true
+}
+
+// Forked skills.
+
+/// The parent id of the frames of a `context: fork` skill, whose `task_started` names no tool call;
+/// "" for any other task.
+fn forked_skill_parent(msg: std.json.Value) -> str {
+    let skill = trimmed_text(msg, "description")
+    if has(msg, "tool_use_id") || text(msg, "task_type") != "local_agent" || (number_at(msg, "spawn_depth") ?? 1) > 1 { return "" }
+    if skill.len() < 2 || !skill.starts_with("/") { return "" }
+    "forked-command-${skill[1..]}"
+}
+
+/// Follows the transcript of a skill that just started.
+fn Adapter.follow_fork(mut a: Adapter, msg: std.json.Value) {
+    let parent = forked_skill_parent(msg)
+    if parent.is_empty() { return }
+    let task = text(msg, "task_id")
+    a.subs.by_tool_use.insert(parent.clone(), task.clone())
+    a.flows.forks.insert(parent, Fork { task })
+}
+
+fn Adapter.fork_of(a: Adapter, task: str) -> Option<str> {
+    for parent in a.flows.forks.keys_view() {
+        if a.flows.forks.get_view(parent) is .Some(f) && f.task == task && f.stage != .Done { return .Some(parent.clone()) }
+    }
+    .None
+}
+
+fn Adapter.fork_want(a: Adapter, parent: str, wait_until: u64) -> Option<Want> {
+    let .Some(f) = a.flows.forks.get_view(parent) else { return .None }
+    let running = if a.subs.by_task.get_view(f.task) is .Some(sub) { text(sub.task, "status") == "running" } else { false }
+    if f.stage != .Following || !running { return .None }
+    .Some(Want { key: "fork:${f.task}", session_id: a.native_thread_id(), agent: f.task.clone(), cursor: f.cursor, ended: f.ended, wait_until })
+}
+
+/// Transcripts to look at about once a second.
+pub fn Adapter.fork_wants(a: Adapter) -> Vec<Want> {
+    let out: Vec<Want> = []
+    for parent in a.flows.forks.keys_view() { if a.fork_want(parent, 0) is .Some(w) { out.push(w.clone()) } }
+    out
+}
+
+/// Shows what the running forks have written, once it was supplied.
+pub fn Adapter.show_forks(mut a: Adapter, now: str, mut out: Vec<std.json.Value>) {
+    for parent in a.flows.forks.keys() {
+        if a.fork_want(parent, 0).is_some() { a.show_fork(parent, now, mut out) }
+    }
+}
+
+fn Adapter.show_fork(mut a: Adapter, parent: str, now: str, mut out: Vec<std.json.Value>) {
+    let .Some(f) = a.flows.forks.shift_remove(parent) else { return }
+    let read = a.read_for("fork:${f.task}")
+    if read.ok && a.subs.by_task.shift_remove(f.task) is .Some(sub) {
+        f.cursor = read.cursor
+        let target = Target { thread: sub.child.clone(), root: sub.child_root.clone(), next: sub.next_child, calls: std.mem.take(mut a.turn.calls) }
+        for line in read.lines {
+            let uuid = trimmed_text(line, "uuid")
+            if f.shown.contains(uuid) { continue }
+            if a.show_line(mut target, line, now, mut out) { sub.note_reply(get(line, "message")) }
+            f.shown.insert(uuid)
+            f.ended = ends_agent_turn(line)
+        }
+        sub.next_child = target.next
+        a.turn.calls = std.mem.take(mut target.calls)
+        a.subs.by_task.insert(f.task.clone(), sub)
+    }
+    a.flows.forks.insert(parent.clone(), f)
+}
+
+/// The order a fork's frames need: its `task_notification` comes before them, so it is held until the
+/// conversation goes on. `true` when `msg` was dealt with here.
+fn Adapter.fork_frame(mut a: Adapter, msg: std.json.Value, now: str, mut out: Vec<std.json.Value>) -> bool {
+    if a.flows.forks.is_empty() { return false }
+    let kind = text(msg, "type")
+    let parent = text(msg, "parent_tool_use_id")
+    if kind == "result" || ((kind == "user" || kind == "assistant" || kind == "stream_event") && get(msg, "parent_tool_use_id").is_null()) {
+        for id in a.flows.forks.keys() {
+            let .Some(f) = a.flows.forks.get_view(id) else { continue }
+            if f.stage != .Held { continue }
+            let notice = f.notice.clone()
+            if a.flows.forks.shift_remove(id) is .Some(done) {
+                done.stage = .Done
+                done.shown = Set.new()
+                done.notice = .Null
+                a.flows.forks.insert(id.clone(), done)
+            }
+            if a.active { a.route(notice, now, mut out) } else { a.idle_message(notice, now, mut out) }
+        }
+        return false
+    }
+    if kind == "system" && text(msg, "subtype") == "task_notification" {
+        let id = a.fork_of(text(msg, "task_id")) ?? return false
+        // The report is only in the transcript, and can land just after the notification.
+        a.show_fork(id, now, mut out)
+        if a.flows.forks.shift_remove(id) is .Some(f) {
+            f.stage = .Held
+            f.notice = msg.clone()
+            a.flows.forks.insert(id.clone(), f)
+        }
+        return true
+    }
+    if a.flows.forks.get_view(parent) is .Some(f) { return f.shown.contains(text(msg, "uuid")) }
+    false
+}
+
+/// Whether `task` is a forked skill whose notification is being applied.
+fn Adapter.was_fork(a: Adapter, task: str) -> bool {
+    for f in a.flows.forks.values_view() { if f.task == task { return true } }
+    false
+}
+
+// Sub-agents resumed after a restart.
+
+/// A `SendMessage` call resumes a sub-agent this process never saw start: its frames name the call
+/// that launched it, which only Claude's files know.
+fn Adapter.recover_resumed(mut a: Adapter, msg: std.json.Value, now: str) {
+    let id = text(msg, "task_id")
+    let tool_use = text(msg, "tool_use_id")
+    if !a.may_be_resumed(msg) { return }
+    let launch = a.read_for("launch:$id").found
+    if launch.is_empty() || launch == tool_use { return }
+    let native = "task:$id"
+    let child = subagent_thread_id(a.provider_thread_id(), id)
+    let ordinal = a.ordinal("$native:subagent")
+    let o = obj()
+    o.s("id", node_id(native))
+    o.v("threadId", a.input("threadId"))
+    o.v("runId", a.input("runId"))
+    o.s("parentNodeId", a.root_node())
+    o.s("origin", "provider_native")
+    o.s("createdBy", "agent")
+    o.s("driver", "claudeAgent")
+    o.v("providerInstanceId", get(a.input("modelSelection"), "instanceId"))
+    o.null("providerThreadId")
+    o.s("childThreadId", child)
+    o.v("nativeTaskRef", native_ref(id, "strong"))
+    o.s("prompt", "")
+    o.s("title", text(msg, "description"))
+    o.null("model")
+    o.null("result")
+    o.s("status", "completed")
+    o.s("startedAt", now)
+    o.s("completedAt", now)
+    o.s("updatedAt", now)
+    a.subs.by_task.insert(id.clone(), Sub {
+        task: o.done(), child, child_root: node_id("$native:thread-root"), item_id: turn_item_id("$native:subagent"), item_ordinal: ordinal
+        provider_turn: a.turn.id.clone(), root_node: a.root_node(), run_tool_use: launch.clone(), result_item: "$native:result"
+    })
+    a.subs.by_tool_use.insert(launch, id)
+}
+
+fn Adapter.may_be_resumed(a: Adapter, msg: std.json.Value) -> bool {
+    let tool_use = text(msg, "tool_use_id")
+    !tool_use.is_empty() && !opaque_kind(text(msg, "task_type")) && a.turn.calls.contains(tool_use) && !a.subs.by_task.contains(text(msg, "task_id"))
+}
+
+// What a message will need read.
+
+fn Adapter.native_thread_id(a: Adapter) -> str { text(get(a.input("providerThread"), "nativeThreadRef"), "nativeId") }
+
+/// The reads `msg` will need. Ask right before [[Adapter.message]].
+pub fn Adapter.wants(a: Adapter, msg: std.json.Value, now: str) -> Vec<Want> {
+    let out: Vec<Want> = []
+    let kind = text(msg, "type")
+    if kind == "system" { a.task_wants(msg, now, mut out) }
+    if kind == "user" && a.subs.by_task.len() > 0 { a.reply_wants(msg, now, mut out) }
+    if kind == "result" {
+        for id in a.turn.touched.keys_view() {
+            let .Some(sub) = a.subs.by_task.get_view(id) else { continue }
+            if get(sub.task, "model").is_null() { out.push(Want { key: "model:$id", kind: .Model, session_id: a.native_thread_id(), agent: id.clone() }) }
+        }
+        if a.turn.interrupted || result_status(msg, "hint") != "completed" { a.end_wants(false, now, mut out) }
+    }
+    if kind == "command_lifecycle" || (kind == "system" && text(msg, "subtype") == "ui_panes") { a.end_wants(false, now, mut out) }
+    out
+}
+
+/// The reads of a turn that reports what happened between turns.
+pub fn Adapter.wake_wants(a: Adapter, now: str) -> Vec<Want> {
+    let out: Vec<Want> = []
+    for msg in a.wake { if text(msg, "type") == "system" { a.task_wants(msg, now, mut out) } }
+    out
+}
+
+/// The reads of a process that is gone.
+pub fn Adapter.exit_wants(a: Adapter, now: str) -> Vec<Want> {
+    let out: Vec<Want> = []
+    a.end_wants(true, now, mut out)
+    out
+}
+
+/// Workflows that end with the running turn (`all`: with the process).
+fn Adapter.end_wants(a: Adapter, all: bool, now: str, mut out: Vec<Want>) {
+    if !all && !a.active { return }
+    for id in a.subs.by_task.keys_view() {
+        let .Some(sub) = a.subs.by_task.get_view(id) else { continue }
+        if text(sub.task, "status") != "running" { continue }
+        if has(sub.task, "workflow") {
+            if all || text(sub.task, "runId") == text(a.turn.input, "runId") { a.member_wants(id, get(sub.task, "workflow"), "failed", now, mut out) }
+        } else if all {
+            a.effort_want(id, false, mut out)
+        }
+    }
+}
+
+fn Adapter.effort_want(a: Adapter, id: str, completed: bool, mut out: Vec<Want>) {
+    let .Some(sub) = a.subs.by_task.get_view(id) else { return }
+    if text(sub.task, "status") != "running" || !sub.effort.is_empty() || sub.native_type == WORKFLOW_TASK || !has(sub.task, "modelSelection") { return }
+    out.push(Want { key: "effort:$id", kind: .Effort, session_id: a.native_thread_id(), agent: id.clone(), wait_until: if completed { 1 } else { 0 } })
+}
+
+fn Adapter.task_wants(a: Adapter, msg: std.json.Value, now: str, mut out: Vec<Want>) {
+    let subtype = text(msg, "subtype")
+    let id = text(msg, "task_id")
+    if id.is_empty() { return }
+    if subtype == "task_started" {
+        if a.may_be_resumed(msg) { out.push(Want { key: "launch:$id", kind: .Launch, session_id: a.native_thread_id(), agent: id.clone() }) }
+        return
+    }
+    if subtype != "task_progress" && subtype != "task_notification" { return }
+    let ends = subtype == "task_notification"
+    if ends && a.fork_of(id) is .Some(parent) && a.fork_want(parent, millis_from_iso(now) + 2 * TRANSCRIPT_FLUSH_MS) is .Some(w) { out.push(w.clone()) }
+    let .Some(sub) = a.subs.by_task.get_view(id) else { return }
+    if text(sub.task, "status") != "running" { return }
+    let status: str = if ends { task_outcome(text(msg, "status")) } else { "running" }
+    let workflow = merge_workflow(get(sub.task, "workflow"), "", .Null, msg)
+    if !workflow.is_null() && (ends || has_workflow_snapshot(msg)) { a.member_wants(id, workflow, status, now, mut out) }
+    if ends { a.effort_want(id, status == "completed", mut out) }
+}
+
+/// Tool results that start a workflow's run or end a sub-agent.
+fn Adapter.reply_wants(a: Adapter, msg: std.json.Value, now: str, mut out: Vec<Want>) {
+    let results = result_blocks(msg)
+    for block in results {
+        let id = a.sub_task_id(text(block, "tool_use_id")) ?? continue
+        let .Some(sub) = a.subs.by_task.get_view(id) else { continue }
+        let value = result_output(msg, block, results.len()).value
+        let handles = workflow_run_handles(value)
+        if !handles.is_null() {
+            a.member_wants(id, merge_workflow(get(sub.task, "workflow"), "", handles, .Null), "running", now, mut out)
+        } else if result_settles_subagent(block, value) {
+            a.effort_want(id, !result_is_error(block), mut out)
+        }
+    }
+}
