@@ -1,0 +1,433 @@
+namespace bsqlite
+
+// FTS5 for the one shape the server uses: a contentless table with
+// contentless_delete=1 and the trigram tokenizer. Segments, merges and
+// tombstones come from fts5/; this file adds trigrams, per-transaction
+// batching, 'delete-all', phrase and NEAR queries, and the DDL.
+
+/// Rows indexed by this transaction whose postings are not written yet.
+priv struct PDoc { priv id: i64, priv text: str, priv live: bool }
+priv struct FtsState { priv table: u32, priv docs: Vec<PDoc>, priv bytes: u64, priv mark: u64, priv kills: Vec<u32>, priv kill_mark: u64 }
+
+/// Combining marks SQLite's remove_diacritics=1 folding drops.
+priv fn mark_dropped(c: u32) -> bool {
+    if c < 0x300 || c > 0x331 { return false }
+    c <= 0x304 || c >= 0x306 && c <= 0x30c || c == 0x30f || c == 0x311 || c == 0x31b || c >= 0x323 && c <= 0x328 || c == 0x32d || c == 0x32e || c >= 0x330
+}
+
+/// Call `put` semantics by hand: append (term, position) for every trigram.
+/// Terms carry FTS5's '0' prefix.
+priv fn trigrams(text: str, mut out: Vec<str>) {
+    // Offsets of the three characters in `win`, a sliding buffer of folded text.
+    let win = std.bytes.Bytes.with_capacity(text.len() + 8)
+    let starts: Vec<u64> = []
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len {
+        let (cp, next) = fts_decode_utf8(b, i)
+        i = next
+        let f = fts_fold_cp_mode(cp, 1)
+        if f == 0 || mark_dropped(cp) { continue }
+        starts.push(win.len())
+        push_utf8(mut win, f)
+    }
+    let v: [u8] = win
+    for k in 0..starts.len() {
+        if k + 2 >= starts.len() { break }
+        let end = if k + 3 < starts.len() { starts[k + 3] } else { v.len }
+        let t = "0"
+        t.push(std.text.from_utf8_slice(v[starts[k]..end]) ?? "")
+        out.push(move t)
+    }
+}
+
+priv fn fts_shadows(g: Eng, ti: u64) -> FtsShadows fails { Error } {
+    let name = g.cat.tables[ti].name
+    let at: Vec<u64> = []
+    for s in ["_data", "_idx", "_docsize", "_config"] { match cat_find(g.cat, "$name$s") { .Some(i) => at.push(i), .None => fail Error.Corrupt } }
+    FtsShadows { data: g.cat.tables[at[0]].spec.clone(), idx: g.cat.tables[at[1]].spec.clone(), docsize: g.cat.tables[at[2]].spec.clone(), config: g.cat.tables[at[3]].spec.clone(),
+        data_ti: at[0], idx_ti: at[1], docsize_ti: at[2], config_ti: at[3], content_ti: .None }
+}
+
+priv fn fts_state(mut g: Eng, ti: u64) -> u64 {
+    for i in 0..g.fts.len() { if g.fts[i].table == ti.to_u32() { return i } }
+    g.fts.push(FtsState { table: ti.to_u32(), docs: [], bytes: 0, mark: 0, kills: [], kill_mark: 0 })
+    g.fts.len() - 1
+}
+
+/// Remember where a statement starts, for fts_undo.
+priv fn fts_mark(mut g: Eng) { for s in mut g.fts { s.mark = s.docs.len(); s.kill_mark = s.kills.len() } }
+/// Forget what the failed statement queued.
+priv fn fts_undo(mut g: Eng) {
+    for s in mut g.fts {
+        while s.kills.len() > s.kill_mark {
+            let k = s.kills[s.kills.len() - 1]
+            s.kills.truncate(s.kills.len() - 1)
+            if k.to_u64() < s.docs.len() { s.docs[k].live = true }
+        }
+        s.docs.truncate(s.mark)
+    }
+}
+
+priv fn fts_read_sum(mut g: Eng, sh: FtsShadows, rows: i64, toks: i64) needs { std.sys.Fs } fails { Error } {
+    let avg = fts_read_avg(mut g.pager, sh, 1, mut g.tree.decode)?
+    avg.n_row = (avg.n_row.to_i64() + rows).to_u64()
+    avg.sums[0] = (avg.sums[0].to_i64() + toks).to_u64()
+    fts_write_avg(mut g.pager, sh, avg, mut g.tree)?
+}
+
+priv fn fts_insert_row(mut g: Eng, ti: u64, ins: EInsert, given: [Value]) needs { std.sys.Fs } fails { Error } {
+    let t = g.cat.tables[ti].name.clone()
+    let (id, text, command): (Option<i64>, Value, Option<str>) = (.None, .Null, .None)
+    for i in 0..given.len {
+        let n = if ins.cols.len() == 0 { "text" } else { ins.cols[i].clone() }
+        if name_eq(n, "rowid") { if !(given[i] is .Null) { id = .Some(num_i64(given[i])) } }
+        else if name_eq(n, t) { command = .Some(val_text(given[i])) }
+        else { text = given[i].clone() }
+    }
+    if command is .Some(c) {
+        if c != "delete-all" { fail x_fail(mut g, 1, "unsupported FTS5 command: $c") }
+        fts_clear(mut g, ti)?
+        return
+    }
+    let sh = fts_shadows(g, ti)?
+    let rowid = id ?? fts_next_rowid_spec(mut g.pager, sh.docsize)?
+    if fts_rowid_exists(mut g.pager, sh.docsize, rowid, mut g.tree.decode)? { fail x_fail(mut g, 19, "constraint failed") }
+    let body = val_text(text)
+    let terms: Vec<str> = []
+    trigrams(body, mut terms)
+    let st = fts_read_struct(mut g.pager, sh, mut g.tree.decode)?
+    if !st.is_v2 || st.origin_cntr == 0 { fail Error.Corrupt }
+    let sz = std.bytes.Bytes.new()
+    put_varint(mut sz, terms.len())
+    fts_add_docsize_cd(mut g.pager, sh.docsize, rowid, sz, st.origin_cntr.to_i64(), mut g.tree)?
+    fts_read_sum(mut g, sh, 1, terms.len().to_i64())?
+    g.last_rowid = rowid
+    let at = fts_state(mut g, ti)
+    g.fts[at].bytes += body.len()
+    g.fts[at].docs.push(PDoc { id: rowid, text: body, live: true })
+    if g.fts[at].bytes > 4_194_304 { fts_flush(mut g)? }
+}
+
+priv fn fts_delete(mut g: Eng, ti: u64, id: i64) needs { std.sys.Fs } fails { Error } {
+    let sh = fts_shadows(g, ti)?
+    let .Some((sz, origin)) = fts_get_docsize_cd(mut g.pager, sh.docsize, id, mut g.tree.decode)? else { return }
+    let (n, _) = varint(sz, 0)?
+    let at = fts_state(mut g, ti)
+    let queued = false
+    for i in 0..g.fts[at].docs.len() { if g.fts[at].docs[i].id == id && g.fts[at].docs[i].live { g.fts[at].docs[i].live = false; g.fts[at].kills.push(i.to_u32()); queued = true } }
+    if !queued && origin > 0 {
+        let cfg = fts_read_config(mut g.pager, sh, mut g.tree.decode)?
+        fts_contentless_delete_origin(mut g.pager, sh, cfg, origin.to_u64(), id, mut g.tree)?
+    }
+    fts_del_rowid(mut g.pager, sh.docsize, id, mut g.tree)?
+    fts_read_sum(mut g, sh, -1, 0 - n.to_i64())?
+}
+
+/// 'delete-all': an empty index with its configuration kept.
+priv fn fts_clear(mut g: Eng, ti: u64) needs { std.sys.Fs } fails { Error } {
+    let sh = fts_shadows(g, ti)?
+    let at = fts_state(mut g, ti)
+    g.fts[at] = FtsState { table: ti.to_u32(), docs: [], bytes: 0, mark: 0, kills: [], kill_mark: 0 }
+    let st = fts_read_struct(mut g.pager, sh, mut g.tree.decode)?
+    tree_clear(mut g.pager, sh.data)?
+    tree_clear(mut g.pager, sh.idx)?
+    tree_clear(mut g.pager, sh.docsize)?
+    fts_seed(mut g, sh, st.cookie)?
+}
+priv fn fts_seed(mut g: Eng, sh: FtsShadows, cookie: u32) needs { std.sys.Fs } fails { Error } {
+    fts_put_blob(mut g.pager, sh.data, 1, b"", mut g.tree)?
+    let s = std.bytes.Bytes.new()
+    s.push_u32_be(cookie)
+    s.push_u32_be(0xff000001)
+    s.push_bytes(b"\0\0\0")
+    fts_put_blob(mut g.pager, sh.data, 10, s, mut g.tree)?
+}
+
+/// Write queued rows as one new level-0 segment, as FTS5 does at commit.
+priv fn fts_flush(mut g: Eng) needs { std.sys.Fs } fails { Error } {
+    for k in 0..g.fts.len() {
+        if g.fts[k].docs.len() == 0 { continue }
+        let ti = g.fts[k].table.to_u64()
+        let docs = std.mem.take(mut g.fts[k].docs)
+        g.fts[k] = FtsState { table: ti.to_u32(), docs: [], bytes: 0, mark: 0, kills: [], kill_mark: 0 }
+        docs.sort_by { a, b => a.id.cmp(b.id) }
+        let posts: Map<str, Vec<FtsPosting>> = Map.new()
+        let count: u64 = 0
+        let terms: Vec<str> = []
+        for d in docs {
+            if !d.live { continue }
+            terms.clear()
+            trigrams(d.text, mut terms)
+            if terms.len() == 0 { continue }
+            count += 1
+            let order: Vec<u32> = [i.to_u32() for i in 0..terms.len()]
+            order.sort_by { a, b => match bytes_cmp(terms[a], terms[b]) { .Equal => a.cmp(b), o => o } }
+            let i: u64 = 0
+            while i < order.len() {
+                let pos = std.bytes.Bytes.new()
+                let (j, last) = (i, 0u32)
+                while j < order.len() && terms[order[j]] == terms[order[i]] { put_varint(mut pos, (order[j] - last).to_u64() + 2); last = order[j]; j += 1 }
+                std.Map.push_entry(mut posts, terms[order[i]].clone(), FtsPosting { rowid: d.id, delete: false, poslist: pos.into_vec() })
+                i = j
+            }
+        }
+        if count == 0 { continue }
+        let list: Vec<FtsTermPostings> = [FtsTermPostings { term: std.bytes.of_str(e.0), entries: e.1.clone() } for e in std.Map.into_entries(move posts)]
+        list.sort_by { a, b => bytes_cmp(a.term, b.term) }
+        let sh = fts_shadows(g, ti)?
+        let cfg = fts_read_config(mut g.pager, sh, mut g.tree.decode)?
+        let st = fts_read_struct(mut g.pager, sh, mut g.tree.decode)?
+        if st.levels.len() == 0 { st.levels.push(FtsLevel { n_merge: 0, segs: [] }) }
+        let segid = fts_next_segid(st)?
+        let last = fts_write_seg(mut g.pager, sh, segid, cfg.pgsz, list, mut g.tree)?
+        let origin = st.origin_cntr
+        st.origin_cntr = origin + 1
+        st.levels[0].segs.push(FtsSeg { segid, pgno_first: 1, pgno_last: last, origin1: origin, origin2: origin, n_entry: count })
+        st.n_write = st.n_write.wrapping_add(last)
+        fts_maybe_compact(mut g.pager, sh, cfg.pgsz, mut st, mut g.tree)?
+        fts_write_struct(mut g.pager, sh, st, mut g.tree)?
+    }
+}
+
+/// Stand a search source on one rowid.
+priv fn fts_row(mut g: Eng, s: u64, id: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    let ti = g.rts[s].table.to_u64()
+    let sh = fts_shadows(g, ti)?
+    if !fts_rowid_exists(mut g.pager, sh.docsize, id, mut g.tree.decode)? { return false }
+    g.rts[s].mode = M_VALS
+    g.rts[s].vals = []
+    g.rts[s].rowid = id
+    true
+}
+
+// ---- MATCH ---------------------------------------------------------------------------------------------
+
+priv struct MatchParse { priv text: str, priv at: u64 }
+/// The sorted rowids a node matches; .None when the node holds no token at all.
+priv fn ma_or(mut g: Eng, sh: FtsShadows, segs: [FtsSeg], mut m: MatchParse) -> Option<Vec<i64>> needs { std.sys.Fs } fails { Error } {
+    let a = ma_and(mut g, sh, segs, mut m)?
+    while ma_word(mut m, "OR") {
+        let b = ma_and(mut g, sh, segs, mut m)?
+        a = match (a, b) {
+            (.Some(x), .Some(y)) => { let o = x.clone(); for i in y { o.push(i) }; o.sort(); let u: Vec<i64> = []; for i in o { if u.len() == 0 || u[u.len() - 1] != i { u.push(i) } }; .Some(move u) }
+            (.Some(x), .None) => .Some(x.clone()),
+            (.None, y) => y.clone(),
+        }
+    }
+    a
+}
+priv fn ma_and(mut g: Eng, sh: FtsShadows, segs: [FtsSeg], mut m: MatchParse) -> Option<Vec<i64>> needs { std.sys.Fs } fails { Error } {
+    let a = ma_atom(mut g, sh, segs, mut m)?
+    loop {
+        ma_space(mut m)
+        if m.at >= m.text.len() || m.text.byte(m.at) == ')' { return a }
+        let save = m.at
+        if ma_word(mut m, "OR") { m.at = save; return a }
+        let not = ma_word(mut m, "NOT")
+        if !not { let _ = ma_word(mut m, "AND") }
+        let b = ma_atom(mut g, sh, segs, mut m)?
+        a = match (a, b) {
+            (.Some(x), .Some(y)) => .Some([i for i in x if sorted_has(y, i) != not]),
+            (.Some(x), .None) => .Some(x.clone()),
+            (.None, y) => if not { .None } else { y.clone() },
+        }
+    }
+}
+priv fn sorted_has(y: [i64], x: i64) -> bool {
+    let (lo, hi) = (0u64, y.len)
+    while lo < hi { let m = (lo + hi) / 2; if y[m] < x { lo = m + 1 } else { hi = m } }
+    lo < y.len && y[lo] == x
+}
+priv fn ma_space(mut m: MatchParse) { while m.at < m.text.len() && is_space(m.text.byte(m.at)) { m.at += 1 } }
+priv fn ma_word(mut m: MatchParse, w: str) -> bool {
+    ma_space(mut m)
+    if m.at + w.len() > m.text.len() || !std.text.matches_at(m.text, m.at, w) { return false }
+    let e = m.at + w.len()
+    if e < m.text.len() && is_ident(m.text.byte(e)) { return false }
+    m.at = e
+    true
+}
+priv fn ma_bad(mut g: Eng, m: MatchParse) -> Error {
+    x_fail(mut g, 1, if m.at < m.text.len() { "fts5: syntax error near \"${first_text(m.text, m.at)}\"" } else { "fts5: syntax error near \"\"" })
+}
+priv fn first_text(s: str, at: u64) -> str { let e = at; while e < s.len() && !is_space(s.byte(e)) { e += 1 }; s[at..s.floor_char_boundary(e)].clone() }
+
+priv fn ma_phrase(mut g: Eng, mut m: MatchParse) -> str fails { Error } {
+    ma_space(mut m)
+    if m.at >= m.text.len() { fail ma_bad(mut g, m) }
+    let c = m.text.byte(m.at)
+    if c == '"' {
+        let out = ""
+        let i = m.at + 1
+        loop {
+            let q = std.bytes.find_byte(m.text, i, m.text.len(), '"')
+            if q >= m.text.len() { fail x_fail(mut g, 1, "unterminated string") }
+            out.push(m.text[i..q])
+            if q + 1 < m.text.len() && m.text.byte(q + 1) == '"' { out.push("\""); i = q + 2; continue }
+            m.at = q + 1
+            return out
+        }
+    }
+    if !is_ident(c) { fail ma_bad(mut g, m) }
+    let e = m.at
+    while e < m.text.len() && is_ident(m.text.byte(e)) { e += 1 }
+    let out = m.text[m.at..e].clone()
+    m.at = e
+    out
+}
+
+/// Rowids holding a phrase, with each occurrence's start position.
+priv fn ma_find(mut g: Eng, sh: FtsShadows, segs: [FtsSeg], phrase: str) -> (Vec<FtsTokenHit>, u64) needs { std.sys.Fs } fails { Error } {
+    let terms: Vec<str> = []
+    trigrams(phrase, mut terms)
+    if terms.len() == 0 { return ([], 0) }
+    let acc = fts_lookup_token(mut g.pager, sh, segs, terms[0], false, .None, true, mut g.dec)?
+    for k in 1..terms.len() {
+        if acc.len() == 0 { break }
+        let next = fts_lookup_token(mut g.pager, sh, segs, terms[k], false, .None, true, mut g.dec)?
+        let out: Vec<FtsTokenHit> = []
+        let j: u64 = 0
+        for h in acc {
+            while j < next.len() && next[j].rowid < h.rowid { j += 1 }
+            if j >= next.len() { break }
+            if next[j].rowid != h.rowid { continue }
+            let keep: Vec<u64> = []
+            let i: u64 = 0
+            for p in h.positions {
+                while i < next[j].positions.len() && next[j].positions[i] < p + k { i += 1 }
+                if i < next[j].positions.len() && next[j].positions[i] == p + k { keep.push(p) }
+            }
+            if keep.len() != 0 { out.push(FtsTokenHit { rowid: h.rowid, positions: move keep }) }
+        }
+        acc = move out
+    }
+    (acc, terms.len())
+}
+
+priv fn ma_atom(mut g: Eng, sh: FtsShadows, segs: [FtsSeg], mut m: MatchParse) -> Option<Vec<i64>> needs { std.sys.Fs } fails { Error } {
+    ma_space(mut m)
+    if m.at < m.text.len() && m.text.byte(m.at) == '(' {
+        m.at += 1
+        let r = ma_or(mut g, sh, segs, mut m)?
+        ma_space(mut m)
+        if m.at >= m.text.len() || m.text.byte(m.at) != ')' { fail ma_bad(mut g, m) }
+        m.at += 1
+        return r
+    }
+    let save = m.at
+    if ma_word(mut m, "NEAR") {
+        ma_space(mut m)
+        if m.at < m.text.len() && m.text.byte(m.at) == '(' {
+            m.at += 1
+            let (sets, sizes): (Vec<Vec<FtsTokenHit>>, Vec<u64>) = ([], [])
+            let near: u64 = 10
+            loop {
+                ma_space(mut m)
+                if m.at < m.text.len() && m.text.byte(m.at) == ')' { m.at += 1; break }
+                if m.at < m.text.len() && m.text.byte(m.at) == ',' { m.at += 1; near = std.num.parse_u64(ma_phrase(mut g, mut m)?) ?? 10; continue }
+                let p = ma_phrase(mut g, mut m)?
+                let (hits, n) = ma_find(mut g, sh, segs, p)?
+                if n != 0 { sets.push(hits); sizes.push(n) }
+            }
+            if sets.len() == 0 { return .None }
+            return .Some(near_rows(sets, sizes, near))
+        }
+        m.at = save
+    }
+    let p = ma_phrase(mut g, mut m)?
+    let (hits, n) = ma_find(mut g, sh, segs, p)?
+    if n == 0 { return .None }
+    .Some([h.rowid for h in hits])
+}
+
+/// Rows where every phrase starts within `near` tokens of the others' ends.
+priv fn near_rows(sets: [Vec<FtsTokenHit>], sizes: [u64], near: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let at: Vec<u64> = Vec.filled(sets.len, 0u64)
+    for h in sets[0] {
+        let all = true
+        for s in 1..sets.len {
+            while at[s] < sets[s].len() && sets[s][at[s]].rowid < h.rowid { at[s] += 1 }
+            if at[s] >= sets[s].len() { return out }
+            if sets[s][at[s]].rowid != h.rowid { all = false }
+        }
+        if !all { continue }
+        let idx: Vec<u64> = Vec.filled(sets.len, 0u64)
+        let top = h.positions[0].to_i64()
+        let found = false
+        let done = false
+        while !done {
+            let ok = true
+            for s in 0..sets.len {
+                let pos: [u64] = if s == 0 { h.positions } else { sets[s][at[s]].positions }
+                let low = top - sizes[s].to_i64() - near.to_i64()
+                while idx[s] < pos.len && pos[idx[s]].to_i64() < low { idx[s] += 1; ok = false }
+                if idx[s] >= pos.len { done = true; ok = false; break }
+                if pos[idx[s]].to_i64() > top { top = pos[idx[s]].to_i64(); ok = false }
+            }
+            if ok { found = true; done = true }
+        }
+        if found { out.push(h.rowid) }
+    }
+    out
+}
+
+/// Loop over the rows a MATCH finds, in rowid order.
+priv fn run_fts(q: Prog, mut g: Eng, mut st: CoreSt, l: u64, step: EStep, s: u64, mut matched: bool, mut sink: ESink) -> bool needs { std.sys.Fs } fails { Error } {
+    let ti = q.srcs[step.src].table.to_u64()
+    let v = ev(q, mut g, step.lo)?
+    if v is .Null { return true }
+    // A read inside the writing transaction sees its own queued rows.
+    fts_flush(mut g)?
+    let sh = fts_shadows(g, ti)?
+    let struct_ = fts_read_struct(mut g.pager, sh, mut g.dec)?
+    let segs: Vec<FtsSeg> = []
+    for lv in struct_.levels { for x in lv.segs { segs.push(x) } }
+    let m = MatchParse { text: val_text(v), at: 0 }
+    ma_space(mut m)
+    if m.at >= m.text.len() { return true }
+    let hits = ma_or(mut g, sh, segs, mut m)? ?? []
+    ma_space(mut m)
+    if m.at < m.text.len() { fail ma_bad(mut g, m) }
+    g.rts[s].table = ti.to_u32()
+    for i in 0..hits.len() {
+        g.rts[s].mode = M_VALS
+        if g.rts[s].vals.len() != 0 { g.rts[s].vals = [] }
+        g.rts[s].rowid = hits[if step.rev { hits.len() - 1 - i } else { i }]
+        if !row_pass(q, mut g, mut st, l, step, mut matched, mut sink)? { return false }
+    }
+    true
+}
+
+// ---- DDL -------------------------------------------------------------------------------------------------
+
+priv fn fts_create(mut g: Eng, name: str, sql: str) needs { std.sys.Fs } fails { Error } {
+    let o = EObject { kind: "table", name: name.clone(), table: name.clone(), root: 0, sql: sql.clone(), has_sql: true, rowid: 0 }
+    let msg = ""
+    let t = cat_table(o, mut msg) catch { e => { g.msg = msg; g.code = 1; fail e } }
+    let args = std.text.ascii_lower_str(std.text.join(t.fts_args, ";").replace(" ", ""))
+    if t.cols.len() != 3 || !args.contains("content=''") || !args.contains("contentless_delete=1") || !args.contains("tokenize='trigramremove_diacritics1'") {
+        fail x_fail(mut g, 1, "only contentless trigram FTS5 tables with one column are supported")
+    }
+    let _ = schema_add(mut g, "table", name, name, 0, .Some(sql.clone()))?
+    schema_reload(mut g)?
+    let q = name.replace("'", "''")
+    for s in ["CREATE TABLE '${q}_data'(id INTEGER PRIMARY KEY, block BLOB)", "CREATE TABLE '${q}_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
+        "CREATE TABLE '${q}_docsize'(id INTEGER PRIMARY KEY, sz BLOB, origin INTEGER)", "CREATE TABLE '${q}_config'(k PRIMARY KEY, v) WITHOUT ROWID"] {
+        let c = cx_new(s)?
+        ddl_create(mut g, mut c)?
+    }
+    let .Some(ti) = cat_find(g.cat, name) else { fail Error.Corrupt }
+    let sh = fts_shadows(g, ti)?
+    fts_seed(mut g, sh, 0)?
+    let rec = std.bytes.Bytes.new()
+    rec_encode([.Text("version"), .Int(4)], mut rec)
+    change_cell(mut g.pager, sh.config, .Add(.Record(rec, 1), rec), mut g.tree)?
+}
+priv fn fts_drop(mut g: Eng, ti: u64) needs { std.sys.Fs } fails { Error } {
+    let name = g.cat.tables[ti].name.clone()
+    for o in g.cat.objects { if o.kind == "table" && o.name == name { schema_drop(mut g, o.rowid)?; break } }
+    schema_reload(mut g)?
+    for s in ["_data", "_idx", "_docsize", "_config"] { let c = cx_new("DROP TABLE ${quote_name("$name$s")}")?; ddl_drop(mut g, mut c)? }
+}

@@ -1,0 +1,480 @@
+namespace bsqlite
+
+// Execution. Loops push rows inward; every level reads the current rows of
+// all sources by number, so correlation costs nothing extra. A frame gives
+// each running program (statement, trigger, rule check) its own sources.
+
+priv const M_NULL: u8 = 0
+priv const M_ROW: u8 = 1
+priv const M_INDEX: u8 = 2
+priv const M_VALS: u8 = 3
+
+/// The current row of one source.
+priv struct ERt {
+    priv mode: u8, priv table: u32, priv index: u32, priv rowid: i64,
+    /// The table record, or its local prefix until a later field is needed.
+    priv row: std.bytes.Bytes, priv row_ok: bool, priv full: bool, priv pay: Payload, priv hdr: EHdr,
+    priv idx: std.bytes.Bytes, priv ihdr: EHdr, priv cur: Cursor, priv look: Cursor,
+    priv vals: Vec<Value>, priv ivals: Vec<Value>,
+    priv rows: Vec<Vec<Value>>, priv filled: bool, priv hash: Map<str, Vec<u32>>, priv hashed: bool,
+    /// The column last proved valid JSON for this row.
+    priv json_ok: u32,
+}
+priv fn rt_new(p: Pager) -> ERt {
+    ERt { mode: M_NULL, table: NX, index: NX, rowid: 0, row: std.bytes.Bytes.new(), row_ok: false, full: false,
+        pay: Payload { page: PageId { raw: 0 }, off: 0, total: 0, local: 0, first: .None }, hdr: hdr_new(), idx: std.bytes.Bytes.new(), ihdr: hdr_new(),
+        cur: open_cursor(p, schema_tree(), .Current, .Asc), look: open_cursor(p, schema_tree(), .Current, .Asc), vals: [], ivals: [], rows: [], filled: false, hash: Map.new(), hashed: false, json_ok: NX }
+}
+
+priv struct EVSet { priv keys: Set<str>, priv sorted: Vec<Value>, priv has_null: bool, priv order: bool }
+priv struct ECache { priv state: u8, priv value: Value, priv hit: bool, priv set: EVSet, priv json: bool }
+priv fn cache_new() -> ECache { ECache { state: 0, value: .Null, hit: false, set: EVSet { keys: Set.new(), sorted: [], has_null: false, order: false }, json: false } }
+
+priv struct Eng {
+    priv pager: Pager, priv cat: ECat, priv tree: TreeWork, priv dec: Decode,
+    priv rts: Vec<ERt>, priv base: u64, priv top: u64,
+    priv caches: Vec<ECache>, priv cbase: u64, priv ctop: u64,
+    priv params: Vec<Value>, priv jsub: bool, priv msg: str, priv code: i32,
+    priv changes: i64, priv total: i64, priv last_rowid: i64, priv now_ns: i64, priv depth: u32,
+    priv fk: bool, priv fk_debt: i64, priv fk_deferred: bool, priv raise: u8, priv scratch: std.bytes.Bytes, priv serial: u64,
+    priv triggers: Vec<TrigProg>, priv trig_serial: u64, priv seq: Map<str, i64>, priv fts: Vec<FtsState>, priv rules: ERuleEnv,
+    priv ret: Vec<Vec<Value>> = [], priv firing: Vec<str> = [], priv aux: Vec<(str, Prog)> = [],
+}
+/// Reused buffers of the write path.
+priv struct ERuleEnv { priv key: std.bytes.Bytes, priv rec: std.bytes.Bytes, priv vals: Vec<Value> }
+
+priv const SQ_ERROR: i32 = 1
+priv fn x_fail(mut g: Eng, code: i32, msg: str) -> Error {
+    g.code = code
+    g.msg = msg.clone()
+    if code & 255 == 19 { .Constraint } else { .Usage }
+}
+
+// ---- frames ----------------------------------------------------------------------------------
+
+priv struct EFrame { priv base: u64, priv cbase: u64, priv top: u64, priv ctop: u64 }
+priv fn frame_push(mut g: Eng, srcs: u64, sels: u64) -> EFrame {
+    let old = EFrame { base: g.base, cbase: g.cbase, top: g.top, ctop: g.ctop }
+    g.base = g.top
+    g.cbase = g.ctop
+    g.top += srcs
+    g.ctop += sels
+    while g.rts.len() < g.top { g.rts.push(rt_new(g.pager)) }
+    while g.caches.len() < g.ctop { g.caches.push(cache_new()) }
+    for i in g.base..g.top { rt_reset(mut g.rts[i]) }
+    for i in g.cbase..g.ctop { g.caches[i].state = 0 }
+    old
+}
+priv fn rt_reset(mut r: ERt) {
+    r.mode = M_NULL
+    r.table = NX
+    r.index = NX
+    r.filled = false
+    r.hashed = false
+    if r.rows.len() != 0 { r.rows = [] }
+    if r.vals.len() != 0 { r.vals = [] }
+}
+priv fn frame_pop(mut g: Eng, f: EFrame) { g.base = f.base; g.cbase = f.cbase; g.top = f.top; g.ctop = f.ctop }
+
+// ---- current rows ---------------------------------------------------------------------------------
+
+/// Copy the entry a cursor stands on. Index and clustered records load whole.
+priv fn cur_load(mut p: Pager, spec: TreeSpec, pos: Place, whole: bool, mut out: std.bytes.Bytes, mut pay: Payload, mut full: bool) -> i64 needs { std.sys.Fs } fails { Error } {
+    let t = fetch(mut p, pos.page, .Current, .Seek)?
+    let page = page_view(p, t)?
+    let geo = p.pool.geometry
+    let n = if node_table_tree(spec.kind) { tr_head(page, pos.page, geo, spec)? } else { tr_index_head(page, pos.page, geo, spec)? }
+    let (cell, data) = tr_cell_at(page, pos.page, geo, n, pos.slot.raw)?
+    let .Some(d) = data else { fail Error.Corrupt }
+    let rowid = cell.rowid ?? 0
+    out.clear()
+    full = d.first is .None
+    if full || !whole { out.push_bytes(page[d.off.to_u64()..d.off.to_u64() + d.local.to_u64()]) } else { load_payload(mut p, .Current, d, mut out)?; full = true }
+    pay = d
+    rowid
+}
+
+/// Position source s on a rowid; false when absent.
+priv fn row_find(mut g: Eng, s: u64, ti: u64, id: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    let r = open_cursor(g.pager, g.cat.tables[ti].spec, .Current, .Asc)
+    g.rts[s].look = move r
+    let at = seek(mut g.pager, g.cat.tables[ti].spec, mut g.rts[s].look, .Rowid(id), .Lower, mut g.dec)?
+    let .Some(pos) = at else { return false }
+    let got = cur_load(mut g.pager, g.cat.tables[ti].spec, pos, false, mut g.rts[s].row, mut g.rts[s].pay, mut g.rts[s].full)?
+    if got != id { return false }
+    row_loaded(mut g.rts[s], id)
+    true
+}
+priv fn row_loaded(mut r: ERt, id: i64) {
+    r.rowid = id
+    r.row_ok = true
+    r.hdr.ok = false
+    r.json_ok = NX
+}
+/// Position source s on a clustered row by its whole primary key.
+priv fn key_find(mut g: Eng, s: u64, ti: u64, key: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+    let n = g.cat.tables[ti].pk.len().to_u32()
+    g.rts[s].look = open_cursor(g.pager, g.cat.tables[ti].spec, .Current, .Asc)
+    let at = seek(mut g.pager, g.cat.tables[ti].spec, mut g.rts[s].look, .Record(key, n), .Lower, mut g.dec)?
+    let .Some(pos) = at else { return false }
+    let _ = cur_load(mut g.pager, g.cat.tables[ti].spec, pos, true, mut g.rts[s].row, mut g.rts[s].pay, mut g.rts[s].full)?
+    if !(compare_split(g.cat.tables[ti].spec, g.rts[s].row, key, n, mut g.dec.left, mut g.dec.right)? is .Equal) { return false }
+    row_loaded(mut g.rts[s], 0)
+    true
+}
+
+/// Bring the table row of an index-positioned source into memory.
+priv fn rt_row(mut g: Eng, s: u64) needs { std.sys.Fs } fails { Error } {
+    if g.rts[s].row_ok { return }
+    let ti = g.rts[s].table.to_u64()
+    if g.cat.tables[ti].no_rowid {
+        // The clustered key sits at known fields of the index record.
+        let key: Vec<Value> = []
+        for i in 0..g.cat.tables[ti].pk.len() {
+            let f = g.cat.tables[ti].indexes[g.rts[s].index].cover[g.cat.tables[ti].pk[i].col]
+            key.push(rt_idx(mut g, s, f)?)
+        }
+        let rec = std.bytes.Bytes.new()
+        rec_encode(key, mut rec)
+        if !key_find(mut g, s, ti, rec)? { fail Error.Corrupt }
+        return
+    }
+    if !row_find(mut g, s, ti, g.rts[s].rowid)? { fail Error.Corrupt }
+}
+
+/// Ready field f of the table record: header parsed and its bytes present.
+priv fn rt_ready(mut g: Eng, s: u64, f: u64) needs { std.sys.Fs } fails { Error } {
+    rt_row(mut g, s)?
+    if !g.rts[s].hdr.ok {
+        // A record header longer than the local prefix needs the whole record.
+        let (n, _) = page_varint(g.rts[s].row, 0)
+        if !g.rts[s].full && n > g.rts[s].row.len() { rt_whole(mut g, s)? }
+        hdr_parse(g.rts[s].row, mut g.rts[s].hdr)?
+    }
+    if g.rts[s].full || f >= g.rts[s].hdr.types.len() { return }
+    if g.rts[s].hdr.offs[f] + serial_width(g.rts[s].hdr.types[f]) > g.rts[s].row.len() { rt_whole(mut g, s)? }
+}
+priv fn rt_whole(mut g: Eng, s: u64) needs { std.sys.Fs } fails { Error } {
+    let pay = g.rts[s].pay
+    load_payload(mut g.pager, .Current, pay, mut g.rts[s].row)?
+    g.rts[s].full = true
+}
+
+priv fn rt_idx(mut g: Eng, s: u64, k: u32) -> Value fails { Error } {
+    if g.rts[s].mode == M_VALS { return if k.to_u64() < g.rts[s].ivals.len() { g.rts[s].ivals[k].clone() } else { .Null } }
+    if g.rts[s].mode == M_NULL { return .Null }
+    if !g.rts[s].ihdr.ok { hdr_parse(g.rts[s].idx, mut g.rts[s].ihdr)? }
+    let h = g.rts[s].ihdr
+    if k.to_u64() >= h.types.len() { fail Error.Corrupt }
+    hdr_value(g.rts[s].idx, h.types[k], h.offs[k])?
+}
+
+/// Column k of source s (absolute number).
+priv fn rt_col(mut g: Eng, s: u64, k: u32) -> Value needs { std.sys.Fs } fails { Error } {
+    let mode = g.rts[s].mode
+    if mode == M_NULL { return .Null }
+    if k == ROWID { return .Int(g.rts[s].rowid) }
+    if mode == M_VALS { return if k.to_u64() < g.rts[s].vals.len() { g.rts[s].vals[k].clone() } else { .Null } }
+    let ti = g.rts[s].table.to_u64()
+    if k == g.cat.tables[ti].alias { return .Int(g.rts[s].rowid) }
+    if mode == M_INDEX && !g.rts[s].row_ok {
+        let f = g.cat.tables[ti].indexes[g.rts[s].index].cover[k]
+        if f != NX {
+            let v = rt_idx(mut g, s, f)?
+            // REAL columns store integral values as integers.
+            if g.cat.tables[ti].cols[k].aff is .Real && v is .Int(i) { return .Real(i.to_f64()) }
+            return v
+        }
+    }
+    let f = g.cat.tables[ti].field[k].to_u64()
+    rt_ready(mut g, s, f)?
+    if f >= g.rts[s].hdr.types.len() { return g.cat.tables[ti].cols[k].dconst.clone() }
+    let v = hdr_value(g.rts[s].row, g.rts[s].hdr.types[f], g.rts[s].hdr.offs[f])?
+    if g.cat.tables[ti].cols[k].aff is .Real && v is .Int(i) { return .Real(i.to_f64()) }
+    v
+}
+/// A row written before ADD COLUMN reads the column's constant default.
+priv fn dflt_value(t: ETable, k: u32) -> Value {
+    let e = t.cols[k].dflt
+    if e == NX { return .Null }
+    let v: Value = match t.nodes[e] { .Lit(x) => x.clone(), .Un(.Neg, a) => match t.nodes[a] { .Lit(.Int(i)) => .Int(0 - i), .Lit(.Real(f)) => .Real(0.0 - f), _ => .Null }, _ => .Null }
+    apply_aff(mut v, t.cols[k].aff)
+    v
+}
+
+/// The text of a column straight from its record, when that is where it is.
+/// Call after rt_touch.
+priv fn rt_text(g: Eng, s: u64, k: u32, index: bool) -> Option<[u8]> from { g } {
+    let r = g.rts[s]
+    if r.mode == M_VALS {
+        if index { return .None }
+        if k.to_u64() < g.rts[s].vals.len() && g.rts[s].vals[k] is .Text(t) { return .Some(t) }
+        return .None
+    }
+    if r.mode == M_NULL || k == ROWID { return .None }
+    let at_index = index || r.mode == M_INDEX && !r.row_ok
+    if at_index {
+        let f = if index { k } else { g.cat.tables[r.table].indexes[r.index].cover[k] }
+        if f == NX || !r.ihdr.ok || f.to_u64() >= r.ihdr.types.len() { return .None }
+        let t = r.ihdr.types[f]
+        if t < 13 || t & 1 == 0 { return .None }
+        let o = r.ihdr.offs[f]
+        if o + serial_width(t) > r.idx.len() { return .None }
+        return .Some(g.rts[s].idx.view_of()[o..o + serial_width(t)])
+    }
+    let f = g.cat.tables[r.table].field[k].to_u64()
+    if !r.hdr.ok || f >= r.hdr.types.len() { return .None }
+    let t = r.hdr.types[f]
+    if t < 13 || t & 1 == 0 { return .None }
+    let o = r.hdr.offs[f]
+    if o + serial_width(t) > r.row.len() { return .None }
+    .Some(g.rts[s].row.view_of()[o..o + serial_width(t)])
+}
+/// Make rt_text's answer available.
+priv fn rt_touch(mut g: Eng, s: u64, k: u32, index: bool) needs { std.sys.Fs } fails { Error } {
+    let mode = g.rts[s].mode
+    if mode == M_VALS || mode == M_NULL || k == ROWID { return }
+    if index || mode == M_INDEX && !g.rts[s].row_ok {
+        if !g.rts[s].ihdr.ok { hdr_parse(g.rts[s].idx, mut g.rts[s].ihdr)? }
+        if index || g.cat.tables[g.rts[s].table].indexes[g.rts[s].index].cover[k] != NX { return }
+    }
+    rt_ready(mut g, s, g.cat.tables[g.rts[s].table].field[k].to_u64())?
+}
+
+/// The source, column and record of a node that is a plain column read.
+priv fn as_col(q: Prog, id: u32) -> Option<(u32, u32, bool)> {
+    match q.nodes[id] { .Col(s, k, _, _) => .Some((s, k, false)), .IdxCol(s, k, _, _) => .Some((s, k, true)), _ => .None }
+}
+
+// ---- expressions ---------------------------------------------------------------------------------------
+
+priv fn ev_true(q: Prog, mut g: Eng, id: u32) -> bool needs { std.sys.Fs } fails { Error } { ev_tri(q, mut g, id)? == 1 }
+
+/// Truth of a predicate without building values: 1, 0 or -1 for NULL.
+priv fn ev_tri(q: Prog, mut g: Eng, id: u32) -> i32 needs { std.sys.Fs } fails { Error } {
+    match q.nodes[id] {
+        .Bin(.And, a, b) => {
+            let x = ev_tri(q, mut g, a)?
+            if x == 0 { return 0 }
+            let y = ev_tri(q, mut g, b)?
+            if y == 0 { 0 } else if x < 0 || y < 0 { -1 } else { 1 }
+        }
+        .Bin(.Or, a, b) => {
+            let x = ev_tri(q, mut g, a)?
+            if x == 1 { return 1 }
+            let y = ev_tri(q, mut g, b)?
+            if y == 1 { 1 } else if x < 0 || y < 0 { -1 } else { 0 }
+        }
+        .Un(.Not, a) => { let x = ev_tri(q, mut g, a)?; if x < 0 { x } else { 1 - x } }
+        .Un(.IsNull, a) => if ev(q, mut g, a)? is .Null { 1 } else { 0 },
+        .Un(.NotNull, a) => if ev(q, mut g, a)? is .Null { 0 } else { 1 },
+        .Cmp(op, a, b, aff, coll) => ev_cmp(q, mut g, op, a, b, aff, coll)?,
+        .InList(a, list, not, aff, coll) => ev_in_list(q, mut g, a, list, not, aff, coll)?,
+        .Exists(s) => if ev_exists(q, mut g, s)? { 1 } else { 0 },
+        _ => val_truth(ev(q, mut g, id)?),
+    }
+}
+
+@inline
+priv fn ord_tri(op: EOp, o: Ordering) -> i32 {
+    let r = match op {
+        .Eq | .Is => o is .Equal, .Ne | .IsNot => !(o is .Equal), .Lt => o is .Less, .Le => !(o is .Greater), .Gt => o is .Greater, _ => !(o is .Less),
+    }
+    if r { 1 } else { 0 }
+}
+
+/// A text literal or bound text parameter.
+priv fn const_text(q: Prog, g: Eng, id: u32) -> Option<view str> from { q, g } {
+    match q.nodes[id] {
+        .Lit(.Text(s)) => .Some(s),
+        .Param(k) => if k.to_u64() < g.params.len() && g.params[k] is .Text(s) { .Some(s) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn ev_cmp(q: Prog, mut g: Eng, op: EOp, a: u32, b: u32, aff: Affinity, coll: Collation) -> i32 needs { std.sys.Fs } fails { Error } {
+    // Column against constant text compares in place.
+    if coll is .Binary && !numeric_affinity(aff) && as_col(q, a) is .Some(c) && const_text(q, g, b) is .Some(_) {
+        let s = g.base + c.0.to_u64()
+        rt_touch(mut g, s, c.1, c.2)?
+        if rt_text(g, s, c.1, c.2) is .Some(t) && const_text(q, g, b) is .Some(k) { return ord_tri(op, bytes_cmp(t, k)) }
+    }
+    let x = ev(q, mut g, a)?
+    let y = ev(q, mut g, b)?
+    cmp_values(op, mut x, mut y, aff, coll)
+}
+priv fn cmp_values(op: EOp, mut x: Value, mut y: Value, aff: Affinity, coll: Collation) -> i32 {
+    if x is .Null || y is .Null {
+        if op is .Is { return if x is .Null && y is .Null { 1 } else { 0 } }
+        if op is .IsNot { return if x is .Null && y is .Null { 0 } else { 1 } }
+        return -1
+    }
+    if numeric_affinity(aff) { apply_aff(mut x, .Numeric); apply_aff(mut y, .Numeric) }
+    else if aff is .Text { apply_aff(mut x, .Text); apply_aff(mut y, .Text) }
+    ord_tri(op, vcmp(x, y, coll))
+}
+
+priv fn ev_in_list(q: Prog, mut g: Eng, a: u32, list: [u32], not: bool, aff: Affinity, coll: Collation) -> i32 needs { std.sys.Fs } fails { Error } {
+    if list.len == 0 { return if not { 1 } else { 0 } }
+    let x = ev(q, mut g, a)?
+    if x is .Null { return -1 }
+    let null = false
+    if numeric_affinity(aff) { apply_aff(mut x, .Numeric) } else if aff is .Text { apply_aff(mut x, .Text) }
+    for e in list {
+        if coll is .Binary && x is .Text(t) && const_text(q, g, e) is .Some(k) { if t == k { return if not { 0 } else { 1 } }; continue }
+        let y = ev(q, mut g, e)?
+        if y is .Null { null = true; continue }
+        if numeric_affinity(aff) { apply_aff(mut y, .Numeric) } else if aff is .Text { apply_aff(mut y, .Text) }
+        if vcmp(x, y, coll) is .Equal { return if not { 0 } else { 1 } }
+    }
+    if null { -1 } else if not { 1 } else { 0 }
+}
+
+priv fn ev_exists(q: Prog, mut g: Eng, s: u32) -> bool needs { std.sys.Fs } fails { Error } {
+    let at = g.cbase + s.to_u64()
+    if !q.sels[s].outer && g.caches[at].state == 1 { return g.caches[at].hit }
+    let sink = sink_new(SK_EXISTS)
+    let _ = run_sel(q, mut g, s, mut sink)?
+    g.caches[at].state = 1
+    g.caches[at].hit = sink.hit
+    sink.hit
+}
+
+priv fn ev_scalar(q: Prog, mut g: Eng, s: u32) -> Value needs { std.sys.Fs } fails { Error } {
+    let at = g.cbase + s.to_u64()
+    if !q.sels[s].outer && g.caches[at].state == 1 { g.jsub = g.caches[at].json; return g.caches[at].value.clone() }
+    let sink = sink_new(SK_FIRST)
+    g.jsub = false
+    let _ = run_sel(q, mut g, s, mut sink)?
+    let v: Value = if sink.rows.len() != 0 && sink.rows[0].len() != 0 { sink.rows[0][0].clone() } else { .Null }
+    g.jsub = sink.json
+    if !q.sels[s].outer { g.caches[at].state = 1; g.caches[at].value = v.clone(); g.caches[at].json = sink.json }
+    v
+}
+
+/// The distinct values of `x IN (SELECT ...)`, under the comparison's rules.
+priv fn ev_set(q: Prog, mut g: Eng, s: u32, aff: Affinity, coll: Collation) needs { std.sys.Fs } fails { Error } {
+    let at = g.cbase + s.to_u64()
+    if !q.sels[s].outer && g.caches[at].state == 1 { return }
+    let sink = sink_new(SK_ROWS)
+    let _ = run_sel(q, mut g, s, mut sink)?
+    let set = EVSet { keys: Set.new(), sorted: [], has_null: false, order: false }
+    for row in move sink.rows {
+        let v = row[0].clone()
+        if v is .Null { set.has_null = true; continue }
+        if numeric_affinity(aff) { apply_aff(mut v, .Numeric) } else if aff is .Text { apply_aff(mut v, .Text) }
+        let key = ""
+        val_key(v, coll, mut key)
+        if set.keys.insert(move key) { set.sorted.push(move v) }
+    }
+    g.caches[at].set = move set
+    g.caches[at].state = 1
+}
+
+priv fn ev_in_sel(q: Prog, mut g: Eng, a: u32, s: u32, not: bool, aff: Affinity, coll: Collation) -> Value needs { std.sys.Fs } fails { Error } {
+    let at = g.cbase + s.to_u64()
+    if q.nodes[a] is .Row(items) {
+        let want: Vec<Value> = []
+        for e in items { want.push(ev(q, mut g, e)?) }
+        let sink = sink_new(SK_ROWS)
+        let _ = run_sel(q, mut g, s, mut sink)?
+        let null = false
+        for row in sink.rows {
+            let (same, unknown) = (true, false)
+            for i in 0..want.len() { if want[i] is .Null || row[i] is .Null { unknown = true } else if !(vcmp(want[i], row[i], .Binary) is .Equal) { same = false } }
+            if same && !unknown { return val_bool(!not) }
+            if same { null = true }
+        }
+        return if null { .Null } else { val_bool(not) }
+    }
+    let x = ev(q, mut g, a)?
+    ev_set(q, mut g, s, aff, coll)?
+    let set = g.caches[at].set
+    if set.sorted.len() == 0 && !set.has_null { return val_bool(not) }
+    if x is .Null { return .Null }
+    if numeric_affinity(aff) { apply_aff(mut x, .Numeric) } else if aff is .Text { apply_aff(mut x, .Text) }
+    let key = ""
+    val_key(x, coll, mut key)
+    if set.keys.contains_str(key) { return val_bool(!not) }
+    if set.has_null { .Null } else { val_bool(not) }
+}
+
+priv fn ev(q: Prog, mut g: Eng, id: u32) -> Value needs { std.sys.Fs } fails { Error } {
+    match q.nodes[id] {
+        .Col(s, k, _, _) => {
+            g.jsub = q.srcs[s].kind is .Agg && g.rts[g.base + s.to_u64()].ivals.len() > k.to_u64()
+                && g.rts[g.base + s.to_u64()].ivals[k] is .Int(1)
+            let at = g.base + s.to_u64()
+            let v = rt_col(mut g, at, k)?
+            if q.srcs[s].kind is .Each | .Tree && k == 1 && v is .Text(t) && t.len() != 0 && (t.byte(0) == '{' || t.byte(0) == '[') { g.jsub = true }
+            v
+        }
+        .IdxCol(s, k, _, _) => { g.jsub = false; rt_idx(mut g, g.base + s.to_u64(), k)? }
+        .Lit(v) => { g.jsub = false; v.clone() }
+        .Param(k) => { g.jsub = false; if k.to_u64() < g.params.len() { g.params[k].clone() } else { .Null } }
+        .Un(op, a) => match op {
+            .Not | .IsNull | .NotNull => tri_val(ev_tri(q, mut g, id)?),
+            .Neg => match num_of(ev(q, mut g, a)?) { .Int(i) => if neg_i(i) is .Some(n) { .Int(n) } else { .Real(0.0 - i.to_f64()) }, .Real(f) => .Real(0.0 - f), _ => .Null },
+            .Plus => ev(q, mut g, a)?,
+            .BitNot => { let v = ev(q, mut g, a)?; if v is .Null { .Null } else { .Int(-1 - num_i64(v)) } }
+        },
+        .Bin(op, a, b) => match op {
+            .And | .Or => tri_val(ev_tri(q, mut g, id)?),
+            .Concat => {
+                let x = ev(q, mut g, a)?
+                let y = ev(q, mut g, b)?
+                g.jsub = false
+                if x is .Null || y is .Null { return .Null }
+                let s = val_text(x)
+                s.push(val_text(y))
+                .Text(s)
+            }
+            .Arrow | .Arrow2 => fn_arrow(q, mut g, op, a, b)?,
+            _ => { let x = ev(q, mut g, a)?; let y = ev(q, mut g, b)?; g.jsub = false; val_arith(op, x, y) }
+        },
+        .Cmp(_, _, _, _, _) | .InList(_, _, _, _, _) | .Exists(_) => { let t = ev_tri(q, mut g, id)?; g.jsub = false; tri_val(t) }
+        .InSel(a, s, not, aff, coll) => { let v = ev_in_sel(q, mut g, a, s, not, aff, coll)?; g.jsub = false; v }
+        .Scalar(s) => ev_scalar(q, mut g, s)?,
+        .Case(base, arms, other) => {
+            let i: u64 = 0
+            if base == NX {
+                while i < arms.len() { if ev_true(q, mut g, arms[i])? { return ev(q, mut g, arms[i + 1])? }; i += 2 }
+            } else {
+                let x = ev(q, mut g, base)?
+                while i < arms.len() {
+                    let y = ev(q, mut g, arms[i])?
+                    let l = x.clone()
+                    let aff = pair_aff(ex_aff(q.nodes, q.sels, base), ex_aff(q.nodes, q.sels, arms[i]))
+                    if cmp_values(.Eq, mut l, mut y, aff, pair_coll(q.nodes, base, arms[i])) == 1 { return ev(q, mut g, arms[i + 1])? }
+                    i += 2
+                }
+            }
+            if other == NX { g.jsub = false; .Null } else { ev(q, mut g, other)? }
+        }
+        .Cast(a, aff) => { let v = ev(q, mut g, a)?; g.jsub = false; cast_to(v, aff) }
+        .Collate(a, _) => ev(q, mut g, a)?,
+        .Like(a, p, e, not) => {
+            let x = ev(q, mut g, a)?
+            let y = ev(q, mut g, p)?
+            let esc = if e == NX { "" } else { val_text(ev(q, mut g, e)?) }
+            if x is .Null || y is .Null { return .Null }
+            val_bool(like_match(val_text(x), val_text(y), esc)? != not)
+        }
+        .Glob(a, p, not) => {
+            let x = ev(q, mut g, a)?
+            let y = ev(q, mut g, p)?
+            if x is .Null || y is .Null { return .Null }
+            val_bool(glob_match(val_text(x), val_text(y))? != not)
+        }
+        .Func(f, args) => ev_func(q, mut g, f, args)?,
+        .Slot(k) => { let top = g.rules.vals; if k.to_u64() < top.len() { top[k].clone() } else { .Null } }
+        .Raise(kind, m) => {
+            g.raise = kind + 1
+            fail x_fail(mut g, if kind == 0 { 0 } else { 1811 }, m)
+        }
+        .Match(_, _) => fail x_fail(mut g, SQ_ERROR, "unable to use function MATCH in the requested context"),
+        _ => fail x_fail(mut g, SQ_ERROR, "row value misused"),
+    }
+}
+@inline
+priv fn tri_val(t: i32) -> Value { if t < 0 { .Null } else { .Int(t.to_i64()) } }

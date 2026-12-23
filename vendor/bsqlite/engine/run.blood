@@ -1,0 +1,899 @@
+namespace bsqlite
+
+// Select execution: the join loops, grouping, windows, ordering, compound
+// selects and recursive CTEs.
+
+priv const SK_ROWS: u8 = 0
+priv const SK_EXISTS: u8 = 1
+priv const SK_FIRST: u8 = 2
+/// Rows go straight into the statement's INSERT.
+priv const SK_INSERT: u8 = 3
+/// Only the target's rowid (or key) is wanted, for UPDATE and DELETE.
+priv const SK_TARGET: u8 = 4
+
+priv struct ESink { priv kind: u8, priv rows: Vec<Vec<Value>>, priv hit: bool, priv json: bool, priv skip: i64, priv left: i64 }
+priv fn sink_new(kind: u8) -> ESink { ESink { kind, rows: [], hit: false, json: false, skip: 0, left: -1 } }
+
+priv struct EAcc { priv n: i64, priv i: i64, priv f: f64, priv c: f64, priv real: bool, priv over: bool, priv best: Value, priv text: std.bytes.Bytes, priv seen: Set<str> }
+priv fn acc_new() -> EAcc { EAcc { n: 0, i: 0, f: 0.0, c: 0.0, real: false, over: false, best: .Null, text: std.bytes.Bytes.new(), seen: Set.new() } }
+priv struct EGroup { priv key: Vec<Value>, priv accs: Vec<EAcc>, priv bare: Vec<Value> }
+priv struct WRow { priv bare: Vec<Value>, priv args: Vec<Vec<Value>>, priv part: Vec<Vec<Value>>, priv order: Vec<Vec<Value>>, priv out: Vec<Value> }
+priv struct SRow { priv keys: Vec<Value>, priv vals: Vec<Value> }
+
+/// The state of one running core.
+priv struct CoreSt {
+    priv sel: u32, priv ci: u64, priv sorting: bool, priv top: i64, priv sorted: Vec<SRow>, priv seen: Set<str>,
+    priv groups: Vec<EGroup>, priv by_key: Map<str, u32>, priv wrows: Vec<WRow>,
+}
+
+/// Deliver one finished row; false stops the select.
+priv fn sink_put(q: Prog, mut g: Eng, mut sink: ESink, move row: Vec<Value>) -> bool needs { std.sys.Fs } fails { Error } {
+    if sink.skip > 0 { sink.skip -= 1; return true }
+    if sink.left == 0 { return false }
+    if sink.left > 0 { sink.left -= 1 }
+    match sink.kind {
+        SK_EXISTS => { sink.hit = true; return false }
+        SK_FIRST => { sink.rows.push(move row); return false }
+        SK_INSERT => ins_select_row(q, mut g, move row)?,
+        _ => sink.rows.push(move row),
+    }
+    sink.left != 0
+}
+
+priv fn ord_rows(order: [EOrd], a: [Value], b: [Value]) -> Ordering {
+    for i in 0..order.len {
+        let o = order[i]
+        let (n, m) = (a[i] is .Null, b[i] is .Null)
+        if n && m { continue }
+        if n || m { return if n == o.nulls_last { .Greater } else { .Less } }
+        let c = vcmp(a[i], b[i], o.coll)
+        if !(c is .Equal) { return if o.desc { flip_ord(c) } else { c } }
+    }
+    .Equal
+}
+
+priv fn row_key(row: [Value]) -> str {
+    let k = ""
+    for v in row { val_key(v, .Binary, mut k) }
+    k
+}
+priv fn rows_cmp(a: [Value], b: [Value]) -> Ordering {
+    for i in 0..a.len { let c = vcmp(a[i], b[i], .Binary); if !(c is .Equal) { return c } }
+    .Equal
+}
+
+/// Run a select into a sink. Returns false when the sink wants no more.
+priv fn run_sel(q: Prog, mut g: Eng, s: u32, mut sink: ESink) -> bool needs { std.sys.Fs } fails { Error } {
+    let sel = q.sels[s]
+    let (left, skip) = (-1i64, 0i64)
+    if sel.limit != NX { left = num_i64(ev(q, mut g, sel.limit)?); if left < 0 { left = -1 } }
+    if sel.offset != NX { skip = std.num.max(num_i64(ev(q, mut g, sel.offset)?), 0) }
+    if left == 0 { return true }
+    let own = sel.limit != NX || sel.offset != NX
+    if own && sink.kind is SK_ROWS | SK_EXISTS | SK_FIRST && sink.left == -1 && sink.skip == 0 {
+        // The sink itself can count.
+        sink.left = left
+        sink.skip = skip
+        own = false
+    }
+    if own {
+        let mid = sink_new(SK_ROWS)
+        mid.left = left
+        mid.skip = skip
+        let _ = run_parts(q, mut g, s, mut mid)?
+        for r in move mid.rows { if !sink_put(q, mut g, mut sink, r.clone())? { return false } }
+        return true
+    }
+    run_parts(q, mut g, s, mut sink)?
+}
+
+priv fn run_parts(q: Prog, mut g: Eng, s: u32, mut sink: ESink) -> bool needs { std.sys.Fs } fails { Error } {
+    let sel = q.sels[s]
+    if sel.recursive_from != 0 { return run_recursive(q, mut g, s, mut sink)? }
+    if sel.cores.len() == 1 { return run_core(q, mut g, s, 0, mut sink)? }
+    let plain = sel.order.len() == 0
+    for o in sel.ops { if !(o is .UnionAll) { plain = false } }
+    if plain {
+        for i in 0..sel.cores.len() { if !run_core(q, mut g, s, i, mut sink)? { return false } }
+        return true
+    }
+    let acc = sink_new(SK_ROWS)
+    let _ = run_core(q, mut g, s, 0, mut acc)?
+    let rows = move acc.rows
+    let distinct = false
+    for i in 1..sel.cores.len() {
+        let part = sink_new(SK_ROWS)
+        let _ = run_core(q, mut g, s, i, mut part)?
+        let op = sel.ops[i - 1]
+        if op is .UnionAll { for r in move part.rows { rows.push(r.clone()) }; distinct = false; continue }
+        distinct = true
+        let seen: Set<str> = Set.new()
+        let out: Vec<Vec<Value>> = []
+        if op is .Union {
+            for r in move rows { if seen.insert(row_key(r)) { out.push(r.clone()) } }
+            for r in move part.rows { if seen.insert(row_key(r)) { out.push(r.clone()) } }
+        } else {
+            let right: Set<str> = Set.new()
+            for r in part.rows { let _ = right.insert(row_key(r)) }
+            for r in move rows { let k = row_key(r); if right.contains_str(k) == (op is .Intersect) && seen.insert(move k) { out.push(r.clone()) } }
+        }
+        rows = move out
+    }
+    if sel.order.len() != 0 {
+        let keyed: Vec<SRow> = []
+        for r in move rows {
+            let keys: Vec<Value> = []
+            for o in sel.order { if q.nodes[o.expr] is .Slot(k) { keys.push(r[k].clone()) } }
+            keyed.push(SRow { keys, vals: r.clone() })
+        }
+        // A deduplicated compound is in column order before its ORDER BY applies.
+        if distinct { keyed.sort_by { a, b => rows_cmp(a.vals, b.vals) } }
+        keyed.sort_by { a, b => ord_rows(sel.order, a.keys, b.keys) }
+        for r in move keyed { if !sink_put(q, mut g, mut sink, r.vals.clone())? { return false } }
+        return true
+    }
+    if distinct { rows.sort_by { a, b => rows_cmp(a, b) } }
+    for r in move rows { if !sink_put(q, mut g, mut sink, r.clone())? { return false } }
+    true
+}
+
+priv fn run_recursive(q: Prog, mut g: Eng, s: u32, mut sink: ESink) -> bool needs { std.sys.Fs } fails { Error } {
+    let sel = q.sels[s]
+    if sel.order.len() != 0 { fail x_fail(mut g, SQ_ERROR, "ORDER BY in a recursive query is not supported") }
+    let first = sink_new(SK_ROWS)
+    for i in 0..sel.recursive_from { let _ = run_core(q, mut g, s, i, mut first)? }
+    let queue = move first.rows
+    let seen: Set<str> = Set.new()
+    if !sel.recursive_all {
+        let kept: Vec<Vec<Value>> = []
+        for r in move queue { if seen.insert(row_key(r)) { kept.push(r.clone()) } }
+        queue = move kept
+    }
+    let src = g.base + sel.recursive_src.to_u64()
+    let at: u64 = 0
+    while at < queue.len() {
+        let row = std.mem.replace(mut queue[at], [])
+        at += 1
+        g.rts[src].mode = M_VALS
+        g.rts[src].vals = row.clone()
+        if !sink_put(q, mut g, mut sink, move row)? { return false }
+        for i in sel.recursive_from..sel.cores.len() {
+            let next = sink_new(SK_ROWS)
+            let _ = run_core(q, mut g, s, i, mut next)?
+            for r in move next.rows { if sel.recursive_all || seen.insert(row_key(r)) { queue.push(r.clone()) } }
+        }
+    }
+    true
+}
+
+// ---- one core --------------------------------------------------------------------------------------
+
+priv fn run_core(q: Prog, mut g: Eng, s: u32, ci: u64, mut sink: ESink) -> bool needs { std.sys.Fs } fails { Error } {
+    let core = q.sels[s].cores[ci]
+    if core.values.len() != 0 {
+        for v in core.values {
+            let row: Vec<Value> = []
+            for e in v { row.push(ev(q, mut g, e)?) }
+            if !sink_put(q, mut g, mut sink, move row)? { return false }
+        }
+        return true
+    }
+    let st = CoreSt { sel: s, ci, sorting: core.order.len() != 0 && (!core.ordered || core.grouped || core.wins.len() != 0), top: -1, sorted: [], seen: Set.new(), groups: [], by_key: Map.new(), wrows: [] }
+    if st.sorting && sink.left >= 0 && !core.distinct { st.top = sink.left + sink.skip }
+    // Per-run state of FROM subqueries that read an outer row.
+    for x in core.locals { if q.srcs[x].kind is .Rows && q.sels[q.srcs[x].sel].outer || q.srcs[x].kind is .Each | .Tree | .TableInfo { g.rts[g.base + x.to_u64()].filled = false } }
+    for t in core.pre { if !ev_true(q, mut g, t)? { return finish_core(q, mut g, mut st, mut sink)? } }
+    let more = if core.grouped && core.group.len() == 0 && core.aggs.len() == 1 && core.aggs[0].f == AG_COUNT && core.aggs[0].args.len() == 0 && core.aggs[0].filter == NX && count_whole(q, g, core) {
+        run_count(q, mut g, mut st, core)?
+        true
+    } else { run_level(q, mut g, mut st, 0, mut sink)? }
+    if !more && !core.grouped && core.wins.len() == 0 && !st.sorting { return false }
+    finish_core(q, mut g, mut st, mut sink)?
+}
+
+/// COUNT(*) over one whole b-tree counts cells without reading records.
+priv fn count_whole(q: Prog, g: Eng, core: ECore) -> bool {
+    if core.steps.len() != 1 || core.pre.len() != 0 { return false }
+    let s = core.steps[0]
+    s.filter.len() == 0 && s.on.len() == 0 && !s.left && s.eq.len() == 0 && s.lo == NX && s.hi == NX && (s.path is .Scan | .Index) && q.srcs[s.src].kind is .Table && g.cat.tables.len() != 0
+}
+priv fn run_count(q: Prog, mut g: Eng, mut st: CoreSt, core: ECore) needs { std.sys.Fs } fails { Error } {
+    let s = core.steps[0]
+    let ti = q.srcs[s.src].table.to_u64()
+    let n = if s.path is .Index { count_tree(mut g.pager, g.cat.tables[ti].indexes[s.index].spec, g.cat.tables[ti].indexes[s.index].spec.root, 0)? } else { count_tree(mut g.pager, g.cat.tables[ti].spec, g.cat.tables[ti].spec.root, 0)? }
+    let a = acc_new()
+    a.n = n.to_i64()
+    st.groups.push(EGroup { key: [], accs: [move a], bare: [] })
+}
+priv fn count_tree(mut p: Pager, spec: TreeSpec, id: PageId, depth: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    if depth > MAX_BTREE_DEPTH { fail Error.Corrupt }
+    let n = tr_node(mut p, spec, .Current, id)?
+    if tr_leaf(n.kind) { return n.count.to_u64() }
+    let total: u64 = if node_table_tree(spec.kind) { 0 } else { n.count.to_u64() }
+    for k in 0..n.count + 1 {
+        let child = tr_child(mut p, .Current, id, n, k)?
+        total += count_tree(mut p, spec, child, depth + 1)?
+    }
+    total
+}
+
+/// Everything after the loops: groups, windows, then the sorted output.
+priv fn finish_core(q: Prog, mut g: Eng, mut st: CoreSt, mut sink: ESink) -> bool needs { std.sys.Fs } fails { Error } {
+    let core = q.sels[st.sel].cores[st.ci]
+    if core.grouped {
+        if st.groups.len() == 0 && core.group.len() == 0 { st.groups.push(group_new(core, [])) }
+        let groups = std.mem.take(mut st.groups)
+        if !core.ordered && core.group.len() != 0 {
+            let order: Vec<EOrd> = [EOrd { expr: e, desc: false, nulls_last: false, coll: ex_coll(q.nodes, e).0 } for e in core.group]
+            groups.sort_by { a, b => ord_rows(order, a.key, b.key) }
+        }
+        for x in mut groups { if !group_out(q, mut g, mut st, mut x, mut sink)? { return false } }
+    }
+    if core.wins.len() != 0 && !run_windows(q, mut g, mut st, mut sink)? { return false }
+    if st.sorting {
+        let rows = std.mem.take(mut st.sorted)
+        if st.top < 0 { rows.sort_by { a, b => ord_rows(core.order, a.keys, b.keys) } }
+        for r in mut rows { if !sink_put(q, mut g, mut sink, std.mem.take(mut r.vals))? { return false } }
+    }
+    true
+}
+
+/// A row survived every loop and filter.
+priv fn level_done(q: Prog, mut g: Eng, mut st: CoreSt, mut sink: ESink) -> bool needs { std.sys.Fs } fails { Error } {
+    let core = q.sels[st.sel].cores[st.ci]
+    if core.grouped { return group_row(q, mut g, mut st, mut sink)? }
+    if core.wins.len() != 0 {
+        let row = WRow { bare: bare_vals(q, mut g, core)?, args: [], part: [], order: [], out: [] }
+        for w in core.wins {
+            let (a, p, o): (Vec<Value>, Vec<Value>, Vec<Value>) = ([], [], [])
+            for e in w.args { a.push(ev(q, mut g, e)?) }
+            if w.filter != NX && !ev_true(q, mut g, w.filter)? { a.push(.Blob([])) }
+            for e in w.part { p.push(ev(q, mut g, e)?) }
+            for e in w.order { o.push(ev(q, mut g, e.expr)?) }
+            row.args.push(move a)
+            row.part.push(move p)
+            row.order.push(move o)
+        }
+        st.wrows.push(move row)
+        return true
+    }
+    emit_out(q, mut g, mut st, mut sink)?
+}
+
+/// Evaluate the output columns of the current row.
+priv fn emit_out(q: Prog, mut g: Eng, mut st: CoreSt, mut sink: ESink) -> bool needs { std.sys.Fs } fails { Error } {
+    let core = q.sels[st.sel].cores[st.ci]
+    if sink.kind == SK_EXISTS && !core.distinct && sink.skip == 0 { sink.hit = true; return false }
+    if sink.kind == SK_TARGET { return target_put(q, mut g, core, mut sink)? }
+    let keys: Vec<Value> = []
+    if st.sorting {
+        for o in core.order { keys.push(ev(q, mut g, o.expr)?) }
+        // With a limit, a row that sorts past the kept ones is never read further.
+        if st.top >= 0 && st.sorted.len().to_i64() >= st.top {
+            if st.top == 0 || !(ord_rows(core.order, keys, st.sorted[st.sorted.len() - 1].keys) is .Less) { return true }
+        }
+    }
+    let vals: Vec<Value> = Vec.with_capacity(core.cols.len())
+    for o in core.cols { vals.push(ev(q, mut g, o.expr)?) }
+    if sink.kind == SK_FIRST { sink.json = g.jsub }
+    if core.distinct {
+        let k = ""
+        for i in 0..vals.len() { val_key(vals[i], ex_coll(q.nodes, core.cols[i].expr).0, mut k) }
+        if !st.seen.insert(move k) { return true }
+    }
+    if !st.sorting { return sink_put(q, mut g, mut sink, move vals)? }
+    if st.top >= 0 {
+        let (lo, hi) = (0u64, st.sorted.len())
+        while lo < hi { let m = (lo + hi) / 2; if ord_rows(core.order, keys, st.sorted[m].keys) is .Less { hi = m } else { lo = m + 1 } }
+        st.sorted.insert(lo, SRow { keys, vals }) catch { std.NotFound { .. } => fail Error.Corrupt }
+        if st.sorted.len().to_i64() > st.top { st.sorted.truncate(st.top.to_u64()) }
+        return true
+    }
+    st.sorted.push(SRow { keys, vals })
+    true
+}
+
+priv fn bare_vals(q: Prog, mut g: Eng, core: ECore) -> Vec<Value> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Value> = []
+    for b in core.bare {
+        let s = g.base + b.0.to_u64()
+        out.push(if b.1 & IDX_BIT != 0 && b.1 != ROWID && b.1 != NX { rt_idx(mut g, s, b.1 & ~IDX_BIT)? } else { rt_col(mut g, s, b.1)? })
+    }
+    let _ = q
+    out
+}
+/// Make the core's sources answer from saved values.
+priv fn bare_set(mut g: Eng, core: ECore, bare: [Value]) {
+    for s in core.locals {
+        let at = g.base + s.to_u64()
+        g.rts[at].mode = if bare.len == 0 { M_NULL } else { M_VALS }
+        g.rts[at].vals = []
+        g.rts[at].ivals = []
+        g.rts[at].json_ok = NX
+    }
+    for i in 0..bare.len {
+        let (s, k) = core.bare[i]
+        let at = g.base + s.to_u64()
+        if k == ROWID { g.rts[at].rowid = num_i64(bare[i]); continue }
+        if k & IDX_BIT != 0 {
+            let j = (k & ~IDX_BIT).to_u64()
+            while g.rts[at].ivals.len() <= j { g.rts[at].ivals.push(.Null) }
+            g.rts[at].ivals[j] = bare[i].clone()
+        } else {
+            while g.rts[at].vals.len() <= k.to_u64() { g.rts[at].vals.push(.Null) }
+            g.rts[at].vals[k] = bare[i].clone()
+        }
+    }
+}
+
+// ---- groups ----------------------------------------------------------------------------------------------
+
+priv fn group_new(core: ECore, move key: Vec<Value>) -> EGroup {
+    let accs: Vec<EAcc> = []
+    for _ in 0..core.aggs.len() { accs.push(acc_new()) }
+    EGroup { key, accs, bare: [] }
+}
+
+priv fn group_row(q: Prog, mut g: Eng, mut st: CoreSt, mut sink: ESink) -> bool needs { std.sys.Fs } fails { Error } {
+    let core = q.sels[st.sel].cores[st.ci]
+    let key: Vec<Value> = []
+    for e in core.group { key.push(ev(q, mut g, e)?) }
+    let at: u64 = 0
+    let fresh = false
+    if core.group.len() == 0 {
+        if st.groups.len() == 0 { st.groups.push(group_new(core, [])); fresh = true }
+    } else if core.ordered {
+        // Rows arrive group by group; a new key closes the last one.
+        let same = st.groups.len() != 0
+        if same { for i in 0..key.len() { if !(vcmp(key[i], st.groups[0].key[i], ex_coll(q.nodes, core.group[i]).0) is .Equal) { same = false } } }
+        if !same {
+            if st.groups.len() != 0 {
+                let done = std.mem.replace(mut st.groups[0], group_new(core, move key))
+                let saved = rows_park(mut g, core)
+                let more = group_out(q, mut g, mut st, mut done, mut sink)?
+                rows_unpark(mut g, core, move saved)
+                if !more { return false }
+            } else { st.groups.push(group_new(core, move key)) }
+            fresh = true
+        }
+    } else {
+        let k = ""
+        for i in 0..key.len() { val_key(key[i], ex_coll(q.nodes, core.group[i]).0, mut k) }
+        if st.by_key.lookup_str(k) is .Some(n) { at = n.to_u64() }
+        else {
+            at = st.groups.len()
+            st.by_key.insert(move k, at.to_u32())
+            st.groups.push(group_new(core, move key))
+            fresh = true
+        }
+    }
+    let take = fresh
+    for i in 0..core.aggs.len() {
+        let changed = acc_step(q, mut g, core.aggs[i], mut st.groups[at].accs[i])?
+        // A lone min or max also picks the row its bare columns come from.
+        if core.minmax != NX && changed { take = true }
+    }
+    if take && core.bare.len() != 0 { st.groups[at].bare = bare_vals(q, mut g, core)? }
+    if core.minmax != NX && core.ordered && core.group.len() == 0 && !(st.groups[0].accs[0].best is .Null) { return false }
+    true
+}
+
+/// Set the loops' current rows aside while a finished group is output.
+priv fn rows_park(mut g: Eng, core: ECore) -> Vec<ERt> {
+    let out: Vec<ERt> = []
+    for s in core.locals { let spare = rt_new(g.pager); out.push(std.mem.replace(mut g.rts[g.base + s.to_u64()], move spare)) }
+    out
+}
+priv fn rows_unpark(mut g: Eng, core: ECore, move saved: Vec<ERt>) {
+    let i = core.locals.len()
+    while i > 0 { i -= 1; if (try saved.pop()) is .Ok(r) { g.rts[g.base + core.locals[i].to_u64()] = move r } }
+}
+
+priv fn group_out(q: Prog, mut g: Eng, mut st: CoreSt, mut x: EGroup, mut sink: ESink) -> bool needs { std.sys.Fs } fails { Error } {
+    let core = q.sels[st.sel].cores[st.ci]
+    bare_set(mut g, core, x.bare)
+    if core.agg_src != NX {
+        let vals: Vec<Value> = []
+        let marks: Vec<Value> = []
+        for i in 0..core.aggs.len() { vals.push(acc_done(mut g, core.aggs[i].f, mut x.accs[i])?); marks.push(val_bool(core.aggs[i].f == AG_JARRAY || core.aggs[i].f == AG_JOBJECT)) }
+        let at = g.base + core.agg_src.to_u64()
+        g.rts[at].mode = M_VALS
+        g.rts[at].vals = move vals
+        g.rts[at].ivals = move marks
+    }
+    if core.having != NX && !ev_true(q, mut g, core.having)? { return true }
+    emit_out(q, mut g, mut st, mut sink)?
+}
+
+/// Feed one row to an aggregate; true when min or max took it.
+priv fn acc_step(q: Prog, mut g: Eng, a: EAgg, mut acc: EAcc) -> bool needs { std.sys.Fs } fails { Error } {
+    if a.filter != NX && !ev_true(q, mut g, a.filter)? { return false }
+    if a.args.len() == 0 { acc.n += 1; return false }
+    // COUNT(column) needs only the null test.
+    g.jsub = false
+    let v = ev(q, mut g, a.args[0])?
+    let json = g.jsub
+    let second: Value = if a.args.len() > 1 { g.jsub = false; ev(q, mut g, a.args[1])? } else { .Null }
+    if a.distinct {
+        if v is .Null && a.f != AG_JARRAY { return false }
+        let k = ""
+        val_key(v, a.coll, mut k)
+        if !acc.seen.insert(move k) { return false }
+    }
+    acc_add(mut g, a.f, v, second, a.args.len() > 1, json, a.coll, mut acc)?
+}
+priv fn acc_add(mut g: Eng, f: u8, v: Value, second: Value, two: bool, json: bool, coll: Collation, mut acc: EAcc) -> bool fails { Error } {
+    if f == AG_JARRAY {
+        acc.text.push_byte(if acc.n == 0 { '[' } else { ',' })
+        acc.n += 1
+        js_put(v, json, mut acc.text)?
+        return false
+    }
+    if f == AG_JOBJECT {
+        if v is .Null { return false }
+        acc.text.push_byte(if acc.n == 0 { '{' } else { ',' })
+        acc.n += 1
+        js_quote(val_text(v), mut acc.text)
+        acc.text.push_byte(':')
+        js_put(second, g.jsub, mut acc.text)?
+        return false
+    }
+    if v is .Null { return false }
+    acc.n += 1
+    match f {
+        AG_COUNT => false,
+        AG_MIN | AG_MAX => {
+            let better = if acc.best is .Null { true } else { let o = vcmp(v, acc.best, coll); if f == AG_MIN { o is .Less } else { o is .Greater } }
+            if better { acc.best = v.clone() }
+            better
+        }
+        AG_CONCAT => {
+            if acc.n > 1 { acc.text.push_str(if two { val_text(second) } else { "," }) }
+            acc.text.push_str(val_text(v))
+            false
+        }
+        _ => {
+            let x = num_of(v)
+            if x is .Int(i) && !acc.real {
+                match add_i(acc.i, i) { .Some(n) => acc.i = n, .None => acc.over = true }
+            }
+            if !(x is .Int(_)) { acc.real = true }
+            // Kahan-Babuska-Neumaier, as SQLite sums reals.
+            let r = num_f64(x)
+            let s = acc.f + r
+            let (big, small) = if (if acc.f < 0.0 { 0.0 - acc.f } else { acc.f }) > (if r < 0.0 { 0.0 - r } else { r }) { (acc.f, r) } else { (r, acc.f) }
+            acc.c += (big - s) + small
+            acc.f = s
+            false
+        }
+    }
+}
+priv fn acc_done(mut g: Eng, f: u8, mut acc: EAcc) -> Value fails { Error } {
+    match f {
+        AG_COUNT => .Int(acc.n),
+        AG_MIN | AG_MAX => acc.best.clone(),
+        AG_CONCAT => if acc.n == 0 { .Null } else { .Text(std.text.from_utf8_slice(acc.text) ?? "") },
+        AG_JARRAY => if acc.n == 0 { .Text("[]") } else { let t = std.text.from_utf8_slice(acc.text) ?? ""; t.push("]"); .Text(t) },
+        AG_JOBJECT => if acc.n == 0 { .Text("{}") } else { let t = std.text.from_utf8_slice(acc.text) ?? ""; t.push("}"); .Text(t) },
+        AG_AVG => if acc.n == 0 { .Null } else { .Real((acc.f + acc.c) / acc.n.to_f64()) },
+        AG_TOTAL => .Real(acc.f + acc.c),
+        _ => {
+            if acc.n == 0 { return .Null }
+            if acc.real { return .Real(acc.f + acc.c) }
+            if acc.over { fail x_fail(mut g, SQ_ERROR, "integer overflow") }
+            .Int(acc.i)
+        }
+    }
+}
+
+// ---- windows ---------------------------------------------------------------------------------------------
+
+priv fn run_windows(q: Prog, mut g: Eng, mut st: CoreSt, mut sink: ESink) -> bool needs { std.sys.Fs } fails { Error } {
+    let core = q.sels[st.sel].cores[st.ci]
+    let rows = std.mem.take(mut st.wrows)
+    let order: Vec<u32> = [i.to_u32() for i in 0..rows.len()]
+    for w in 0..core.wins.len() {
+        let win = core.wins[w]
+        if win.part.len() != 0 || win.order.len() != 0 {
+            order.sort_by { a, b => {
+                let p = rows_cmp(rows[a].part[w], rows[b].part[w])
+                if p is .Equal { ord_rows(win.order, rows[a].order[w], rows[b].order[w]) } else { p }
+            } }
+        }
+        let from: u64 = 0
+        while from < order.len() {
+            let to = from + 1
+            while to < order.len() && rows_cmp(rows[order[from]].part[w], rows[order[to]].part[w]) is .Equal { to += 1 }
+            window_part(mut g, win, w, order[from..to], mut rows)?
+            from = to
+        }
+    }
+    let at = g.base + core.win_src.to_u64()
+    for i in order {
+        bare_set(mut g, core, rows[i].bare)
+        g.rts[at].mode = M_VALS
+        g.rts[at].vals = rows[i].out.clone()
+        g.rts[at].ivals = []
+        if !emit_out(q, mut g, mut st, mut sink)? { return st.sorting }
+    }
+    true
+}
+
+priv fn window_part(mut g: Eng, win: EWin, w: u64, part: [u32], mut rows: Vec<WRow>) fails { Error } {
+    let acc = acc_new()
+    let (rank, dense) = (1i64, 0i64)
+    let i: u64 = 0
+    while i < part.len {
+        // Peers share an order key; a RANGE frame ends at the last of them.
+        let e = i + 1
+        while e < part.len && !win.rows && win.order.len() != 0 && ord_rows(win.order, rows[part[i]].order[w], rows[part[e]].order[w]) is .Equal { e += 1 }
+        dense += 1
+        rank = i.to_i64() + 1
+        if win.whole || win.order.len() == 0 && !win.rows { e = part.len }
+        if win.f < WN_ROWNUM {
+            for k in i..e {
+                let a = rows[part[k]].args[w]
+                if a.len() > win.args.len() { continue }
+                if a.len() == 0 { acc.n += 1; continue }
+                let _ = acc_add(mut g, win.f, a[0], if a.len() > 1 { a[1].clone() } else { Value.Null }, a.len() > 1, false, .Binary, mut acc)?
+            }
+        }
+        for k in i..e {
+            let v: Value = match win.f {
+                WN_ROWNUM => .Int(k.to_i64() + 1),
+                WN_RANK => .Int(rank), WN_DENSE => .Int(dense),
+                WN_LAG | WN_LEAD => {
+                    let a = rows[part[k]].args[w]
+                    let d = if a.len() > 1 { num_i64(a[1]) } else { 1 }
+                    let to = if win.f == WN_LAG { k.to_i64() - d } else { k.to_i64() + d }
+                    if to < 0 || to >= part.len.to_i64() { if a.len() > 2 { a[2].clone() } else { .Null } } else { rows[part[to.to_u64()]].args[w][0].clone() }
+                }
+                WN_FIRST => rows[part[0]].args[w][0].clone(),
+                WN_LAST => rows[part[e - 1]].args[w][0].clone(),
+                f => acc_done(mut g, f, mut acc)?,
+            }
+            rows[part[k]].out.push(move v)
+        }
+        i = e
+    }
+}
+
+// ---- loops -----------------------------------------------------------------------------------------------
+
+/// Run loop l of the core for the current outer rows.
+priv fn run_level(q: Prog, mut g: Eng, mut st: CoreSt, l: u64, mut sink: ESink) -> bool needs { std.sys.Fs } fails { Error } {
+    let core = q.sels[st.sel].cores[st.ci]
+    if l == core.steps.len() { return level_done(q, mut g, mut st, mut sink)? }
+    let step = core.steps[l]
+    let s = g.base + step.src.to_u64()
+    let kind = q.srcs[step.src].kind
+    let matched = false
+    let more = match step.path {
+        .Rows | .Hash => run_rows(q, mut g, mut st, l, step, s, kind, mut matched, mut sink)?,
+        .Fts => run_fts(q, mut g, mut st, l, step, s, mut matched, mut sink)?,
+        .Rowid => {
+            g.rts[s].table = q.srcs[step.src].table
+            let vals = seek_values(q, mut g, step.eq[0], step.rev)?
+            let go = true
+            for x in vals {
+                let v = x.clone()
+                apply_aff(mut v, .Integer)
+                let .Int(id) = v else { continue }
+                g.rts[s].mode = M_ROW
+                let there = if kind is .Fts { fts_row(mut g, s, id)? } else { row_find(mut g, s, q.srcs[step.src].table.to_u64(), id)? }
+                if !there { continue }
+                if !row_pass(q, mut g, mut st, l, step, mut matched, mut sink)? { go = false; break }
+            }
+            go
+        }
+        _ => {
+            g.rts[s].table = q.srcs[step.src].table
+            if kind is .Fts { fail x_fail(mut g, SQ_ERROR, "a full scan of a search table is not supported") }
+            if step.path is .Scan && !g.cat.tables[g.rts[s].table].no_rowid { run_scan(q, mut g, mut st, l, step, s, mut matched, mut sink)? }
+            else {
+                g.rts[s].index = if step.path is .Index { step.index } else { NX }
+                let prefix: Vec<Value> = []
+                run_combo(q, mut g, mut st, l, step, s, mut prefix, mut matched, mut sink)?
+            }
+        }
+    }
+    if !more { return false }
+    if step.left && !matched {
+        g.rts[s].mode = M_NULL
+        for f in step.filter { if !ev_true(q, mut g, f)? { return true } }
+        return run_level(q, mut g, mut st, l + 1, mut sink)?
+    }
+    true
+}
+
+/// Test the current row of a level and go deeper.
+priv fn row_pass(q: Prog, mut g: Eng, mut st: CoreSt, l: u64, step: EStep, mut matched: bool, mut sink: ESink) -> bool needs { std.sys.Fs } fails { Error } {
+    for f in step.on { if !ev_true(q, mut g, f)? { return true } }
+    matched = true
+    for f in step.filter { if !ev_true(q, mut g, f)? { return true } }
+    run_level(q, mut g, mut st, l + 1, mut sink)?
+}
+
+/// The value or values one key equality stands for, in scan order.
+priv fn seek_values(q: Prog, mut g: Eng, e: ESeek, rev: bool) -> Vec<Value> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Value> = []
+    match e.kind {
+        .Eq => { let v = ev(q, mut g, e.expr)?; if !(v is .Null) { apply_aff(mut v, seek_aff(e.aff)); out.push(move v) }; return out }
+        .Null => { let v: Value = if e.expr == NX { .Null } else { ev(q, mut g, e.expr)? }; apply_aff(mut v, seek_aff(e.aff)); out.push(move v); return out }
+        .List => {
+            let .InList(_, list, _, _, _) = q.nodes[e.expr] else { return out }
+            let seen: Set<str> = Set.new()
+            for x in list {
+                let v = ev(q, mut g, x)?
+                if v is .Null { continue }
+                apply_aff(mut v, seek_aff(e.aff))
+                let k = ""
+                val_key(v, .Binary, mut k)
+                if seen.insert(move k) { out.push(move v) }
+            }
+        }
+        .Set => {
+            ev_set(q, mut g, e.expr, e.aff, .Binary)?
+            out = g.caches[g.cbase + e.expr.to_u64()].set.sorted.clone()
+        }
+    }
+    out.sort_by { a, b => if rev { vcmp(b, a, .Binary) } else { vcmp(a, b, .Binary) } }
+    out
+}
+@inline
+priv fn seek_aff(a: Affinity) -> Affinity { if a is .Integer | .Real | .Numeric { .Numeric } else { a } }
+
+/// Expand IN lists on key prefixes, then walk the matching run.
+priv fn run_combo(q: Prog, mut g: Eng, mut st: CoreSt, l: u64, step: EStep, s: u64, mut prefix: Vec<Value>, mut matched: bool, mut sink: ESink) -> bool needs { std.sys.Fs } fails { Error } {
+    let k = prefix.len()
+    if k == step.eq.len() { return run_range(q, mut g, mut st, l, step, s, prefix, mut matched, mut sink)? }
+    for v in seek_values(q, mut g, step.eq[k], step.rev)? {
+        prefix.push(v.clone())
+        let more = run_combo(q, mut g, mut st, l, step, s, mut prefix, mut matched, mut sink)?
+        prefix.truncate(k)
+        if !more { return false }
+    }
+    true
+}
+
+/// Walk index (or clustered table) entries that share a prefix, within the range.
+priv fn run_range(q: Prog, mut g: Eng, mut st: CoreSt, l: u64, step: EStep, s: u64, prefix: [Value], mut matched: bool, mut sink: ESink) -> bool needs { std.sys.Fs } fails { Error } {
+    let ti = g.rts[s].table.to_u64()
+    let ii = g.rts[s].index
+    let k = prefix.len
+    let key: EKey = {
+        let keys: [EKey] = if ii == NX { g.cat.tables[ti].pk } else { g.cat.tables[ti].indexes[ii].keys }
+        if k < keys.len { keys[k] } else { EKey { col: NX, expr: NX, coll: .Binary, desc: false } }
+    }
+    let ranged = step.lo != NX || step.hi != NX
+    let (lo, hi): (Option<Value>, Option<Value>) = (.None, .None)
+    if step.lo != NX {
+        let v = ev(q, mut g, step.lo)?
+        if step.range_aff is .Blob { v = .Text(glob_prefix(val_text(v))) }
+        if v is .Null { return true }
+        apply_aff(mut v, seek_aff(step.range_aff))
+        lo = .Some(v)
+    }
+    if step.hi != NX {
+        let v = ev(q, mut g, step.hi)?
+        if v is .Null { return true }
+        apply_aff(mut v, seek_aff(step.range_aff))
+        hi = .Some(v)
+    }
+    // A GLOB prefix stops at the first text that no longer starts with it.
+    let glob = step.range_aff is .Blob && lo is .Some(_)
+    // Walking with ascending values starts at lo and stops at hi, else the reverse.
+    let rising = step.rev == key.desc
+    let start: Option<Value> = if rising { lo.clone() } else { hi.clone() }
+    let start_open = if rising { step.lo_open } else { step.hi_open }
+    let pre = std.bytes.Bytes.new()
+    rec_encode(prefix, mut pre)
+    let from: Vec<Value> = []
+    for v in prefix { from.push(v.clone()) }
+    let bound: BoundKind = .Lower
+    let terms = k
+    if start is .Some(v) { from.push(v.clone()); terms += 1; if start_open { bound = .Upper } }
+    else if ranged && rising { from.push(.Null); terms += 1; bound = .Upper }
+    let rec = std.bytes.Bytes.new()
+    rec_encode(from, mut rec)
+    let dir: Direction = if step.rev { .Desc } else { .Asc }
+    let pos: Option<Place> = {
+        if ii == NX {
+            g.rts[s].cur = open_cursor(g.pager, g.cat.tables[ti].spec, .Current, dir)
+            if terms == 0 { first(mut g.pager, g.cat.tables[ti].spec, mut g.rts[s].cur)? } else { seek(mut g.pager, g.cat.tables[ti].spec, mut g.rts[s].cur, .Record(rec, terms.to_u32()), bound, mut g.dec)? }
+        } else {
+            g.rts[s].cur = open_cursor(g.pager, g.cat.tables[ti].indexes[ii].spec, .Current, dir)
+            if terms == 0 { first(mut g.pager, g.cat.tables[ti].indexes[ii].spec, mut g.rts[s].cur)? } else { seek(mut g.pager, g.cat.tables[ti].indexes[ii].spec, mut g.rts[s].cur, .Record(rec, terms.to_u32()), bound, mut g.dec)? }
+        }
+    }
+    while pos is .Some(at) {
+        // The entry's own bytes: a clustered table's are the row itself.
+        if ii == NX {
+            let _ = cur_load(mut g.pager, g.cat.tables[ti].spec, at, true, mut g.rts[s].row, mut g.rts[s].pay, mut g.rts[s].full)?
+            row_loaded(mut g.rts[s], 0)
+            g.rts[s].mode = M_ROW
+            if k != 0 && !(compare_split(g.cat.tables[ti].spec, g.rts[s].row, pre, k.to_u32(), mut g.dec.left, mut g.dec.right)? is .Equal) { break }
+            hdr_parse(g.rts[s].row, mut g.rts[s].hdr)?
+        } else {
+            let pay = g.rts[s].pay
+            let full = true
+            let _ = cur_load(mut g.pager, g.cat.tables[ti].indexes[ii].spec, at, true, mut g.rts[s].idx, mut pay, mut full)?
+            if k != 0 && !(compare_split(g.cat.tables[ti].indexes[ii].spec, g.rts[s].idx, pre, k.to_u32(), mut g.dec.left, mut g.dec.right)? is .Equal) { break }
+            hdr_parse(g.rts[s].idx, mut g.rts[s].ihdr)?
+            g.rts[s].mode = M_INDEX
+            g.rts[s].row_ok = false
+            g.rts[s].json_ok = NX
+            if !g.cat.tables[ti].no_rowid {
+                let h = g.rts[s].ihdr
+                let n = h.types.len()
+                if n == 0 { fail Error.Corrupt }
+                g.rts[s].rowid = num_i64(hdr_value(g.rts[s].idx, h.types[n - 1], h.offs[n - 1])?)
+            }
+        }
+        if ranged {
+            let v = if ii == NX { hdr_value(g.rts[s].row, g.rts[s].hdr.types[k], g.rts[s].hdr.offs[k])? } else { hdr_value(g.rts[s].idx, g.rts[s].ihdr.types[k], g.rts[s].ihdr.offs[k])? }
+            if v is .Null { break }
+            if glob && v is .Text(t) && lo is .Some(.Text(p)) && !t.starts_with(p) { break }
+            let stop: Option<Value> = if rising { hi.clone() } else { lo.clone() }
+            if !glob && stop is .Some(b) {
+                let o = vcmp(v, b, key.coll)
+                let past = if rising { if step.hi_open { !(o is .Less) } else { o is .Greater } } else if step.lo_open { !(o is .Greater) } else { o is .Less }
+                if past { break }
+            }
+        }
+        if !row_pass(q, mut g, mut st, l, step, mut matched, mut sink)? { return false }
+        pos = cur_next(mut g, s, ti, ii)?
+    }
+    true
+}
+
+/// Step a cursor; after a write moved the tree, find the place again by key.
+priv fn cur_next(mut g: Eng, s: u64, ti: u64, ii: u32) -> Option<Place> needs { std.sys.Fs } fails { Error } {
+    let stale = g.rts[s].cur.revision != g.pager.mutation || g.rts[s].cur.schema != g.pager.schema_epoch
+    if ii == NX && !g.cat.tables[ti].no_rowid {
+        if stale { return seek(mut g.pager, g.cat.tables[ti].spec, mut g.rts[s].cur, .Rowid(g.rts[s].rowid), if g.rts[s].cur.direction is .Desc { .Lower } else { .Upper }, mut g.dec)? }
+        return advance(mut g.pager, g.cat.tables[ti].spec, mut g.rts[s].cur, mut g.dec)?
+    }
+    if stale {
+        let rec = std.bytes.Bytes.new()
+        rec.push_bytes(if ii == NX { g.rts[s].row.view_of() } else { g.rts[s].idx.view_of() })
+        let spec = if ii == NX { g.cat.tables[ti].spec } else { g.cat.tables[ti].indexes[ii].spec }
+        // Past the current key in either direction.
+        return seek(mut g.pager, spec, mut g.rts[s].cur, .Record(rec, spec.order.len().to_u32()), .Upper, mut g.dec)?
+    }
+    if ii == NX { advance(mut g.pager, g.cat.tables[ti].spec, mut g.rts[s].cur, mut g.dec)? } else { advance(mut g.pager, g.cat.tables[ti].indexes[ii].spec, mut g.rts[s].cur, mut g.dec)? }
+}
+
+/// Walk a rowid table, whole or between rowid bounds.
+priv fn run_scan(q: Prog, mut g: Eng, mut st: CoreSt, l: u64, step: EStep, s: u64, mut matched: bool, mut sink: ESink) -> bool needs { std.sys.Fs } fails { Error } {
+    let ti = g.rts[s].table.to_u64()
+    let (lo, hi) = (std.i64.MIN, std.i64.MAX)
+    if step.lo != NX {
+        let v = ev(q, mut g, step.lo)?
+        let .Some(n) = rowid_bound(v, true, step.lo_open) else { return true }
+        lo = n
+    }
+    if step.hi != NX {
+        let v = ev(q, mut g, step.hi)?
+        let .Some(n) = rowid_bound(v, false, step.hi_open) else { return true }
+        hi = n
+    }
+    if lo > hi { return true }
+    g.rts[s].cur = open_cursor(g.pager, g.cat.tables[ti].spec, .Current, if step.rev { .Desc } else { .Asc })
+    let pos = seek(mut g.pager, g.cat.tables[ti].spec, mut g.rts[s].cur, .Rowid(if step.rev { hi } else { lo }), if step.rev { .Upper } else { .Lower }, mut g.dec)?
+    if step.rev && hi != std.i64.MAX {
+        // A descending Upper bound is strict; include hi itself.
+        pos = seek(mut g.pager, g.cat.tables[ti].spec, mut g.rts[s].cur, .Rowid(hi), .Lower, mut g.dec)?
+    }
+    while pos is .Some(at) {
+        let id = cur_load(mut g.pager, g.cat.tables[ti].spec, at, false, mut g.rts[s].row, mut g.rts[s].pay, mut g.rts[s].full)?
+        if id > hi || id < lo { break }
+        row_loaded(mut g.rts[s], id)
+        g.rts[s].mode = M_ROW
+        if !row_pass(q, mut g, mut st, l, step, mut matched, mut sink)? { return false }
+        pos = cur_next(mut g, s, ti, NX)?
+    }
+    true
+}
+/// The first (or last) integer inside a bound; .None when nothing can be.
+priv fn rowid_bound(v: Value, low: bool, open: bool) -> Option<i64> {
+    let x = v.clone()
+    apply_aff(mut x, .Numeric)
+    match x {
+        .Null => .None,
+        .Int(i) => if !open { .Some(i) } else if low { if i == std.i64.MAX { .None } else { .Some(i + 1) } } else if i == std.i64.MIN { .None } else { .Some(i - 1) },
+        .Real(f) => {
+            if f >= 9.2e18 { return if low { .None } else { .Some(std.i64.MAX) } }
+            if f <= -9.2e18 { return if low { .Some(std.i64.MIN) } else { .None } }
+            let t = real_to_i64_trunc(f)
+            if low { .Some(if t.to_f64() < f { t + 1 } else { t }) } else { .Some(if t.to_f64() > f { t - 1 } else { t }) }
+        }
+        // Text and blobs sort after every number.
+        _ => if low { .None } else { .Some(std.i64.MAX) },
+    }
+}
+
+/// Materialized sources: subqueries, table functions, recursion rows.
+priv fn run_rows(q: Prog, mut g: Eng, mut st: CoreSt, l: u64, step: EStep, s: u64, kind: ESrcKind, mut matched: bool, mut sink: ESink) -> bool needs { std.sys.Fs } fails { Error } {
+    let src = q.srcs[step.src]
+    if kind is .Recur | .Row { return row_pass(q, mut g, mut st, l, step, mut matched, mut sink)? }
+    if kind is .Rows {
+        if !g.rts[s].filled {
+            let into = sink_new(SK_ROWS)
+            let _ = run_sel(q, mut g, src.sel, mut into)?
+            g.rts[s].rows = move into.rows
+            g.rts[s].filled = true
+            g.rts[s].hashed = false
+        }
+    } else {
+        // Arguments can change with every outer row.
+        g.rts[s].rows = table_function(q, mut g, src, kind)?
+    }
+    g.rts[s].mode = M_VALS
+    g.rts[s].rowid = 0
+    if step.path is .Hash {
+        if !g.rts[s].hashed {
+            let map: Map<str, Vec<u32>> = Map.new()
+            for i in 0..g.rts[s].rows.len() {
+                let v = g.rts[s].rows[i][step.hash_col].clone()
+                if v is .Null { continue }
+                apply_aff(mut v, seek_aff(step.eq[0].aff))
+                let k = ""
+                val_key(v, .Binary, mut k)
+                let list = map.lookup_str(k) ?? []
+                list.push(i.to_u32())
+                map.insert(move k, move list)
+            }
+            g.rts[s].hash = move map
+            g.rts[s].hashed = true
+        }
+        let v = ev(q, mut g, step.eq[0].expr)?
+        if v is .Null { return true }
+        apply_aff(mut v, seek_aff(step.eq[0].aff))
+        let k = ""
+        val_key(v, .Binary, mut k)
+        let hits = g.rts[s].hash.lookup_str(k) ?? []
+        for i in hits {
+            g.rts[s].vals = g.rts[s].rows[i].clone()
+            g.rts[s].json_ok = NX
+            if !row_pass(q, mut g, mut st, l, step, mut matched, mut sink)? { return false }
+        }
+        return true
+    }
+    let n = g.rts[s].rows.len()
+    for i in 0..n {
+        g.rts[s].vals = g.rts[s].rows[i].clone()
+        g.rts[s].json_ok = NX
+        if !row_pass(q, mut g, mut st, l, step, mut matched, mut sink)? { return false }
+    }
+    true
+}
+
+priv fn table_function(q: Prog, mut g: Eng, src: ESrc, kind: ESrcKind) -> Vec<Vec<Value>> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Vec<Value>> = []
+    if src.args.len() == 0 { return out }
+    if kind is .TableInfo {
+        let name = val_text(ev(q, mut g, src.args[0])?)
+        return table_info(g.cat, name)
+    }
+    let hold = ""
+    let how = js_arg(q, mut g, src.args[0], mut hold)?
+    if how == 0 { return out }
+    let path = if src.args.len() > 1 { let p = ev(q, mut g, src.args[1])?; if p is .Null { return out }; val_text(p) } else { "$" }
+    let ok = { let t = js_bytes(q, g, src.args[0], how, hold); js_rows(t, path, kind is .Tree, src.used, mut out) }
+    if !ok { fail bad_path(mut g, path) }
+    out
+}
+
+/// PRAGMA table_info rows.
+priv fn table_info(cat: ECat, name: str) -> Vec<Vec<Value>> {
+    let out: Vec<Vec<Value>> = []
+    let .Some(ti) = cat_find(cat, name) else { return out }
+    let t = cat.tables[ti]
+    let n = if t.fts { t.cols.len() - 2 } else { t.cols.len() }
+    for i in 0..n {
+        let c = t.cols[i]
+        out.push([.Int(i.to_i64()), .Text(c.name.clone()), .Text(c.decl.clone()), val_bool(c.notnull), if c.dflt == NX { .Null } else { .Text(c.dflt_text.clone()) }, .Int(c.pk.to_i64())])
+    }
+    out
+}

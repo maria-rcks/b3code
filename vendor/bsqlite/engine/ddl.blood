@@ -1,0 +1,674 @@
+namespace bsqlite
+
+// Schema changes. sqlite_schema text is kept byte for byte as SQLite would
+// store it, so either engine can read what the other wrote.
+
+/// A new empty b-tree; auto-vacuum files keep roots packed at the front.
+priv fn new_root(mut g: Eng, index: bool) -> u32 needs { std.sys.Fs } fails { Error } {
+    let ty = if index { PAGE_LEAF_INDEX } else { PAGE_LEAF_TABLE }
+    if av_on(g.pager) { return av_new_root(mut g.pager, ty)?.raw }
+    ss_new_root(mut g.pager, TreeId { raw: 0 }, ty)?.raw
+}
+
+/// Append a sqlite_schema row.
+priv fn schema_add(mut g: Eng, kind: str, name: str, table: str, root: u32, sql: Option<str>) -> i64 needs { std.sys.Fs } fails { Error } {
+    let spec = schema_tree()
+    let id = (tr_max_rowid(mut g.pager, spec)? ?? 0) + 1
+    let rec = std.bytes.Bytes.new()
+    rec_encode([.Text(kind.clone()), .Text(name.clone()), .Text(table.clone()), .Int(root.to_i64()), match sql { .Some(s) => .Text(s.clone()), .None => .Null }], mut rec)
+    change_cell(mut g.pager, spec, .Add(.Rowid(id), rec), mut g.tree)?
+    id
+}
+priv fn schema_put(mut g: Eng, o: EObject) needs { std.sys.Fs } fails { Error } {
+    let rec = std.bytes.Bytes.new()
+    rec_encode([.Text(o.kind.clone()), .Text(o.name.clone()), .Text(o.table.clone()), .Int(o.root.to_i64()), if o.has_sql { .Text(o.sql.clone()) } else { .Null }], mut rec)
+    change_cell(mut g.pager, schema_tree(), .Replace(.Rowid(o.rowid), rec), mut g.tree)?
+}
+priv fn schema_drop(mut g: Eng, rowid: i64) needs { std.sys.Fs } fails { Error } { change_cell(mut g.pager, schema_tree(), .Remove(.Rowid(rowid)), mut g.tree)? }
+
+/// Read the schema back after a change, inside the same transaction.
+priv fn schema_reload(mut g: Eng) needs { std.sys.Fs } fails { Error } {
+    ss_bump_cookie(mut g.pager)?
+    let msg = ""
+    let serial = g.cat.serial + 1
+    match move (try cat_load(mut g.pager, serial, mut msg)) {
+        .Ok(cat) => { g.cat = move cat; g.triggers = []; g.aux = [] }
+        .Err(e) => { g.msg = msg; g.code = 1; fail e }
+    }
+}
+
+/// Free every page of a tree but its root, which is left empty.
+priv fn tree_clear(mut p: Pager, spec: TreeSpec) needs { std.sys.Fs } fails { Error } {
+    let n = tr_node(mut p, spec, .Current, spec.root)?
+    tree_free_below(mut p, spec, spec.root, 0)?
+    let _ = n
+    let u = p.pool.geometry.usable
+    let low = page_header_off(spec.root.raw)
+    let leaf = std.bytes.Bytes.zeroed(12)
+    leaf.set(0, if node_table_tree(spec.kind) { PAGE_LEAF_TABLE } else { PAGE_LEAF_INDEX })
+    if u != 65536 { leaf.put_u16_le(5, u.to_u16().swap_bytes()) }
+    sp_write(mut p, spec.root, .Existing, .Replace(low.to_u32(), leaf))?
+}
+priv fn tree_free_below(mut p: Pager, spec: TreeSpec, id: PageId, depth: u64) needs { std.sys.Fs } fails { Error } {
+    if depth > MAX_BTREE_DEPTH { fail Error.Corrupt }
+    let links: Vec<(u32, u8, u32)> = []
+    let chains: Vec<(PageId, u64)> = []
+    let n = tr_node(mut p, spec, .Current, id)?
+    for i in 0..n.count {
+        let (cell, data) = tr_cell(mut p, .Current, id, n, i)?
+        if cell.left is .Some(c) { links.push((c.raw, 0, 0)) }
+        if data is .Some(d) && d.first is .Some(o) { chains.push((o, d.total - d.local.to_u64())) }
+    }
+    if n.right is .Some(r) { links.push((r.raw, 0, 0)) }
+    for c in chains { free_chain(mut p, Chain { first: c.0, bytes: c.1 })? }
+    for l in links {
+        let child = PageId { raw: l.0 }
+        tree_free_below(mut p, spec, child, depth + 1)?
+        free_page(mut p, sp_detach(child, .FreeTrunk))?
+    }
+}
+
+/// Drop a tree and tell the schema when another root took its place.
+priv fn tree_drop(mut g: Eng, root: u32, index: bool, mut pending: Vec<u32>) needs { std.sys.Fs } fails { Error } {
+    tree_clear(mut g.pager, spec_of(root, if index { .Secondary(IndexId { raw: 0 }) } else { .Rowids(TableId { raw: 0 }) }, [], 1))?
+    if !av_on(g.pager) { free_page(mut g.pager, sp_detach(PageId { raw: root }, .FreeTrunk))?; return }
+    let moved = av_drop_root(mut g.pager, root)?
+    if moved == 0 { return }
+    for i in 0..g.cat.objects.len() {
+        if g.cat.objects[i].root != moved { continue }
+        g.cat.objects[i].root = root
+        let o = g.cat.objects[i].clone()
+        if !has(pending, moved) { schema_put(mut g, o)? }
+    }
+    for x in mut pending { if x == moved { x = root } }
+}
+
+/// The text SQLite stores: from the object's name to `end`, after its own opening words.
+priv fn stored_sql(c: Cx, head: str, name_at: u64, end: u64) -> str {
+    let sql: [u8] = c.sql
+    let s = head.clone()
+    s.push(std.text.from_utf8_slice(sql[c.toks[name_at].off..end]) ?? "")
+    s
+}
+/// Where a statement's text ends: at its semicolon, else at the very end.
+priv fn text_end(c: Cx) -> u64 { if cx_punct(c, 0, ";") { cx_peek(c, 0).off } else { c.sql.len() } }
+
+priv fn name_free(mut g: Eng, name: str, quiet: bool, what: str) -> bool fails { Error } {
+    if name.starts_with("sqlite_") { fail x_fail(mut g, 1, "object name reserved for internal use: $name") }
+    for o in g.cat.objects {
+        if o.kind != "trigger" && name_eq(o.name, name) {
+            if quiet { return false }
+            fail x_fail(mut g, 1, if what == "index" && o.kind == "index" { "index $name already exists" } else if o.kind == "table" { if what == "index" { "there is already a table named $name" } else { "table $name already exists" } } else { "there is already an index named $name" })
+        }
+    }
+    true
+}
+
+priv fn if_not_exists(mut c: Cx) -> bool fails { Error } {
+    if !cx_eat(mut c, "IF") { return false }
+    cx_need(mut c, "NOT")?
+    cx_need(mut c, "EXISTS")?
+    true
+}
+priv fn if_exists(mut c: Cx) -> bool fails { Error } {
+    if !cx_eat(mut c, "IF") { return false }
+    cx_need(mut c, "EXISTS")?
+    true
+}
+
+priv fn ddl_create(mut g: Eng, mut c: Cx) needs { std.sys.Fs } fails { Error } {
+    cx_need(mut c, "CREATE")?
+    if cx_is(c, "TEMP") || cx_is(c, "TEMPORARY") { fail cx_error(mut c, "temporary objects are not supported") }
+    if cx_is(c, "VIEW") { fail cx_error(mut c, "views are not supported") }
+    ss_format_schema(mut g.pager)?
+    let db = ""
+    if cx_eat(mut c, "TABLE") {
+        let quiet = if_not_exists(mut c)?
+        let at = if cx_punct(c, 1, ".") { c.at + 2 } else { c.at }
+        let name = cx_table_name(mut c, mut db)?
+        if !name_free(mut g, name, quiet, "table")? { return }
+        if cx_is(c, "AS") { fail cx_error(mut c, "CREATE TABLE AS is not supported") }
+        cx_skip_parens(mut c)?
+        // With options the text runs to the end of the statement, else to its closing parenthesis.
+        let end = if cx_is(c, "WITHOUT") || cx_is(c, "STRICT") { while !cx_punct(c, 0, ";") && cx_peek(c, 0).kind != TK_END { c.at += 1 }; text_end(c) } else { tok_after(c.toks[c.at - 1]) }
+        cx_end(mut c)?
+        let sql = stored_sql(c, "CREATE TABLE ", at, end)
+        let probe = EObject { kind: "table", name: name.clone(), table: name.clone(), root: 0, sql: sql.clone(), has_sql: true, rowid: 0 }
+        let msg = ""
+        let t = cat_table(probe, mut msg) catch { e => { g.msg = msg; g.code = 1; fail e } }
+        for i in 0..t.cols.len() { for j in 0..i { if name_eq(t.cols[i].name, t.cols[j].name) { fail x_fail(mut g, 1, "duplicate column name: ${t.cols[i].name}") } } }
+        let root = new_root(mut g, t.no_rowid)?
+        let _ = schema_add(mut g, "table", name, name, root, .Some(sql))?
+        for ix in t.indexes { let r = new_root(mut g, true)?; let _ = schema_add(mut g, "index", ix.name, name, r, .None)? }
+        if t.autoinc && cat_find(g.cat, "sqlite_sequence") is .None {
+            let r = new_root(mut g, false)?
+            let _ = schema_add(mut g, "table", "sqlite_sequence", "sqlite_sequence", r, .Some("CREATE TABLE sqlite_sequence(name,seq)"))?
+        }
+        schema_reload(mut g)?
+        return
+    }
+    let unique = cx_eat(mut c, "UNIQUE")
+    if cx_eat(mut c, "INDEX") {
+        let quiet = if_not_exists(mut c)?
+        let at = if cx_punct(c, 1, ".") { c.at + 2 } else { c.at }
+        let name = cx_table_name(mut c, mut db)?
+        if !name_free(mut g, name, quiet, "index")? { return }
+        cx_need(mut c, "ON")?
+        let table = cx_ident(mut c)?
+        let .Some(ti) = cat_find(g.cat, table) else { fail x_fail(mut g, 1, "no such table: main.$table") }
+        while !cx_punct(c, 0, ";") && cx_peek(c, 0).kind != TK_END { c.at += 1 }
+        let sql = stored_sql(c, if unique { "CREATE UNIQUE INDEX " } else { "CREATE INDEX " }, at, text_end(c))
+        cx_end(mut c)?
+        let root = new_root(mut g, true)?
+        let real = g.cat.tables[ti].name.clone()
+        let _ = schema_add(mut g, "index", name, real, root, .Some(sql))?
+        schema_reload(mut g)?
+        let .Some((t2, ii)) = cat_index_owner(g.cat, name) else { fail Error.Corrupt }
+        index_fill(mut g, t2, ii)?
+        return
+    }
+    if cx_is(c, "TRIGGER") {
+        c.at += 1
+        let quiet = if_not_exists(mut c)?
+        let at = if cx_punct(c, 1, ".") { c.at + 2 } else { c.at }
+        let name = cx_table_name(mut c, mut db)?
+        for o in g.cat.objects { if o.kind == "trigger" && name_eq(o.name, name) { if quiet { return }; fail x_fail(mut g, 1, "trigger $name already exists") } }
+        let last = c.toks.len()
+        while last > at && tok_punct(c.sql, c.toks[last - 1], ';') { last -= 1 }
+        if last == 0 || !tok_is(c.sql, c.toks[last - 1], "END") { c.at = last; fail cx_syntax(mut c) }
+        let sql = stored_sql(c, "CREATE TRIGGER ", at, tok_after(c.toks[last - 1]))
+        let x = cx_new(sql)?
+        let t = trig_head(mut x) catch { e => { g.msg = x.msg.clone(); g.code = 1; fail e } }
+        let .Some(ti) = cat_find(g.cat, t.table) else { fail x_fail(mut g, 1, "no such table: main.${t.table}") }
+        let real = g.cat.tables[ti].name.clone()
+        let _ = schema_add(mut g, "trigger", name, real, 0, .Some(sql))?
+        schema_reload(mut g)?
+        // Compile it now, so a bad body fails here and not at the first write.
+        for k in 0..g.cat.triggers.len() { if name_eq(g.cat.triggers[k].name, name) { let p = trig_compile(mut g, k)?; g.triggers.push(move p) } }
+        return
+    }
+    if cx_eat(mut c, "VIRTUAL") {
+        cx_need(mut c, "TABLE")?
+        let quiet = if_not_exists(mut c)?
+        let at = c.at
+        let name = cx_table_name(mut c, mut db)?
+        if !name_free(mut g, name, quiet, "table")? { return }
+        while !cx_punct(c, 0, ";") && cx_peek(c, 0).kind != TK_END { c.at += 1 }
+        let sql = stored_sql(c, "CREATE VIRTUAL TABLE ", at, tok_after(c.toks[c.at - 1]))
+        cx_end(mut c)?
+        fts_create(mut g, name, sql)?
+        return
+    }
+    fail cx_syntax(mut c)
+}
+
+/// Fill a new index from its table, in sorted batches.
+priv fn index_fill(mut g: Eng, ti: u64, ii: u64) needs { std.sys.Fs } fails { Error } {
+    let f = frame_push(mut g, 1, 0)
+    let s = g.base
+    g.rts[s].table = ti.to_u32()
+    g.rts[s].mode = M_ROW
+    let rules = rules_take(mut g, ti)
+    let unique = g.cat.tables[ti].indexes[ii].unique
+    let done = try {
+        let batch: Vec<std.bytes.Bytes> = []
+        let bytes: u64 = 0
+        g.rts[s].cur = open_cursor(g.pager, g.cat.tables[ti].spec, .Current, .Asc)
+        let pos = first(mut g.pager, g.cat.tables[ti].spec, mut g.rts[s].cur)?
+        loop {
+            if pos is .Some(at) {
+                let id = cur_load(mut g.pager, g.cat.tables[ti].spec, at, g.cat.tables[ti].no_rowid, mut g.rts[s].row, mut g.rts[s].pay, mut g.rts[s].full)?
+                row_loaded(mut g.rts[s], id)
+                let rec = std.bytes.Bytes.new()
+                let nulls = false
+                if ix_record(rules, mut g, ti, ii, mut rec, mut nulls)? {
+                    bytes += rec.len()
+                    batch.push(move rec)
+                }
+                if bytes < 67108864 { pos = cur_next(mut g, s, ti, NX)?; continue }
+            }
+            let n = g.cat.tables[ti].indexes[ii].spec.order.len().to_u32()
+            {
+                let spec = g.cat.tables[ti].indexes[ii].spec.clone()
+                let (l, r) = (rec_new(), rec_new())
+                batch.sort_by { a, b => compare_split(spec, a, b, n, mut l, mut r) ?? .Equal }
+            }
+            let hit = std.bytes.Bytes.new()
+            for r in batch {
+                if unique && unique_nonnull(g, ti, ii, r)? && unique_hit(mut g, ti, ii, r, mut hit)? { fail x_fail(mut g, 2067, unique_message(g, ti, ii)) }
+                change_cell(mut g.pager, g.cat.tables[ti].indexes[ii].spec, .Add(.Record(r, n), r), mut g.tree)?
+            }
+            batch.clear()
+            bytes = 0
+            if pos is .None { break }
+            pos = cur_next(mut g, s, ti, NX)?
+        }
+    }
+    rules_give(mut g, ti, move rules)
+    frame_pop(mut g, f)
+    done?
+}
+priv fn unique_nonnull(g: Eng, ti: u64, ii: u64, r: [u8]) -> bool fails { Error } {
+    let h = hdr_new()
+    hdr_parse(r, mut h)?
+    for i in 0..g.cat.tables[ti].indexes[ii].declared.to_u64() { if h.types[i] == 0 { return false } }
+    true
+}
+
+priv fn ddl_drop(mut g: Eng, mut c: Cx) needs { std.sys.Fs } fails { Error } {
+    cx_need(mut c, "DROP")?
+    let kind = if cx_eat(mut c, "TABLE") { "table" } else if cx_eat(mut c, "INDEX") { "index" } else { cx_need(mut c, "TRIGGER")?; "trigger" }
+    let quiet = if_exists(mut c)?
+    let db = ""
+    let name = cx_table_name(mut c, mut db)?
+    cx_end(mut c)?
+    let at = NX
+    for i in 0..g.cat.objects.len() { if g.cat.objects[i].kind == kind && name_eq(g.cat.objects[i].name, name) { at = i.to_u32() } }
+    if at == NX { if quiet { return }; fail x_fail(mut g, 1, "no such $kind: $name") }
+    let o = g.cat.objects[at].clone()
+    if kind == "index" && !o.has_sql { fail x_fail(mut g, 1, "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped") }
+    if kind != "table" {
+        schema_drop(mut g, o.rowid)?
+        g.cat.objects[at].root = 0
+        if o.root != 0 { let none: Vec<u32> = []; tree_drop(mut g, o.root, true, mut none)? }
+        schema_reload(mut g)?
+        return
+    }
+    let .Some(ti) = cat_find(g.cat, name) else { fail Error.Corrupt }
+    if g.cat.tables[ti].fts { fts_drop(mut g, ti)?; return }
+    // With foreign keys on, dropping a parent deletes its rows first.
+    if g.fk && fk_refs(g, ti).len() != 0 { let _ = aux_run(mut g, "DELETE FROM ${quote_name(o.name)}", [])? }
+    if g.cat.tables[ti].autoinc {
+        let (id, _) = seq_read(mut g, o.name)?
+        if id != 0 && cat_find(g.cat, "sqlite_sequence") is .Some(st) { change_cell(mut g.pager, g.cat.tables[st].spec, .Remove(.Rowid(id)), mut g.tree)? }
+    }
+    let roots: Vec<(u32, bool)> = []
+    for x in g.cat.objects { if name_eq(x.table, o.name) { if x.root != 0 { roots.push((x.root, x.kind == "index" || g.cat.tables[ti].no_rowid)) } } }
+    let gone: Vec<i64> = [x.rowid for x in g.cat.objects if name_eq(x.table, o.name)]
+    for id in gone { schema_drop(mut g, id)? }
+    // Dropped objects must not look like owners when a root moves.
+    let left: Vec<EObject> = [x.clone() for x in g.cat.objects if !name_eq(x.table, o.name)]
+    g.cat.objects = move left
+    // Largest root first, as SQLite does, so fewer roots have to move.
+    roots.sort_by { a, b => b.0.cmp(a.0) }
+    let pending: Vec<u32> = [r.0 for r in roots]
+    for i in 0..roots.len() { let r = pending[i]; pending[i] = 0; tree_drop(mut g, r, roots[i].1, mut pending)? }
+    schema_reload(mut g)?
+}
+
+priv fn ddl_alter(mut g: Eng, mut c: Cx) needs { std.sys.Fs } fails { Error } {
+    cx_need(mut c, "ALTER")?
+    cx_need(mut c, "TABLE")?
+    let db = ""
+    let name = cx_table_name(mut c, mut db)?
+    let .Some(ti) = cat_find(g.cat, name) else { fail x_fail(mut g, 1, "no such table: $name") }
+    let at = NX
+    for i in 0..g.cat.objects.len() { if g.cat.objects[i].kind == "table" && name_eq(g.cat.objects[i].name, name) { at = i.to_u32() } }
+    if at == NX { fail x_fail(mut g, 1, "table $name may not be altered") }
+    let o = g.cat.objects[at].clone()
+    if cx_eat(mut c, "ADD") {
+        let _ = cx_eat(mut c, "COLUMN")
+        let sql: [u8] = c.sql
+        let from = cx_peek(c, 0).off
+        let to = text_end_at(c)
+        while to > from && (is_space(sql[to - 1]) || sql[to - 1] == ';') { to -= 1 }
+        let def = std.text.from_utf8_slice(sql[from..to]) ?? ""
+        let col = cx_ident(mut c)?
+        if tab_col(g.cat.tables[ti], col) < ROWID { fail x_fail(mut g, 1, "duplicate column name: $col") }
+        let cut = column_end(o.sql)?
+        let next = o.clone()
+        next.sql = "${o.sql[0..cut]}, $def${o.sql[cut..o.sql.len()]}"
+        let msg = ""
+        let t = cat_table(next, mut msg) catch { e => { g.msg = msg; g.code = 1; fail e } }
+        let k = t.cols.len() - 1
+        if t.cols[k].pk != 0 { fail x_fail(mut g, 1, "Cannot add a PRIMARY KEY column") }
+        if t.indexes.len() != g.cat.tables[ti].indexes.len() && t.indexes.len() > count_autos(g.cat.tables[ti]) { fail x_fail(mut g, 1, "Cannot add a UNIQUE column") }
+        if t.cols[k].notnull && t.cols[k].dconst is .Null { fail x_fail(mut g, 1, "Cannot add a NOT NULL column with default value NULL") }
+        schema_put(mut g, next)?
+        schema_reload(mut g)?
+        return
+    }
+    if cx_eat(mut c, "RENAME") {
+        if !cx_eat(mut c, "TO") { fail cx_error(mut c, "renaming columns is not supported") }
+        let new = cx_ident(mut c)?
+        cx_end(mut c)?
+        if !name_free(mut g, new, false, "table")? { return }
+        for x in g.cat.objects.clone() {
+            let y = x.clone()
+            let own = name_eq(x.table, name)
+            if own { y.table = new.clone() }
+            if own && x.kind == "table" { y.name = new.clone() }
+            let auto = "sqlite_autoindex_${o.name}_"
+            if own && x.name.starts_with(auto) { y.name = "sqlite_autoindex_${new}_${x.name[auto.len()..x.name.len()]}" }
+            if x.has_sql { y.sql = rename_in(x.sql, x.kind, name, new, own)? }
+            if y.table != x.table || y.name != x.name || y.sql != x.sql { schema_put(mut g, y)? }
+        }
+        if g.cat.tables[ti].autoinc && cat_find(g.cat, "sqlite_sequence") is .Some(_) { let _ = aux_run(mut g, "UPDATE sqlite_sequence SET name = ? WHERE name = ?", [.Text(new.clone()), .Text(o.name.clone())])? }
+        schema_reload(mut g)?
+        return
+    }
+    cx_need(mut c, "DROP")?
+    let _ = cx_eat(mut c, "COLUMN")
+    let col = cx_ident(mut c)?
+    cx_end(mut c)?
+    let k = tab_col(g.cat.tables[ti], col)
+    if k >= ROWID { fail x_fail(mut g, 1, "no such column: \"$col\"") }
+    if g.cat.tables[ti].cols[k].pk != 0 { fail x_fail(mut g, 1, "cannot drop PRIMARY KEY column: \"$col\"") }
+    if g.cat.tables[ti].cols.len() == 1 { fail x_fail(mut g, 1, "cannot drop column \"$col\": no other columns exist") }
+    for ix in g.cat.tables[ti].indexes { if ix.deps & col_bit(k) != 0 { fail x_fail(mut g, 1, "error in index ${ix.name} after drop column: no such column: $col") } }
+    let next = o.clone()
+    next.sql = drop_column_sql(o.sql, k.to_u64())?
+    drop_field(mut g, ti, k)?
+    schema_put(mut g, next)?
+    schema_reload(mut g)?
+}
+priv fn count_autos(t: ETable) -> u64 { let n: u64 = 0; for x in t.indexes { if x.origin != 'c' { n += 1 } }; n }
+priv fn text_end_at(c: Cx) -> u64 { if c.toks.len() != 0 && tok_punct(c.sql, c.toks[c.toks.len() - 1], ';') { c.toks[c.toks.len() - 1].off } else { c.sql.len() } }
+
+/// Token positions where each column of a CREATE TABLE starts, then where the column list ends.
+priv fn column_marks(c: Cx) -> (Vec<u64>, u64) fails { Error } {
+    let i: u64 = 0
+    while i < c.toks.len() && !tok_punct(c.sql, c.toks[i], '(') { i += 1 }
+    i += 1
+    let starts: Vec<u64> = [i]
+    let depth: u64 = 0
+    while i < c.toks.len() {
+        let t = c.toks[i]
+        if tok_punct(c.sql, t, '(') { depth += 1 }
+        else if tok_punct(c.sql, t, ')') { if depth == 0 { return (starts, i) }; depth -= 1 }
+        else if depth == 0 && tok_punct(c.sql, t, ',') {
+            let n = c.toks[i + 1]
+            for w in ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"] { if tok_is(c.sql, n, w) { return (starts, i) } }
+            starts.push(i + 1)
+        }
+        i += 1
+    }
+    fail Error.Corrupt
+}
+/// Byte offset just after the last column definition: its closing ',' or ')'.
+priv fn column_end(sql: str) -> u64 fails { Error } { let c = cx_new(sql)?; let (_, end) = column_marks(c)?; c.toks[end].off }
+
+priv fn drop_column_sql(sql: str, k: u64) -> str fails { Error } {
+    let c = cx_new(sql)?
+    let (starts, end) = column_marks(c)?
+    if k >= starts.len() { fail Error.Corrupt }
+    if k + 1 < starts.len() { return "${sql[0..c.toks[starts[k]].off]}${sql[c.toks[starts[k + 1]].off..sql.len()]}" }
+    "${sql[0..c.toks[starts[k] - 1].off]}${sql[c.toks[end].off..sql.len()]}"
+}
+
+/// Rewrite every row without field k.
+priv fn drop_field(mut g: Eng, ti: u64, k: u32) needs { std.sys.Fs } fails { Error } {
+    let f = frame_push(mut g, 1, 0)
+    let s = g.base
+    g.rts[s].table = ti.to_u32()
+    g.rts[s].mode = M_ROW
+    g.rts[s].cur = open_cursor(g.pager, g.cat.tables[ti].spec, .Current, .Asc)
+    let pos = first(mut g.pager, g.cat.tables[ti].spec, mut g.rts[s].cur)?
+    let field = g.cat.tables[ti].field[k].to_u64()
+    while pos is .Some(at) {
+        let id = cur_load(mut g.pager, g.cat.tables[ti].spec, at, true, mut g.rts[s].row, mut g.rts[s].pay, mut g.rts[s].full)?
+        row_loaded(mut g.rts[s], id)
+        hdr_parse(g.rts[s].row, mut g.rts[s].hdr)?
+        if field < g.rts[s].hdr.types.len() {
+            let vals: Vec<Value> = []
+            for i in 0..g.rts[s].hdr.types.len() { if i != field { vals.push(hdr_value(g.rts[s].row, g.rts[s].hdr.types[i], g.rts[s].hdr.offs[i])?) } }
+            let rec = std.bytes.Bytes.new()
+            rec_encode(vals, mut rec)
+            if g.cat.tables[ti].no_rowid { change_cell(mut g.pager, g.cat.tables[ti].spec, .Replace(.Record(rec, g.cat.tables[ti].pk.len().to_u32()), rec), mut g.tree)?; g.rts[s].row = move rec }
+            else { change_cell(mut g.pager, g.cat.tables[ti].spec, .Replace(.Rowid(id), rec), mut g.tree)? }
+        }
+        pos = cur_next(mut g, s, ti, NX)?
+    }
+    frame_pop(mut g, f)
+}
+
+/// Replace a table's name in stored SQL, quoted as SQLite's ALTER writes it.
+priv fn rename_in(sql: str, kind: str, old: str, new: str, own: bool) -> str fails { Error } {
+    let c = cx_new(sql)?
+    let out = ""
+    let from: u64 = 0
+    for i in 0..c.toks.len() {
+        let t = c.toks[i]
+        if !is_ident_token(t) || !name_eq(span_text(c.sql, t), old) { continue }
+        let prev = if i > 0 { c.toks[i - 1] } else { t }
+        let dot = i + 1 < c.toks.len() && tok_punct(c.sql, c.toks[i + 1], '.')
+        let after = false
+        for w in ["TABLE", "ON", "REFERENCES", "FROM", "INTO", "UPDATE", "JOIN", "EXISTS"] { if tok_is(c.sql, prev, w) { after = true } }
+        let hit = match kind { "table" => (own && i <= 5 && after) || tok_is(c.sql, prev, "REFERENCES"), "index" => own && tok_is(c.sql, prev, "ON"), _ => after || dot }
+        if !hit { continue }
+        out.push(sql[from..t.off])
+        out.push(quote_name(new))
+        from = tok_after(t)
+    }
+    out.push(sql[from..sql.len()])
+    out
+}
+
+// ---- entry -----------------------------------------------------------------------------------------------
+
+priv fn conn_ddl(mut c: Conn, sql: str) -> StmtResult needs { std.sys.Fs } fails { Error } {
+    let x = cx_new(sql)?
+    if cx_is(x, "PRAGMA") { return conn_pragma(mut c, mut x)? }
+    if cx_is(x, "VACUUM") { return conn_vacuum(mut c, mut x)? }
+    // No statistics are kept: the planner assumes what SQLite does without them.
+    if cx_is(x, "ANALYZE") { return result_empty() }
+    if cx_is(x, "REINDEX") { fail x_fail(mut c.eng, 1, "REINDEX is not supported") }
+    let auto = !in_transaction(c.eng.pager)
+    if auto {
+        conn_lock(mut c)?
+        let done = try { conn_catalog(mut c)?; begin(mut c.eng.pager, .Auto)? }
+        if done is .Err(e) { release_tx_locks(mut c.eng.pager); fail e }
+    } else {
+        if !c.writer { fail x_fail(mut c.eng, 8, "attempt to write a readonly database") }
+        ensure_deferred_write_lock(mut c.eng.pager)?
+        conn_catalog(mut c)?
+    }
+    c.eng.fk = c.fk_on
+    c.eng.fk_debt = 0
+    fts_flush(mut c.eng)?
+    let mark: Option<LevelId> = if auto { .None } else { .Some(push_mark(mut c.eng.pager, .Statement)?) }
+    let done = try {
+        if cx_is(x, "CREATE") { ddl_create(mut c.eng, mut x)? } else if cx_is(x, "DROP") { ddl_drop(mut c.eng, mut x)? } else { ddl_alter(mut c.eng, mut x)? }
+        if c.eng.fk_debt > 0 { fail x_fail(mut c.eng, 787, "FOREIGN KEY constraint failed") }
+    }
+    if done is .Err(e) {
+        let (m, k) = (if c.eng.msg.len() != 0 { c.eng.msg.clone() } else { x.msg.clone() }, if c.eng.code != 0 { c.eng.code } else { 1 })
+        if auto { conn_rollback(mut c)? }
+        else if mark is .Some(lv) { rollback_to(mut c.eng.pager, lv)?; let _ = release_to(mut c.eng.pager, lv)? }
+        // Whatever was read of the half-made schema is void.
+        c.eng.cat.epoch = Epoch { raw: 0 }
+        c.eng.msg = m
+        c.eng.code = k
+        fail e
+    }
+    c.serial = c.eng.cat.serial
+    if auto { conn_publish(mut c)? } else if mark is .Some(m) { let _ = release_to(mut c.eng.pager, m)? }
+    result_empty()
+}
+
+priv fn one_row(name: str, move v: Value) -> StmtResult { StmtResult { names: [name.clone()], rows: [[move v]], changes: 0, last_rowid: 0 } }
+
+priv fn conn_pragma(mut c: Conn, mut x: Cx) -> StmtResult needs { std.sys.Fs } fails { Error } {
+    cx_need(mut x, "PRAGMA")?
+    let db = ""
+    let name = std.text.ascii_lower_str(cx_table_name(mut x, mut db)?)
+    let arg: Option<str> = .None
+    if cx_sym(mut x, "=") { let from = x.at; while !cx_punct(x, 0, ";") && cx_peek(x, 0).kind != TK_END { x.at += 1 }; arg = .Some(cx_text_between(x, from, x.at)) }
+    else if cx_sym(mut x, "(") { let from = x.at; while !cx_punct(x, 0, ")") && cx_peek(x, 0).kind != TK_END { x.at += 1 }; arg = .Some(cx_text_between(x, from, x.at)); cx_need_sym(mut x, ")")? }
+    cx_end(mut x)?
+    let word = std.text.ascii_lower_str((arg ?? "").replace("'", "").replace("\"", ""))
+    let num = parse_i64_opt(word)
+    let on = word == "on" || word == "true" || word == "yes" || (num ?? 0) != 0
+    match name {
+        "foreign_keys" => { if arg is .None { return one_row(name, val_bool(c.fk_on)) }; if !in_transaction(c.eng.pager) { c.fk_on = on } }
+        "busy_timeout" => { if num is .Some(n) { c.eng.pager.busy_timeout_ms = clamp_busy_timeout(n) }; return one_row("timeout", .Int(c.eng.pager.busy_timeout_ms)) }
+        "synchronous" => {
+            if arg is .None { return one_row(name, .Int(match c.cfg.sync { .Off => 0, .Normal => 1, .Extra => 3, _ => 2 })) }
+            c.cfg.sync = if word == "off" || word == "0" { .Off } else if word == "normal" || word == "1" { .Normal } else if word == "extra" || word == "3" { .Extra } else { .Full }
+        }
+        "wal_autocheckpoint" => { if num is .Some(n) { c.cfg.threshold = std.num.max(n, 0).to_u64() }; return one_row(name, .Int(c.cfg.threshold.to_i64())) }
+        "journal_mode" => {
+            if arg is .Some(_) && word != "wal" { fail x_fail(mut c.eng, 1, "only WAL mode is supported") }
+            return one_row(name, .Text(if c.eng.pager.snap.base is .Wal { "wal" } else { "delete" }))
+        }
+        "checkpoint_fullfsync" | "temp_store" | "journal_size_limit" | "query_only" | "cache_size" | "mmap_size" | "optimize" => return result_empty(),
+        "locking_mode" => return one_row(name, .Text("normal")),
+        "wal_checkpoint" => {
+            if in_transaction(c.eng.pager) { fail x_fail(mut c.eng, 6, "database table is locked") }
+            conn_fresh(mut c)?
+            if word == "noop" {
+                let log = wal_pages(c.eng.pager)
+                let done = if c.eng.pager.files.shm is .Some(_) { read_shm_u32(mut c.eng.pager, GUARD_SHM_BACKFILL)?.to_i64() } else { 0 }
+                release_tx_locks(mut c.eng.pager)
+                return StmtResult { names: ["busy", "log", "checkpointed"], rows: [[.Int(0), .Int(log.to_i64()), .Int(done)]], changes: 0, last_rowid: 0 }
+            }
+            release_tx_locks(mut c.eng.pager)
+            let mode: Checkpoint = if word == "full" { .Full } else if word == "restart" { .Restart } else if word == "truncate" { .Truncate } else { .Passive }
+            let r = try checkpoint(mut c.eng.pager, mode)
+            release_tx_locks(mut c.eng.pager)
+            conn_map(mut c)
+            return match r {
+                .Ok(k) => StmtResult { names: ["busy", "log", "checkpointed"], rows: [[.Int(0), .Int(k.log), .Int(k.installed)]], changes: 0, last_rowid: 0 },
+                .Err(e) => { if !(e is .Busy) { fail e }; c.eng.pager.err_ext = 0; StmtResult { names: ["busy", "log", "checkpointed"], rows: [[.Int(1), .Int(-1), .Int(-1)]], changes: 0, last_rowid: 0 } }
+            }
+        }
+        "incremental_vacuum" => {
+            let left = num ?? 0
+            let auto = !in_transaction(c.eng.pager)
+            if auto { conn_lock(mut c)?; conn_catalog(mut c)?; begin(mut c.eng.pager, .Auto)? } else { ensure_deferred_write_lock(mut c.eng.pager)? }
+            let all = left <= 0
+            let done = try { while all || left > 0 { if !av_step(mut c.eng.pager)? { break }; left -= 1 } }
+            if done is .Err(e) { if auto { conn_rollback(mut c)? }; fail e }
+            if auto { conn_publish(mut c)? }
+            return result_empty()
+        }
+        _ => (),
+    }
+    // The rest read the file.
+    let inside = in_transaction(c.eng.pager)
+    if !inside { conn_fresh(mut c)? } else { conn_catalog(mut c)? }
+    let out = try pragma_read(mut c, name, word)
+    if !inside { release_tx_locks(mut c.eng.pager) }
+    out?
+}
+
+priv fn pragma_read(mut c: Conn, name: str, word: str) -> StmtResult needs { std.sys.Fs } fails { Error } {
+    let h = current_head(c.eng.pager)
+    match name {
+        "auto_vacuum" => one_row(name, .Int(if h.rest.largest_root == 0 { 0 } else if h.rest.incremental != 0 { 2 } else { 1 })),
+        "page_size" => one_row(name, .Int(h.header.page_size.to_i64())),
+        "page_count" => one_row(name, .Int(if is_virtual(c.eng.pager) { 0 } else { page_count(c.eng.pager).to_i64() })),
+        "freelist_count" => one_row(name, .Int(h.header.freelist_pages.to_i64())),
+        "schema_version" => one_row(name, .Int(h.header.schema_cookie.to_i64())),
+        "user_version" => one_row(name, .Int(h.header.user_version.to_i64())),
+        "foreign_keys" => one_row(name, val_bool(c.fk_on)),
+        "table_info" => StmtResult { names: ["cid", "name", "type", "notnull", "dflt_value", "pk"], rows: table_info(c.eng.cat, word), changes: 0, last_rowid: 0 },
+        "integrity_check" | "quick_check" => {
+            let rows: Vec<Vec<Value>> = [[.Text(s.clone())] for s in integrity(mut c.eng)?]
+            if rows.len() == 0 { rows.push([.Text("ok")]) }
+            StmtResult { names: [name.clone()], rows, changes: 0, last_rowid: 0 }
+        }
+        _ => result_empty(),
+    }
+}
+priv fn result_empty() -> StmtResult { StmtResult { names: [], rows: [], changes: 0, last_rowid: 0 } }
+priv fn conn_vacuum(mut c: Conn, mut x: Cx) -> StmtResult needs { std.sys.Fs } fails { Error } { let _ = x; fail x_fail(mut c.eng, 1, "VACUUM is not supported yet") }
+
+// ---- integrity ---------------------------------------------------------------------------------------------
+
+/// Walk every tree: each page used once, each index entry matching a row,
+/// each pointer-map entry true. Returns the problems found.
+priv fn integrity(mut g: Eng) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    if is_virtual(g.pager) { return out }
+    if g.pager.phase is .Editing { av_sync(mut g.pager)? }
+    let geo = g.pager.pool.geometry
+    let last = page_count(g.pager)
+    let seen: Vec<u8> = Vec.filled(last + 1, 0u8)
+    let parents: Vec<u32> = Vec.filled(if av_on(g.pager) { last + 1 } else { 0 }, 0u32)
+    let trees: Vec<(TreeSpec, str)> = []
+    trees.push((schema_tree(), "sqlite_schema"))
+    for t in g.cat.tables {
+        if t.fts || t.name == "sqlite_schema" { continue }
+        trees.push((t.spec.clone(), t.name.clone()))
+        for ix in t.indexes { trees.push((ix.spec.clone(), ix.name.clone())) }
+    }
+    for t in trees { check_page(mut g, t.0, t.0.root, AV_ROOT, 0, mut seen, mut parents, mut out, t.1, 0)? }
+    let free = freelist_pages(mut g.pager)?
+    for f in free { if seen[f] != 0 { out.push("page $f is on the freelist and in a tree") }; seen[f] = AV_FREE }
+    for n in 1..last + 1 {
+        if seen[n] == 0 && !(av_on(g.pager) && av_is_map(geo, n)) && n != lock_page(geo) { out.push("page $n is never used") }
+        if av_on(g.pager) && n > 1 && seen[n] != 0 && !av_is_map(geo, n) {
+            let (k, p) = av_get(mut g.pager, n.to_u32())?
+            if k != seen[n] || p != parents[n] { out.push("pointer map: page $n is ${k.to_u64()} of $p, expected ${seen[n].to_u64()} of ${parents[n]}") }
+        }
+    }
+    for ti in 0..g.cat.tables.len() {
+        if g.cat.tables[ti].fts || g.cat.tables[ti].name == "sqlite_schema" || g.cat.tables[ti].indexes.len() == 0 { continue }
+        check_indexes(mut g, ti, mut out)?
+    }
+    out
+}
+priv fn check_page(mut g: Eng, spec: TreeSpec, id: PageId, kind: u8, parent: u32, mut seen: Vec<u8>, mut parents: Vec<u32>, mut out: Vec<str>, name: str, depth: u64) needs { std.sys.Fs } fails { Error } {
+    if depth > MAX_BTREE_DEPTH { out.push("tree $name is too deep"); return }
+    if id.raw.to_u64() >= seen.len() { out.push("tree $name points past the file"); return }
+    if seen[id.raw] != 0 { out.push("page ${id.raw} is used twice in $name"); return }
+    seen[id.raw] = kind
+    if parents.len() != 0 { parents[id.raw] = parent }
+    let check = layout_new()
+    let n = tr_checked(mut g.pager, spec, id, mut check)?
+    let kids: Vec<PageId> = []
+    let chains: Vec<PageId> = []
+    for i in 0..n.count {
+        let (cell, data) = tr_cell(mut g.pager, .Current, id, n, i)?
+        if cell.left is .Some(c) { kids.push(c) }
+        if data is .Some(d) && d.first is .Some(o) { chains.push(o) }
+    }
+    if n.right is .Some(r) { kids.push(r) }
+    for o in chains {
+        let (cur, from, k) = (o, id.raw, AV_OVER)
+        loop {
+            if seen[cur.raw] != 0 { out.push("overflow page ${cur.raw} is used twice in $name"); break }
+            seen[cur.raw] = k
+            if parents.len() != 0 { parents[cur.raw] = from }
+            let t = fetch(mut g.pager, cur, .Current, .Seek)?
+            let next = be32(page_view(g.pager, t)?, 0)?
+            if next == 0 { break }
+            from = cur.raw
+            k = AV_OVER2
+            cur = sp_ref(g.pager, next)?
+        }
+    }
+    for c in kids { check_page(mut g, spec, c, AV_BTREE, id.raw, mut seen, mut parents, mut out, name, depth + 1)? }
+}
+priv fn check_indexes(mut g: Eng, ti: u64, mut out: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    let f = frame_push(mut g, 1, 0)
+    let s = g.base
+    g.rts[s].table = ti.to_u32()
+    g.rts[s].mode = M_ROW
+    let rules = rules_take(mut g, ti)
+    let done = try {
+        let counts: Vec<u64> = Vec.filled(g.cat.tables[ti].indexes.len(), 0u64)
+        g.rts[s].cur = open_cursor(g.pager, g.cat.tables[ti].spec, .Current, .Asc)
+        let pos = first(mut g.pager, g.cat.tables[ti].spec, mut g.rts[s].cur)?
+        let (rec, hit) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        while pos is .Some(at) {
+            let id = cur_load(mut g.pager, g.cat.tables[ti].spec, at, g.cat.tables[ti].no_rowid, mut g.rts[s].row, mut g.rts[s].pay, mut g.rts[s].full)?
+            row_loaded(mut g.rts[s], id)
+            for ii in 0..counts.len() {
+                let nulls = false
+                if !ix_record(rules, mut g, ti, ii, mut rec, mut nulls)? { continue }
+                counts[ii] += 1
+                if !unique_hit(mut g, ti, ii, rec, mut hit)? { out.push("row $id missing from index ${g.cat.tables[ti].indexes[ii].name}") }
+            }
+            pos = cur_next(mut g, s, ti, NX)?
+        }
+        for ii in 0..counts.len() {
+            let n = count_tree(mut g.pager, g.cat.tables[ti].indexes[ii].spec, g.cat.tables[ti].indexes[ii].spec.root, 0)?
+            if n != counts[ii] { out.push("wrong # of entries in index ${g.cat.tables[ti].indexes[ii].name}") }
+        }
+    }
+    rules_give(mut g, ti, move rules)
+    frame_pop(mut g, f)
+    done?
+}

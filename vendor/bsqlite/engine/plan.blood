@@ -1,0 +1,632 @@
+namespace bsqlite
+
+// Join order and access paths. Without statistics SQLite assumes a million
+// rows per table, ten per equality on the first index column and fewer for
+// each further one; the same guesses are used here so the same indexes win.
+
+priv const ROWS_TABLE: f64 = 1048576.0
+priv const ROWS_LIST: f64 = 25.0
+
+/// The planner's view of one conjunct.
+priv struct PTerm { priv id: u32, priv need: u64, priv used: bool, priv on: u32 }
+
+priv struct Prog {
+    priv nodes: Vec<Ex>, priv sels: Vec<ESel>, priv srcs: Vec<ESrc>, priv params: u32, priv stmt: EStmt,
+    priv names: Vec<str>, priv serial: u64, priv table: u32 = NX, priv ret_src: u32 = NX, priv excl_src: u32 = NX, priv target_src: u32 = NX,
+    priv writes: bool = false, priv set_sel: u32 = NX,
+}
+
+priv fn local_bit(locals: [u32], src: u32) -> u64 {
+    for i in 0..locals.len { if locals[i] == src { return 1u64 << i } }
+    0
+}
+
+/// Which of this core's sources a tree reads, nested selects included.
+priv fn ex_need(c: Cx, locals: [u32], id: u32) -> u64 {
+    let reach: Vec<u32> = []
+    ex_reach(c.nodes, c.sels, c.srcs, id, mut reach)
+    let m: u64 = 0
+    for n in reach {
+        match c.nodes[n] {
+            .Col(s, _, _, _) | .IdxCol(s, _, _, _) => m |= local_bit(locals, s),
+            _ => (),
+        }
+    }
+    m
+}
+
+/// Structural equality of a query tree with a rule tree of table source `src`.
+priv fn ex_same(nodes: [Ex], a: u32, rules: [Ex], b: u32, src: u32) -> bool {
+    if a == NX || b == NX { return a == b }
+    match (nodes[a], rules[b]) {
+        (.Lit(x), .Lit(y)) => val_same(x, y),
+        (.Col(s, k, _, _), .Col(_, j, _, _)) => s == src && k == j,
+        (.Un(o, x), .Un(p, y)) => o == p && ex_same(nodes, x, rules, y, src),
+        (.Bin(o, x, z), .Bin(p, y, w)) => o == p && ex_same(nodes, x, rules, y, src) && ex_same(nodes, z, rules, w, src),
+        (.Cmp(o, x, z, _, k), .Cmp(p, y, w, _, j)) => {
+            if o == p && k == j && ex_same(nodes, x, rules, y, src) && ex_same(nodes, z, rules, w, src) { return true }
+            (o is .Eq | .Ne | .Is | .IsNot) && o == p && k == j && ex_same(nodes, x, rules, w, src) && ex_same(nodes, z, rules, y, src)
+        }
+        (.Glob(x, z, n), .Glob(y, w, m)) => n == m && ex_same(nodes, x, rules, y, src) && ex_same(nodes, z, rules, w, src),
+        (.Like(x, z, e, n), .Like(y, w, f, m)) => n == m && ex_same(nodes, x, rules, y, src) && ex_same(nodes, z, rules, w, src) && ex_same(nodes, e, rules, f, src),
+        (.InList(x, l, n, _, _), .InList(y, r, m, _, _)) => n == m && ex_same(nodes, x, rules, y, src) && list_same(nodes, l, rules, r, src),
+        (.Func(f, l), .Func(g, r)) => f == g && list_same(nodes, l, rules, r, src),
+        (.Case(x, l, e), .Case(y, r, f)) => ex_same(nodes, x, rules, y, src) && list_same(nodes, l, rules, r, src) && ex_same(nodes, e, rules, f, src),
+        (.Cast(x, f), .Cast(y, g)) => f == g && ex_same(nodes, x, rules, y, src),
+        (.Collate(x, f), .Collate(y, g)) => f == g && ex_same(nodes, x, rules, y, src),
+        _ => false,
+    }
+}
+priv fn list_same(nodes: [Ex], a: [u32], rules: [Ex], b: [u32], src: u32) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if !ex_same(nodes, a[i], rules, b[i], src) { return false } }
+    true
+}
+priv fn val_same(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Int(x), .Int(y)) => x == y,
+        (.Real(x), .Real(y)) => x == y,
+        (.Text(x), .Text(y)) => x == y,
+        (.Blob(x), .Blob(y)) => x.view_of().eq(y.view_of()),
+        _ => false,
+    }
+}
+
+/// Whether query conjunct `a` proves index predicate term `b`.
+priv fn ex_implies(nodes: [Ex], a: u32, rules: [Ex], b: u32, src: u32) -> bool {
+    if ex_same(nodes, a, rules, b, src) { return true }
+    match rules[b] {
+        .Bin(.Or, x, y) => ex_implies(nodes, a, rules, x, src) || ex_implies(nodes, a, rules, y, src),
+        // Any comparison a NULL would fail proves IS NOT NULL.
+        .Un(.NotNull, x) => match nodes[a] {
+            .Cmp(op, l, r, _, _) => !(op is .Is | .IsNot) && (ex_same(nodes, l, rules, x, src) || ex_same(nodes, r, rules, x, src)),
+            .InList(l, _, false, _, _) | .InSel(l, _, false, _, _) => ex_same(nodes, l, rules, x, src),
+            .Like(l, _, _, false) | .Glob(l, _, false) => ex_same(nodes, l, rules, x, src),
+            _ => false,
+        },
+        // x = 'a' proves x IN ('a', ...), and a shorter list proves a longer one.
+        .InList(x, list, false, _, _) => match nodes[a] {
+            .Cmp(.Eq, l, r, _, _) => (ex_same(nodes, l, rules, x, src) && in_rules(nodes, r, rules, list)) || (ex_same(nodes, r, rules, x, src) && in_rules(nodes, l, rules, list)),
+            .InList(l, mine, false, _, _) => {
+                if !ex_same(nodes, l, rules, x, src) || mine.len() == 0 { return false }
+                for m in mine { if !in_rules(nodes, m, rules, list) { return false } }
+                true
+            }
+            .Bin(.Or, l, r) => ex_implies(nodes, l, rules, b, src) && ex_implies(nodes, r, rules, b, src),
+            _ => false,
+        },
+        .InList(x, list, true, _, _) => match nodes[a] {
+            // x = 'z' proves x NOT IN (...) when 'z' is a literal outside the list.
+            .Cmp(.Eq, l, r, _, _) => ex_same(nodes, l, rules, x, src) && nodes[r] is .Lit(.Text(_)) && all_text(rules, list) && !in_rules(nodes, r, rules, list),
+            .InList(l, mine, false, _, _) => {
+                if !ex_same(nodes, l, rules, x, src) || !all_text(rules, list) { return false }
+                for m in mine { if !(nodes[m] is .Lit(.Text(_))) || in_rules(nodes, m, rules, list) { return false } }
+                true
+            }
+            _ => false,
+        },
+        .Cmp(.Ne, x, y, _, _) => match nodes[a] {
+            .Cmp(.Eq, l, r, _, _) => ex_same(nodes, l, rules, x, src) && nodes[r] is .Lit(.Text(p)) && rules[y] is .Lit(.Text(q)) && p != q,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+priv fn in_rules(nodes: [Ex], a: u32, rules: [Ex], list: [u32]) -> bool {
+    for x in list { if ex_same(nodes, a, rules, x, NX) { return true } }
+    false
+}
+priv fn all_text(rules: [Ex], list: [u32]) -> bool {
+    for x in list { if !(rules[x] is .Lit(.Text(_))) { return false } }
+    true
+}
+
+/// How well one source can be reached given the sources already placed.
+priv struct Cand { priv step: EStep, priv rows: f64, priv cost: f64, priv used: Vec<u32>, priv single: bool }
+
+/// A constraint on one key: which term, and the value side.
+@derive(Copy)
+priv struct Hold { priv term: u32, priv kind: u8, priv expr: u32, priv aff: Affinity, priv open: bool }
+priv const HOLD_EQ: u8 = 1
+priv const HOLD_NULL: u8 = 2
+priv const HOLD_LIST: u8 = 3
+priv const HOLD_SET: u8 = 4
+priv const HOLD_LO: u8 = 5
+priv const HOLD_HI: u8 = 6
+
+/// Does node x denote key k of the table behind src?
+priv fn is_key(c: Cx, t: ETable, src: u32, x: u32, k: EKey) -> bool {
+    if k.col != NX {
+        return c.nodes[x] is .Col(s, j, _, _) && s == src && (j == k.col || j == ROWID && t.alias == k.col)
+    }
+    ex_same(c.nodes, x, t.nodes, k.expr, src)
+}
+priv fn key_aff(t: ETable, k: EKey) -> Affinity {
+    if k.col == NX { return .None }
+    if k.col == ROWID || k.col == t.alias { return .Integer }
+    t.cols[k.col].aff
+}
+/// A comparison may seek only when it orders values as the stored key does.
+priv fn aff_seeks(cmp: Affinity, key: Affinity) -> bool {
+    match cmp {
+        .None | .Blob => true,
+        .Text => key is .Text,
+        _ => numeric_affinity(key),
+    }
+}
+
+/// All constraints the usable terms put on one key.
+priv fn key_holds(c: Cx, t: ETable, src: u32, bit: u64, placed: u64, terms: [PTerm], k: EKey, on: u32, mut out: Vec<Hold>) {
+    out.clear()
+    let ka = key_aff(t, k)
+    for i in 0..terms.len {
+        let w = terms[i]
+        if w.need & bit == 0 || w.need & ~(placed | bit) != 0 { continue }
+        // A LEFT join's table can only be reached through its own ON terms.
+        if on != NX && w.on != on || on == NX && w.on != NX { continue }
+        let n = i.to_u32()
+        match c.nodes[w.id] {
+            .Cmp(op, a, b, aff, coll) => {
+                if op is .Ne | .IsNot { continue }
+                if coll != k.coll && !(numeric_affinity(ka) && k.coll is .Binary) { continue }
+                if !aff_seeks(aff, ka) { continue }
+                let left = is_key(c, t, src, a, k) && ex_need(c, [src], b) == 0
+                let right = !left && is_key(c, t, src, b, k) && ex_need(c, [src], a) == 0
+                if !left && !right { continue }
+                let e = if left { b } else { a }
+                let kind: u8 = match op {
+                    .Eq | .Is => HOLD_EQ,
+                    .Lt | .Le => if left { HOLD_HI } else { HOLD_LO },
+                    _ => if left { HOLD_LO } else { HOLD_HI },
+                }
+                // IS can match NULL, which an equality seek also finds.
+                out.push(Hold { term: n, kind: if op is .Is { HOLD_NULL } else { kind }, expr: e, aff: ka, open: op is .Lt | .Gt })
+            }
+            .Un(.IsNull, a) => if is_key(c, t, src, a, k) { out.push(Hold { term: n, kind: HOLD_NULL, expr: NX, aff: ka, open: false }) },
+            .InList(a, list, false, aff, coll) => {
+                if is_key(c, t, src, a, k) && (coll == k.coll || k.coll is .Binary && numeric_affinity(ka)) && aff_seeks(aff, ka) {
+                    let free = true
+                    for x in list { if ex_need(c, [src], x) != 0 { free = false } }
+                    if free { out.push(Hold { term: n, kind: HOLD_LIST, expr: w.id, aff: ka, open: false }) }
+                }
+            }
+            .InSel(a, s, false, aff, coll) => {
+                if is_key(c, t, src, a, k) && coll == k.coll && aff_seeks(aff, ka) && !sel_reads(c, s, src) { out.push(Hold { term: n, kind: HOLD_SET, expr: s, aff: ka, open: false }) }
+            }
+            .Glob(a, b, false) => {
+                // A literal prefix bounds a text key: GLOB 'abc*' is [abc, abd).
+                if k.coll is .Binary && is_key(c, t, src, a, k) && ka is .Text && c.nodes[b] is .Lit(.Text(p)) {
+                    if glob_prefix(p).len() != 0 { out.push(Hold { term: n, kind: HOLD_LO, expr: b, aff: .Blob, open: false }) }
+                }
+            }
+            _ => (),
+        }
+    }
+}
+priv fn glob_prefix(p: str) -> str {
+    let i: u64 = 0
+    while i < p.len() && p.byte(i) != '*' && p.byte(i) != '?' && p.byte(i) != '[' { i += 1 }
+    p[0..i].clone()
+}
+priv fn sel_reads(c: Cx, s: u32, src: u32) -> bool {
+    let reach: Vec<u32> = []
+    sel_reach(c.nodes, c.sels, c.srcs, s, mut reach)
+    for n in reach { if c.nodes[n] is .Col(x, _, _, _) && x == src { return true } }
+    false
+}
+
+priv fn pick_eq(holds: [Hold]) -> Option<Hold> {
+    for want in [HOLD_EQ, HOLD_NULL, HOLD_LIST, HOLD_SET] { for h in holds { if h.kind == want { return .Some(h) } } }
+    .None
+}
+priv fn seek_of(h: Hold) -> ESeek {
+    let kind: ESeekKind = if h.kind == HOLD_EQ { .Eq } else if h.kind == HOLD_NULL { .Null } else if h.kind == HOLD_LIST { .List } else { .Set }
+    ESeek { kind, expr: h.expr, aff: h.aff }
+}
+priv fn list_rows(c: Cx, h: Hold) -> f64 {
+    if h.kind == HOLD_LIST && c.nodes[h.expr] is .InList(_, l, _, _, _) { return l.len().to_f64() }
+    if h.kind == HOLD_SET { return ROWS_LIST }
+    1.0
+}
+
+/// Candidate paths for one FROM item.
+priv fn paths_for(c: Cx, cat: ECat, item: EFrom, bit: u64, placed: u64, terms: [PTerm], at: u32) -> Vec<Cand> {
+    let out: Vec<Cand> = []
+    let s = c.srcs[item.src]
+    let left = item.join is .Left
+    let on = if left { at } else { NX }
+    let base = EStep { src: item.src, left, path: .Scan }
+    if s.kind is .Rows | .Recur {
+        out.push(Cand { step: EStep { path: .Rows, ..base.clone() }, rows: if s.kind is .Recur { 1.0 } else { 200.0 }, cost: 200.0, used: [], single: s.kind is .Recur })
+        if s.kind is .Rows {
+            for i in 0..terms.len {
+                let w = terms[i]
+                if w.need & bit == 0 || w.need & ~(placed | bit) != 0 || w.need == bit { continue }
+                if on != NX && w.on != on || on == NX && w.on != NX { continue }
+                if c.nodes[w.id] is .Cmp(.Eq, a, b, aff, .Binary) && (aff is .None | .Text | .Blob) {
+                    let (x, y) = if c.nodes[a] is .Col(q, _, _, _) && q == item.src { (a, b) } else { (b, a) }
+                    if c.nodes[x] is .Col(q, k, _, _) && q == item.src && ex_need(c, [item.src], y) == 0 {
+                        let step = EStep { path: .Hash, eq: [ESeek { kind: .Eq, expr: y, aff }], hash_col: k, ..base.clone() }
+                        out.push(Cand { step, rows: 2.0, cost: 3.0, used: [i.to_u32()], single: false })
+                        break
+                    }
+                }
+            }
+        }
+        return out
+    }
+    if s.kind is .Each | .Tree | .TableInfo | .Row | .Agg {
+        out.push(Cand { step: EStep { path: .Rows, ..base }, rows: ROWS_LIST, cost: ROWS_LIST, used: [], single: false })
+        return out
+    }
+    let t = cat.tables[s.table]
+    let holds: Vec<Hold> = []
+    if s.kind is .Fts {
+        for i in 0..terms.len { if c.nodes[terms[i].id] is .Match(a, b) && c.nodes[a] is .Col(q, _, _, _) && q == item.src && terms[i].need & ~(placed | bit) == 0 {
+            out.push(Cand { step: EStep { path: .Fts, lo: b, ..base.clone() }, rows: 50.0, cost: 50.0, used: [i.to_u32()], single: false })
+            return out
+        } }
+        key_holds(c, t, item.src, bit, placed, terms, EKey { col: ROWID, expr: NX, coll: .Binary, desc: false }, on, mut holds)
+        if pick_eq(holds) is .Some(h) { out.push(Cand { step: EStep { path: .Rowid, eq: [seek_of(h)], ..base.clone() }, rows: 1.0, cost: 10.0, used: [h.term], single: h.kind == HOLD_EQ }) }
+        else { out.push(Cand { step: base, rows: ROWS_TABLE, cost: ROWS_TABLE * 3.0, used: [], single: false }) }
+        return out
+    }
+    if !t.no_rowid && item.index.len() == 0 {
+        key_holds(c, t, item.src, bit, placed, terms, EKey { col: ROWID, expr: NX, coll: .Binary, desc: false }, on, mut holds)
+        if pick_eq(holds) is .Some(h) {
+            let n = list_rows(c, h)
+            out.push(Cand { step: EStep { path: .Rowid, eq: [seek_of(h)], ..base.clone() }, rows: n, cost: n * 10.0, used: [h.term], single: h.kind == HOLD_EQ })
+        }
+        let step = EStep { path: .Scan, ..base.clone() }
+        let used: Vec<u32> = []
+        let f: f64 = 1.0
+        for h in holds {
+            if h.kind == HOLD_LO && step.lo == NX { step.lo = h.expr; step.lo_open = h.open; used.push(h.term); f *= 4.0 }
+            if h.kind == HOLD_HI && step.hi == NX { step.hi = h.expr; step.hi_open = h.open; used.push(h.term); f *= 4.0 }
+        }
+        // Without a bound, the whole table; a scan reads every payload.
+        out.push(Cand { step, rows: ROWS_TABLE / f, cost: ROWS_TABLE / f * 3.0, used, single: false })
+    } else if t.no_rowid && item.index.len() == 0 {
+        let step = EStep { path: .Scan, ..base.clone() }
+        out.push(key_path(c, t, item.src, bit, placed, terms, t.pk, t.pk.len(), true, step, on, 3.0))
+    }
+    if item.no_index { return out }
+    for i in 0..t.indexes.len() {
+        let ix = t.indexes[i]
+        if item.index.len() != 0 && !name_eq(ix.name, item.index) { continue }
+        // A partial index serves only a query whose own terms prove its predicate.
+        let proved = true
+        for p in ix.filter_terms {
+            let hit = false
+            for w in terms { if w.on == on && ex_implies(c.nodes, w.id, t.nodes, p, item.src) { hit = true; break } }
+            if !hit { proved = false; break }
+        }
+        if !proved { continue }
+        let covers = ix_covers(c, t, ix, item.src)
+        let step = EStep { path: .Index, index: i.to_u32(), ..base.clone() }
+        let cand = key_path(c, t, item.src, bit, placed, terms, ix.keys, ix.declared.to_u64(), ix.unique, step, on, if covers { 1.1 } else { 3.2 })
+        if ix.filter_terms.len() != 0 { cand.rows /= 2.0; cand.cost /= 2.0 }
+        // An index scanned end to end pays off only when it answers the query or gives the order.
+        out.push(cand)
+    }
+    out
+}
+
+/// Whether every read of src can come from the index record. A read inside
+/// an expression the index stores is answered by the stored value.
+priv fn ix_covers(c: Cx, t: ETable, ix: EIndex, src: u32) -> bool {
+    let inside: Vec<u32> = []
+    for k in ix.keys {
+        if k.col != NX { continue }
+        for i in 0..c.nodes.len() { if ex_same(c.nodes, i.to_u32(), t.nodes, k.expr, src) { ex_reach(c.nodes, c.sels, c.srcs, i.to_u32(), mut inside) } }
+    }
+    for i in 0..c.nodes.len() {
+        if c.nodes[i] is .Col(s, k, _, _) && s == src && k != ROWID {
+            if (k.to_u64() >= ix.cover.len() || ix.cover[k] == NX) && !has(inside, i.to_u32()) { return false }
+        }
+    }
+    true
+}
+
+/// Match equality terms to a key's leading columns, then one range.
+priv fn key_path(c: Cx, t: ETable, src: u32, bit: u64, placed: u64, terms: [PTerm], keys: [EKey], declared: u64, unique: bool, move step: EStep, on: u32, per_row: f64) -> Cand {
+    let holds: Vec<Hold> = []
+    let used: Vec<u32> = []
+    let (rows, seeks, single): (f64, f64, bool) = (ROWS_TABLE, 1.0, true)
+    let k: u64 = 0
+    while k < keys.len {
+        key_holds(c, t, src, bit, placed, terms, keys[k], on, mut holds)
+        let .Some(h) = pick_eq(holds) else { break }
+        step.eq.push(seek_of(h))
+        used.push(h.term)
+        let n = list_rows(c, h)
+        seeks *= n
+        if h.kind != HOLD_EQ { single = false }
+        k += 1
+        rows = if k == 1 { 10.0 } else { std.num.max(11.0 - k.to_f64(), 5.0) }
+    }
+    if k >= declared && unique && k != 0 { rows = 1.0 } else { single = false }
+    if k < keys.len && !(k >= declared && unique) {
+        for h in holds {
+            if h.kind == HOLD_LO && step.lo == NX { step.lo = h.expr; step.lo_open = h.open; step.range_aff = h.aff; used.push(h.term); rows /= 4.0 }
+            if h.kind == HOLD_HI && step.hi == NX { step.hi = h.expr; step.hi_open = h.open; step.range_aff = h.aff; used.push(h.term); rows /= 4.0 }
+        }
+    }
+    rows *= seeks
+    Cand { step: move step, rows, cost: seeks * 10.0 + rows * per_row, used, single }
+}
+
+// ---- order -------------------------------------------------------------------------
+
+/// Whether the chosen loops already yield `order`. Returns the direction of
+/// the outermost ordered loop: 0 no, 1 forward, 2 reversed.
+priv fn plan_order(c: Cx, cat: ECat, steps: [EStep], singles: [bool], order: [EOrd]) -> Vec<u8> {
+    let dirs: Vec<u8> = Vec.filled(steps.len, 0u8)
+    let no: Vec<u8> = []
+    let i: u64 = 0
+    // Constant terms never decide an order.
+    while i < order.len && ex_const(c, order[i].expr) { i += 1 }
+    for l in 0..steps.len {
+        if i >= order.len { return dirs }
+        let s = steps[l]
+        if singles[l] && !(s.path is .Hash | .Rows) {
+            // One row: any term over this source alone is constant here.
+            while i < order.len && ex_need(c, [s.src], order[i].expr) != 0 && only_src(c, s.src, order[i].expr) { i += 1 }
+            continue
+        }
+        if s.path is .Fts {
+            // Search yields rowid order, either way round.
+            if !(c.nodes[order[i].expr] is .Col(x, k, _, _) && x == s.src && k == ROWID) { return no }
+            dirs[l] = if order[i].desc { 2 } else { 1 }
+            i += 1
+            if i >= order.len { return dirs }
+            continue
+        }
+        if !(s.path is .Scan | .Index | .Rowid) || c.srcs[s.src].table == NX || c.srcs[s.src].kind is .Fts { return no }
+        let t = cat.tables[c.srcs[s.src].table]
+        let rowid_key = [EKey { col: ROWID, expr: NX, coll: .Binary, desc: false }]
+        let keys: [EKey] = if s.path is .Index { t.indexes[s.index].keys } else if t.no_rowid { t.pk } else { rowid_key }
+        let k = s.eq.len()
+        for q in s.eq { if q.kind is .List | .Set { return no } }
+        // Terms fixed by an equality are constant in this loop.
+        let dir: u8 = 0
+        while i < order.len {
+            let o = order[i]
+            let fixed = false
+            for j in 0..s.eq.len() { if is_key(c, t, s.src, o.expr, keys[j]) { fixed = true } }
+            if fixed { i += 1; continue }
+            if k >= keys.len { break }
+            if !is_key(c, t, s.src, o.expr, keys[k]) || o.coll != keys[k].coll && !(numeric_affinity(key_aff(t, keys[k]))) { return no }
+            // NULLs sort first ascending, last descending; other placements need a sort.
+            if o.nulls_last != o.desc { return no }
+            let d: u8 = if o.desc == keys[k].desc { 1 } else { 2 }
+            if dir == 0 { dir = d } else if dir != d { return no }
+            i += 1
+            k += 1
+        }
+        dirs[l] = if dir == 0 { 1 } else { dir }
+        if i >= order.len { return dirs }
+        // More terms than keys: the row is already unique, so inner loops may continue only when it is.
+        if k < keys.len { return no }
+    }
+    if i >= order.len { dirs } else { no }
+}
+priv fn only_src(c: Cx, src: u32, id: u32) -> bool {
+    let reach: Vec<u32> = []
+    ex_reach(c.nodes, c.sels, c.srcs, id, mut reach)
+    for n in reach { if c.nodes[n] is .Col(s, _, _, _) && s != src { return false } }
+    true
+}
+priv fn ex_const(c: Cx, id: u32) -> bool { c.nodes[id] is .Lit(_) | .Param(_) }
+
+// ---- join order --------------------------------------------------------------------
+
+priv struct Best { priv cost: f64, priv steps: Vec<EStep>, priv used: Vec<Vec<u32>>, priv dirs: Vec<u8>, priv tried: u64 }
+
+priv fn plan_search(c: Cx, cat: ECat, core: ECore, terms: [PTerm], order: [EOrd], placed: u64, rows: f64, cost: f64, limited: bool,
+    mut steps: Vec<EStep>, mut singles: Vec<bool>, mut used: Vec<Vec<u32>>, mut best: Best) {
+    let n = core.from.len()
+    if cost >= best.cost { return }
+    if steps.len() == n {
+        let dirs: Vec<u8> = if order.len != 0 { plan_order(c, cat, steps, singles, order) } else { [] }
+        let total = cost
+        if order.len != 0 && dirs.len() == 0 { total += rows * 4.0 + 20.0 }
+        // A limit over an ordered walk stops early, so order is worth far more.
+        if limited && (order.len == 0 || dirs.len() != 0) { total = std.num.min(total, 10.0 + total / 16.0) }
+        if total < best.cost { best = Best { cost: total, steps: steps.clone(), used: used.clone(), dirs, tried: best.tried } }
+        return
+    }
+    best.tried += 1
+    let greedy = n > 6 || best.tried > 4000
+    let picks: Vec<(u64, Cand)> = []
+    for i in 0..n {
+        let bit = 1u64 << i
+        if placed & bit != 0 { continue }
+        let item = core.from[i]
+        let before = bit - 1
+        // LEFT and CROSS keep their written place; a table function waits for its arguments.
+        if item.join is .Left | .Cross && placed & before != before { continue }
+        let need: u64 = 0
+        for a in c.srcs[item.src].args { need |= ex_need(c, core.locals, a) }
+        if need & ~placed != 0 { continue }
+        let mine = paths_for(c, cat, item, bit, placed, terms, i.to_u32())
+        for p in move mine { picks.push((i, p)) }
+        // Nothing written after a CROSS or LEFT item may move before it.
+        if fence_after(core, i) { break }
+    }
+    if picks.len() == 0 { return }
+    if greedy {
+        let at: u64 = 0
+        for i in 1..picks.len() { if cand_score(picks[i].1) < cand_score(picks[at].1) { at = i } }
+        let keep = picks[at].clone()
+        picks = [keep]
+    }
+    for p in picks {
+        let cand = p.1
+        steps.push(cand.step.clone())
+        singles.push(cand.single)
+        used.push(cand.used.clone())
+        plan_search(c, cat, core, terms, order, placed | (1u64 << p.0), rows * std.num.max(cand.rows, 1.0), cost + rows * cand.cost, limited, mut steps, mut singles, mut used, mut best)
+        steps.truncate(steps.len() - 1)
+        singles.truncate(singles.len() - 1)
+        used.truncate(used.len() - 1)
+    }
+}
+priv fn cand_score(c: Cand) -> f64 { c.cost + c.rows * 10.0 }
+/// The item after i is CROSS or LEFT, so i must be placed before anything later.
+priv fn fence_after(core: ECore, i: u64) -> bool { i + 1 < core.from.len() && core.from[i + 1].join is .Cross | .Left }
+
+/// Plan every core of the statement; inner selects first is not needed,
+/// since costs do not depend on them.
+priv fn plan_core(mut c: Cx, cat: ECat, sel: u32, i: u64) fails { Error } {
+    let core = std.mem.replace(mut c.sels[sel].cores[i], ECore {})
+    let terms: Vec<PTerm> = []
+    for t in core.terms {
+        let id = or_to_in(mut c, t)
+        terms.push(PTerm { id, need: ex_need(c, core.locals, id), used: false, on: NX })
+    }
+    for k in 0..core.from.len() {
+        if !(core.from[k].join is .Left) || core.from[k].on == NX { continue }
+        let parts: Vec<u32> = []
+        rs_conjuncts(c.nodes, core.from[k].on, mut parts)
+        for t in parts { let id = or_to_in(mut c, t); terms.push(PTerm { id, need: ex_need(c, core.locals, id) | (1u64 << k), used: false, on: k.to_u32() }) }
+    }
+    if core.from.len() > 60 { fail cx_error(mut c, "at most 60 tables in a join") }
+    // A grouped core wants its rows in group order; a plain one in ORDER BY order.
+    let want: Vec<EOrd> = []
+    if core.grouped { for g in core.group { want.push(EOrd { expr: g, desc: false, nulls_last: false, coll: ex_coll(c.nodes, g).0 }) } }
+    else if core.wins.len() == 0 && !core.distinct { want = core.order.clone() }
+    // A lone min() or max() of an index's next key needs only one row.
+    if core.minmax != NX && core.group.len() == 0 && core.aggs[0].args.len() == 1 && core.aggs[0].filter == NX {
+        want = [EOrd { expr: core.aggs[0].args[0], desc: core.aggs[0].f == AG_MAX, nulls_last: core.aggs[0].f == AG_MAX, coll: ex_coll(c.nodes, core.aggs[0].args[0]).0 }]
+    }
+    if core.from.len() != 0 {
+        let best = Best { cost: 1.0e300, steps: [], used: [], dirs: [], tried: 0 }
+        let (steps, singles, used): (Vec<EStep>, Vec<bool>, Vec<Vec<u32>>) = ([], [], [])
+        let limited = c.sels[sel].limit != NX && !core.grouped
+        plan_search(c, cat, core, terms, want, 0, 1.0, 0.0, limited, mut steps, mut singles, mut used, mut best)
+        if best.steps.len() == 0 { fail cx_error(mut c, "no query solution") }
+        core.ordered = want.len() != 0 && best.dirs.len() != 0
+        let placed: u64 = 0
+        for l in 0..best.steps.len() {
+            let step = best.steps[l].clone()
+            if core.ordered && best.dirs[l] == 2 { step.rev = true }
+            placed |= local_bit(core.locals, step.src)
+            for u in best.used[l] { if seek_exact(c, terms[u].id) { terms[u].used = true } }
+            for w in mut terms {
+                if w.used || w.need & ~placed != 0 { continue }
+                if w.on != NX {
+                    if core.from[w.on].src != step.src { continue }
+                    step.on.push(w.id)
+                } else {
+                    step.filter.push(w.id)
+                }
+                w.used = true
+            }
+            c.srcs[step.src].index = if step.path is .Index { step.index } else { NX }
+            core.steps.push(move step)
+        }
+        // Terms over no local source are decided before the first loop.
+        let pre: Vec<u32> = []
+        for w in terms { if w.need == 0 && w.on == NX { pre.push(w.id) } }
+        if pre.len() != 0 {
+            for i in 0..core.steps.len() { let kept: Vec<u32> = []; for x in core.steps[i].filter { if !has(pre, x) { kept.push(x) } }; core.steps[i].filter = move kept }
+            core.pre = move pre
+        }
+    } else { for w in terms { core.pre.push(w.id) } }
+    c.sels[sel].cores[i] = move core
+}
+priv fn has(list: [u32], x: u32) -> bool { for y in list { if y == x { return true } }; false }
+
+/// A seek that finds exactly the term's rows needs no second test.
+priv fn seek_exact(c: Cx, id: u32) -> bool { !(c.nodes[id] is .Glob(_, _, _)) }
+
+/// x = a OR x = b OR x IN (...) is one list.
+priv fn or_to_in(mut c: Cx, id: u32) -> u32 {
+    if !(c.nodes[id] is .Bin(.Or, _, _)) { return id }
+    let arms: Vec<u32> = []
+    or_arms(c.nodes, id, mut arms)
+    let items: Vec<u32> = []
+    let (key, aff, coll) = (NX, Affinity.None, Collation.Binary)
+    for a in arms {
+        let one: Option<(u32, u32, Affinity, Collation)> = match c.nodes[a] {
+            .Cmp(.Eq, x, y, f, k) => if c.nodes[x] is .Col(_, _, _, _) && !(c.nodes[y] is .Col(_, _, _, _)) { .Some((x, y, f, k)) } else if c.nodes[y] is .Col(_, _, _, _) && !(c.nodes[x] is .Col(_, _, _, _)) { .Some((y, x, f, k)) } else { .None },
+            _ => .None,
+        }
+        match one {
+            .Some((x, y, f, k)) => {
+                if key != NX && !ex_same(c.nodes, x, c.nodes, key, src_of(c, key)) || key != NX && (f != aff || k != coll) { return id }
+                // A subquery operand must stay lazy, and a list compares under the column's affinity.
+                if c.nodes[y] is .Scalar(_) { return id }
+                key = x; aff = f; coll = k
+                items.push(y)
+            }
+            .None => {
+                if c.nodes[a] is .InList(x, l, false, f, k) && c.nodes[x] is .Col(_, _, _, _) {
+                    if key != NX && !ex_same(c.nodes, x, c.nodes, key, src_of(c, key)) { return id }
+                    key = x; aff = f; coll = k
+                    for y in l { items.push(y) }
+                } else { return id }
+            }
+        }
+    }
+    cx_node(mut c, .InList(key, move items, false, ex_aff(c.nodes, c.sels, key), coll))
+}
+priv fn or_arms(nodes: [Ex], id: u32, mut out: Vec<u32>) {
+    if nodes[id] is .Bin(.Or, a, b) { or_arms(nodes, a, mut out); or_arms(nodes, b, mut out) } else { out.push(id) }
+}
+priv fn src_of(c: Cx, id: u32) -> u32 { if c.nodes[id] is .Col(s, _, _, _) { s } else { NX } }
+
+/// Marks a bare read of an index field.
+priv const IDX_BIT: u32 = 0x4000_0000
+
+/// Columns a grouped or windowed core still reads once its loops have moved on.
+priv fn plan_bare(c: Cx, mut core: ECore) {
+    let reach: Vec<u32> = []
+    for o in core.cols { ex_reach(c.nodes, c.sels, c.srcs, o.expr, mut reach) }
+    for o in core.order { ex_reach(c.nodes, c.sels, c.srcs, o.expr, mut reach) }
+    ex_reach(c.nodes, c.sels, c.srcs, core.having, mut reach)
+    for n in reach {
+        let read: Option<(u32, u32)> = match c.nodes[n] { .Col(s, k, _, _) => .Some((s, k)), .IdxCol(s, k, _, _) => .Some((s, k | IDX_BIT)), _ => .None }
+        if read is .Some(r) && has(core.locals, r.0) {
+            let seen = false
+            for b in core.bare { if b.0 == r.0 && b.1 == r.1 { seen = true } }
+            if !seen { core.bare.push(r) }
+        }
+    }
+}
+
+/// Point covered expression keys at the index record.
+priv fn plan_cover(mut c: Cx, cat: ECat) {
+    for s in 0..c.srcs.len() {
+        let src = c.srcs[s]
+        if src.index == NX || src.table == NX || src.left || src.pinned { continue }
+        let t = cat.tables[src.table]
+        let ix = t.indexes[src.index]
+        for k in 0..ix.keys.len() {
+            if ix.keys[k].col != NX { continue }
+            let root = ix.keys[k].expr
+            for i in 0..c.nodes.len() {
+                if ex_same(c.nodes, i.to_u32(), t.nodes, root, s.to_u32()) { c.nodes[i] = .IdxCol(s.to_u32(), k.to_u32(), ex_aff(t.nodes, [], root), .Binary) }
+            }
+        }
+    }
+}
+
+/// Plan every select of a resolved statement.
+priv fn plan_all(mut c: Cx, cat: ECat) fails { Error } {
+    for s in 0..c.sels.len() { for i in 0..c.sels[s].cores.len() { if c.sels[s].cores[i].values.len() == 0 { plan_core(mut c, cat, s.to_u32(), i)? } } }
+    plan_cover(mut c, cat)
+    for i in 0..c.nodes.len() {
+        if c.nodes[i] is .Col(s, k, _, _) && k < 64 { c.srcs[s].used |= 1u64 << k.to_u64() }
+    }
+    for s in 0..c.sels.len() {
+        for i in 0..c.sels[s].cores.len() {
+            if !c.sels[s].cores[i].grouped && c.sels[s].cores[i].wins.len() == 0 { continue }
+            let core = std.mem.replace(mut c.sels[s].cores[i], ECore {})
+            plan_bare(c, mut core)
+            c.sels[s].cores[i] = move core
+        }
+    }
+}

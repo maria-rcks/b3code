@@ -1,0 +1,420 @@
+namespace bsqlite
+
+// One connection of the general engine: locks, transactions, the statement
+// cache and the public calls.
+
+/// A failed statement: SQLite's extended result code and text.
+pub struct SqlFail { pub code: i32, pub message: str }
+
+/// The rows of one statement, or its change count.
+pub struct StmtResult { pub names: Vec<str>, pub rows: Vec<Vec<Value>>, pub changes: i64, pub last_rowid: i64 }
+
+priv struct Slot { priv sql: str, priv prog: Vec<Prog>, priv used: u64 }
+
+pub linear struct Conn {
+    priv eng: Eng, priv writer: bool, priv shm: Vec<ShmMap>, priv shm_tried: Option<std.sys.FileId>, priv cfg: Settings,
+    priv slots: Vec<Slot>, priv by_sql: Map<str, u32>, priv clock: u64, priv explicit: bool, priv serial: u64, priv fk_on: bool,
+}
+
+pub struct ConnOptions { pub read_only: bool = false, pub busy_ms: i64 = 5000, pub auto_vacuum: bool = true, pub wal: bool = true, pub cache_pages: i64 = 2000 }
+
+priv const STMT_CACHE: u64 = 200
+
+priv fn eng_new(move p: Pager) -> Eng {
+    Eng { pager: move p, cat: cat_empty(), tree: tree_work(), dec: decode_new(), rts: [], base: 0, top: 0, caches: [], cbase: 0, ctop: 0, params: [], jsub: false,
+        msg: "", code: 0, changes: 0, total: 0, last_rowid: 0, now_ns: 0, depth: 0, fk: false, fk_debt: 0, fk_deferred: false, raise: 0,
+        scratch: std.bytes.Bytes.new(), serial: 0, triggers: [], trig_serial: 0, seq: Map.new(), fts: [],
+        rules: ERuleEnv { key: std.bytes.Bytes.new(), rec: std.bytes.Bytes.new(), vals: [] } }
+}
+
+priv fn code_of(e: Error, ext: i32) -> i32 {
+    if ext != 0 { return ext }
+    match e {
+        .Io | .Truncated => 10, .Corrupt => 11, .InvalidHeader => 26, .Busy => 5, .ResourceLimit => 18, .Full => 13, .Constraint => 19, .Mismatch => 20,
+        .Transaction => 1, _ => 1,
+    }
+}
+priv fn fail_of(mut g: Eng, e: Error) -> SqlFail {
+    let code = if g.code != 0 { g.code } else { code_of(e, g.pager.err_ext) }
+    let message = if g.msg.len() != 0 { g.msg.clone() } else if e is .Corrupt { "database disk image is malformed" } else if e is .InvalidHeader { "file is not a database" } else if e is .Io { "disk I/O error" } else { error_text(e) }
+    g.code = 0
+    g.msg = ""
+    g.pager.err_ext = 0
+    SqlFail { code, message }
+}
+
+/// Trust the snapshot's trees: the file is the server's own, and every page
+/// is still checked as it is read. PRAGMA integrity_check does the full walk.
+priv fn conn_admit(mut p: Pager) fails { Error } {
+    if !(p.proof is .Needed) { return }
+    if is_virtual(p) { return }
+    let h = p.snap.head
+    if h.header.write_version != h.header.read_version { fail Error.Unsupported }
+    p.io.proof_run = .None
+    p.proof = .Closed(p.lease.id, p.snap.id)
+}
+
+pub fn Conn.open(path: str, o: ConnOptions) -> Conn needs { std.sys.Fs } fails { SqlFail } {
+    let fresh = !(std.sys.Fs.exists(path) ?? false)
+    if fresh && o.read_only { fail SqlFail { code: 14, message: "unable to open database file" } }
+    let scratch = std.path.parent(path) ?? "."
+    let wal = main_is_wal(path)
+    let opened = try {
+        if o.read_only { acquire(path, .Reader, scratch)? }
+        else if wal && shared_wal_supported() { acquire(path, .SharedWriter, scratch)? }
+        else { acquire_in(path, .Exclusive, scratch, false)? }
+    }
+    match move opened {
+        .Err(e) => fail SqlFail { code: code_of(e, 0), message: if e is .InvalidHeader { "file is not a database" } else if e is .Busy { "database is locked" } else if e is .Io { "unable to open database file" } else if e is .Corrupt | .Truncated { "database disk image is malformed" } else { error_text(e) } }
+        .Ok(p) => {
+            p.busy_timeout_ms = o.busy_ms
+            let g = eng_new(move p)
+            let c = Conn { eng: move g, writer: !o.read_only, shm: Vec.new_linear<ShmMap>(), shm_tried: .None, cfg: Settings { sync: .Normal, threshold: 1000 }, slots: [], by_sql: Map.new(), clock: 0, explicit: false, serial: 0, fk_on: true }
+            let ready = try {
+                if is_virtual(c.eng.pager) && o.auto_vacuum && !o.read_only {
+                    c.eng.pager.snap.head.rest.largest_root = 1
+                    c.eng.pager.snap.head.rest.incremental = 1
+                }
+                conn_admit(mut c.eng.pager)?
+                if !o.read_only && o.wal && !(c.eng.pager.snap.base is .Wal) {
+                    change_mode(mut c.eng.pager, .Wal, mut c.cfg)?
+                }
+                release_tx_locks(mut c.eng.pager)
+                conn_map(mut c)
+            }
+            if ready is .Err(e) {
+                let f = fail_of(mut c.eng, e)
+                Conn.close(move c)
+                fail f
+            }
+            c
+        }
+    }
+}
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Fs } {
+    let Conn { eng, shm, .. } = move c
+    drop_shm_maps(move shm)
+    let Eng { pager, .. } = move eng
+    if in_transaction(pager) && !(pager.phase is .Poisoned) { let _ = try abort(mut pager) }
+    Pager.close(move pager)
+}
+
+/// Follow the pager's index file with a shared map, as Database does.
+priv fn conn_map(mut c: Conn) needs { std.sys.Fs } {
+    let fits = shm_map_fits(c.shm.view_linear(), c.eng.pager)
+    if fits && shm_map_covers(c.shm.view_linear(), c.eng.pager) { return }
+    let tried = c.shm_tried
+    if fits { tried = .None }
+    while !c.shm.is_empty_linear() { match move (try c.shm.pop_linear()) { .Ok(m) => ShmMap.close(move m), .Err(_) => () } }
+    c.eng.pager.io.shm_rw = .None
+    c.shm_tried = .None
+    let .Some(held) = c.eng.pager.files.shm else { return }
+    if !(c.eng.pager.lease.guard is .Live) || c.eng.pager.phase is .Poisoned { return }
+    c.shm_tried = tried
+    if c.shm_tried == .Some(held.id) { return }
+    c.shm_tried = .Some(held.id)
+    match move shm_map_open(mut c.eng.pager) { .Some(m) => c.shm.push_linear(move m), .None => () }
+}
+
+/// Load the catalog when the schema changed under it.
+priv fn conn_catalog(mut c: Conn) needs { std.sys.Fs } fails { Error } {
+    if c.serial != 0 && c.eng.cat.epoch == c.eng.pager.schema_epoch { return }
+    c.serial += 1
+    let msg = ""
+    let cookie = header(c.eng.pager).schema_cookie
+    let loaded = try cat_load(mut c.eng.pager, c.serial, mut msg)
+    match move loaded {
+        .Ok(cat) => {
+            c.eng.cat = move cat
+            c.eng.triggers = []
+            c.eng.fts = []
+            c.eng.aux = []
+            c.slots = []
+            c.by_sql = Map.new()
+        }
+        .Err(e) => { c.eng.msg = msg; fail e }
+    }
+    let _ = cookie
+}
+
+/// Pin the newest snapshot for a statement outside a transaction.
+priv fn conn_fresh(mut c: Conn) needs { std.sys.Fs } fails { Error } {
+    let _ = refresh_pager_in(mut c.eng.pager, c.shm.view_linear())?
+    conn_admit(mut c.eng.pager)?
+    conn_catalog(mut c)?
+}
+/// Take the write lock on the newest snapshot.
+priv fn conn_lock(mut c: Conn) needs { std.sys.Fs } fails { Error } {
+    if !c.writer { fail x_fail(mut c.eng, 8, "attempt to write a readonly database") }
+    acquire_wal_write_lock(mut c.eng.pager)?
+    let done = try {
+        let _ = refresh_writer_locked_in(mut c.eng.pager, c.shm.view_linear())?
+        conn_admit(mut c.eng.pager)?
+    }
+    if done is .Err(e) { release_tx_locks(mut c.eng.pager); fail e }
+}
+
+priv fn conn_begin(mut c: Conn, immediate: bool) needs { std.sys.Fs } fails { Error } {
+    if in_transaction(c.eng.pager) { fail x_fail(mut c.eng, 1, "cannot start a transaction within a transaction") }
+    if immediate && c.writer {
+        conn_lock(mut c)?
+        let done = try { conn_catalog(mut c)?; begin(mut c.eng.pager, .Explicit)? }
+        if done is .Err(e) { release_tx_locks(mut c.eng.pager); fail e }
+        c.eng.pager.tx_snap = .None
+    } else {
+        conn_fresh(mut c)?
+        let done = try { begin(mut c.eng.pager, .Explicit)?; arm_deferred_snapshot(mut c.eng.pager)? }
+        if done is .Err(e) { if in_transaction(c.eng.pager) { abort(mut c.eng.pager)? }; release_tx_locks(mut c.eng.pager); fail e }
+    }
+    c.eng.fk_debt = 0
+}
+
+priv fn conn_commit(mut c: Conn) needs { std.sys.Fs } fails { Error } {
+    if !in_transaction(c.eng.pager) { fail x_fail(mut c.eng, 1, "cannot commit - no transaction is active") }
+    if c.eng.fk_debt > 0 { fail x_fail(mut c.eng, 787, "FOREIGN KEY constraint failed") }
+    conn_publish(mut c)?
+}
+
+priv fn conn_publish(mut c: Conn) needs { std.sys.Fs } fails { Error } {
+    if !c.writer { abort(mut c.eng.pager)?; release_tx_locks(mut c.eng.pager); return }
+    if c.eng.pager.tx_write_lock { verify_writer_names(c.eng.pager)? }
+    fts_flush(mut c.eng)?
+    let epoch = c.eng.pager.schema_epoch
+    let cookie = header(c.eng.pager).schema_cookie
+    let current = c.eng.cat.epoch == epoch
+    let done = try {
+        av_sync(mut c.eng.pager)?
+        match seal(mut c.eng.pager)? { .Some(batch) => publish_after(mut c.eng.pager, move batch, c.cfg, .Proved)?, .None => () }
+    }
+    release_tx_locks(mut c.eng.pager)
+    if done is .Err(e) { c.eng.pager.phase = .Poisoned; fail e }
+    av_forget(mut c.eng.pager)
+    // A commit ticks the epoch without changing the schema: keep the catalog.
+    if current && header(c.eng.pager).schema_cookie == cookie { c.eng.cat.epoch = c.eng.pager.schema_epoch }
+    conn_map(mut c)
+}
+
+priv fn conn_rollback(mut c: Conn) needs { std.sys.Fs } fails { Error } {
+    if !in_transaction(c.eng.pager) { fail x_fail(mut c.eng, 1, "cannot rollback - no transaction is active") }
+    let cookie = header(c.eng.pager).schema_cookie
+    let current = c.eng.cat.epoch == c.eng.pager.schema_epoch
+    c.eng.fk_debt = 0
+    c.eng.fts = []
+    abort(mut c.eng.pager)?
+    av_forget(mut c.eng.pager)
+    release_tx_locks(mut c.eng.pager)
+    if current && header(c.eng.pager).schema_cookie == cookie { c.eng.cat.epoch = c.eng.pager.schema_epoch }
+}
+
+// ---- compilation -----------------------------------------------------------------------------------------
+
+priv fn compile_stmt(mut c: Cx, cat: ECat, trigger: Option<ETrigger>) -> Prog fails { Error } {
+    let stmt = cx_statement(mut c)?
+    compile_parsed(mut c, cat, trigger, move stmt)?
+}
+priv fn compile_parsed(mut c: Cx, cat: ECat, trigger: Option<ETrigger>, move stmt: EStmt) -> Prog fails { Error } {
+    let scopes: Vec<RScope> = []
+    if trigger is .Some(t) {
+        let .Some(ti) = cat_find(cat, t.table) else { fail cx_error(mut c, "no such table: ${t.table}") }
+        let names = table_names(cat.tables[ti])
+        let new = cx_src(mut c, ESrc { kind: .Row, table: ti.to_u32() })
+        let old = cx_src(mut c, ESrc { kind: .Row, table: ti.to_u32() })
+        let sc = scope_new(NX)
+        sc.open = true
+        if !(t.event is .Delete) { sc.ents.push(REnt { alias: "new", src: new, names: names.clone(), exprs: [] }) }
+        if !(t.event is .Insert) { sc.ents.push(REnt { alias: "old", src: old, names, exprs: [] }) }
+        scopes.push(move sc)
+    }
+    let prog = Prog { nodes: [], sels: [], srcs: [], params: 0, stmt: .Other, names: [], serial: cat.serial }
+    match stmt {
+        .Select(s) => {
+            rs_select(mut c, cat, mut scopes, s)?
+            let k = c.sels[s].cores[0]
+            if k.values.len() != 0 { for i in 0..k.values[0].len() { prog.names.push("column${i + 1}") } } else { for o in k.cols { prog.names.push(o.name.clone()) } }
+        }
+        .Other => (),
+        _ => { let s = move stmt; stmt = compile_write(mut c, cat, mut scopes, move s, mut prog)?; prog.writes = true }
+    }
+    plan_all(mut c, cat)?
+    prog.stmt = move stmt
+    prog.params = c.params
+    prog.nodes = std.mem.take(mut c.nodes)
+    prog.sels = std.mem.take(mut c.sels)
+    prog.srcs = std.mem.take(mut c.srcs)
+    prog
+}
+
+/// The cached program for a text, compiled if needed, taken out for its run.
+priv fn conn_take(mut c: Conn, sql: str) -> (Prog, u32) needs { std.sys.Fs } fails { Error } {
+    if c.by_sql.lookup_str(sql) is .Some(i) {
+        c.clock += 1
+        c.slots[i].used = c.clock
+        if (try c.slots[i].prog.pop()) is .Ok(p) && p.serial == c.eng.cat.serial { return (move p, i) }
+    }
+    let x = cx_new(sql)?
+    let made = try { let p = compile_stmt(mut x, c.eng.cat, .None)?; cx_end(mut x)?; p }
+    match move made {
+        .Ok(p) => (move p, NX)
+        .Err(e) => { c.eng.msg = x.msg.clone(); c.eng.code = 1; fail e }
+    }
+}
+priv fn conn_give(mut c: Conn, sql: str, move p: Prog, at: u32) {
+    if p.serial != c.eng.cat.serial { return }
+    if at != NX { if at.to_u64() < c.slots.len() && c.slots[at].sql == sql { c.slots[at].prog.push(move p) }; return }
+    c.clock += 1
+    let prog: Vec<Prog> = []
+    prog.push(move p)
+    if c.slots.len() < STMT_CACHE {
+        c.by_sql.insert(sql.clone(), c.slots.len().to_u32())
+        c.slots.push(Slot { sql: sql.clone(), prog, used: c.clock })
+        return
+    }
+    let old: u64 = 0
+    for i in 1..c.slots.len() { if c.slots[i].used < c.slots[old].used { old = i } }
+    let _ = c.by_sql.remove(c.slots[old].sql.clone())
+    c.by_sql.insert(sql.clone(), old.to_u32())
+    c.slots[old] = Slot { sql: sql.clone(), prog, used: c.clock }
+}
+
+// ---- running ---------------------------------------------------------------------------------------------
+
+priv fn table_empty() -> StmtResult { StmtResult { names: [], rows: [], changes: 0, last_rowid: 0 } }
+
+/// Set the wall clock behind 'now' and CURRENT_TIMESTAMP.
+pub fn Conn.set_now(mut c: Conn, ns: i64) { c.eng.now_ns = ns }
+
+/// Prepare and run one statement with positional parameters.
+pub fn Conn.query(mut c: Conn, sql: str, move params: Vec<Value>) -> StmtResult needs { std.sys.Fs } fails { SqlFail } {
+    let r = try conn_run(mut c, sql, move params)
+    match move r {
+        .Ok(t) => t
+        .Err(e) => fail fail_of(mut c.eng, e)
+    }
+}
+
+/// The first word decides what a text is before it is compiled.
+priv fn conn_run(mut c: Conn, sql: str, move params: Vec<Value>) -> StmtResult needs { std.sys.Fs } fails { Error } {
+    if c.eng.pager.phase is .Poisoned { fail x_fail(mut c.eng, 10, "disk I/O error") }
+    c.eng.msg = ""
+    c.eng.code = 0
+    c.eng.top = 0
+    c.eng.base = 0
+    c.eng.ctop = 0
+    c.eng.cbase = 0
+    c.eng.depth = 0
+    let t = lex_at(sql, 0)
+    for w in ["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"] { if tok_is(sql, t, w) { return conn_control(mut c, sql)? } }
+    for w in ["CREATE", "DROP", "ALTER", "PRAGMA", "VACUUM", "ANALYZE", "REINDEX"] { if tok_is(sql, t, w) { return conn_ddl(mut c, sql)? } }
+    let inside = in_transaction(c.eng.pager)
+    let write = !(tok_is(sql, t, "SELECT") || tok_is(sql, t, "VALUES") || tok_is(sql, t, "WITH"))
+    if !write {
+        if !inside { conn_fresh(mut c)?; conn_map(mut c) } else { conn_catalog(mut c)? }
+        // A WITH may still lead a write.
+        let (p, at) = conn_take(mut c, sql) catch { e => { if !inside { release_tx_locks(mut c.eng.pager) }; fail e } }
+        if !p.writes {
+            c.eng.params = move params
+            let r = try exec_select(p, mut c.eng)
+            if !inside { release_tx_locks(mut c.eng.pager) }
+            conn_give(mut c, sql, move p, at)
+            return match move r { .Ok(t) => t, .Err(e) => fail e }
+        }
+        conn_give(mut c, sql, move p, at)
+        if !inside { release_tx_locks(mut c.eng.pager) }
+    }
+    conn_write(mut c, sql, move params)?
+}
+
+priv fn exec_select(p: Prog, mut g: Eng) -> StmtResult needs { std.sys.Fs } fails { Error } {
+    let .Select(s) = p.stmt else { fail x_fail(mut g, 1, "not a query") }
+    let f = frame_push(mut g, p.srcs.len(), p.sels.len())
+    let sink = sink_new(SK_ROWS)
+    let r = try run_sel(p, mut g, s, mut sink)
+    frame_pop(mut g, f)
+    if r is .Err(e) { fail e }
+    StmtResult { names: p.names.clone(), rows: move sink.rows, changes: 0, last_rowid: g.last_rowid }
+}
+
+/// Run a write in its own transaction, or under a statement mark in the caller's.
+priv fn conn_write(mut c: Conn, sql: str, move params: Vec<Value>) -> StmtResult needs { std.sys.Fs } fails { Error } {
+    let auto = !in_transaction(c.eng.pager)
+    if auto {
+        conn_lock(mut c)?
+        let done = try { conn_catalog(mut c)?; begin(mut c.eng.pager, .Auto)? }
+        if done is .Err(e) { release_tx_locks(mut c.eng.pager); fail e }
+        c.eng.fk_debt = 0
+    } else {
+        if !c.writer { fail x_fail(mut c.eng, 8, "attempt to write a readonly database") }
+        ensure_deferred_write_lock(mut c.eng.pager)?
+        conn_catalog(mut c)?
+    }
+    let taken = try conn_take(mut c, sql)
+    match move taken {
+        .Err(e) => { if auto { let (m, k) = (c.eng.msg.clone(), c.eng.code); conn_rollback(mut c)?; c.eng.msg = m; c.eng.code = k }; fail e }
+        .Ok(pair) => {
+            let (p, at) = move pair
+            c.eng.params = move params
+            c.eng.fk = c.fk_on
+            let mark: Option<LevelId> = if auto { .None } else { .Some(push_mark(mut c.eng.pager, .Statement)?) }
+            c.eng.fk_debt = 0
+            c.eng.raise = 0
+            fts_mark(mut c.eng)
+            let r = try exec_write(p, mut c.eng)
+            if r is .Ok(_) && c.eng.fk_debt > 0 { r = .Err(x_fail(mut c.eng, 787, "FOREIGN KEY constraint failed")) }
+            conn_give(mut c, sql, move p, at)
+            match move r {
+                .Ok(t) => {
+                    if auto { conn_publish(mut c)? } else if mark is .Some(m) { let _ = release_to(mut c.eng.pager, m)? }
+                    t
+                }
+                .Err(e) => {
+                    let (m, k) = (c.eng.msg.clone(), c.eng.code)
+                    c.eng.top = 0
+                    c.eng.ctop = 0
+                    if !(c.eng.pager.phase is .Editing) { fail e }
+                    if auto || c.eng.raise == 2 { conn_rollback(mut c)? }
+                    else if mark is .Some(lv) {
+                        fts_undo(mut c.eng)
+                        rollback_to(mut c.eng.pager, lv)?
+                        let _ = release_to(mut c.eng.pager, lv)?
+                    }
+                    c.eng.msg = m
+                    c.eng.code = k
+                    fail e
+                }
+            }
+        }
+    }
+}
+
+priv fn conn_control(mut c: Conn, sql: str) -> StmtResult needs { std.sys.Fs } fails { Error } {
+    let op = parse_control(sql)?
+    match op {
+        .Begin(mode) => conn_begin(mut c, !(mode is .Deferred))?,
+        .Commit => conn_commit(mut c)?,
+        .Rollback => conn_rollback(mut c)?,
+        .Save(name) => {
+            if !in_transaction(c.eng.pager) { conn_begin(mut c, false)?; c.eng.pager.edits.tx = .OuterSavepoint }
+            fts_flush(mut c.eng)?
+            let _ = push_mark(mut c.eng.pager, .Named(name.clone()))?
+        }
+        .Release(name) => {
+            let level = mark_named(c.eng.pager, name) catch { _ => fail x_fail(mut c.eng, 1, "no such savepoint: $name") }
+            if c.eng.pager.edits.tx is .OuterSavepoint && level.raw == 1 { conn_commit(mut c)? }
+            else { let _ = release_to(mut c.eng.pager, level)? }
+        }
+        .RollbackTo(name) => {
+            let level = mark_named(c.eng.pager, name) catch { _ => fail x_fail(mut c.eng, 1, "no such savepoint: $name") }
+            // Everything queued since the savepoint goes; what came before was flushed at it.
+            c.eng.fts = []
+            let cookie = header(c.eng.pager).schema_cookie
+            let current = c.eng.cat.epoch == c.eng.pager.schema_epoch
+            rollback_to(mut c.eng.pager, level)?
+            if current && header(c.eng.pager).schema_cookie == cookie { c.eng.cat.epoch = c.eng.pager.schema_epoch }
+        }
+        _ => fail x_fail(mut c.eng, 1, "unsupported transaction statement"),
+    }
+    table_empty()
+}
+
+pub fn Conn.is_open_transaction(c: Conn) -> bool { in_transaction(c.eng.pager) }

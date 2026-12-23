@@ -1,0 +1,316 @@
+namespace bsqlite
+
+// Pointer maps for auto_vacuum=INCREMENTAL files. SQLite keeps, for every
+// page, what it is and which page points at it. The tree editor stays
+// unaware: allocations and frees record what each page became, and before a
+// commit every changed page restates its children's entries. A link can only
+// move by rewriting the page that holds it, so changed pages cover all moves.
+
+priv const AV_ROOT: u8 = 1
+priv const AV_FREE: u8 = 2
+priv const AV_OVER: u8 = 3
+priv const AV_OVER2: u8 = 4
+priv const AV_BTREE: u8 = 5
+
+@inline
+priv fn av_on(p: Pager) -> bool { current_head(p).rest.largest_root != 0 }
+
+/// The map page that describes page n.
+priv fn av_map_of(g: Geometry, n: u64) -> u64 {
+    if n < 2 { return 0 }
+    let span = g.usable / 5 + 1
+    let m = (n - 2) / span * span + 2
+    if m == lock_page(g) { m + 1 } else { m }
+}
+@inline
+priv fn av_is_map(g: Geometry, n: u64) -> bool { n >= 2 && av_map_of(g, n) == n }
+
+/// Before the file grows onto a map page, make that page exist.
+priv fn av_extend_map(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    let g = p.pool.geometry
+    let n = next_page(g, page_count(p))
+    if !av_is_map(g, n) { return }
+    let id = page_id(g, n, MAX_DB_PAGES)?
+    sp_write(mut p, id, .Extend, .Fill(0, 0, 0))?
+}
+
+priv fn av_note(mut p: Pager, id: PageId, what: u8) {
+    p.edits.av_log.push((id.raw, p.edits.av_use.lookup(id.raw) ?? 0))
+    p.edits.av_use.insert(id.raw, what)
+}
+priv fn av_undo(mut p: Pager, to: u64) {
+    while p.edits.av_log.len() > to {
+        let (page, was) = p.edits.av_log[p.edits.av_log.len() - 1]
+        p.edits.av_log.truncate(p.edits.av_log.len() - 1)
+        if was == 0 { let _ = p.edits.av_use.remove(page) } else { p.edits.av_use.insert(page, was) }
+    }
+}
+priv fn av_forget(mut p: Pager) {
+    if p.edits.av_log.len() == 0 { return }
+    p.edits.av_log = []
+    p.edits.av_use = Map.new()
+}
+
+priv fn av_get(mut p: Pager, n: u32) -> (u8, u32) needs { std.sys.Fs } fails { Error } {
+    let g = p.pool.geometry
+    let m = av_map_of(g, n.to_u64())
+    let t = fetch(mut p, page_id(g, m, page_count(p))?, .Current, .Seek)?
+    let page = page_view(p, t)?
+    let at = 5 * (n.to_u64() - m - 1)
+    if at + 5 > g.usable { fail Error.Corrupt }
+    (page[at], be32(page, at + 1)?)
+}
+priv fn av_put(mut p: Pager, n: u32, kind: u8, parent: u32) needs { std.sys.Fs } fails { Error } {
+    let g = p.pool.geometry
+    let m = av_map_of(g, n.to_u64())
+    let id = page_id(g, m, page_count(p))?
+    let at = 5 * (n.to_u64() - m - 1)
+    let same = {
+        let t = fetch(mut p, id, .Current, .Seek)?
+        let page = page_view(p, t)?
+        if at + 5 > g.usable { fail Error.Corrupt }
+        page[at] == kind && be32(page, at + 1)? == parent
+    }
+    if same { return }
+    let w = sp_be32(parent)
+    let e: [u8; 5] = [kind, w[0], w[1], w[2], w[3]]
+    sp_write(mut p, id, .Existing, .Replace(at.to_u32(), e[0..5]))?
+}
+
+/// What a page is now: from this transaction's log, else from the map.
+priv fn av_kind(mut p: Pager, n: u32) -> u8 needs { std.sys.Fs } fails { Error } {
+    if p.edits.av_use.lookup(n) is .Some(k) && k != 0 { return k }
+    if n == 1 { return AV_ROOT }
+    av_get(mut p, n)?.0
+}
+
+/// Every link a b-tree page holds: child pages and first overflow pages.
+priv fn av_links(mut p: Pager, id: PageId, mut out: Vec<(u32, u8, u32)>) needs { std.sys.Fs } fails { Error } {
+    let g = p.pool.geometry
+    let t = fetch(mut p, id, .Current, .Seek)?
+    let page = page_view(p, t)?
+    let h = page_header_off(id.raw)
+    let mark = page[h]
+    let kind = node_kind(mark)?
+    let first = h + page_hdr_len(mark)
+    let count = be16(page, h + 3)?.to_u64()
+    for i in 0..count {
+        let off = be16(page, first + 2 * i)?
+        let (cell, data) = checked_cell(page, id, g, kind, off.to_u32())?
+        if cell.left is .Some(c) { out.push((c.raw, AV_BTREE, id.raw)) }
+        if data is .Some(d) && d.first is .Some(o) { out.push((o.raw, AV_OVER, id.raw)) }
+    }
+    if page_hdr_len(mark) == 12 { out.push((be32(page, h + 8)?, AV_BTREE, id.raw)) }
+}
+
+/// Bring the map up to date with every page this transaction changed.
+priv fn av_sync(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    if !av_on(p) || p.edits.heads.count == 0 { return }
+    let g = p.pool.geometry
+    let last = page_count(p)
+    let dirty: Vec<PageId> = []
+    let d = p.edits.heads
+    let it = scan_dir(d)
+    loop {
+        let .Some((page, _)) = next_entry_raw(mut p.work, d, mut it)? else { break }
+        if page.raw.to_u64() <= last && !av_is_map(g, page.raw.to_u64()) { dirty.push(page) }
+    }
+    let noted: Vec<(u32, u8)> = []
+    for k in p.edits.av_use.keys_view() { noted.push((k, p.edits.av_use.lookup(k) ?? 0)) }
+    for x in noted {
+        if x.0.to_u64() > last { continue }
+        if x.1 == AV_ROOT { av_put(mut p, x.0, AV_ROOT, 0)? } else if x.1 == AV_FREE { av_put(mut p, x.0, AV_FREE, 0)? }
+    }
+    let links: Vec<(u32, u8, u32)> = []
+    for id in dirty {
+        let kind = av_kind(mut p, id.raw)?
+        links.clear()
+        if kind == AV_ROOT || kind == AV_BTREE { av_links(mut p, id, mut links)? }
+        else if kind == AV_OVER || kind == AV_OVER2 {
+            let t = fetch(mut p, id, .Current, .Seek)?
+            let next = be32(page_view(p, t)?, 0)?
+            if next != 0 { links.push((next, AV_OVER2, id.raw)) }
+        }
+        for l in links { av_put(mut p, l.0, l.1, l.2)? }
+    }
+}
+
+/// Take one named page off the freelist.
+priv fn av_take_free(mut p: Pager, want: u32) needs { std.sys.Fs } fails { Error } {
+    let h = header(p)
+    let g = p.pool.geometry
+    let prev = 0u32
+    let trunk = h.freelist_trunk
+    let seen: u64 = 0
+    while trunk != 0 {
+        seen += 1
+        if seen > page_count(p) { fail Error.Corrupt }
+        let id = sp_ref(p, trunk)?
+        let t = fetch(mut p, id, .Current, .Seek)?
+        let (next, k) = sp_trunk_words(p, t)?
+        if k > trunk_capacity(g) { fail Error.Corrupt }
+        if trunk == want {
+            let head = next
+            if k > 0 {
+                // Its first leaf becomes the trunk for the rest.
+                let leaf = sp_trunk_leaf(p, t, 0)?
+                let words = std.bytes.Bytes.new()
+                words.push_u32_be(next)
+                words.push_u32_be((k - 1).to_u32())
+                for i in 1..k { words.push_u32_be(sp_trunk_leaf(p, t, i)?) }
+                sp_write(mut p, sp_ref(p, leaf)?, .Reuse, .Fill(0, 0, 0))?
+                sp_write(mut p, sp_ref(p, leaf)?, .Existing, .Replace(0, words))?
+                head = leaf
+            }
+            if prev == 0 { sp_counts(mut p, head, h.freelist_pages - 1)? }
+            else { let w = sp_be32(head); sp_write(mut p, sp_ref(p, prev)?, .Existing, .Replace(0, w[0..4]))?; sp_counts(mut p, h.freelist_trunk, h.freelist_pages - 1)? }
+            return
+        }
+        for i in 0..k {
+            let x = sp_trunk_leaf(p, t, i)?
+            if x != want { continue }
+            let tail = sp_be32(sp_trunk_leaf(p, t, k - 1)?)
+            let n = sp_be32((k - 1).to_u32())
+            sp_write(mut p, id, .Existing, .Replace((8 + 4 * i).to_u32(), tail[0..4]))?
+            sp_write(mut p, id, .Existing, .Replace(4, n[0..4]))?
+            sp_counts(mut p, h.freelist_trunk, h.freelist_pages - 1)?
+            return
+        }
+        prev = trunk
+        trunk = next
+    }
+    fail Error.Corrupt
+}
+
+/// Move a page's content to `to` (already granted) and repoint its parent.
+/// The map must be in sync. Root pages have no parent; their caller renames them.
+priv fn av_move(mut p: Pager, from: u32, to: u32) needs { std.sys.Fs } fails { Error } {
+    let g = p.pool.geometry
+    let (kind, parent) = av_get(mut p, from)?
+    let image = std.bytes.Bytes.new()
+    { let t = fetch(mut p, sp_ref(p, from)?, .Current, .Seek)?; image.push_bytes(page_view(p, t)?[0..g.usable]) }
+    overwrite_usable(mut p, sp_ref(p, to)?, image)?
+    av_note(mut p, PageId { raw: to }, kind)
+    let w = sp_be32(to)
+    if kind == AV_ROOT { return }
+    let pid = page_id(g, parent.to_u64(), page_count(p))?
+    if kind == AV_OVER2 { sp_write(mut p, pid, .Existing, .Replace(0, w[0..4]))?; return }
+    // Find the four bytes in the parent that name the old page.
+    let at: Option<u64> = {
+        let t = fetch(mut p, pid, .Current, .Seek)?
+        let page = page_view(p, t)?
+        let h = page_header_off(pid.raw)
+        let mark = page[h]
+        let nk = node_kind(mark)?
+        let first = h + page_hdr_len(mark)
+        let count = be16(page, h + 3)?.to_u64()
+        let hit: Option<u64> = .None
+        if kind == AV_BTREE && page_hdr_len(mark) == 12 && be32(page, h + 8)? == from { hit = .Some(h + 8) }
+        for i in 0..count {
+            if hit is .Some(_) { break }
+            let off = be16(page, first + 2 * i)?.to_u64()
+            let (cell, data) = checked_cell(page, pid, g, nk, off.to_u32())?
+            if kind == AV_BTREE && cell.left is .Some(c) && c.raw == from { hit = .Some(off) }
+            if kind == AV_OVER && data is .Some(d) && d.first is .Some(o) && o.raw == from { hit = .Some(d.off.to_u64() + d.local.to_u64()) }
+        }
+        hit
+    }
+    let .Some(off) = at else { fail Error.Corrupt }
+    sp_write(mut p, pid, .Existing, .Replace(off.to_u32(), w[0..4]))?
+    av_put(mut p, to, kind, parent)?
+}
+
+/// A new root goes right after the last one, moving whatever lives there,
+/// so incremental vacuum never meets a root it cannot move.
+priv fn av_new_root(mut p: Pager, ty: u8) -> PageId needs { std.sys.Fs } fails { Error } {
+    materialize_first(mut p)?
+    av_sync(mut p)?
+    let g = p.pool.geometry
+    let want = current_head(p).rest.largest_root.to_u64() + 1
+    while av_is_map(g, want) || want == lock_page(g) { want += 1 }
+    let id = PageId { raw: want.to_u32() }
+    if want > page_count(p) {
+        av_extend_map(mut p)?
+        if next_page(g, page_count(p)) != want { fail Error.Corrupt }
+        sp_write(mut p, id, .Extend, .Fill(0, 0, 0))?
+    } else {
+        let (kind, _) = av_get(mut p, id.raw)?
+        if kind == AV_FREE { av_take_free(mut p, id.raw)? }
+        else {
+            if kind == AV_ROOT { fail Error.Corrupt }
+            let d = allocate_page(mut p, .FreeTrunk)?
+            let Detached { page: spare, use_as: _ } = move d
+            av_move(mut p, id.raw, spare.raw)?
+        }
+        sp_write(mut p, id, .Reuse, .Fill(0, 0, 0))?
+    }
+    av_note(mut p, id, AV_ROOT)
+    let u = g.usable
+    let leaf = std.bytes.Bytes.zeroed(8)
+    leaf.set(0, ty)
+    if u != 65536 { leaf.put_u16_le(5, u.to_u16().swap_bytes()) }
+    sp_write(mut p, id, .Existing, .Replace(0, leaf))?
+    av_largest(mut p, id.raw)?
+    id
+}
+priv fn av_largest(mut p: Pager, n: u32) fails { Error } {
+    let .Some(live) = p.edits.live else { fail Error.Corrupt }
+    let next = live
+    next.rest.largest_root = n
+    p.edits.live = .Some(next)
+    // Page 1 must be rewritten even when no other header word changes.
+    p.mutation = tick(mut p.clock)?
+}
+
+/// Free an emptied root. The last root moves into its place; returns that
+/// root's old number when one moved.
+priv fn av_drop_root(mut p: Pager, root: u32) -> u32 needs { std.sys.Fs } fails { Error } {
+    av_sync(mut p)?
+    let g = p.pool.geometry
+    let top = current_head(p).rest.largest_root
+    if root != top { av_move(mut p, top, root)? }
+    free_page(mut p, sp_detach(PageId { raw: top }, .FreeTrunk))?
+    let next = top.to_u64() - 1
+    while next > 1 && (av_is_map(g, next) || next == lock_page(g)) { next -= 1 }
+    av_largest(mut p, std.num.max(next, 1u64).to_u32())?
+    if root != top { top } else { 0 }
+}
+
+/// Give one page back to the file system. False when none is free.
+priv fn av_step(mut p: Pager) -> bool needs { std.sys.Fs } fails { Error } {
+    if !av_on(p) || header(p).freelist_pages == 0 { return false }
+    av_sync(mut p)?
+    let g = p.pool.geometry
+    let last = page_count(p)
+    if !av_is_map(g, last) && last != lock_page(g) {
+        let (kind, _) = av_get(mut p, last.to_u32())?
+        if kind == AV_ROOT { fail Error.Corrupt }
+        if kind == AV_FREE { av_take_free(mut p, last.to_u32())? }
+        else {
+            let to = av_free_below(mut p, last.to_u32())?
+            av_take_free(mut p, to)?
+            sp_write(mut p, sp_ref(p, to)?, .Reuse, .Fill(0, 0, 0))?
+            av_move(mut p, last.to_u32(), to)?
+        }
+        av_note(mut p, PageId { raw: last.to_u32() }, 0)
+    }
+    let n = last - 1
+    while n > 1 && (av_is_map(g, n) || n == lock_page(g)) { n -= 1 }
+    set_extent(mut p, n)?
+    true
+}
+/// Some free page numbered below n.
+priv fn av_free_below(mut p: Pager, n: u32) -> u32 needs { std.sys.Fs } fails { Error } {
+    let trunk = header(p).freelist_trunk
+    let seen: u64 = 0
+    while trunk != 0 {
+        seen += 1
+        if seen > page_count(p) { fail Error.Corrupt }
+        let t = fetch(mut p, sp_ref(p, trunk)?, .Current, .Seek)?
+        let (next, k) = sp_trunk_words(p, t)?
+        for i in 0..k { let x = sp_trunk_leaf(p, t, i)?; if x < n { return x } }
+        if trunk < n { return trunk }
+        trunk = next
+    }
+    fail Error.Corrupt
+}
