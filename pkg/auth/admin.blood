@@ -1,0 +1,224 @@
+/// Pairing links, sessions and T3 Connect devices as an administrator sees them, on a connection the
+/// caller holds: the `t3` command line works on the database directly when no server runs
+/// (`PairingGrantStore.ts`, `SessionStore.ts` and their repositories).
+///
+/// Nothing here tells a running server: a caller inside one publishes the change and closes the
+/// sessions' sockets itself.
+///
+/// Covers [[NewLink]], [[Link]], [[create_link]], [[active_links]], [[revoke_link]], [[NewSession]],
+/// [[SessionRow]], [[create_session]], [[active_sessions]], [[end_client]], [[ConnectDevice]],
+/// [[connect_devices]], [[approve_device]], [[forget_device]], [[verification_code]].
+namespace auth
+
+/// Subjects of codes that are not shown among the pairing links.
+pub const STARTUP_SUBJECT: str = "administrative-bootstrap"
+priv const APPROVAL_PREFIX: str = "mcp-approval:"
+
+pub struct NewLink {
+    pub scopes: Vec<str>,
+    pub subject: str = "one-time-token",
+    pub label: Option<str> = .None,
+    pub ttl_ms: i64 = PAIRING_TTL_MS,
+}
+
+/// An unspent pairing code. Times are the database's ISO text.
+pub struct Link {
+    pub id: str,
+    pub credential: str,
+    pub scopes: Vec<str>,
+    pub subject: str,
+    pub label: Option<str> = .None,
+    pub created_at: str,
+    pub expires_at: str,
+    /// Set while a T3 Connect device waits for approval: the code it shows.
+    pub waiting_code: Option<str> = .None,
+    pub waiting_client: Option<contracts.AuthClientMetadata> = .None,
+}
+
+pub fn create_link(mut d: db.Db, input: NewLink, now: i64) -> Link needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { db.SqlError } {
+    let link = Link {
+        id: core.uuid(),
+        credential: pairing_code(),
+        scopes: input.scopes.clone(),
+        subject: input.subject.clone(),
+        label: input.label.clone(),
+        created_at: core.iso(now),
+        expires_at: core.iso(now + input.ttl_ms),
+    }
+    db.run(mut d, "INSERT INTO auth_pairing_links (id, credential, method, scopes, subject, label, proof_key_thumbprint, requires_connect_approval, created_at, expires_at, consumed_at, revoked_at) VALUES (?, ?, 'one-time-token', ?, ?, ?, NULL, 0, ?, ?, NULL, NULL)", [
+        db.text(link.id), db.text(link.credential), db.text(std.json.encode<Vec<str>>(link.scopes)), db.text(link.subject), db.opt_text(link.label),
+        db.text(link.created_at), db.text(link.expires_at),
+    ])?
+    link
+}
+
+/// Newest first, without codes for MCP clients.
+pub fn active_links(mut d: db.Db, now: i64) -> Vec<Link> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT id, credential, scopes, subject, label, created_at, expires_at, requires_connect_approval, proof_key_thumbprint, requested_client_json, EXISTS (SELECT 1 FROM auth_connect_devices WHERE auth_connect_devices.proof_key_thumbprint = auth_pairing_links.proof_key_thumbprint) FROM auth_pairing_links WHERE revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ? ORDER BY created_at DESC, id DESC", [db.text(core.iso(now))])?
+    let out: Vec<Link> = []
+    for i in 0..rows.len() {
+        let waits = rows.int(i, 7) == 1
+        // An approved request only waits for its device to come back and spend it.
+        if (waits && rows.int(i, 10) == 1) || rows.text(i, 3).starts_with(APPROVAL_PREFIX) { continue }
+        let key = rows.opt_text(i, 8)
+        out.push(Link {
+            id: rows.text(i, 0),
+            credential: rows.text(i, 1),
+            scopes: scope_list(rows.text(i, 2)),
+            subject: rows.text(i, 3),
+            label: some_text(rows.opt_text(i, 4)),
+            created_at: rows.text(i, 5),
+            expires_at: rows.text(i, 6),
+            waiting_code: if waits && key is .Some(k) { .Some(verification_code(k)) } else { .None },
+            waiting_client: if waits { client_of(rows.opt_text(i, 9)) } else { .None },
+        })
+    }
+    out
+}
+
+priv fn scope_list(json: str) -> Vec<str> { std.json.decode<Vec<str>>(json) ?? [] }
+priv fn some_text(t: Option<str>) -> Option<str> { if t is .Some(v) && !v.is_empty() { t.clone() } else { .None } }
+priv fn client_of(json: Option<str>) -> Option<contracts.AuthClientMetadata> {
+    match json { .Some(text) => try contracts.decode<contracts.AuthClientMetadata>(text), .None => .None }
+}
+
+/// `false` when the code is unknown, spent or revoked. Revoking a request that waits is a denial.
+pub fn revoke_link(mut d: db.Db, id: str, now: i64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    db.run(mut d, "UPDATE auth_pairing_links SET revoked_at = ?, connect_denied = requires_connect_approval WHERE id = ? AND revoked_at IS NULL AND consumed_at IS NULL AND NOT (requires_connect_approval = 1 AND proof_key_thumbprint IN (SELECT proof_key_thumbprint FROM auth_connect_devices))", [db.text(core.iso(now)), db.text(id)])?.changes > 0
+}
+
+pub struct NewSession {
+    pub scopes: Vec<str>,
+    pub subject: str = "cli-issued-session",
+    pub label: Option<str> = .None,
+    pub ttl_ms: i64 = SESSION_TTL_MS,
+}
+
+pub struct SessionRow {
+    pub id: str,
+    pub subject: str,
+    pub scopes: Vec<str>,
+    pub method: str,
+    pub client: contracts.AuthClientMetadata,
+    pub issued_at: str,
+    pub expires_at: str,
+    pub last_connected_at: Option<str> = .None,
+}
+
+/// A bearer session for a program, and its token. `key` is the secret `server-signing-key`.
+pub fn create_session(mut d: db.Db, key: [u8], input: NewSession, now: i64) -> (SessionRow, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { db.SqlError } {
+    let id = core.uuid()
+    let expires = now + input.ttl_ms
+    let claims = SessionClaims { v: 1, kind: "session", sid: id.clone(), sub: input.subject.clone(), scopes: input.scopes.clone(), method: BEARER, iat: now, exp: expires }
+    let token = sign(key, std.json.encode<SessionClaims>(claims))
+    db.run(mut d, "INSERT INTO auth_sessions (session_id, subject, scopes, method, client_label, client_ip_address, client_user_agent, client_device_type, client_os, client_browser, issued_at, expires_at, revoked_at, proof_key_thumbprint) VALUES (?, ?, ?, ?, ?, NULL, NULL, 'bot', NULL, NULL, ?, ?, NULL, NULL)", [
+        db.text(id), db.text(input.subject), db.text(std.json.encode<Vec<str>>(input.scopes)), db.text(BEARER), db.opt_text(input.label), db.text(core.iso(now)), db.text(core.iso(expires)),
+    ])?
+    let row = SessionRow {
+        id,
+        subject: input.subject.clone(),
+        scopes: input.scopes.clone(),
+        method: BEARER,
+        client: contracts.AuthClientMetadata { label: input.label.clone(), device_type: .Bot },
+        issued_at: core.iso(now),
+        expires_at: core.iso(expires),
+    }
+    (row, token)
+}
+
+/// Sessions that may change access first, then the newest.
+pub fn active_sessions(mut d: db.Db, now: i64) -> Vec<SessionRow> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT session_id, subject, scopes, method, client_label, client_ip_address, client_user_agent, client_device_type, client_os, client_browser, issued_at, expires_at, last_connected_at FROM auth_sessions WHERE revoked_at IS NULL AND expires_at > ? ORDER BY issued_at DESC, session_id DESC", [db.text(core.iso(now))])?
+    let managers: Vec<SessionRow> = []
+    let others: Vec<SessionRow> = []
+    for i in 0..rows.len() {
+        let s = SessionRow {
+            id: rows.text(i, 0),
+            subject: rows.text(i, 1),
+            scopes: scope_list(rows.text(i, 2)),
+            method: rows.text(i, 3),
+            client: contracts.AuthClientMetadata {
+                label: some_text(rows.opt_text(i, 4)),
+                ip_address: some_text(rows.opt_text(i, 5)),
+                user_agent: some_text(rows.opt_text(i, 6)),
+                device_type: contracts.decode<contracts.AuthClientMetadataDeviceType>("\"${rows.text(i, 7)}\"") ?? .Unknown,
+                os: some_text(rows.opt_text(i, 8)),
+                browser: some_text(rows.opt_text(i, 9)),
+            },
+            issued_at: rows.text(i, 10),
+            expires_at: rows.text(i, 11),
+            last_connected_at: rows.opt_text(i, 12),
+        }
+        if s.scopes.contains("access:write") { managers.push(s) } else { others.push(s) }
+    }
+    for s in move others { managers.push(s) }
+    managers
+}
+
+/// Ends the session and answers the ids that ended. A T3 Connect device would mint itself a new
+/// session right away, so its trust and its other sessions go too.
+pub fn end_client(mut d: db.Db, session_id: str, now: i64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let key = db.query(mut d, "SELECT proof_key_thumbprint FROM auth_sessions WHERE session_id = ? AND proof_key_thumbprint IS NOT NULL", [db.text(session_id)])?
+    if key.len() > 0 {
+        let (_, ended) = forget_device(mut d, key.text(0, 0), now)?
+        return ended
+    }
+    let changed = db.run(mut d, "UPDATE auth_sessions SET revoked_at = ? WHERE session_id = ? AND revoked_at IS NULL", [db.text(core.iso(now)), db.text(session_id)])?.changes
+    if changed > 0 { [session_id.clone()] } else { [] }
+}
+
+pub struct ConnectDevice {
+    pub thumbprint: str,
+    pub code: str,
+    pub client: Option<contracts.AuthClientMetadata> = .None,
+    pub approved_at: str,
+}
+
+priv const BASE64URL: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+/// The code both sides show for a device, read from its proof key's thumbprint.
+pub fn verification_code(thumbprint: str) -> str {
+    let out: str = ""
+    for i in 0..std.num.min(8u64, thumbprint.len()) {
+        if i == 4 { out.push("-") }
+        let at: u64 = BASE64URL.find(thumbprint[i..i + 1]) ?? 0
+        out.push(PAIRING_ALPHABET[at % 32..at % 32 + 1])
+    }
+    out
+}
+
+/// People type codes in lower case and without the dash.
+pub fn same_code(a: str, b: str) -> bool { bare_code(a) == bare_code(b) }
+
+priv fn bare_code(code: str) -> str {
+    let out: str = ""
+    for c in std.text.upper(code).chars() { if c < 128 && std.text.is_ascii_alnum(c.to_u8()) { std.text.push_scalar(mut out, c) } }
+    out
+}
+
+pub fn connect_devices(mut d: db.Db) -> Vec<ConnectDevice> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT proof_key_thumbprint, client_json, approved_at FROM auth_connect_devices ORDER BY approved_at DESC, proof_key_thumbprint", [])?
+    let out: Vec<ConnectDevice> = []
+    for i in 0..rows.len() { out.push(ConnectDevice { thumbprint: rows.text(i, 0), code: verification_code(rows.text(i, 0)), client: client_of(rows.opt_text(i, 1)), approved_at: rows.text(i, 2) }) }
+    out
+}
+
+/// Trusts the device whose request `link_id` waits. `false` when nothing waits under that id.
+pub fn approve_device(mut d: db.Db, link_id: str, now: i64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT proof_key_thumbprint, requested_client_json FROM auth_pairing_links WHERE id = ? AND revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ? AND requires_connect_approval = 1 AND proof_key_thumbprint IS NOT NULL", [db.text(link_id), db.text(core.iso(now))])?
+    if rows.len() == 0 { return false }
+    db.run(mut d, "INSERT INTO auth_connect_devices (proof_key_thumbprint, client_json, approved_at) VALUES (?, ?, ?) ON CONFLICT (proof_key_thumbprint) DO UPDATE SET client_json = COALESCE(excluded.client_json, auth_connect_devices.client_json)", [db.text(rows.text(0, 0)), db.opt_text(rows.opt_text(0, 1)), db.text(core.iso(now))])?
+    true
+}
+
+/// Ends a device's trust, its unspent codes and its sessions. Answers whether it was trusted, and the
+/// sessions that ended.
+pub fn forget_device(mut d: db.Db, thumbprint: str, now: i64) -> (bool, Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let at = core.iso(now)
+    db.run(mut d, "UPDATE auth_pairing_links SET revoked_at = ? WHERE revoked_at IS NULL AND consumed_at IS NULL AND proof_key_thumbprint = ?", [db.text(at), db.text(thumbprint)])?
+    let removed = db.run(mut d, "DELETE FROM auth_connect_devices WHERE proof_key_thumbprint = ?", [db.text(thumbprint)])?.changes > 0
+    let rows = db.query(mut d, "UPDATE auth_sessions SET revoked_at = ? WHERE proof_key_thumbprint = ? AND revoked_at IS NULL RETURNING session_id", [db.text(at), db.text(thumbprint)])?
+    let ended: Vec<str> = []
+    for i in 0..rows.len() { ended.push(rows.text(i, 0)) }
+    (removed, ended)
+}

@@ -1,0 +1,171 @@
+/// The state folder from a command: its database without a server, and changes that go through a
+/// running server when there is one (`cli/runningServer.ts`, `persistence/Sqlite.ts`).
+///
+/// Covers [[Local]], [[resolve_local]], [[open_database]], [[signing_key]], [[change_state]],
+/// [[http_call]], [[sql_failure]].
+namespace t3cli
+
+/// What a command that works on the state folder resolved.
+pub struct Local {
+    pub info: core.ServerInfo,
+    /// Whether progress lines are printed: not beside `--json` and `--token-only`, whose output is
+    /// read by programs, nor under a log level that hides them.
+    pub chatty: bool,
+}
+
+/// Resolves the home and creates its folders.
+pub fn resolve_local(c: Call, quiet: bool = false) -> Local needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Failure } {
+    let r = resolve_server(c, .Offline)?
+    if (try core.ensure_dirs(r.info.paths)) is .Err(e) { fail Failure { tag: "PlatformError", message: "${e.kind}: FileSystem.makeDirectory (${e.path})" } }
+    let shown = r.log_level == "Info" || r.log_level == "Debug" || r.log_level == "Trace" || r.log_level == "All"
+    Local { info: r.info, chatty: shown && !quiet }
+}
+
+pub fn sql_failure(e: db.SqlError) -> Failure { Failure { tag: "SqlError", message: e.message.clone() } }
+
+/// Opens the database, bringing its schema up to date when no server owns it.
+pub fn open_database(l: Local) -> db.Db needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    let paths: view core.Paths = l.info.paths
+    let _ = db.import_v1(paths.db, std.sys.Process.pid()) catch {
+        db.ImportError { source, destination, cause } => fail Failure { tag: "V1DatabaseCopyError", message: "Could not copy the V1 database at $source to $destination. The V1 database has not been migrated. ($cause)" }
+    }
+    let opened = try db.open(paths.db, db.OpenOptions {})
+    let d: db.Db = match move opened { .Ok(x) => move x, .Err(e) => fail sql_failure(e) }
+    let ready = try prepare_schema(mut d, l)
+    if ready is .Err(f) {
+        db.close(move d)
+        fail f.clone()
+    }
+    d
+}
+
+priv fn prepare_schema(mut d: db.Db, l: Local) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failure } {
+    let pending = db.has_pending(mut d) catch { e => fail sql_failure(e) }
+    if !pending {
+        let _ = db.migrate(mut d) catch { e => fail sql_failure(e) }
+        return
+    }
+    let held = try db.hold_lock(l.info.paths.owner_lock)
+    let lock: Option<db.Lock> = match move held { .Ok(x) => move x, .Err(_) => fail Failure { tag: "ServerOwnershipError", message: "Could not acquire server ownership of ${l.info.paths.state_dir}." } }
+    let .Some(owned) = move lock else {
+        fail Failure { tag: "ServerOwnsDatabaseError", message: "Another T3 Code process, usually a running server, owns ${l.info.paths.state_dir}, and this CLI would change its database schema. Use the `t3` that matches the running server, or stop that server, then retry. The database was not changed." }
+    }
+    if l.chatty { print(log_line("INFO", "Running database migrations")) }
+    let ran = try db.migrate(mut d)
+    db.release_lock(move owned)
+    match ran {
+        .Err(e) => fail sql_failure(e),
+        .Ok(done) => if l.chatty { print(log_line("INFO", "Migrations ran successfully ${migrations_text(done)}")) },
+    }
+}
+
+/// Node's rendering of `{ migrations: [...] }`: one line when it is short, at most 100 names.
+priv fn migrations_text(done: Vec<(i64, str)>) -> str {
+    let names: Vec<str> = []
+    for m in done { if names.len() < 100 { names.push("'${m.0}_${m.1}'") } }
+    let short = "{ migrations: [ ${std.text.join(names, ", ")} ] }"
+    if names.is_empty() { return "{ migrations: [] }" }
+    if names.len() <= 6 && short.len() <= 72 { return short }
+    if done.len() > 100 { names.push("... ${done.len() - 100} more item${if done.len() == 101 { "" } else { "s" }}") }
+    "{\n  migrations: [\n    ${std.text.join(names, ",\n    ")}\n  ]\n}"
+}
+
+/// The key session tokens are signed with, created on first use, as is the environment's id.
+pub fn signing_key(info: core.ServerInfo) -> Vec<u8> needs { std.sys.Fs, std.sys.Random } fails { Failure } {
+    try {
+        provide { core.Config.Of(info.clone(), []), core.Identity.Live, core.Secrets.Live } {
+            let _ = core.Identity.environment_id()
+            core.Secrets.get_or_create("server-signing-key", 32)?
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail Failure { tag: "PlatformError", message: "$kind: $path" },
+        core.SecretError { operation, name } => fail Failure { tag: "SecretStoreError", message: "Failed to $operation secret $name." },
+    }
+}
+
+priv fn already_running(state_dir: str) -> Failure {
+    Failure { tag: "ServerAlreadyRunningError", code: 78, message: "A T3 Code server already owns $state_dir. Stop that server, or use a separate T3 home and pair with it, then retry. No server was stopped. server-owner.sqlite is the ownership lock; do not delete it while a server is running." }
+}
+
+/// Makes a change through the running server, so the server applies it and its clients see it. With
+/// no server, makes it `locally` while holding the ownership lock, so none starts midway.
+///
+/// `request` is a path of the server's HTTP API and its JSON body, and `read` takes the change's
+/// result from the answer.
+pub fn change_state<T>(l: Local, mut d: db.Db, scopes: Vec<str>, path: str, body: str, read: str -> Option<T>, locally: (mut db.Db) -> Result<T, db.SqlError>) -> T
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Failure } {
+    if live_runtime(l.info.paths.runtime_state) is .Some(running) {
+        match (try as_session(l, mut d, scopes, running.origin, path, body)) {
+            .Ok(text) => return read(text) ?? fail Failure { tag: "HttpClientError", message: "Decode error (200 POST ${running.origin}$path)" },
+            .Err(.Refused { .. }) => {
+                // Nothing changed there, so the lock decides whether a server still runs.
+                return under_lock(l, mut d, Failure { tag: "RunningServerUnreachableError", message: "The T3 Code server at ${running.origin} is running but refused the connection, so nothing was changed. Retry, or restart the server and retry." }, locally)?
+            }
+            .Err(.NoReply) => fail Failure { tag: "RunningServerNoReplyError", message: "The T3 Code server at ${running.origin} did not reply, so the change may or may not have been made. Check the current state before you retry." },
+            .Err(.Answered(f)) => fail f.clone(),
+        }
+    }
+    under_lock(l, mut d, already_running(l.info.paths.state_dir), locally)?
+}
+
+priv fn under_lock<T>(l: Local, mut d: db.Db, busy: Failure, locally: (mut db.Db) -> Result<T, db.SqlError>) -> T needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let held = try db.hold_lock(l.info.paths.owner_lock)
+    let lock: Option<db.Lock> = match move held { .Ok(x) => move x, .Err(_) => fail Failure { tag: "ServerOwnershipError", message: "Could not acquire server ownership of ${l.info.paths.state_dir}." } }
+    let .Some(owned) = move lock else { fail busy.clone() }
+    let done = locally(mut d)
+    // The lock proves the recorded server is gone; drop its record once the change lands.
+    if done.is_ok() { clear_runtime(l.info.paths.runtime_state) }
+    db.release_lock(move owned)
+    match move done { .Ok(v) => v, .Err(e) => fail sql_failure(e) }
+}
+
+priv enum CallError {
+    /// The request never reached a server.
+    Refused { message: str },
+    NoReply,
+    Answered(Failure),
+}
+
+/// One request as a session of its own, which ends with it.
+priv fn as_session(l: Local, mut d: db.Db, scopes: Vec<str>, origin: str, path: str, body: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } fails { CallError } {
+    let key = signing_key(l.info) catch { e => fail .Answered(e.clone()) }
+    let made = try auth.create_session(mut d, key, auth.NewSession { scopes: scopes.clone(), subject: "cli", label: .Some("t3 cli"), ttl_ms: 120_000 }, core.now_ms())
+    let (session, token) = match move made { .Ok(x) => x, .Err(e) => fail .Answered(sql_failure(e)) }
+    let answer = try http_call(l.info, "POST", "$origin$path", token, body)
+    let _ = try auth.end_client(mut d, session.id, core.now_ms())
+    match move answer {
+        .Ok(r) => {
+            let text = r.text()
+            if r.status >= 200 && r.status < 300 { return text }
+            fail .Answered(answered(r.status, "POST $origin$path", text))
+        }
+        .Err(.Connect { message }) => fail .Refused { message: message.clone() },
+        .Err(_) => fail .NoReply,
+    }
+}
+
+/// What a server's error body says, as the TypeScript client prints it.
+priv fn answered(status: u16, request: str, body: str) -> Failure {
+    let parsed: Option<std.json.Value> = try std.json.decode<std.json.Value>(body)
+    let tag: str = ""
+    let message: str = ""
+    if parsed is .Some(v) {
+        if v.get_view("_tag") is .Some(.Str(t)) { tag = t.clone() }
+        if v.get_view("message") is .Some(.Str(m)) { message = m.clone() }
+    }
+    if tag.is_empty() { Failure { tag: "HttpClientError", message: "${if status >= 500 || status == 400 { "StatusCode error" } else { "Decode: undeclared status code" }} ($status $request)" } } else { Failure { tag, message } }
+}
+
+/// One HTTP request, proxied as the environment says. `token` may be empty.
+pub fn http_call(info: core.ServerInfo, method: str, url: str, token: str, body: str, timeout_ms: u64 = 30_000) -> forge.HttpResponse
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } fails { forge.NetError } {
+    let headers: Vec<forge.Header> = []
+    if !token.is_empty() { headers.push(forge.Header { name: "authorization", value: "Bearer $token" }) }
+    if !body.is_empty() { headers.push(forge.Header { name: "content-type", value: "application/json" }) }
+    let env: Vec<str> = []
+    for kv in std.sys.Env.vars() { env.push("${kv.0}=${kv.1}") }
+    provide { core.Config.Of(info.clone(), move env), core.Bus.Live, forge.Net.Live } {
+        forge.Net.send(forge.HttpRequest { method: method.clone(), url: url.clone(), headers, body: body.clone(), timeout_ms })?
+    }
+}

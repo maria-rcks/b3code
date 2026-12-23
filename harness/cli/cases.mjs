@@ -2,6 +2,7 @@
 // `{ name, both() }` when the two sides need more than one command.
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 const quote = (argv) => argv.map((a) => (/^[\w@%+=:,./<>-]+$/.test(a) ? a : JSON.stringify(a))).join(" ");
 const plain = (argv, extra = {}) => ({ name: `${extra.env ? `${Object.entries(extra.env).map(([k, v]) => `${k}=${v}`).join(" ")} ` : ""}${quote(argv)}`, argv, ...extra });
@@ -24,7 +25,111 @@ async function commands({ run }) {
 
 const CONNECT = { T3CODE_RELAY_URL: "https://relay.example.com", T3CODE_CLERK_PUBLISHABLE_KEY: "pk_test_Y2xlcmsuZXhhbXBsZS5jb20k", T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: "abc" };
 
+/** Statements run on a home's database, as something else than either CLI would have written it. */
+const sql = (base, statements) => {
+  const db = new DatabaseSync(path.join(base, "userdata/statev2.sqlite"));
+  for (const s of statements) db.exec(s);
+  db.close();
+};
+
+/** Runs steps on each side in its own home at the same path, one side after the other. */
+const session = (context, name, steps) => async () => {
+  const cases = [];
+  const base = path.join(context.root, `home-${name}`);
+  const results = { ts: [], blood: [] };
+  for (const side of ["ts", "blood"]) {
+    fs.rmSync(base, { recursive: true, force: true });
+    const vars = { base };
+    for (const step of steps) {
+      if (typeof step === "function") {
+        await step(vars, side);
+        continue;
+      }
+      const argv = step.argv.map((a) => a.replace(/<(\w+)>/g, (_, k) => vars[k] ?? `<${k}>`));
+      const result = await context.run(side, argv, step);
+      if (step.keep) step.keep(vars, result.stdout);
+      results[side].push({ name: `${name}: ${quote(step.argv)}`, result });
+    }
+  }
+  results.ts.forEach((r, i) => cases.push({ name: r.name, both: async () => [r.result, results.blood[i].result] }));
+  return cases;
+};
+
+/** Starts a server of `kind` for `vars.base` and leaves it running until `stop`. */
+const server = (context, kind, port, extra = []) => ({
+  start: async (vars) => {
+    vars.server = await context.serve(kind, ["serve", "--base-dir", vars.base, "--port", `${port}`, ...extra]);
+  },
+  stop: async (vars) => vars.server.stop(),
+});
+
+const step = (argv, extra = {}) => ({ argv, ...extra });
+
+const accessSteps = (at) => {
+  const id = (key) => (vars, out) => (vars[key] = /[0-9a-f-]{36}/.exec(out)?.[0]);
+  const thumb = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_abcde";
+  return [
+    step(["auth", "pairing", "list", ...at]),
+    step(["auth", "pairing", "list", "--json", ...at]),
+    step(["auth", "session", "list", ...at]),
+    step(["auth", "session", "list", "--json", ...at]),
+    step(["auth", "pairing", "create", ...at], { keep: id("link") }),
+    step(["auth", "pairing", "create", "--label", "my phone", "--scope", "orchestration:read", "--scope", "orchestration:read", "--ttl", "15 minutes", "--json", ...at]),
+    step(["auth", "pairing", "create", "--base-url", "https://me:pw@x.example.com:8443/foo?token=1&b=2#z", ...at]),
+    step(["auth", "pairing", "create", "--base-url", "HTTP://X.example.com", "--json", ...at]),
+    step(["auth", "pairing", "create", "--ttl", "0s", ...at]),
+    step(["auth", "pairing", "list", ...at]),
+    step(["auth", "pairing", "list", "--json", ...at]),
+    step(["auth", "pairing", "revoke", "<link>", ...at]),
+    step(["auth", "pairing", "revoke", "<link>", ...at]),
+    step(["auth", "pairing", "revoke", " nope ", ...at]),
+    step(["auth", "session", "issue", "--label", "L", "--subject", "me", "--scope", "terminal:read", ...at], { keep: id("session") }),
+    step(["auth", "session", "issue", "--json", "--ttl", "1h", ...at]),
+    step(["auth", "session", "issue", "--token-only", ...at]),
+    step(["auth", "session", "list", ...at]),
+    step(["auth", "session", "list", "--json", ...at]),
+    step(["auth", "session", "revoke", "<session>", ...at]),
+    step(["auth", "session", "revoke", "<session>", ...at]),
+    step(["auth", "session", "revoke", " nope", ...at]),
+    step(["auth", "connect-device", "list", ...at]),
+    step(["auth", "connect-device", "list", "--json", ...at]),
+    step(["auth", "connect-device", "approve", "ABCD-EFGH", ...at]),
+    step(["auth", "connect-device", "revoke", "ABCD-EFGH", ...at]),
+    (vars) =>
+      sql(vars.base, [
+        `INSERT INTO auth_pairing_links (id, credential, method, scopes, subject, label, proof_key_thumbprint, requires_connect_approval, requested_client_json, created_at, expires_at) VALUES ('l1', 'CRED1', 'one-time-token', '["orchestration:read"]', 'cloud-connect', 'T3 Connect', '${thumb}', 1, '{"label":"Pixel","deviceType":"mobile","os":"Android"}', '2026-01-01T00:00:00.000Z', '2999-01-01T00:00:00.000Z')`,
+      ]),
+    step(["auth", "connect-device", "list", ...at]),
+    step(["auth", "connect-device", "list", "--json", ...at]),
+    step(["auth", "pairing", "list", ...at]),
+    step(["auth", "connect-device", "approve", "zz", ...at]),
+    // The code of `thumb`, typed the way people do.
+    step(["auth", "connect-device", "approve", "2vnh p9hz", ...at], { note: "wrong code" }),
+    (vars) => (vars.code = verification(thumb)),
+    step(["auth", "connect-device", "approve", "<code>", ...at]),
+    step(["auth", "connect-device", "list", ...at]),
+    step(["auth", "connect-device", "list", "--json", ...at]),
+    step(["auth", "connect-device", "revoke", "<code>", ...at]),
+    step(["auth", "connect-device", "list", ...at]),
+  ];
+};
+
+const verification = (thumbprint) => {
+  const code = [...thumbprint.slice(0, 8)].map((c) => "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"["ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".indexOf(c) % 32]).join("");
+  return `${code.slice(0, 4)}-${code.slice(4)}`.toLowerCase();
+};
+
 export const groups = {
+  async auth(context) {
+    const at = ["--base-dir", "<base>"];
+    const offline = await session(context, "auth-offline", accessSteps(at))();
+    const against = async (kind, port) => {
+      const s = server(context, kind, port);
+      return session(context, `auth-against-${kind}`, [s.start, ...accessSteps(at), s.stop])();
+    };
+    return [...offline, ...(await against("ts", 4920)), ...(await against("blood", 4921))];
+  },
+
   async help(context) {
     const all = await commands(context);
     return [

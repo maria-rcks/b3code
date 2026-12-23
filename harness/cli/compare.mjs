@@ -62,6 +62,33 @@ export function run(side, argv, options = {}) {
   );
 }
 
+/** Starts a server and waits for the pairing code it prints. */
+export async function serve(side, argv, options = {}) {
+  const home = path.join(root, "home");
+  fs.mkdirSync(home, { recursive: true });
+  const env = { PATH: `${launchers[side]}:${process.env.PATH}`, HOME: home, SHELL: "/bin/bash", LANG: "C.UTF-8", TZ: "UTC", T3CODE_TELEMETRY_ENABLED: "false", OTEL_SDK_DISABLED: "true", T3CODE_DEV_SEED: "0", ...options.env };
+  const child = side === "ts" ? spawn("node", [`${checkout}/apps/server/src/bin.ts`, ...argv], { cwd: home, env }) : spawn(path.join(launchers.blood, "t3"), argv, { cwd: home, env });
+  let output = "";
+  child.stdout.on("data", (c) => (output += c));
+  child.stderr.on("data", (c) => (output += c));
+  const closed = new Promise((resolve) => child.on("close", resolve));
+  const deadline = Date.now() + 30_000;
+  while (!/^Token: /m.test(output)) {
+    if (Date.now() > deadline || child.exitCode !== null) throw new Error(`${side} server did not start:\n${output}`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return {
+    pid: child.pid,
+    output: () => output,
+    stop: async () => {
+      child.kill("SIGTERM");
+      const late = setTimeout(() => child.kill("SIGKILL"), 10_000);
+      await closed;
+      clearTimeout(late);
+    },
+  };
+}
+
 /** Removes what no two runs share. */
 export function normalize(text) {
   return text
@@ -78,7 +105,7 @@ export function normalize(text) {
 
 const { groups } = await import(path.join(here, "cases.mjs"));
 const wanted = args.length > 0 ? args : Object.keys(groups);
-const context = { root, run, checkout };
+const context = { root, run, serve, checkout };
 let passed = 0;
 const failures = [];
 const report = (name, ts, bl) => {
