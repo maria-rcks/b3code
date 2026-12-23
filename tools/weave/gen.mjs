@@ -136,6 +136,34 @@ function ops(s) {
   return out
 }
 
+/** Blood copies a struct or enum on its own when everything it holds copies; a `.clone()` of one is a lint warning. */
+const parts = new Map()
+const copiedTypes = new Map()
+const SCALARS = new Set(["bool", "char", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"])
+const copied = (type, ns) => {
+  type = type.trim()
+  if (SCALARS.has(type)) return true
+  if (/^Option<.*>$/.test(type)) return copied(type.slice(7, -1), ns)
+  const full = parts.has(`${ns}.${type}`) ? `${ns}.${type}` : type
+  if (copiedTypes.has(full)) return copiedTypes.get(full)
+  const part = parts.get(full)
+  if (!part) return false
+  copiedTypes.set(full, false)
+  // Anything not understood counts as not copyable: a needless clone only warns, a missing one refuses.
+  const lines = split(part.body.replace(/\n/g, ",")).filter((x) => !x.startsWith("@"))
+  const typed = (x) => /^(?:(?:pub|priv)\s+)?\w+\s*:\s*(.*?)(?:\s=\s.*)?$/s.exec(x)?.[1] ?? "?"
+  const held = part.kind === "struct"
+    ? lines.map(typed)
+    : lines.flatMap((x) => {
+        const o = /^[\w.]+\s*(?:\(([\s\S]*)\)|\{([\s\S]*)\})?$/.exec(x)
+        if (!o) return ["?"]
+        return o[1] !== undefined ? split(o[1]) : o[2] !== undefined ? split(o[2]).map(typed) : []
+      })
+  const all = held.every((t) => copied(t, part.ns))
+  copiedTypes.set(full, all)
+  return all
+}
+
 for (const file of [...walk(path.join(root, "pkg")), ...walk(path.join(root, "vendor")), ...walk(path.join(root, "agentproc"))]) {
   const src = fs.readFileSync(file, "utf8")
   const s = bare(src)
@@ -149,6 +177,11 @@ for (const file of [...walk(path.join(root, "pkg")), ...walk(path.join(root, "ve
   while ((m = head.exec(s))) {
     const [, , mods, kind, name] = m
     const full = `${ns}.${name}`
+    if (kind === "struct" || kind === "enum") {
+      const o = s.indexOf("{", head.lastIndex)
+      if (/@derive\([^)]*\bCopy\b/.test(mods)) copiedTypes.set(name.includes(".") ? name : full, true)
+      if (o >= 0) parts.set(name.includes(".") ? name : full, { ns, kind, body: s.slice(o + 1, closing(s, o)) })
+    }
     if (/priv/.test(mods) && (kind === "struct" || kind === "enum" || kind === "type")) continue
     if (kind === "struct") {
       const o = s.indexOf("{", head.lastIndex)
@@ -361,7 +394,7 @@ for (const s of [...carried].sort()) {
     const back = [ending, ...muts.map((x) => x.box)]
     const backType = back.length > 1 ? `(${back.join(", ")})` : ending
     const argType = ps.length === 0 ? null : ps.length === 1 ? ps[0].box : `(${ps.map((x) => x.box).join(", ")})`
-    const own = (x) => (x.mode === "move" ? `move ${x.name}` : x.wrap ? `[x.clone() for x in ${x.name}]` : `${x.name}.clone()`)
+    const own = (x) => (x.mode === "move" ? `move ${x.name}` : x.wrap ? `[${copied(x.box.slice(4, -1), "") ? "x" : "x.clone()"} for x in ${x.name}]` : copied(x.type, "") ? x.name : `${x.name}.clone()`)
     const sign = ps.map((x) => `${x.mode ? x.mode + " " : ""}${x.name}: ${x.type}`).join(", ")
     const tail = `${ret === "()" ? "" : ` -> ${ret}`}`
     const failing = errs.length ? ` fails { ${errs.join(", ")} }` : ""
@@ -372,7 +405,7 @@ for (const s of [...carried].sort()) {
     if (muts.length) {
       calls += `    let (end, ${muts.map((_, i) => `m${i}`).join(", ")}) = ${got}\n`
       muts.forEach((x, i) => { calls += `    ${x.name} = move m${i}\n` })
-    } else calls += `    let end = ${got}\n`
+    } else calls += `    let ${errs.length === 0 && ret === "()" ? "_end" : "end"} = ${got}\n`
     if (errs.length === 0) calls += ret === "()" ? "" : "    end\n"
     else {
       calls += `    match move end {\n        .Ok(v) => v\n`
