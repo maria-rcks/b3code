@@ -140,6 +140,14 @@ const settings = Layer.succeed(ServerSettings.ServerSettingsService, {
   })),
 } as any);
 
+/** Threads that differ from a live one: `thread-supervised` asks first, the rest hold devices. */
+const modesOf = (id: string): any => (id === "thread-supervised" ? { runtimeMode: "approval-required" } : id in shellOf && id !== "thread-running" ? { activeRunId: null } : {});
+const shellOf: Record<string, any> = {
+  "thread-idle": { title: "Idle", pendingBackgroundTasks: [{ kind: "command", taskId: "t", description: "vp run dev" }] },
+  "thread-waking": { title: "Nightly check", pendingBackgroundTasks: [{ kind: "background_task", taskId: "claude-scheduled-wakeup" }] },
+  "thread-running": { title: "F".repeat(70) },
+};
+
 const forge = Layer.mergeAll(
   Layer.succeed(PullRequestService.PullRequestService, {
     ...unported("PullRequestService"),
@@ -156,7 +164,7 @@ const forge = Layer.mergeAll(
   Layer.succeed(ThreadManagement.ThreadManagementService, {
     ...unported("ThreadManagement"),
     getThreadShell: (id: string) =>
-      Effect.succeed(id === "thread-missing" ? null : liveThreadShell(id as any, id === "thread-supervised" ? { runtimeMode: "approval-required" } : {})),
+      Effect.succeed(id === "thread-missing" || id === "thread-deleted" ? null : ({ ...liveThreadShell(id as any, modesOf(id)), ...shellOf[id] } as any)),
   } as any),
 );
 

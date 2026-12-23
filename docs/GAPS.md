@@ -444,8 +444,9 @@ Gaps in what is ported:
   browser (`preview/ServerBrowser*.ts`), which is not ported. `mcp.Broker` and the tools are, checked against
   TypeScript over a scripted browser (`tools/mcp-gen/automation.sh`). `t3_preview_close` closes a server-rendered tab
   through the browser when one is attached, else the session alone.
-- **Device tools** answer as TypeScript does with device support off, which is this server's only state.
-  `device_open`, and a screenshot or close of an open device, need the device hosts.
+- **Device tools** are ported over `device.Devices` and checked against TypeScript with a scripted device service. A
+  thread counts as idle, and gives up its device, by its runs and pending background work; TypeScript reads the shell,
+  which leaves out silent runs such as idle compaction.
 - **Server icons** find the registrable domain from the common country-code shapes, not the public suffix list.
 - **`${NAME}` references** read the server's environment only, not the login shell's.
 - **Not ported around a call:** analytics, spans, tool result capture for adapters, elicitation
