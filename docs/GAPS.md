@@ -27,6 +27,27 @@ comparison with the TypeScript server (parity, the decision goldens, or `harness
 
 `serverBrowser` rests on `tools/server-browser/e2e.mjs` on two servers, and `localServerStop` is Linux only, where
 local servers are found.
+- **Auth routes.** Missing: `pairing-token`, pairing link and client revocation, T3 Connect devices, everything under
+  `/oauth/mcp`, `subscribeAuthAccess`, the reusable dev token and desktop bootstrap tokens. `Auth.revoke` exists and
+  closes a session's sockets, but only re-pairing a browser uses it.
+- **The packages' own WebSockets** (`web.Sockets`: device hub, preview tunnel, browser stream) do not offer `permessage-deflate`;
+  the TypeScript server compresses those too. The RPC socket does.
+- **Compressed messages are shared between clients only when the bytes and the history they point into are equal.** Clients
+  that numbered their requests differently get their own. The protocol's shared window allows no more.
+- **Bodies in pieces** of more than 16 MB are sent as they are; TypeScript compresses them while it streams.
+- **JSON nested deeper than 128 levels** is refused with a defect (`std.json`'s limit); `JSON.parse` takes thousands.
+- **Defect texts.** 85% of 7,495 sampled bad payloads are refused in Effect's exact words (`harness/wire/payloads.ts`). The rest
+  leave out `| null` for optional fields, name another of several problems, or come from handlers that read the payload
+  leniently: `provider.auth.*`, `provider.consumeResetCredit`, `provider.chatgpt.*`, `workflows.saveDefinition`,
+  `server.getProviderRuntimeModeLimits` accept 372 payloads TypeScript refuses.
+- **Half a character** (a lone surrogate) in a message becomes U+FFFD; an answer that quotes it differs in that character.
+- **`--host` takes addresses and `localhost`,** not other names, which Node resolves.
+- **Paths.** `/../x`, `%00` and `%5C` answer 404 where TypeScript serves the web app; a broken escape answers 400 instead of 404.
+- **`serve` output.** `serve` prints the pairing URL but no QR code or app link. The flags are parsed into
+  `core.ServerInfo`; what each one does is the server's part.
+- **Startup.** No older-service check, legacy-owner check, expired-upload sweep, no-copy-on-write
+  mark. The lock file is not watched for being replaced.
+- **Machine kind and label** are detected on Linux only.
 
 ## t3cli (the command line)
 
