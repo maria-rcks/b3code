@@ -58,7 +58,8 @@ export const launchGroups: Group[] = [
       await launch("not a repository", input("plain", { ...tree("main"), projectId: "launch-plain", creationSource: "web" }), true);
       await launch("new worktree", input("tree", { ...tree("main", { branch: "from-main" }), ...message("tree") }), true);
       await sleep(1500);
-      await t.stream("subscribeWorktreeSetup", { threadId: "launch-step-tree" }, { shape: true, label: "after a launch" });
+      // Stages and their statuses by value; times and ids by shape.
+      await t.stream("subscribeWorktreeSetup", { threadId: "launch-step-tree" }, { label: "after a launch", ignore: ["startedAt", "endedAt", "attemptId", "sequence", "worktreePath"] });
       await t.call("worktreeSetup.cancel", { threadId: "launch-step-tree" }, { label: "finished setup" });
       await t.call(
         "orchestration.dispatchCommand",
