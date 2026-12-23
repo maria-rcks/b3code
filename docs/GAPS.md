@@ -425,10 +425,8 @@ Everything `packages/source-control-bitbucket` does is ported. What differs:
 
 ## projects
 
-- **Moving threads.** `threads.moveWorkspace` and `projects.createFromThread` are complete up to
-  `Orchestrator.dispatch`, which cannot run `thread.workspace.move`, `thread.project.adopt-folder` or `thread.delete` yet.
-  `threadWorkspaceMoves` and `threadProjectFromScratch` are not advertised until it can. Deleting a project that has
-  threads fails for the same reason; one without threads is deleted.
+- **Error causes.** A failed `threads.moveWorkspace` or project change names what refused, but not the file system's own
+  words below it (`NotFound: FileSystem.realPath (...)`). Clients show only `message`.
 - **V1 transcripts.** Deleting a project does not first copy its threads' V1 transcripts (`ensureTranscript`).
 - **Setup and settle scripts** have no caller yet. `projects.begin_script` opens the terminal and `projects.finish_script`
   types the command and waits for its exit code; a launch or settle runs them from a loop and provides

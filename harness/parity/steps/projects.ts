@@ -68,17 +68,20 @@ export const projectGroups: Group[] = [
       t.git(linked, "remote", "add", "origin", "https://me:secret@github.com/Julius/t3code-fork.git");
       t.git(linked, "remote", "add", "upstream", "git@github.com:T3Tools/t3code.git");
       await mutate(create("linked", linked), "with remotes");
-      let seen: any;
-      for (let i = 0; i < 80 && !(seen?.repositoryIdentity && seen?.faviconPath); i++) {
+      // A plain read: repeating the create would drop what was looked up each time.
+      const list = async () => ((await (await fetch(`${t.server.origin}/api/projects`, { headers: { authorization: `Bearer ${t.token}` } })).json()) as any);
+      let all = await list();
+      const linkedNow = () => all.projects.find((p: any) => p.id === "linked");
+      for (let i = 0; i < 80 && !(linkedNow()?.repositoryIdentity && linkedNow()?.faviconPath); i++) {
         await sleep(100);
-        const rpc = await t.rpc();
-        const exit: any = await rpc.request("projects.mutate", { type: "project.create", commandId: "lc-create-linked", projectId: "linked", title: "linked", workspaceRoot: linked }).done;
-        seen = exit.value;
+        all = await list();
       }
-      t.check("projects.mutate", "repository and icon", true, { repositoryIdentity: seen?.repositoryIdentity, faviconPath: seen?.faviconPath });
+      if (!linkedNow()?.repositoryIdentity || !linkedNow()?.faviconPath) throw new Error("the repository or icon never showed up");
+      t.check("projects.mutate", "repository and icon", true, { repositoryIdentity: linkedNow()?.repositoryIdentity, faviconPath: linkedNow()?.faviconPath });
 
-      const listing = { token: t.token, sort: true, ignore: ["updatedAt"] };
-      await t.http("HTTP GET /api/projects", "GET", "/api/projects", { ...listing, label: "several" });
+      // Other groups' projects differ with what those groups reached.
+      const own = all.projects.filter((p: any) => ["lc", "a", "linked"].includes(p.id)).map(({ updatedAt: _u, ...p }: any) => p);
+      t.check("HTTP GET /api/projects", "several", true, { keys: Object.keys(all).sort(), own: own.sort((x: any, y: any) => (x.id < y.id ? -1 : 1)) });
       await t.http("HTTP GET /api/projects", "GET", "/api/projects", { label: "no token" });
       const post = (label: string, json: unknown) => t.http("HTTP POST /api/projects/mutate", "POST", "/api/projects/mutate", { token: t.token, label, json });
       await post("update", update("a", "h1", { title: "over http" }));
