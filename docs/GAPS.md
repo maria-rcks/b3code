@@ -1003,3 +1003,35 @@ Missing or different:
 - **Agent activity** is one loop: while linked with publishing on, a change that comes from the log is picked up as it is
   committed, and a changed link or preference within a second. Publishing that another process turned off and on again
   starts over within five seconds, where TypeScript waits for the next event.
+
+
+
+
+
+## ssh
+
+- **Not in the server's registry.** The desktop app owns `ssh.Environments` in the TypeScript product; the server only runs
+  commands (`device/SshDeviceHost.ts`), for which `ssh.run_command`, `ssh.base_args`, `ssh.Runner.Live("ssh")` and
+  `ssh.Askpass.Live` are ready. Whoever keeps forwards open must also list `ssh.Loops`, which drains their standard error.
+- **Windows** is not ported: `ssh.exe`, the Node askpass helper for Win32-OpenSSH, and quoting for cmd and PowerShell.
+- **A release archive's download path** ran only up to its error text here. The archive launch was proved with a `t3` already on
+  the host. A remote that runs this server instead of the TypeScript one needs `t3 __ssh-helper`, which is the CLI's.
+- **The launcher scripts' own shell tests** (`launcherTestHarness.ts`, stale pid files, unreaped servers, older and newer
+  clients) stay in TypeScript: the scripts are generated from it and pinned by digest in `launcher_tests.blood`.
+  Rerun `tools/ssh-scripts/gen.mjs` when `packages/ssh/src/tunnel.ts` changes.
+- **Host order** follows ICU for ASCII names only; others sort after them by code point.
+- **Texts** of spawn failures and signals differ from Node's (`spawn ssh: No such file or directory`, a signal's number).
+- **macOS** has not been run.
+
+## tailscale
+
+- **Not registered yet**: main's server does not build for want of memory, so the lines wait in docs/STATUS.md. Until they are in,
+  `--tailscale-serve` is accepted and does nothing.
+- **Two readers of `serve status`.** `pkg/policy/serve_routes.blood` has its own beside `tailscale.parse_routes_to`; policy
+  could use this one.
+- **`read_exit_node`** has no caller: `cloud/ConnectReachability.ts` is `remote`'s.
+- **Config snapshots.** A late discovery sends a new snapshot to every subscriber, not only to the one that asked.
+- **The check of the HTTPS name** uses `pkg/http`: TLS 1.3 only, IPv4 only, no redirects, and `NODE_EXTRA_CA_CERTS` is ignored.
+- **`tailscale` is looked up on the server's own `PATH`**; nothing reads the login shell's (`fixPath`).
+- **Windows** is not ported (`tailscale.exe`, host-only adapters told by MAC address). **macOS** has not been run.
+- **The cloud check** (`--lan` on a VM) dials 169.254.169.254 as TypeScript does; only its effect on the list is tested.
