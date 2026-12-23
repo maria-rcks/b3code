@@ -28,6 +28,14 @@ const RULES: Record<string, string> = {
   "preview_navigate ": "oneDestination",
   "preview_resize ": "resize",
   "preview_wait_for ": "waitCondition",
+  "act.click ": "oneTarget",
+  "act.hover ": "oneTarget",
+  "act.select ": "oneElement",
+  "act.upload ": "atMostOneElement",
+  "act.type ": "atMostOneElement",
+  "act.scroll ": "scroll",
+  "Status .viewportSetting": "viewportArea",
+  "ResizeResult .setting": "viewportArea",
 };
 
 const checksOf = (ast: any, at: string) => {
@@ -147,6 +155,19 @@ const compile = (ast: any, at: string): any => {
       throw new Error(`cannot compile ${ast._tag}`);
   }
 };
+
+// `meta.ts preview`: the strict input of each `preview_act` action and the results browser hosts
+// answer with, which `tools/list` does not carry in this form.
+if (process.argv[2] === "preview") {
+  const contracts: Record<string, any> = await import("@t3tools/contracts");
+  const of = (schema: any, at: string) => compile(Schema.toCodecJson(schema).ast, at);
+  const shapes: Record<string, unknown> = {};
+  for (const [action, schema] of Object.entries(contracts.PreviewAutomationActInputs)) shapes[`act.${action}`] = of(schema, `act.${action} `);
+  for (const name of ["Status", "ResizeResult", "SetColorSchemeResult", "SelectResult", "RecordingStatus", "RecordingArtifact", "Snapshot", "SnapshotMetadata", "TimeoutDetail"])
+    shapes[name] = of(contracts[`PreviewAutomation${name}`], `${name} `);
+  console.log(JSON.stringify(shapes));
+  process.exit(0);
+}
 
 const toolkits = NodeFS.readdirSync(NodePath.join(import.meta.dirname, "../mcp/toolkits"), {
   withFileTypes: true,

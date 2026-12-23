@@ -1,0 +1,358 @@
+/// Routes a preview tool's request to the browser host that can do it and brings the answer back
+/// (`PreviewAutomationBroker.ts`). A host is whoever drives tabs, in this process: it calls
+/// [[Broker]]`.connect`, takes requests with `next` and answers with `respond`.
+///
+/// A provider session stays with its first host, so cookies and page state cannot jump between hosts.
+/// Callers wait on the bounded pool of waiting.blood, never on an HTTP worker.
+///
+/// Covers [[Broker]], [[Broker.Live]], [[PreviewHost]], [[PreviewAsk]], [[PreviewRequest]],
+/// [[PreviewAnswer]], [[NextRequest]], [[SERVER_BROWSER]].
+namespace mcp
+
+pub const SERVER_BROWSER: str = "server-browser"
+const V1_OPERATIONS: Vec<str> = ["status", "open", "navigate", "snapshot", "click", "type", "press", "scroll", "evaluate", "waitFor", "recordingStart", "recordingStop"]
+/// The browser's own timer starts on delivery, so its timeout answer gets time to arrive.
+const HOST_GRACE_MS: u64 = 1_000
+/// First open may install a browser for ten minutes.
+const FIRST_OPEN_MS: u64 = 660_000
+const DEFAULT_ANSWER_MS: u64 = 15_000
+
+pub struct PreviewHost {
+    pub client_id: str,
+    pub environment_id: str,
+    /// Empty means the operations from before hosts said what they support.
+    pub operations: Vec<str> = [],
+    /// The server's own browser comes before any other host.
+    pub preferred: bool = false,
+}
+
+pub struct LiveTab { pub thread_id: str, pub tab_id: str, pub visible: bool = false }
+
+pub struct HostFocus {
+    pub client_id: str,
+    pub environment_id: str,
+    pub connection_id: str,
+    pub focused: bool,
+    pub live_tabs: Option<Vec<LiveTab>> = .None,
+}
+
+pub struct PreviewAsk {
+    pub environment_id: str,
+    pub thread: ThreadCaller,
+    pub operation: str,
+    /// JSON.
+    pub input: str = "{}",
+    pub tab_id: Option<str> = .None,
+    pub timeout_ms: Option<u64> = .None,
+    /// Background reads must not change the agent's current tab.
+    pub update_current_tab: bool = true,
+}
+
+@derive(Eq, Show)
+pub struct PreviewRequest {
+    pub request_id: str,
+    pub connection_id: str,
+    pub thread_id: str,
+    pub tab_id: Option<str>,
+    pub tab_id_explicit: bool,
+    pub agent_session_id: str,
+    pub operation: str,
+    pub input: str,
+    pub timeout_ms: u64,
+}
+
+pub enum NextRequest {
+    Request(PreviewRequest),
+    /// None came in time.
+    Idle,
+    /// The connection is over. `again` is false when a newer connection of the same client replaced
+    /// it, which reconnecting would displace.
+    Ended { again: bool },
+}
+
+pub struct RemoteError { pub tag: str, pub message: str, pub detail: Option<std.json.Value> = .None }
+
+pub enum PreviewReply { Done { json: str }, Failed(RemoteError), Malformed }
+
+pub struct PreviewAnswer {
+    pub client_id: str,
+    pub connection_id: str,
+    pub request_id: str,
+    pub reply: PreviewReply,
+}
+
+pub struct Asked {
+    /// The host's result as JSON.
+    pub result: Result<str, PreviewFault>,
+    /// The tab the request went to, when it named one.
+    pub tab_id: Option<str> = .None,
+}
+
+pub shareable service Broker {
+    /// Registers a host and answers its connection id. A client that connects again replaces itself.
+    fn connect(host: PreviewHost) -> str
+    fn next(client_id: str, connection_id: str, wait_ms: u64) -> NextRequest
+    fn disconnect(client_id: str, connection_id: str)
+    fn focus(focus: HostFocus)
+    /// Ignored unless the host that got the request sends it.
+    fn respond(answer: PreviewAnswer)
+    /// Whether any host serves this environment.
+    fn serves(environment_id: str) -> bool
+    fn ask(ask: PreviewAsk) -> Asked
+}
+
+priv struct Host {
+    client_id: str,
+    connection_id: str,
+    environment_id: str,
+    operations: Vec<str>,
+    preferred: bool,
+    focused: bool = false,
+    live_tabs: Vec<LiveTab> = [],
+    focus_order: u64,
+    queue: Vec<PreviewRequest> = [],
+}
+
+/// Belongs to one connection; replacing the host ends it.
+priv struct Lease { connection_id: str, tab_id: Option<str> = .None, tab_sequence: i64 = -1 }
+
+priv struct PendingAsk { connection_id: str, client_id: str, context: PreviewContext, outcome: Option<Result<str, PreviewFault>> = .None }
+
+priv struct Brokered {
+    hosts: Vec<Host> = [],
+    leases: Map<str, Lease>,
+    pending: Map<str, PendingAsk>,
+    requests: i64 = 0,
+    focuses: u64 = 0,
+}
+
+priv fn no_hosts() -> std.sync.Shared<std.sync.Mutex<Brokered>> { std.sync.Shared.new_mutex<Brokered>(Brokered { leases: Map.new(), pending: Map.new() }) }
+
+/// Agents of one provider process share its session, so the thread is part of the key.
+priv fn lease_key(a: PreviewAsk) -> str { "${a.environment_id}\0${a.thread.provider_session_id}\0${a.thread.thread_id}" }
+
+priv fn host_at(b: Brokered, connection_id: str) -> Option<u64> {
+    for i in 0..b.hosts.len() { if b.hosts[i].connection_id == connection_id { return .Some(i) } }
+    .None
+}
+
+/// Drops a connection: its leases end and whoever waits on it hears so.
+priv fn drop_host(mut b: Brokered, connection_id: str) {
+    b.hosts.retain { h => h.connection_id != connection_id }
+    for key in b.leases.keys() { if b.leases.lookup(key) is .Some(l) && l.connection_id == connection_id { let _ = b.leases.remove(key) } }
+    for id in b.pending.keys() {
+        let .Some(p) = b.pending.lookup(id) else { continue }
+        if p.connection_id == connection_id && p.outcome.is_none() { settle(mut b, id, .Err(plain_fault("PreviewAutomationClientDisconnectedError", p.context))) }
+    }
+}
+
+priv fn settle(mut b: Brokered, id: str, outcome: Result<str, PreviewFault>) {
+    let .Some(p) = b.pending.remove(id) else { return }
+    b.pending.insert(id.clone(), PendingAsk { connection_id: p.connection_id.clone(), client_id: p.client_id.clone(), context: p.context.clone(), outcome: .Some(outcome.clone()) })
+}
+
+priv fn add_host(mut b: Brokered, h: PreviewHost, connection_id: str) {
+    let old: Vec<str> = [x.connection_id.clone() for x in b.hosts if x.client_id == h.client_id]
+    for id in old { drop_host(mut b, id) }
+    b.focuses += 1
+    let operations: Vec<str> = if h.operations.is_empty() { V1_OPERATIONS } else { h.operations.clone() }
+    b.hosts.push(Host { client_id: h.client_id.clone(), connection_id: connection_id.clone(), environment_id: h.environment_id.clone(), operations, preferred: h.preferred, focus_order: b.focuses })
+}
+
+priv fn take_request(mut b: Brokered, client_id: str, connection_id: str) -> NextRequest {
+    let .Some(at) = host_at(b, connection_id) else { return .Ended { again: !b.hosts.any({ h => h.client_id == client_id }) } }
+    match (try b.hosts[at].queue.remove(0)) { .Ok(first) => .Request(first.clone()), .Err(_) => .Idle }
+}
+
+priv fn set_focus(mut b: Brokered, f: HostFocus) {
+    let .Some(at) = host_at(b, f.connection_id) else { return }
+    if b.hosts[at].client_id != f.client_id || b.hosts[at].environment_id != f.environment_id { return }
+    if f.focused {
+        b.focuses += 1
+        b.hosts[at].focus_order = b.focuses
+    }
+    b.hosts[at].focused = f.focused
+    if f.live_tabs is .Some(tabs) { b.hosts[at].live_tabs = tabs.clone() }
+}
+
+priv fn accept_answer(mut b: Brokered, a: PreviewAnswer) {
+    let .Some(p) = b.pending.lookup(a.request_id) else { return }
+    if p.client_id != a.client_id || p.connection_id != a.connection_id || p.outcome.is_some() { return }
+    let outcome: Result<str, PreviewFault> = match a.reply {
+        .Done { json } => .Ok(json.clone())
+        .Failed(e) => .Err(remote_fault(p.context, e))
+        .Malformed => .Err(plain_fault("PreviewAutomationMalformedResponseError", p.context))
+    }
+    settle(mut b, a.request_id, outcome)
+}
+
+priv fn owns_tab(h: Host, a: PreviewAsk, visible_only: bool) -> bool {
+    h.live_tabs.any({ t => t.thread_id == a.thread.thread_id && (!visible_only || t.visible) && (a.tab_id.is_none() || a.tab_id == .Some(t.tab_id.clone())) })
+}
+
+/// Whether `x` goes before `y` for a session that has no host yet.
+priv fn goes_before(x: Host, y: Host, a: PreviewAsk) -> bool {
+    let named = a.tab_id.is_some()
+    let ranks: Vec<(bool, bool)> = [
+        (named && owns_tab(x, a, false), named && owns_tab(y, a, false)),
+        (x.preferred, y.preferred),
+        (owns_tab(x, a, true), owns_tab(y, a, true)),
+        (owns_tab(x, a, false), owns_tab(y, a, false)),
+        (x.focused, y.focused),
+    ]
+    for r in ranks { if r.0 != r.1 { return r.0 } }
+    x.focus_order > y.focus_order
+}
+
+/// The host for this request: the session's own while it lives, else the best that can do it.
+priv fn choose_host(b: Brokered, a: PreviewAsk, lease: Option<Lease>) -> Option<u64> {
+    if lease is .Some(l) && host_at(b, l.connection_id) is .Some(at) && b.hosts[at].environment_id == a.environment_id {
+        return if b.hosts[at].operations.contains(a.operation) { .Some(at) } else { .None }
+    }
+    let best: Option<u64> = .None
+    for i in 0..b.hosts.len() {
+        if b.hosts[i].environment_id != a.environment_id || !b.hosts[i].operations.contains(a.operation) { continue }
+        let better: bool = match best { .Some(j) => goes_before(b.hosts[i], b.hosts[j], a), .None => true }
+        if better { best = .Some(i) }
+    }
+    best
+}
+
+priv struct Routed { request_id: str, sequence: i64, context: PreviewContext }
+
+/// Picks the host and queues the request in one step, so an ended connection never gets one.
+priv fn route_ask(mut b: Brokered, a: PreviewAsk) -> Option<Routed> {
+    let key = lease_key(a)
+    let lease = b.leases.lookup(key)
+    let .Some(at) = choose_host(b, a, lease) else { return .None }
+    let connection_id: str = b.hosts[at].connection_id.clone()
+    let client_id: str = b.hosts[at].client_id.clone()
+    let timeout_ms: u64 = a.timeout_ms ?? (if a.operation == "open" && b.hosts[at].preferred { FIRST_OPEN_MS } else { DEFAULT_ANSWER_MS })
+    let kept: Lease = match lease {
+        .Some(l) => if l.connection_id == connection_id { l.clone() } else { Lease { connection_id: connection_id.clone() } }
+        .None => Lease { connection_id: connection_id.clone() }
+    }
+    let sequence = b.requests
+    b.requests += 1
+    let request_id = "preview-$sequence"
+    let tab_id: Option<str> = if a.tab_id.is_some() { a.tab_id.clone() } else { kept.tab_id.clone() }
+    b.leases.insert(key.clone(), kept)
+    let context = context_of(a, client_id, connection_id, request_id, tab_id, timeout_ms)
+    b.pending.insert(request_id.clone(), PendingAsk { connection_id: connection_id.clone(), client_id, context: context.clone() })
+    b.hosts[at].queue.push(PreviewRequest {
+        request_id: request_id.clone(), connection_id, thread_id: a.thread.thread_id.clone(), tab_id, tab_id_explicit: a.tab_id.is_some(),
+        agent_session_id: key, operation: a.operation.clone(), input: a.input.clone(), timeout_ms,
+    })
+    .Some(Routed { request_id, sequence, context })
+}
+
+/// The settled outcome, taken once.
+priv fn take_outcome(mut b: Brokered, id: str) -> Option<Result<str, PreviewFault>> {
+    let .Some(p) = b.pending.lookup(id) else { return .None }
+    if p.outcome.is_none() { return .None }
+    let _ = b.pending.remove(id)
+    p.outcome.clone()
+}
+
+/// Gives up on a request, unless its answer came just now. Never replays it: it may have run.
+priv fn give_up(mut b: Brokered, id: str, evict: bool) -> Option<Result<str, PreviewFault>> {
+    if take_outcome(mut b, id) is .Some(outcome) { return .Some(outcome) }
+    let .Some(p) = b.pending.remove(id) else { return .None }
+    // The server's own browser is shared by every thread and cannot hang its stream.
+    if evict && p.client_id != SERVER_BROWSER { drop_host(mut b, p.connection_id) }
+    .None
+}
+
+/// Makes `tab` the session's current one, `.None` for no tab, unless a newer request already did.
+/// `replacing` limits it to a session still on that tab.
+priv fn remember_tab(mut b: Brokered, key: str, connection_id: str, sequence: i64, tab: Option<str>, replacing: Option<str>) {
+    let .Some(l) = b.leases.lookup(key) else { return }
+    if l.connection_id != connection_id || l.tab_sequence > sequence || (replacing.is_some() && l.tab_id != replacing) { return }
+    b.leases.insert(key.clone(), Lease { connection_id: connection_id.clone(), tab_id: tab.clone(), tab_sequence: sequence })
+}
+
+/// The tab a result names: `.Some(.None)` for a `null`, `.None` when it says nothing.
+priv fn result_tab(json: str) -> Option<Option<str>> {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(json)
+    let v = parsed ?? .Null
+    let .Some(tab) = v.get_view("tabId") else { return .None }
+    if tab.is_null() { return .Some(.None) }
+    let .Some(id) = tab.as_str() else { return .None }
+    if id.is_empty() || js_trim(id) != id || utf16_len(id) > 128 { .None } else { .Some(.Some(id.clone())) }
+}
+
+/// Waits briefly; false once the server stops.
+priv fn broker_pause(waited: u64) -> bool needs { std.tasks.Tasks, std.sys.Clock } {
+    (try std.tasks.sleep(std.time.millis(if waited < 20 { 1 } else if waited < 500 { 5 } else { 20 }))).is_ok()
+}
+
+pub layer Broker.Live: Broker needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let state: std.sync.Shared<std.sync.Mutex<Brokered>> = no_hosts()
+
+    fn connect(host: PreviewHost) -> str {
+        let id = core.uuid()
+        std.sync.Shared.with_mutex(state, { mut b => add_host(mut b, host, id) })
+        id
+    }
+    fn next(client_id: str, connection_id: str, wait_ms: u64) -> NextRequest {
+        let start = std.sys.Clock.now() / 1_000_000
+        loop {
+            let got = std.sync.Shared.with_mutex(state, { mut b => take_request(mut b, client_id, connection_id) })
+            if !(got is .Idle) { return got }
+            let waited = std.sys.Clock.now() / 1_000_000 - start
+            if waited >= wait_ms || !broker_pause(waited) { return .Idle }
+        }
+    }
+    fn disconnect(client_id: str, connection_id: str) {
+        std.sync.Shared.with_mutex(state, { mut b => if b.hosts.any({ h => h.client_id == client_id && h.connection_id == connection_id }) { drop_host(mut b, connection_id) } })
+    }
+    fn focus(focus: HostFocus) { std.sync.Shared.with_mutex(state, { mut b => set_focus(mut b, focus) }) }
+    fn respond(answer: PreviewAnswer) { std.sync.Shared.with_mutex(state, { mut b => accept_answer(mut b, answer) }) }
+    fn serves(environment_id: str) -> bool { std.sync.Shared.with_mutex(state, { mut b => b.hosts.any({ h => h.environment_id == environment_id }) }) }
+    fn ask(ask: PreviewAsk) -> Asked { ask_host(state, ask) }
+}
+
+priv fn ask_host(state: std.sync.Shared<std.sync.Mutex<Brokered>>, a: PreviewAsk) -> Asked needs { std.sys.Clock, std.tasks.Tasks } {
+    let .Some(routed) = std.sync.Shared.with_mutex(state, { mut b => route_ask(mut b, a) }) else {
+        return Asked { result: .Err(no_host_fault(a)), tab_id: a.tab_id.clone() }
+    }
+    let c = routed.context.clone()
+    let limit = if a.update_current_tab { c.timeout_ms + HOST_GRACE_MS } else { c.timeout_ms }
+    let start = std.sys.Clock.now() / 1_000_000
+    let outcome: Option<Result<str, PreviewFault>> = .None
+    loop {
+        outcome = std.sync.Shared.with_mutex(state, { mut b => take_outcome(mut b, routed.request_id) })
+        if outcome.is_some() { break }
+        let waited = std.sys.Clock.now() / 1_000_000 - start
+        if waited >= limit || !broker_pause(waited) {
+            outcome = std.sync.Shared.with_mutex(state, { mut b => give_up(mut b, routed.request_id, a.update_current_tab) })
+            break
+        }
+    }
+    let key = lease_key(a)
+    let result: Result<str, PreviewFault> = outcome ?? .Err(timeout_fault(c))
+    match result {
+        .Err(e) => {
+            // The tab came from the session, so neither name it nor keep targeting it.
+            if e.tag != "PreviewAutomationTabNotFoundError" || a.tab_id.is_some() || c.tab_id.is_none() { return Asked { result: .Err(e.clone()), tab_id: c.tab_id.clone() } }
+            if a.update_current_tab { std.sync.Shared.with_mutex(state, { mut b => remember_tab(mut b, key, c.connection_id, routed.sequence, .None, c.tab_id) }) }
+            Asked { result: .Err(without_tab(e, c)), tab_id: c.tab_id.clone() }
+        }
+        .Ok(json) => {
+            if a.update_current_tab {
+                if a.operation == "close" {
+                    // A closed tab never becomes current; closing the current one leaves none.
+                    if c.tab_id.is_some() { std.sync.Shared.with_mutex(state, { mut b => remember_tab(mut b, key, c.connection_id, routed.sequence, .None, c.tab_id) }) }
+                } else {
+                    let named = result_tab(json)
+                    if named is .Some(tab) {
+                        std.sync.Shared.with_mutex(state, { mut b => remember_tab(mut b, key, c.connection_id, routed.sequence, tab, .None) })
+                    } else if a.tab_id.is_some() {
+                        std.sync.Shared.with_mutex(state, { mut b => remember_tab(mut b, key, c.connection_id, routed.sequence, a.tab_id, .None) })
+                    }
+                }
+            }
+            Asked { result: .Ok(json.clone()), tab_id: c.tab_id.clone() }
+        }
+    }
+}
