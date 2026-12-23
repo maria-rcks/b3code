@@ -58,7 +58,11 @@ Around the adapter (catalog, homes, skills, status, limits, resets, transcripts)
   Windows path rules and `PATHEXT`.
 - Update commands. `maintenance.blood` has Claude's part: npm and mise names, native install paths, update channel and the native
   feed. Working out who owns an install (npm, Homebrew, mise, pnpm, bun, MacPorts, Nix) is `maintenanceResolver.ts`, shared by all
-  drivers and not ported, so nobody fills `versionAdvisory` and `scope_upgrade_message` has no caller yet.
+  drivers and not ported, so nobody fills `versionAdvisory` and `scope_upgrade_message` has no caller yet. Nor does anybody
+  fill `compatibilityAdvisory`. Both are the only differences from the TypeScript server's status for the same CLI.
+- The registry has no call for a workspace's skills and commands, for a usage-only refresh or for runtime mode limits.
+  `Accounts.workspace` and `Accounts.check_usage` answer the first two and wait for a caller, as `Accounts.turn_catalog` and
+  `Accounts.overage_name` wait for the session adapter, and `transcript_usage` for the usage page.
 - With gateway model discovery on, a status check takes the discovery grace (3 s by default) longer: the CLI is kept alive before
   the answer is returned, where TypeScript returns first and stops the CLI later. Needs a background task that owns the process.
 - Model routes compare the user, project, local and managed settings files. The agent SDK also reads managed settings from macOS
