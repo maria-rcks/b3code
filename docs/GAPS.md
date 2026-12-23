@@ -546,8 +546,8 @@ Expo account or Simlock gateway.
 - **Known wire differences.** An invalid settings patch is worded as TypeScript's schema error for booleans, strings,
   numbers and instance ids, not for enums or nested unions. Replay (dev) accepts an unknown model where TypeScript fails
   to open the session, and stores no `thread.metadata-updated` when a launched thread learns its branch (orchestration).
-- **Workspace snapshots.** `refreshProviders` with a `cwd` scans Claude, Codex and Pi the same as TypeScript over real
-  folder trees (`harness/workspace-scan.ts`). Missing: OpenCode, Antigravity, Cursor, fx and managed Codex scans,
+- **Workspace snapshots.** `refreshProviders` with a `cwd` scans Claude, Codex, Cursor and Pi over real folder trees; Claude, Codex and Pi
+  give the same answers as TypeScript, Cursor the same skills (`harness/workspace-scan.ts`). Missing: OpenCode, Antigravity, fx and managed Codex scans,
   per-folder models and options, `providerCatalogsOnDemand`, rescans a session asks for itself, the git-root scan
   directory of a deleted worktree, and dropping the entry from other on-demand clients' config stream.
 - **Document text** (`pkg/document_text`) covers docx, pptx, xlsx and ipynb, on claim only (not at upload, guest shares
