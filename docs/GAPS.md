@@ -156,3 +156,31 @@ method is registered for any of it, so clients get the "not available" defect:
 - **Terminal attribution** of local servers needs the terminal package to call `preview.Ports.register_terminal`.
 - **Local servers** are found on Linux only (`/proc`); Stop signals each process of the job rather than its group.
 - **Preview tabs** are not closed when their thread is deleted.
+
+## vcs and git_actions
+
+- **Text generation.** `git_actions.TextGen` fails until `text_generation` provides it, so commits and pull requests made
+  without a typed message answer a `TextGenerationError`.
+- **Setup scripts** are not run after a worktree is created. `vcs.Setups` tracks and publishes a setup's progress
+  (`subscribeWorktreeSetup`, `worktreeSetup.cancel`); the thread launch and the terminal have to drive it.
+- **Task folders** (a project that tracks several repositories) are not built or removed by `vcs.createWorktree` and
+  `vcs.removeWorktree`; only the one repository's worktree is.
+- **After a stacked action** the pull request is not linked to the thread and pushed pull requests are not refreshed
+  (`linkCreatedPullRequest`, `refreshPushedPullRequests`): both dispatch orchestrator commands.
+- **`GitManager.createPullRequest`** (the agents' tool: draft, private, labels, push-hook approval) is not ported.
+- **Pull requests from forks** are fetched into `t3code/pr-N/<branch>`, but no fork remote or upstream is configured
+  (`ensurePullRequestHeadRemote`), and the Azure and Bitbucket head refs are not known.
+- **Status pull request** is cached per branch (1 minute, 5 with none). The TypeScript server's longer rules about
+  merged and closed pull requests, `shippedByMergedPr` and `refsRevision` are not ported.
+- **Checkpoint diffs** show every changed file; files a pull or merge only carried in are not left out
+  (`listAuthoredPaths`).
+- **Watching** polls each watched checkout's `HEAD` and index every 250 ms instead of using inotify.
+- **Ref lists** are read on every call; the TypeScript server caches them for up to two minutes.
+- **Worktree removal** is `git worktree remove` and its own refusals. Annexed worktrees and links git leaves behind are
+  not handled.
+- **Copy-on-write worktree seeding** (`fastWorktreeCheckout`) is macOS only in the TypeScript server (`clonefile`
+  through FFI). Not ported.
+- **Status reads** run the git CLI, so `core.fsmonitor`, filters and ignore rules behave as git's do. `pkg/git`'s status
+  was not used. Only the checked-out branch is read from `.git` directly.
+- **Commit conflict check** looks for both marker lines anywhere in an unmerged file, not only the lines
+  `git diff --check` reports.

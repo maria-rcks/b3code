@@ -1,3 +1,4 @@
+import * as path from "node:path";
 // Files, git, terminals, previews and assets, on real temporary repositories.
 import * as fs from "node:fs";
 
@@ -102,6 +103,31 @@ export const workspaceGroups: Group[] = [
       await t.stream("git.runStackedAction", { actionId: "a1", cwd, action: "commit", commitMessage: "harness commit", featureBranch: false }, { ignore: ["timestamp", "durationMs", "elapsedMs"] });
       await t.call("review.getBranchCommits", { cwd, baseRef: "origin/main" }, { ignore: ["authoredAt", "committedAt", "relativeDate"] });
       await t.stream("git.runStackedAction", { actionId: "a2", cwd, action: "push" }, { ignore: ["timestamp", "durationMs", "elapsedMs"], label: "push" });
+    },
+  },
+  {
+    // Review reads are bound to the server's folder and its projects; this repository is inside the
+    // server's folder, so it answers without the orchestrator.
+    name: "review-bound",
+    async run(t) {
+      const cwd = makeRepo(path.join(t.project, "review-bound"), { "a.txt": "one\ntwo\n", "b.txt": "keep\nsame\nlines\nhere\n" });
+      t.git(cwd, "checkout", "-qb", "feature");
+      t.write(path.join(cwd, "c.txt"), "c\n");
+      t.git(cwd, "add", "c.txt");
+      t.git(cwd, "commit", "-qm", "add c");
+      t.git(cwd, "mv", "b.txt", "moved.txt");
+      t.write(path.join(cwd, "a.txt"), "one\nTWO\n");
+      t.write(path.join(cwd, "new.txt"), "new\n");
+      fs.writeFileSync(path.join(cwd, "bin.dat"), Buffer.from([0, 1, 2, 3]));
+      const at = { ignore: ["generatedAt"] };
+      await t.call("review.getDiffPreview", { cwd }, at);
+      await t.call("review.getDiffPreview", { cwd, sourceKind: "working-tree", metadataOnly: true }, { ...at, label: "metadata" });
+      await t.call("review.getDiffPreview", { cwd, file: { path: "moved.txt", previousPath: "b.txt", sourceKind: "working-tree", changeType: "rename-pure" } }, { ...at, label: "one file" });
+      await t.call("review.getDiffPreview", { cwd, baseRef: "main", ignoreWhitespace: true }, { ...at, label: "against main" });
+      await t.call("review.getBranchCommits", { cwd }, { ignore: ["committedAt", "sha"] });
+      await t.call("review.getDiffFileContents", { cwd, sourceKind: "branch-range", changeType: "new", baseRef: "main", headRef: null, oldPath: "c.txt", newPath: "c.txt" });
+      await t.call("review.getDiffFileContents", { cwd, sourceKind: "working-tree", changeType: "new", baseRef: "HEAD", headRef: null, oldPath: "bin.dat", newPath: "bin.dat" }, { label: "binary" });
+      await t.call("review.getDiffFileContents", { cwd, sourceKind: "working-tree", changeType: "change", baseRef: "HEAD", headRef: null, oldPath: "a.txt", newPath: "../../outside" }, { label: "outside" });
     },
   },
   {

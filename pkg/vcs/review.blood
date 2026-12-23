@@ -1,0 +1,565 @@
+/// Review diffs: uncommitted changes, the branch against its merge base, one commit, and the two
+/// sides of a file. Untracked files are counted through a temporary index, so the user's index is
+/// never written.
+///
+/// Covers [[diff_preview]], [[branch_commits]], [[file_contents]], [[branch_totals]].
+namespace vcs
+
+const PATCH_LIMIT: u64 = 120_000
+const FILE_PATCH_LIMIT: u64 = 1_048_576
+const UNTRACKED_MAX_FILES: u64 = 5_000
+const UNTRACKED_MAX_BYTES: u64 = 268_435_456
+const COMMIT_LIMIT: u64 = 100
+const SUBJECT_LIMIT: u64 = 300
+const TRUNCATED_MARKER: str = "\n\n[truncated]"
+
+priv fn diff_args(ignore_whitespace: bool, rest: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = ["-c", "diff.suppressBlankEmpty=false", "diff", "--find-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/"]
+    if ignore_whitespace { args.push("--ignore-all-space") }
+    for a in rest { args.push(a.clone()) }
+    args
+}
+
+priv struct MergeBase {
+    priv base_ref: str = "",
+    priv merge_base: str = "HEAD",
+}
+
+priv fn merge_base_of(cwd: str, branch: str, explicit: str) -> MergeBase needs { core.Bus, Lines, std.sys.Process, std.sys.Clock } fails { GitError } {
+    let base_ref: str = ""
+    let comparison: str = ""
+    if explicit.len() > 0 {
+        base_ref = explicit.clone()
+        comparison = if !explicit.starts_with("refs/") && ref_exists(cwd, "refs/remotes/$explicit") {
+            "refs/remotes/$explicit"
+        } else if !explicit.starts_with("refs/") && branch_exists(cwd, explicit) {
+            "refs/heads/$explicit"
+        } else {
+            explicit.clone()
+        }
+    } else if branch.len() > 0 {
+        if find_base(cwd, branch, true) is .Some(b) {
+            base_ref = b.base_ref.clone()
+            comparison = b.comparison_ref.clone()
+        }
+    }
+    if comparison.len() == 0 { return MergeBase {} }
+    let o = git(Git { cwd: cwd.clone(), args: ["merge-base", "--end-of-options", comparison, "HEAD"], allow_fail: true, op: "GitVcsDriver.resolveReviewMergeBase" })?
+    let found: str = o.stdout.trim().clone()
+    if o.code != 0 || found.len() == 0 {
+        if explicit.len() == 0 && !git_ok(cwd, ["rev-parse", "--verify", "--quiet", "HEAD"]) { return MergeBase {} }
+        fail git_error("GitVcsDriver.resolveReviewMergeBase", cwd, "Could not find a common commit between '$base_ref' and HEAD.")
+    }
+    MergeBase { base_ref, merge_base: found }
+}
+
+pub struct ReviewIndex {
+    /// Empty when there is nothing untracked, so the real index serves.
+    pub path: str = "",
+    pub omitted: bool = false,
+}
+
+pub fn ReviewIndex.env(i: ReviewIndex) -> Vec<str> {
+    if i.path.len() == 0 { [] } else { ["GIT_INDEX_FILE=${i.path}"] }
+}
+
+pub fn remove_file(path: str) needs { std.sys.Fs } {
+    if path.len() == 0 { return }
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Copies an index keeping its modification time, which git uses to tell a file changed in the same
+/// second from a clean one.
+pub fn copy_index(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(from)?
+    let bytes = std.sys.Fs.read(from)?
+    std.sys.Fs.write(to, bytes)?
+    let at = std.time.Timestamp { ns: (st.modified.ns / 1_000_000_000) * 1_000_000_000 }
+    std.sys.Fs.set_times(to, .At { value: at }, .At { value: at })?
+}
+
+/// A temporary index holding the real one plus `intent to add` rows for the untracked files.
+pub fn review_index(cwd: str, specs: Vec<str>, only: str, allow_partial: bool, index_path: str, config: Vec<str>) -> ReviewIndex needs { core.Bus, Lines, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { GitError } {
+    let list: Vec<str> = []
+    for c in config { list.push(c.clone()) }
+    for c in ["ls-files", "--others", "--exclude-standard", "-z", "--"] { list.push(c.clone()) }
+    for s in specs { list.push(s.clone()) }
+    let untracked = git(Git { cwd: cwd.clone(), args: list, max_bytes: BIG_OUTPUT, op: "GitVcsDriver.review.listUntracked" })?
+    let paths: Vec<str> = []
+    for p in split_nul(untracked.stdout) {
+        if only.len() == 0 || p == only || p == "$only/" { paths.push(p.clone()) }
+    }
+    if paths.len() == 0 { return ReviewIndex {} }
+    if paths.len() > UNTRACKED_MAX_FILES { fail git_error("GitVcsDriver.review.listUntracked", cwd, "Too many untracked files to count.") }
+    let chosen: Vec<str> = []
+    let total: u64 = 0
+    let omitted = false
+    for p in paths {
+        if p.ends_with("/") {
+            // A nested repository without a commit cannot be added.
+            let inside = try git(Git { cwd: under(cwd, p), args: ["rev-parse", "--verify", "--quiet", "HEAD"], allow_fail: true })
+            if inside is .Ok(o) && o.code == 1 { continue }
+        }
+        let size: u64 = match (try std.sys.Fs.stat(under(cwd, p))) { .Ok(st) => if st.kind is .File { st.len } else { 0 }, .Err(_) => 0 }
+        if total + size > UNTRACKED_MAX_BYTES {
+            omitted = true
+            continue
+        }
+        total += size
+        chosen.push(p.clone())
+    }
+    if chosen.len() == 0 || (omitted && !allow_partial) { return ReviewIndex { omitted } }
+    let source: str = if index_path.len() > 0 { index_path.clone() } else { under(cwd, git_text(cwd, ["rev-parse", "--git-path", "index"])?) }
+    let temp = "$source.t3-review-${core.random_hex(8)}"
+    let env: Vec<str> = ["GIT_INDEX_FILE=$temp"]
+    if path_exists(source) {
+        if (try copy_index(source, temp)) is .Err(_) { fail git_error("GitVcsDriver.prepareReviewIndex", cwd, "Could not prepare the review index.") }
+    } else {
+        let _ = git(Git { cwd: cwd.clone(), args: ["read-tree", "--empty"], env: env.clone() })?
+    }
+    let add: Vec<str> = []
+    for c in config { add.push(c.clone()) }
+    for c in ["-c", "core.splitIndex=false", "-c", "splitIndex.sharedIndexExpire=never", "-c", "core.preloadIndex=false", "--literal-pathspecs", "add", "--sparse", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"] { add.push(c.clone()) }
+    let stdin: str = ""
+    for p in chosen {
+        stdin.push(p)
+        stdin.push("\u{0}")
+    }
+    let added = try git(Git { cwd: cwd.clone(), args: add, env, stdin, op: "GitVcsDriver.readUnifiedWorkingTreeReviewDiff.addUntracked" })
+    match added {
+        .Ok(_) => ReviewIndex { path: temp, omitted }
+        .Err(e) => {
+            remove_file(temp)
+            fail e.clone()
+        }
+    }
+}
+
+/// Insertions and deletions of the whole branch, committed or not.
+pub fn branch_totals(cwd: str, branch: str, untracked_roots: Vec<str>, index_path: str) -> contracts.VcsRefreshStatusResultBranchChanges needs { core.Bus, Lines, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { GitError } {
+    let resolved = merge_base_of(cwd, branch, "")?
+    if branch.len() > 0 && !branch_exists(cwd, branch) { resolved = MergeBase {} }
+    let index = ReviewIndex {}
+    if untracked_roots.len() > 0 {
+        let specs: Vec<str> = []
+        let length: u64 = 0
+        for r in untracked_roots { length += r.len() + 16 }
+        if untracked_roots.len() <= 128 && length < 8000 {
+            for r in untracked_roots { specs.push(":(top,literal)$r") }
+        }
+        index = review_index(cwd, specs, "", false, index_path, hardened([]))?
+        if index.omitted { fail git_error("GitVcsDriver.readBranchChangeTotals", cwd, "Untracked files are too large to count.") }
+    }
+    let result = try numstat_total(cwd, resolved.merge_base, index.env())
+    remove_file(index.path)
+    let totals = match result {
+        .Ok(t) => t
+        .Err(e) => fail e.clone()
+    }
+    contracts.VcsRefreshStatusResultBranchChanges {
+        base_ref: if resolved.base_ref.len() > 0 { .Some(resolved.base_ref.clone()) } else { .None },
+        insertions: totals.0,
+        deletions: totals.1,
+    }
+}
+
+priv fn numstat_total(cwd: str, rev: str, env: Vec<str>) -> (i64, i64) needs { core.Bus, Lines, std.sys.Process, std.sys.Clock } fails { GitError } {
+    let o = git(Git { cwd: cwd.clone(), args: hardened(["diff-index", "-M", "--numstat", "-z", rev.clone(), "--"]), env: env.clone(), allow_fail: true, max_bytes: BIG_OUTPUT })?
+    if o.code != 0 && rev == "HEAD" && is_unborn_head(o.stderr) {
+        o = git(Git { cwd: cwd.clone(), args: hardened(["diff-index", "-M", "--numstat", "-z", empty_tree(cwd)?, "--"]), env: env.clone(), allow_fail: true, max_bytes: BIG_OUTPUT })?
+    }
+    if o.code != 0 { fail git_error("GitVcsDriver.readBranchChangeTotals", cwd, "Could not read Changes totals.") }
+    let added: i64 = 0
+    let deleted: i64 = 0
+    for f in parse_numstat(o.stdout) {
+        added += f.additions
+        deleted += f.deletions
+    }
+    (added, deleted)
+}
+
+priv struct Review { priv root: str, priv branch: str }
+
+priv fn review_repository(cwd: str, wants_branch: bool) -> Option<Review> needs { core.Bus, Lines, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if !path_exists(cwd) { return .None }
+    let root = git_try(cwd, ["rev-parse", "--show-toplevel"])?
+    if root.len() == 0 { return .None }
+    .Some(Review { root: root.clone(), branch: if wants_branch { current_branch(cwd) ?? "" } else { "" } })
+}
+
+priv struct Commit { priv sha: str, priv parent: str }
+
+priv fn review_commit(cwd: str, sha: str) -> Commit needs { core.Bus, Lines, std.sys.Process, std.sys.Clock } fails { GitError } {
+    let invalid = git_error("GitVcsDriver.reviewCommit", cwd, "Selected commit is invalid or no longer available.")
+    if !((sha.len() == 40 || sha.len() == 64) && is_hex(sha)) { fail invalid }
+    let present = git(Git { cwd: cwd.clone(), args: ["cat-file", "-e", "$sha^{commit}"], env: ["GIT_NO_LAZY_FETCH=1"], allow_fail: true })?
+    if present.code != 0 { fail invalid }
+    let object = git_text(cwd, ["cat-file", "commit", sha.clone()])?
+    let lines = object.lines()
+    let parent: str = ""
+    if lines.len() > 1 && lines[1].starts_with("parent ") { parent = lines[1][7..lines[1].len()].clone() }
+    if parent.len() > 0 {
+        let there = git(Git { cwd: cwd.clone(), args: ["cat-file", "-e", "$parent^{commit}"], env: ["GIT_NO_LAZY_FETCH=1"], allow_fail: true })?
+        if there.code != 0 { fail git_error("GitVcsDriver.reviewCommit", cwd, "Selected commit's parent is not available locally.") }
+    } else {
+        parent = empty_tree(cwd)?
+    }
+    Commit { sha: std.text.ascii_lower_str(sha), parent }
+}
+
+priv fn truncate_subject(subject: str) -> str {
+    if subject.len() <= SUBJECT_LIMIT { return subject.clone() }
+    let at = subject.floor_char_boundary(SUBJECT_LIMIT - 1)
+    "${subject[0..at]}\u{2026}"
+}
+
+priv fn some_str(s: str) -> Option<str> { if s.len() > 0 { .Some(s.clone()) } else { .None } }
+
+priv fn wire_files(stats: Vec<FileStat>) -> Vec<contracts.ReviewDiffFileStat> {
+    let out: Vec<contracts.ReviewDiffFileStat> = []
+    for f in stats {
+        let change: Option<contracts.ReviewDiffChangeType> = match as_change(f.change) { .Some(c) => .Some(c), .None => .None }
+        out.push(contracts.ReviewDiffFileStat {
+            path: f.path.clone(),
+            previous_path: if f.renamed { .Some(f.previous_path.clone()) } else { .None },
+            change_type: change,
+            additions: f.additions.to_f64(),
+            deletions: f.deletions.to_f64(),
+        })
+    }
+    out
+}
+
+priv fn as_change(s: str) -> Option<contracts.ReviewDiffChangeType> {
+    match s {
+        "new" => .Some(.New)
+        "deleted" => .Some(.Deleted)
+        "rename-pure" => .Some(.RenamePure)
+        "rename-changed" => .Some(.RenameChanged)
+        "change" => .Some(.Change)
+        _ => .None
+    }
+}
+
+/// SHA-256 of `JSON.stringify([diff, files])`, which the client compares to know a diff changed.
+priv fn diff_hash(diff: str, files: Vec<contracts.ReviewDiffFileStat>) -> str {
+    let text: str = "["
+    text.push(std.json.encode(diff))
+    text.push(",[")
+    for i in 0..files.len() {
+        if i > 0 { text.push(",") }
+        text.push(contracts.encode(files[i]))
+    }
+    text.push("]]")
+    sha256_hex(text)
+}
+
+pub fn sha256_hex(text: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(text))
+    let bytes: Vec<u8> = [digest[i] for i in 0..32]
+    core.hex(bytes)
+}
+
+priv struct Tracked {
+    priv diff: str = "",
+    priv truncated: bool = false,
+    priv has_files: bool = true,
+    priv files: Vec<FileStat> = [],
+}
+
+priv struct PreviewRequest {
+    priv cwd: str,
+    priv ignore_whitespace: bool,
+    priv specs: Vec<str>,
+    priv limit: u64,
+    priv env: Vec<str> = [],
+}
+
+priv fn read_stats(r: PreviewRequest, rev: str) -> (str, Vec<FileStat>) needs { core.Bus, Lines, std.sys.Process, std.sys.Clock } fails { GitError } {
+    let rest: Vec<str> = ["--raw", "--numstat", "-z", rev.clone(), "--"]
+    for s in r.specs { rest.push(s.clone()) }
+    let o = git(Git { cwd: r.cwd.clone(), args: diff_args(r.ignore_whitespace, rest), env: r.env.clone(), allow_fail: true, max_bytes: BIG_OUTPUT })?
+    if o.code == 0 { return (rev.clone(), parse_numstat(o.stdout)) }
+    if rev == "HEAD" && is_unborn_head(o.stderr) {
+        let tree = empty_tree(r.cwd)?
+        let again: Vec<str> = ["--raw", "--numstat", "-z", tree.clone(), "--"]
+        for s in r.specs { again.push(s.clone()) }
+        let u = git(Git { cwd: r.cwd.clone(), args: diff_args(r.ignore_whitespace, again), env: r.env.clone(), max_bytes: BIG_OUTPUT })?
+        return (tree, parse_numstat(u.stdout))
+    }
+    fail git_error("GitVcsDriver.getReviewDiffPreview.stat", r.cwd, "Could not read complete diff statistics.")
+}
+
+priv fn read_patch(r: PreviewRequest, from: str, to: str) -> Out needs { core.Bus, Lines, std.sys.Process, std.sys.Clock } fails { GitError } {
+    let rest: Vec<str> = ["--patch", from.clone()]
+    if to.len() > 0 { rest.push(to.clone()) }
+    rest.push("--")
+    for s in r.specs { rest.push(s.clone()) }
+    let o = git(Git { cwd: r.cwd.clone(), args: diff_args(r.ignore_whitespace, rest), env: r.env.clone(), max_bytes: r.limit })?
+    if o.truncated { o.stdout.push(TRUNCATED_MARKER) }
+    o
+}
+
+priv fn read_tracked(r: PreviewRequest, rev: str, metadata_only: bool) -> Tracked needs { core.Bus, Lines, std.sys.Process, std.sys.Clock } fails { GitError } {
+    if rev.len() == 0 { return Tracked {} }
+    let stat = read_stats(r, rev)?
+    if metadata_only || stat.1.len() == 0 { return Tracked { files: stat.1.clone() } }
+    let patch = read_patch(r, stat.0, "")?
+    Tracked { diff: patch.stdout.clone(), truncated: patch.truncated, files: stat.1.clone() }
+}
+
+priv fn preview_source(kind: contracts.ReviewDiffPreviewSourceKind, id: str, title: str, base_ref: Option<str>, head_ref: Option<str>, t: Tracked, deferred: bool) -> contracts.ReviewDiffPreviewSource {
+    let files = wire_files(t.files)
+    let hash = diff_hash(t.diff, if t.has_files { files.clone() } else { [] })
+    contracts.ReviewDiffPreviewSource {
+        id: id.clone(),
+        kind,
+        title: title.clone(),
+        base_ref: base_ref.clone(),
+        head_ref: head_ref.clone(),
+        diff: t.diff.clone(),
+        diff_hash: hash,
+        truncated: t.truncated,
+        patches_deferred: if deferred && t.has_files { .Some(true) } else { .None },
+        files: if t.has_files { .Some(files) } else { .None },
+    }
+}
+
+pub fn diff_preview(input: contracts.ReviewDiffPreviewInput) -> contracts.ReviewDiffPreviewResult needs { core.Bus, Lines, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { GitError } {
+    let now = contracts.DateTime { epoch_ms: core.now_ms() }
+    let specs: Vec<str> = []
+    let file_path: str = ""
+    let file_kind: str = ""
+    let file_change: str = ""
+    if input.file is .Some(f) {
+        file_path = f.path.clone()
+        file_kind = contracts.encode(f.source_kind)
+        specs.push(":(top,literal)${f.path}")
+        if f.previous_path is .Some(p) && p.len() > 0 { specs.push(":(top,literal)$p") }
+        if f.change_type is .Some(c) { file_change = contracts.encode(c) }
+    }
+    let source: str = if file_kind.len() > 0 { file_kind.clone() } else { match input.source_kind { .Some(k) => contracts.encode(k), .None => "" } }
+    if input.source_kind is .Some(k) && file_kind.len() > 0 && file_kind != contracts.encode(k) {
+        fail git_error("GitVcsDriver.getReviewDiffPreview", input.cwd, "Review source selectors must agree.")
+    }
+    let needs_branch = input.commit_sha is .None && file_kind != "\"commit\"" && source != "\"working-tree\"" && !(file_kind == "\"branch-range\"" && input.merge_base is .Some(_))
+    let .Some(repo) = review_repository(input.cwd, needs_branch) else {
+        return contracts.ReviewDiffPreviewResult { cwd: input.cwd.clone(), generated_at: now, sources: [] }
+    }
+    let ignore: bool = input.ignore_whitespace ?? false
+    let metadata_only = (input.metadata_only ?? false) && file_path.len() == 0
+    let r = PreviewRequest { cwd: repo.root.clone(), ignore_whitespace: ignore, specs, limit: if file_path.len() > 0 { FILE_PATCH_LIMIT } else { PATCH_LIMIT } }
+    let commit_sha: str = match input.commit_sha { .Some(s) => s.clone(), .None => "" }
+    if commit_sha.len() > 0 || file_kind == "\"commit\"" {
+        if commit_sha.len() == 0 || (file_path.len() > 0 && file_kind != "\"commit\"") {
+            fail git_error("GitVcsDriver.reviewCommit", repo.root, "Selected commit request is invalid.")
+        }
+        let c = review_commit(repo.root, commit_sha)?
+        let shown = git(Git { cwd: repo.root.clone(), args: ["show", "-s", "--no-notes", "--no-show-signature", "--format=%s", c.sha.clone()], max_bytes: 8192 })?
+        let lines = shown.stdout.lines()
+        let subject: str = if lines.len() > 0 { truncate_subject(lines[0]).trim().clone() } else { "" }
+        let rest: Vec<str> = ["--raw", "--numstat", "-z", c.parent.clone(), c.sha.clone(), "--"]
+        for s in r.specs { rest.push(s.clone()) }
+        let stat = git(Git { cwd: repo.root.clone(), args: diff_args(ignore, rest), max_bytes: BIG_OUTPUT })?
+        let t = Tracked { files: parse_numstat(stat.stdout) }
+        if !metadata_only {
+            let patch = read_patch(r, c.parent, c.sha)?
+            t.diff = patch.stdout.clone()
+            t.truncated = patch.truncated
+        }
+        let entry = preview_source(.Commit, c.sha, "Commit ${c.sha[0..7]}", .Some(c.parent.clone()), .Some(c.sha.clone()), t, metadata_only)
+        entry.commit_subject = some_str(subject)
+        return contracts.ReviewDiffPreviewResult { cwd: input.cwd.clone(), generated_at: now, sources: [entry] }
+    }
+    let dirty_ref: str = if source == "\"branch-range\"" { "" } else { "HEAD" }
+    let base_ref: str = ""
+    let merge_base: str = ""
+    let explicit: str = match input.base_ref { .Some(s) => s.clone(), .None => "" }
+    let preview_base: str = ""
+    if file_kind == "\"branch-range\"" && input.merge_base is .Some(m) { preview_base = m.clone() }
+    if source == "\"working-tree\"" {
+        base_ref = explicit
+    } else if preview_base.len() > 0 {
+        base_ref = explicit
+        merge_base = preview_base
+    } else {
+        let m = merge_base_of(repo.root, repo.branch, explicit)?
+        base_ref = m.base_ref.clone()
+        merge_base = m.merge_base.clone()
+    }
+    let tracked_only: bool = input.tracked_only ?? false
+    let indexed = false
+    if file_path.len() > 0 && !tracked_only && file_change.len() > 0 && file_change != "\"new\"" {
+        let rev: str = if dirty_ref.len() > 0 { dirty_ref.clone() } else { merge_base.clone() }
+        if rev.len() > 0 {
+            let stat = read_stats(r, rev)?
+            for f in stat.1 {
+                if f.path == file_path && f.change.len() > 0 && f.change != "deleted" { indexed = true }
+            }
+        }
+    }
+    let index = ReviewIndex {}
+    let complete = true
+    if !tracked_only && !indexed {
+        match (try review_index(repo.root, r.specs, file_path, true, "", [])) {
+            .Ok(i) => {
+                index = ReviewIndex { path: i.path.clone(), omitted: i.omitted }
+                complete = !i.omitted
+            }
+            .Err(_) => { complete = false }
+        }
+    }
+    r.env = index.env()
+    let meta = metadata_only && complete
+    let result = try read_pair(r, dirty_ref, merge_base, meta)
+    remove_file(index.path)
+    let pair = match result {
+        .Ok(p) => p
+        .Err(e) => fail e.clone()
+    }
+    let dirty = Tracked { diff: pair.0.diff.clone(), truncated: pair.0.truncated, files: pair.0.files.clone() }
+    let branch_side = Tracked { diff: pair.1.diff.clone(), truncated: pair.1.truncated, files: pair.1.files.clone() }
+    if !complete {
+        if dirty_ref.len() > 0 {
+            dirty.has_files = false
+            dirty.truncated = true
+        }
+        if merge_base.len() > 0 {
+            branch_side.has_files = false
+            branch_side.truncated = true
+        }
+    }
+    let deferred = (input.metadata_only ?? false) && file_path.len() == 0
+    let first = preview_source(.WorkingTree, "working-tree", "Uncommitted", .Some("HEAD"), .None, dirty, deferred)
+    let title: str = if base_ref.len() > 0 { "Changes vs $base_ref" } else { "Changes" }
+    let second = preview_source(.BranchRange, "branch-range", title, some_str(base_ref), .Some(if repo.branch.len() > 0 { repo.branch.clone() } else { "HEAD" }), branch_side, deferred)
+    second.merge_base = some_str(merge_base)
+    let sources: Vec<contracts.ReviewDiffPreviewSource> = []
+    if input.source_kind is .None || source == "\"working-tree\"" { sources.push(first.clone()) }
+    if input.source_kind is .None || source == "\"branch-range\"" { sources.push(second.clone()) }
+    contracts.ReviewDiffPreviewResult {
+        cwd: input.cwd.clone(),
+        generated_at: now,
+        sources,
+        incomplete: if tracked_only { .Some(true) } else { .None },
+    }
+}
+
+priv fn read_pair(r: PreviewRequest, dirty_ref: str, merge_base: str, meta: bool) -> (Tracked, Tracked) needs { core.Bus, Lines, std.sys.Process, std.sys.Clock } fails { GitError } {
+    let dirty = read_tracked(r, dirty_ref, meta)?
+    if merge_base == dirty_ref {
+        let same = Tracked { diff: dirty.diff.clone(), truncated: dirty.truncated, files: dirty.files.clone() }
+        return (dirty, same)
+    }
+    let base = read_tracked(r, merge_base, meta)?
+    (dirty, base)
+}
+
+pub fn branch_commits(input: contracts.ReviewBranchCommitsInput) -> contracts.ReviewBranchCommitsResult needs { core.Bus, Lines, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { GitError } {
+    let none = contracts.ReviewBranchCommitsResult { commits: [], truncated: false }
+    let .Some(repo) = review_repository(input.cwd, true) else { return none }
+    let head = git(Git { cwd: repo.root.clone(), args: ["rev-parse", "--verify", "--quiet", "HEAD"], allow_fail: true })?
+    if head.code != 0 {
+        if head.code == 1 && head.stderr.trim().len() == 0 { return none }
+        fail git_error("GitVcsDriver.reviewCommit", repo.root, "Could not resolve the current branch commit.")
+    }
+    let base = merge_base_of(repo.root, repo.branch, match input.base_ref { .Some(s) => s.clone(), .None => "" })?
+    let o = git(Git {
+        cwd: repo.root.clone(),
+        args: ["log", "-z", "--no-notes", "--no-show-signature", "--format=%H%x00%s%x00%cI", "--max-count=101", "${base.merge_base}..HEAD"],
+        max_bytes: 131_072,
+        op: "GitVcsDriver.getReviewBranchCommits",
+    })?
+    let fields = o.stdout.split("\u{0}")
+    let complete = fields.len() - 1
+    let commits: Vec<contracts.ReviewBranchCommitsResultCommitsItem> = []
+    let i: u64 = 0
+    while i + 2 < complete && commits.len() <= COMMIT_LIMIT {
+        commits.push(contracts.ReviewBranchCommitsResultCommitsItem { sha: fields[i].clone(), subject: truncate_subject(fields[i + 1]), committed_at: fields[i + 2].clone() })
+        i += 3
+    }
+    if o.truncated && commits.len() == 0 { fail git_error("GitVcsDriver.reviewCommit", repo.root, "Branch commit metadata exceeds the response limit.") }
+    let more = commits.len() > COMMIT_LIMIT
+    if more { commits.truncate(COMMIT_LIMIT) }
+    contracts.ReviewBranchCommitsResult { commits, truncated: o.truncated || more }
+}
+
+priv fn file_error(cwd: str, detail: str) -> GitError { git_error("GitVcsDriver.getReviewDiffFileContents", cwd, detail) }
+
+priv fn at_revision(cwd: str, rev: str, path: str) -> str needs { core.Bus, Lines, std.sys.Process, std.sys.Clock } fails { GitError } {
+    let o = git(Git { cwd: cwd.clone(), args: ["show", "--end-of-options", "$rev:$path"], max_bytes: FILE_PATCH_LIMIT, op: "GitVcsDriver.getReviewDiffFileContents.revision" })?
+    if o.truncated { fail file_error(cwd, "Diff file '$path' exceeds the 1 MB expansion limit.") }
+    if o.stdout.contains("\u{0}") { fail file_error(cwd, "Cannot expand binary file '$path'.") }
+    o.stdout.clone()
+}
+
+priv fn tree_error(cwd: str, stage: str, detail: str) -> GitError {
+    let e = git_error("GitVcsDriver.getReviewDiffFileContents.workingTree.$stage", cwd, detail)
+    e.command = stage.clone()
+    e
+}
+
+priv fn working_file(cwd: str, root: str, path: str) -> str needs { std.sys.Fs } fails { GitError } {
+    let outside = "Diff file '$path' resolves outside the review workspace."
+    let requested = under(root, path)
+    if requested != root && !requested.starts_with("$root/") { fail tree_error(cwd, "path.resolve", outside) }
+    if !path_exists(requested) { fail tree_error(cwd, "fs.realPath", "Could not resolve diff file '$path'.") }
+    let real_root = real_path(root)
+    let target = real_path(requested)
+    if target != real_root && !target.starts_with("$real_root/") { fail tree_error(cwd, "fs.realPath", outside) }
+    let st = try std.sys.Fs.stat(target)
+    match st {
+        .Ok(s) => {
+            if !(s.kind is .File) { fail tree_error(cwd, "fs.stat", "Diff path '$path' is not a file.") }
+            if s.len > FILE_PATCH_LIMIT { fail tree_error(cwd, "fs.stat", "Diff file '$path' exceeds the 1 MB expansion limit.") }
+        }
+        .Err(_) => fail tree_error(cwd, "fs.stat", "Could not inspect diff file '$path'.")
+    }
+    let bytes = try std.sys.Fs.read(target)
+    let data = match bytes {
+        .Ok(b) => b.clone()
+        .Err(_) => fail tree_error(cwd, "fs.readFile", "Could not read diff file '$path'.")
+    }
+    if has_nul(data.view_of()) { fail tree_error(cwd, "fs.readFile", "Cannot expand binary file '$path'.") }
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    text.push_bytes(data.view_of())
+    lossy(text)
+}
+
+priv fn has_nul(v: [u8]) -> bool {
+    for i in 0..v.len {
+        if v[i] == 0 { return true }
+    }
+    false
+}
+
+pub fn file_contents(input: contracts.ReviewDiffFileContentsInput) -> contracts.ReviewDiffFileContentsResult needs { core.Bus, Lines, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { GitError } {
+    let root = git_text(input.cwd, ["rev-parse", "--show-toplevel"])?
+    if root.len() == 0 { fail file_error(input.cwd, "Could not resolve the Git repository root.") }
+    let kind = contracts.encode(input.source_kind)
+    let change = contracts.encode(input.change_type)
+    let base_ref: str = match input.base_ref { .Some(s) => s.clone(), .None => "" }
+    let old_rev: str = ""
+    let new_rev: str = ""
+    if kind == "\"commit\"" {
+        let head: str = match input.head_ref { .Some(s) => s.clone(), .None => "" }
+        if head.len() == 0 { fail file_error(input.cwd, "Selected commit is no longer available.") }
+        let c = review_commit(input.cwd, head)?
+        if base_ref != c.parent { fail file_error(input.cwd, "Selected commit changed. Refresh the comparison.") }
+        old_rev = c.parent.clone()
+        new_rev = c.sha.clone()
+    } else if kind == "\"working-tree\"" {
+        old_rev = if base_ref.len() > 0 { base_ref } else { "HEAD" }
+    } else {
+        old_rev = merge_base_of(input.cwd, "", base_ref)?.merge_base.clone()
+    }
+    let old: str = if change == "\"new\"" { "" } else { at_revision(input.cwd, old_rev, input.old_path)? }
+    let new: str = if change == "\"deleted\"" {
+        ""
+    } else if new_rev.len() > 0 {
+        at_revision(input.cwd, new_rev, input.new_path)?
+    } else {
+        working_file(input.cwd, root, input.new_path)?
+    }
+    contracts.ReviewDiffFileContentsResult { old_contents: old, new_contents: new }
+}
