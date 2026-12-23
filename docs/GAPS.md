@@ -343,6 +343,11 @@ Gaps in what is ported:
   Overlapping unions inside an intersection, circular aliases and references below a nested `$id` are accepted here and
   refused there. Needs a port of that importer.
 - **Run outcome metrics** (`RunMetrics`) are not recorded when a run ends.
+- **A child's runs** are all read when its progress is worked out; TypeScript reads the newest 20 first and the rest only
+  when they decide something. The answer is the same, a child with thousands of runs costs more. It would take
+  `getDelegatedChildControls` as SQL.
+- **Capture and continuation effects** do not yet call `orch_core.recover_delegated_task` when they end, nor does startup call
+  `orch_core.recover_delegated_tasks`, so a task whose child ended while the server was down stays open (`orch_run`).
 - **Capabilities of a live session** (may it be interrupted, does it take steering) come from its stored row. TypeScript asks
   the running session object. They are the same unless an adapter changes them without attaching the session again.
 - **Malformed answers** to a question are refused with one fixed text naming the question; TypeScript shows the schema library's own.
