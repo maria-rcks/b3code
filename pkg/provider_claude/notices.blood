@@ -1,0 +1,326 @@
+/// What the thread shows beside the transcript: the `/goal` row, a scheduled wakeup, background
+/// work lost with its process, the predicted next prompt, and the one line a wake opens with.
+///
+/// Covers [[next_goal]], [[Adapter.track_goal]], [[Adapter.track_wakeup]], [[Adapter.suggest]],
+/// [[Adapter.lose_background_work]], [[work_notification]].
+namespace provider_claude;
+
+const WAKEUP_TASK_ID: str = "claude-scheduled-wakeup"
+
+struct Notices {
+    /// `OrchestrationV2ProviderGoal`, or null.
+    goal: std.json.Value = .Null
+    goal_known: bool = false
+    /// `ScheduleWakeup` calls waiting for their result.
+    wakeup_calls: Set<str> = Set.new()
+    /// When the scheduled wakeup fires, in epoch milliseconds; 0 for none.
+    wakeup_at: u64 = 0
+    /// The turn a completed result settled, which a prompt suggestion belongs to.
+    settled: std.json.Value = .Null
+    /// Finished background work the next wake reports, by task id.
+    reports: Map<str, WorkReport> = Map.new()
+}
+
+pub struct WorkReport {
+    /// `subagent`, `command`, `monitor` or `background_task`.
+    kind: str
+    label: str = ""
+    /// `completed`, `failed`, `cancelled`, `updated` or `unknown`.
+    outcome: str
+    child_thread: str = ""
+}
+
+fn message_text(msg: std.json.Value) -> str {
+    let content = get(get(msg, "message"), "content")
+    if content.as_str() is .Some(words) { return words }
+    let out = ""
+    for block in items(content) { if text(block, "type") == "text" { out.push(text(block, "text")) } }
+    out
+}
+
+fn goal_record(objective: str, checks: u64, previous: std.json.Value) -> std.json.Value {
+    let o = if text(previous, "objective") == objective { previous.clone() } else { obj().done() }
+    o = with(o, "objective", jstr(objective))
+    o = with(o, "status", jstr("active"))
+    with(o, "checks", jnum(checks))
+}
+
+/// What `msg` says about the goal; `.None` when it says nothing. Null is a cleared goal.
+pub fn next_goal(current: std.json.Value, msg: std.json.Value) -> Option<std.json.Value> {
+    let kind = text(msg, "type")
+    // The CLI drops a goal on a context, auth or billing failure and says so only here.
+    if kind == "system" && text(msg, "subtype") == "informational" && text(msg, "content").starts_with("Goal cleared after an unrecoverable error (") {
+        return .Some(.Null)
+    }
+    if kind == "assistant" {
+        if !get(msg, "parent_tool_use_id").is_null() || text(get(msg, "message"), "model") != "<synthetic>" { return .None }
+        let words: str = message_text(msg).trim().clone()
+        if words.starts_with("Goal set: ") {
+            let objective: str = words[10..].trim().clone()
+            return if objective.is_empty() { .None } else { .Some(goal_record(objective, 0, .Null)) }
+        }
+        if words.starts_with("Goal cleared: ") || words.starts_with("No goal set") { return .Some(.Null) }
+        if !words.starts_with("Goal active: ") { return .None }
+        let rest: str = words[13..].clone()
+        let at: u64 = 0
+        while at < rest.len() {
+            let open = std.text.find_from(rest, " (", at) ?? return .None
+            let close = std.text.find_from(rest, ")", open) ?? return .None
+            let inside: str = rest[open + 2..close].clone()
+            if inside == "not yet evaluated" { return .Some(goal_record(rest[0..open].clone(), 0, current)) }
+            let space = std.text.find(inside, " ") ?? inside.len()
+            if space < inside.len() && (inside[space..] == " turn" || inside[space..] == " turns") {
+                let checks = try { std.num.parse_u64(inside[0..space])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+                return .Some(goal_record(rest[0..open].clone(), checks, current))
+            }
+            at = open + 2
+        }
+        return .None
+    }
+    if current.is_null() || kind != "user" || !get(msg, "parent_tool_use_id").is_null() || !flag(msg, "isSynthetic") { return .None }
+    let feedback = message_text(msg)
+    let prefix = "Stop hook feedback:\n[${text(current, "objective")}]: "
+    if !feedback.starts_with(prefix) { return .None }
+    let o = with(current, "status", jstr("active"))
+    o = with(o, "checks", jnum((number_at(current, "checks") ?? 0) + 1))
+    .Some(with(o, "lastCheck", jstr(feedback[prefix.len()..].trim().clone())))
+}
+
+/// The CLI confirms a goal change as a synthetic reply; the goal row shows it instead.
+fn is_goal_acknowledgement(msg: std.json.Value) -> bool {
+    if text(msg, "type") != "assistant" || !get(msg, "parent_tool_use_id").is_null() || text(get(msg, "message"), "model") != "<synthetic>" { return false }
+    let words: str = message_text(msg).trim().clone()
+    words.starts_with("Goal set: ") || words.starts_with("Goal cleared: ")
+}
+
+fn Adapter.track_goal(mut a: Adapter, msg: std.json.Value, now: str, mut out: Vec<std.json.Value>) {
+    let .Some(next) = next_goal(a.notices.goal, msg) else { return }
+    if encode(next) == encode(a.notices.goal) { return }
+    a.notices.goal = next.clone()
+    let thread = a.input("providerThread")
+    if thread.is_null() { return }
+    let updated = with(with(thread, "goal", next), "updatedAt", jstr(now))
+    a.turn.input = with(a.turn.input, "providerThread", updated.clone())
+    a.thread = updated.clone()
+    out.push(event("provider_thread.updated", "providerThread", updated))
+}
+
+/// A goal the thread already had, from its stored record.
+fn Adapter.remember_goal(mut a: Adapter, thread: std.json.Value) {
+    if a.notices.goal_known { return }
+    a.notices.goal_known = true
+    a.notices.goal = get(thread, "goal")
+}
+
+/// `ScheduleWakeup` calls and their results, which say when the session must still be alive.
+fn Adapter.track_wakeup(mut a: Adapter, msg: std.json.Value) {
+    for block in items(get(get(msg, "message"), "content")) {
+        if text(block, "type") == "tool_use" && text(block, "name") == "ScheduleWakeup" { a.notices.wakeup_calls.insert(text(block, "id")) }
+        if text(msg, "type") != "user" || text(block, "type") != "tool_result" { continue }
+        if !a.notices.wakeup_calls.remove(text(block, "tool_use_id")) { continue }
+        // `stop: true` reports 0. A failed call clears too: losing the hold early is recoverable.
+        let at: u64 = 0
+        if get(msg, "tool_use_result").get_view("scheduledFor") is .Some(m) {
+            if m.as_f64() is .Some(f) && f > 0.0 && f < 9_007_199_254_740_992.0 { at = f.to_u64() }
+        }
+        a.notices.wakeup_at = at
+    }
+}
+
+fn Adapter.wakeup_task(a: Adapter) -> Option<std.json.Value> {
+    if a.notices.wakeup_at == 0 { return .None }
+    let o = obj()
+    o.s("taskId", WAKEUP_TASK_ID)
+    o.s("kind", "background_task")
+    o.s("description", "Scheduled wakeup")
+    .Some(o.done())
+}
+
+/// A wake that arrives once the wakeup was due is that wakeup.
+pub fn Adapter.expire_wakeup(mut a: Adapter, now_ms: u64) {
+    if a.notices.wakeup_at != 0 && now_ms >= a.notices.wakeup_at + 120_000 { a.notices.wakeup_at = 0 }
+}
+
+/// A `prompt_suggestion` frame, which arrives after the result it follows.
+fn Adapter.suggest(mut a: Adapter, msg: std.json.Value, mut out: Vec<std.json.Value>) {
+    let turn = a.notices.settled.clone()
+    let words: str = text(msg, "suggestion").trim().clone()
+    if turn.is_null() || words.is_empty() || a.active { return }
+    let message = get(turn, "message")
+    // A continuation's suggestion may be a user turn's.
+    if text(message, "createdBy") == "agent" && text(message, "creationSource") == "provider" { return }
+    // Accepting a suggestion inserts only text, so repeating this prompt drops its attachments.
+    if !items(get(message, "attachments")).is_empty() && lower_text(text(message, "text").trim().clone()) == lower_text(words) { return }
+    let e = obj()
+    e.s("type", "prompt_suggestion.updated")
+    e.s("driver", "claudeAgent")
+    e.v("threadId", get(turn, "threadId"))
+    e.v("runId", get(turn, "runId"))
+    e.s("text", words)
+    out.push(e.done())
+}
+
+/// The process ended on its own, taking work whose outcome had not reached the agent.
+fn Adapter.lose_background_work(mut a: Adapter, mut out: Vec<std.json.Value>) {
+    let thread = if a.active { a.input("providerThread") } else { a.thread.clone() }
+    let lost: Vec<std.json.Value> = []
+    for id in a.bg.roster.keys() {
+        if a.bg.roster.get_view(id.clone()) is .Some(task) { lost.push(task.to_owned()) }
+    }
+    let _ = a.push_owed(mut lost)
+    if lost.is_empty() || text(thread, "appThreadId").is_empty() { return }
+    let e = obj()
+    e.s("type", "background_work.lost")
+    e.s("driver", "claudeAgent")
+    e.v("threadId", get(thread, "appThreadId"))
+    e.v("providerThreadId", get(thread, "id"))
+    e.v("tasks", list(lost))
+    out.push(e.done())
+}
+
+/// The roster and everything waiting on it go with the process.
+fn Adapter.forget_background_work(mut a: Adapter, now: str, mut out: Vec<std.json.Value>) {
+    let had = !a.bg.roster.is_empty() || !a.bg.owed.is_empty() || a.notices.wakeup_at != 0
+    a.bg.roster = Map.new()
+    a.bg.awaited = Map.new()
+    a.bg.owed = Map.new()
+    a.bg.held = Map.new()
+    a.notices.wakeup_at = 0
+    a.notices.reports = Map.new()
+    if had && !a.active { a.emit_roster(now, mut out) }
+}
+
+// The line a wake opens with (`backgroundWorkNotification`).
+
+const LABEL_MAX: u64 = 80
+
+fn report_name(label: str) -> str {
+    let first: str = label.trim().split("\n")[0].trim().clone()
+    if first.len() <= LABEL_MAX { return first }
+    "${first[0..first.floor_char_boundary(LABEL_MAX - 1)]}…"
+}
+
+fn noun(kind: str) -> str {
+    match kind { "subagent" => "Subagent", "command" => "Command", "monitor" => "Monitor", _ => "Background task" }
+}
+
+fn outcome_verb(kind: str, outcome: str) -> str {
+    match outcome {
+        "failed" => "failed",
+        "cancelled" => "was stopped",
+        "updated" => if kind == "monitor" { "reported new output" } else { "updated" },
+        _ => "finished",
+    }
+}
+
+fn group_word(group: str, count: u64) -> str {
+    match group {
+        "failed" => "failed",
+        "cancelled" => if count == 1 { "was stopped" } else { "were stopped" },
+        "updated" => "updated",
+        _ => "finished",
+    }
+}
+
+fn named_report(r: WorkReport, capitalize: bool, verb: bool) -> str {
+    let out: str = if capitalize { noun(r.kind) } else { lower_text(noun(r.kind)) }
+    let label = report_name(r.label)
+    if !label.is_empty() { out.push(" \"$label\"") }
+    if verb { out.push(" ${outcome_verb(r.kind, r.outcome)}") }
+    out
+}
+
+fn joined_names(names: Vec<str>) -> str {
+    if names.is_empty() { return "" }
+    let last = names.len() - 1
+    if last == 0 { return names[0].clone() }
+    "${std.text.join(names.slice(0, last), ", ")} and ${names[last]}"
+}
+
+fn summary(reports: Vec<WorkReport>) -> str {
+    if reports.len() == 1 { return named_report(reports[0], true, true) }
+    let groups: Vec<(str, u64)> = []
+    for group in ["failed", "cancelled", "updated", "completed"] {
+        let count: u64 = 0
+        for r in reports {
+            let outcome: str = if r.outcome == "unknown" { "completed" } else { r.outcome.clone() }
+            if outcome == group { count += 1 }
+        }
+        if count > 0 { groups.push((group.clone(), count)) }
+    }
+    let labelled = false
+    let mixed = false
+    for r in reports {
+        if !report_name(r.label).is_empty() { labelled = true }
+        if r.kind != reports[0].kind { mixed = true }
+    }
+    let names: Vec<str> = []
+    if reports.len() > 3 || !labelled {
+        let kind: str = if mixed { "background_task" } else { reports[0].kind.clone() }
+        for i in 0..groups.len() {
+            let count = groups[i].1
+            let of: str = if i > 0 { "" } else if count == 1 { " ${lower_text(noun(kind))}" } else { " ${lower_text(noun(kind))}s" }
+            names.push("$count$of ${group_word(groups[i].0, count)}")
+        }
+        return joined_names(names)
+    }
+    for i in 0..reports.len() { names.push(named_report(reports[i], i == 0, groups.len() > 1)) }
+    if groups.len() > 1 { return joined_names(names) }
+    "${joined_names(names)} ${group_word(groups[0].0, reports.len())}"
+}
+
+/// `OrchestrationV2Notification` for finished work, or null for none.
+pub fn work_notification(reports: Vec<WorkReport>) -> std.json.Value {
+    if reports.is_empty() { return .Null }
+    let failed = false
+    let cancelled = false
+    let updated = false
+    let complete = true
+    let mixed = false
+    for r in reports {
+        if r.outcome == "failed" { failed = true }
+        if r.outcome == "cancelled" { cancelled = true }
+        if r.outcome == "updated" { updated = true }
+        if r.outcome != "completed" { complete = false }
+        if r.kind != reports[0].kind { mixed = true }
+    }
+    let source = obj()
+    source.s("kind", if mixed { "background_task" } else { reports[0].kind.clone() })
+    if !mixed && reports.len() == 1 && !reports[0].child_thread.is_empty() { source.s("childThreadId", reports[0].child_thread) }
+    let o = obj()
+    o.v("source", source.done())
+    o.s("outcome", if failed { "failed" } else if cancelled { "cancelled" } else if complete { "completed" } else if updated { "updated" } else { "unknown" })
+    o.s("summary", summary(reports))
+    if reports.len() == 1 && reports[0].kind == "command" {
+        let command: str = reports[0].label.trim().clone()
+        if !command.is_empty() && command != report_name(command) { o.s("detail", command) }
+    }
+    o.done()
+}
+
+/// Notes a finished task for the wake that reports it; call before the roster drops it.
+fn Adapter.report_finished(mut a: Adapter, msg: std.json.Value) {
+    let id: str = text(msg, "task_id")
+    let status = text(msg, "status")
+    let outcome: str = if status == "completed" { "completed" } else if status == "stopped" { "cancelled" } else { "failed" }
+    if a.subs.by_task.get_view(id.clone()) is .Some(sub) {
+        let title: str = string_at(sub.task, "title") ?? ""
+        let label: str = if title.trim().is_empty() { text(sub.task, "prompt") } else { title.trim().clone() }
+        a.notices.reports.insert(id.clone(), WorkReport { kind: "subagent", label, outcome, child_thread: sub.child.clone() })
+        return
+    }
+    if a.bg.roster.get_view(id.clone()) is .Some(task) {
+        let kind = text(task, "kind")
+        a.notices.reports.insert(id.clone(), WorkReport { kind: if kind == "monitor" || kind == "background_task" { kind } else { "command" }, label: text(task, "description"), outcome })
+    }
+}
+
+/// The line for the wake being offered; takes the reports.
+pub fn Adapter.take_notification(mut a: Adapter) -> std.json.Value {
+    let reports: Vec<WorkReport> = []
+    for r in a.notices.reports.values_view() { reports.push(r.clone()) }
+    a.notices.reports = Map.new()
+    work_notification(reports)
+}
+
+pub fn Adapter.thread_record(a: Adapter) -> std.json.Value { a.thread.clone() }
