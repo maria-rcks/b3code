@@ -2,6 +2,8 @@
 // Reply shape is picked by markers in the prompt:
 //   [[edit-files]]      a short reply ending in a Write tool call, then a short answer
 //   [[slow:N:M]]        N one-word paragraphs, one every M ms
+//   [[tokens:N]]        the reply reports N input tokens, written to a five-minute prompt cache
+//   [[limit:SECONDS]]   refused at a usage limit that ends so long from now; only the first request
 //   [[tool:NAME:JSON]]  a short reply ending in that tool call (base64url JSON input), then a short answer
 // GET /_log?from=K returns request records; /_stats reports this process's own loop delay and CPU.
 import * as http from "node:http";
@@ -21,6 +23,7 @@ interface Entry {
 }
 
 const log: Entry[] = [];
+const refused = new Set<string>();
 const delay = monitorEventLoopDelay({ resolution: 10 });
 delay.enable();
 
@@ -80,22 +83,32 @@ const reply = async (
       usage: { input_tokens: 10, output_tokens: 2 },
     });
   }
-  response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
-  const send = (name: string, data: object) =>
-    response.write(`event: ${name}\ndata: ${JSON.stringify({ type: name, ...data })}\n\n`);
   // Markers count only in the newest user message, so earlier turns cannot change this reply.
   // Everything since the model last spoke: the CLI may follow the prompt with messages of its own.
   const messages: any[] = body.messages ?? [];
   const spoke = messages.map((m) => m.role).lastIndexOf("assistant");
   const newest = JSON.stringify(messages.slice(spoke + 1));
+  const limit = /\[\[limit:(\d+)\]\]/.exec(newest);
+  if (limit && entry.agent && !refused.has(limit[0])) {
+    refused.add(limit[0]);
+    // As a gateway words it: without a subscription the reset time is only in the text.
+    response.writeHead(429, { "content-type": "application/json", "x-should-retry": "false" });
+    const message = `All credentials for model ${body.model} are cooling down (reset after ${limit[1]}s)`;
+    response.end(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message } }));
+    return;
+  }
+  response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+  const send = (name: string, data: object) =>
+    response.write(`event: ${name}\ndata: ${JSON.stringify({ type: name, ...data })}\n\n`);
   const slow = [...newest.matchAll(/\[\[slow:(\d+):(\d+)\]\]/g)].at(-1);
   const cwd = /Primary working directory: ([^\\"\n]+)/.exec(raw)?.[1]?.trim();
   const edit = entry.agent && newest.includes("[[edit-files]]") && !entry.toolResult && cwd !== undefined;
   const tool = entry.agent && !entry.toolResult ? /\[\[tool:([\w-]+):([\w-]+)\]\]/.exec(newest) : null;
+  const tokens = Number(/\[\[tokens:(\d+)\]\]/.exec(newest)?.[1] ?? 0);
   const words = slow ? Number(slow[1]) : edit ? 150 : 40;
   const gap = slow ? Number(slow[2]) : edit ? 10 : 5;
   send("message_start", {
-    message: { ...message, content: [], stop_reason: null, usage: { input_tokens: 100, output_tokens: 1 } },
+    message: { ...message, content: [], stop_reason: null, usage: tokens > 0 ? { input_tokens: 10, output_tokens: 1, cache_creation_input_tokens: tokens, cache_read_input_tokens: 0, cache_creation: { ephemeral_5m_input_tokens: tokens, ephemeral_1h_input_tokens: 0 } } : { input_tokens: 100, output_tokens: 1 } },
   });
   send("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
   if (slow) entry.words = [];

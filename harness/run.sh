@@ -8,5 +8,5 @@ copy="t3code/scripts/.blood-harness${HARNESS_COPY:+-$HARNESS_COPY}"
 tar -C "$here" --exclude=baseline -czf - . |
   boat ssh "$vm" "rm -rf ~/$copy && mkdir -p ~/$copy && tar -xzf - -C ~/$copy"
 # The fake GitHub answers from the result shapes of the queries the server sends.
-boat ssh "$vm" 'cat > ~/t3code/scripts/.blood-harness/mcp-forge/queries.blood' < "$here/../pkg/forge_github/queries.blood"
+boat ssh "$vm" "cat > ~/$copy/mcp-forge/queries.blood" < "$here/../pkg/forge_github/queries.blood"
 boat ssh "$vm" "export PATH=\$HOME/.local/share/vite-plus/bin:\$HOME/.blood/bin:\$PATH; cd ~/$copy && $*"

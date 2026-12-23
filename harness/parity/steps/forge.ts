@@ -57,6 +57,7 @@ export const forgeGroups: Group[] = [
       await t.call("issues.comment", { ...at, key: "1", body: "b" }, shaped);
       await t.call("issues.update", { ...at, key: "1", title: "t" }, shaped);
       await t.call("issues.setState", { ...at, key: "1", state: "closed" }, shaped);
+      await t.call("issues.setState", { ...at, key: "1", state: "Completed" }, { label: "to a status", ...shaped });
       await t.call("issues.react", { ...at, key: "1", content: "heart", reacted: true }, shaped);
       await t.call("issues.linkedThreads", { tracker: "github", host: t.forge.host, scope: "bench/project", key: "1" }, shaped);
     },
@@ -68,6 +69,7 @@ export const forgeGroups: Group[] = [
       const repo = { ...at, repository: "bench/project" };
       const shaped = { shape: true };
       await t.call("sourceControl.lookupRepository", { provider: "github", repository: "bench/project" }, shaped);
+      await t.call("sourceControl.lookupRepository", { provider: "github", repository: "bench.test/bench/project" }, { label: "on the host", ...shaped });
       await t.call("sourceControl.signInStart", { provider: "nope", host: "x" });
       await t.call("sourceControl.signInWait", at);
       await t.call("sourceControl.signInCancel", at);
@@ -75,6 +77,8 @@ export const forgeGroups: Group[] = [
       await t.call("sourceControl.starred", repo, shaped);
       await t.call("sourceControl.star", repo, shaped);
       await t.call("sourceControl.publishRepository", { cwd: t.path("nope"), provider: "github", repository: "bench/x", visibility: "private" });
+      t.git(t.root, "init", "-q", "-b", "main", t.path("unpublished"));
+      await t.call("sourceControl.publishRepository", { cwd: t.path("unpublished"), provider: "github", repository: "bench.test/bench/new", visibility: "private" }, { label: "no commits yet", ...shaped });
       await t.call("sourceControl.cloneRepository", { remoteUrl: t.path("vcs-none.git"), destinationPath: t.path("clone-missing") }, { label: "missing source" });
       t.git(t.root, "clone", "-q", "--bare", t.project, t.path("source.git"));
       await t.call("sourceControl.cloneRepository", { remoteUrl: t.path("source.git"), destinationPath: t.path("cloned") });

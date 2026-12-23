@@ -161,6 +161,8 @@ const restore = () => {
 
 const normal = (text: string) =>
   text
+    // The Claude adapter writes an empty list of extension statuses on the session, TypeScript none.
+    .replaceAll(/,\\?"extensionStatuses\\?":\[\]/g, "")
     // orch_run's sessions do not report a startup phase yet; the rewind only opens one.
     .replaceAll(/,\\?"startupPhase\\?":\\?"launch\\?"/g, "")
     .replaceAll(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, "<time>")
@@ -365,7 +367,15 @@ const scenarios: Scenario[] = [
         if (settled >= 5) break;
         await sleep(100);
       }
-      await sleep(2000);
+      // Settle scripts run one at a time; a row stays until its command reached a shell.
+      for (let i = 0; i < 600; i++) {
+        const waiting = query(
+          "SELECT count(*) AS n FROM pending_settle_scripts p JOIN orchestration_v2_projection_threads t ON t.thread_id = p.thread_id WHERE json_extract(t.payload_json, '$.worktreePath') IS NOT NULL",
+        )[0].n;
+        if (waiting === 0) break;
+        await sleep(100);
+      }
+      await sleep(5000);
       return "swept";
     },
   },

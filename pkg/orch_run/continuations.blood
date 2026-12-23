@@ -1,0 +1,118 @@
+/// Turns that providers ask for (ProviderContinuationService.ts). An offer is kept here and sent by a loop
+/// above the command side, one at a time for each thread.
+///
+/// Covers [[Continuations.Live]], [[Offers]], [[send_offers]].
+namespace orch_run
+
+const CONTINUATION_TEXT: str = "Background task completed."
+const OFFER_LOOP: str = "orch_run.offer"
+
+priv struct Offered { session_id: str, what: orch_model.Continuation }
+priv struct OfferBook { waiting: Map<str, Vec<Offered>> = Map.new(), sending: Set<str> = Set.new(), dropped: Set<str> = Set.new() }
+
+/// The offers themselves, for the adapters' side and the loop.
+pub shareable service Offers {
+    fn put(session_id: str, c: orch_model.Continuation)
+    /// Takes the thread for this caller; `false` when another is sending for it.
+    fn begin(thread_id: str) -> bool
+    /// The thread's next offer. `.None` gives the thread back.
+    fn next(thread_id: str) -> Option<(str, orch_model.Continuation)>
+    fn drop(session_id: str)
+    fn take_dropped(session_id: str) -> bool
+}
+
+priv fn offer_book() -> std.sync.Shared<std.sync.Mutex<OfferBook>> { std.sync.Shared.new_mutex<OfferBook>(OfferBook {}) }
+priv fn close_book(move b: std.sync.Shared<std.sync.Mutex<OfferBook>>) { std.sync.Shared.release_mutex(move b) }
+
+priv fn put_offer(mut b: OfferBook, session_id: str, c: orch_model.Continuation) {
+    let all = b.waiting.remove(c.thread_id) ?? []
+    all.push(Offered { session_id: session_id.clone(), what: c.clone() })
+    let _ = b.waiting.insert(c.thread_id.clone(), all)
+}
+priv fn next_offer(mut b: OfferBook, thread_id: str) -> Option<(str, orch_model.Continuation)> {
+    let all = b.waiting.remove(thread_id) ?? []
+    if all.is_empty() {
+        let _ = b.sending.remove(thread_id)
+        return .None
+    }
+    if all.len() > 1 { let _ = b.waiting.insert(thread_id.clone(), [o.clone() for o in all[1..all.len()]]) }
+    .Some((all[0].session_id.clone(), all[0].what.clone()))
+}
+
+pub layer Offers.Live: Offers {
+    let book: std.sync.Shared<std.sync.Mutex<OfferBook>> = offer_book()
+    defer close_book(move book)
+
+    fn put(session_id: str, c: orch_model.Continuation) { std.sync.Shared.with_mutex(book, { mut b => put_offer(mut b, session_id, c) }) }
+    fn begin(thread_id: str) -> bool { std.sync.Shared.with_mutex(book, { mut b => b.sending.insert(thread_id.clone()) }) }
+    fn next(thread_id: str) -> Option<(str, orch_model.Continuation)> { std.sync.Shared.with_mutex(book, { mut b => next_offer(mut b, thread_id) }) }
+    fn drop(session_id: str) { std.sync.Shared.with_mutex(book, { mut b => let _ = b.dropped.insert(session_id.clone()) }) }
+    fn take_dropped(session_id: str) -> bool { std.sync.Shared.with_mutex(book, { mut b => b.dropped.remove(session_id) }) }
+}
+
+pub layer Continuations.Live: orch_model.Continuations needs { Offers, core.Spawner } {
+    fn offer(provider_session_id: str, c: orch_model.Continuation) -> bool {
+        Offers.put(provider_session_id, c)
+        core.Spawner.start(OFFER_LOOP, c.thread_id)
+        true
+    }
+    fn dropped(provider_session_id: str) -> bool { Offers.take_dropped(provider_session_id) }
+}
+
+pub bundle Offering = { Offers, Engine, orch_model.Orchestrator, orch_model.Records, orch_model.Commits, core.Spawner, std.sys.Random, std.Log }
+
+/// Sends what `thread_id` was offered. Runs on demand, once per offer; a second call finds nothing.
+fn send_offers(thread_id: str) needs { Offering } {
+    if !Offers.begin(thread_id) { return }
+    while Offers.next(thread_id) is .Some(o) {
+        let sent = try send_offer(o.1)
+        match sent {
+            .Ok(.Some(run_id)) => core.Spawner.start(WATCH_LOOP, "$run_id $thread_id ${o.0}")
+            .Ok(.None) => drop_offer(o.0)
+            .Err(b) => {
+                std.Log.warn("a provider's background turn could not start", [std.log.Field.Str("thread", thread_id), std.log.Field.Str("cause", b.message)])
+                drop_offer(o.0)
+            }
+        }
+    }
+}
+
+priv fn drop_offer(session_id: str) needs { Offers, Engine } {
+    Offers.drop(session_id)
+    Engine.poke(session_id)
+}
+
+/// The run made for the offer, or `.None` when the thread takes none.
+priv fn send_offer(c: orch_model.Continuation) -> Option<str> needs { Offering } fails { Broken } {
+    let .Some(p) = rows(c.thread_id, [.Messages], orch_model.Filter { recent_message_limit: .Some(1) })? else { return .None }
+    if p.thread.archived_at.is_some() || p.thread.deleted_at.is_some() { return .None }
+    let message_id = c.message_id.clone() ?? orch_model.new_message_id(c.thread_id, 1)
+    let updated = contracts.OrchestrationV2Notification { source: .BackgroundTask(contracts.OrchestrationV2NotificationSourceBackgroundTask {}), outcome: .Updated, summary: "Background activity updated" }
+    let sent = try orch_model.Orchestrator.dispatch(.MessageDispatch(contracts.OrchestrationV2CommandMessageDispatch {
+        command_id: contracts.CommandId { value: "provider-continuation:$message_id" }, thread_id: p.thread.id.clone(), message_id: contracts.MessageId { value: message_id.clone() }, text: c.detail.clone() ?? CONTINUATION_TEXT,
+        notification: .Some(c.notification.clone() ?? updated), attachments: [], dispatch_mode: .QueueAfterActive(contracts.OrchestrationV2CommandMessageDispatchDispatchModeQueueAfterActive {}),
+        created_by: .Agent, creation_source: if c.message_text { .Server } else { .Provider },
+    }))
+    if sent is .Err(e) { fail Broken { message: "${e.message} ${e.detail}" } }
+    let .Some(after) = rows(c.thread_id, [.Messages], orch_model.Filter { message_ids: .Some([message_id.clone()]) })? else { return .None }
+    for m in after.messages { if m.id.value == message_id && m.run_id is .Some(r) { return .Some(r.value.clone()) } }
+    .None
+}
+
+const WATCH_LOOP: str = "orch_run.offered"
+
+/// A turn that is cancelled in the queue never reaches the adapter, which would wait for it forever.
+fn watch_offered(arg: str) needs { Offering } {
+    let words: Vec<str> = [w.clone() for w in arg.split(" ")]
+    if words.len() < 3 { return }
+    let seen = orch_model.Commits.latest()
+    while !std.tasks.scope_cancelled() {
+        let .Ok(.Some(run)) = try orch_model.Records.run(words[1], words[0]) else { return }
+        if run.started_at.is_some() || run.status is .Running { return }
+        if orch_core.is_terminal_run(run) {
+            drop_offer(words[2])
+            return
+        }
+        seen = orch_model.Commits.wait(seen, 30_000)
+    }
+}

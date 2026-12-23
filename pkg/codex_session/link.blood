@@ -1,0 +1,223 @@
+/// The `codex app-server` process of one session: its frames go to the [[provider_codex.Core]], and
+/// what the core wants sent goes to it.
+///
+/// Covers [[Link]].
+namespace codex_session
+
+const MAX_LINE: u64 = 134_217_728
+/// How long a child whose stdout closed may take to report its exit.
+const EXIT_GRACE_MS: u64 = 250
+
+/// A GET to Codex's own sign-in page on this machine, on a socket of its own.
+struct Fetching { id: u64, fd: i32, open: bool, request: std.bytes.Bytes, sent: u64 = 0 }
+
+pub struct Link {
+    proc: agentproc.Proc
+    fetches: Vec<Fetching> = []
+    closed_at: u64 = 0
+    pub ended: bool = false
+    /// The exit code of an app-server that ended by itself, and what it wrote to stderr.
+    pub exit_code: Option<u64> = .None
+    pub stderr: str = ""
+}
+
+/// Starts the app-server. `state_dir` is where running agents are recorded, "" for nowhere.
+pub fn Link.start(launch: codex_host.Launch, state_dir: str) -> Link needs { agentproc.Os, std.sys.Fs } fails { codex_host.AppServerError } {
+    let command = "${launch.program} app-server"
+    if codex_host.find_executable(launch.program, launch.cwd, launch.env).is_none() { fail .Spawn { command } }
+    let limits = agentproc.Limits { max_line: MAX_LINE, max_pending_input: MAX_LINE, stderr_tail: 8192, stop_grace_ms: 0, kill_grace_ms: 2_000 }
+    let spec = agentproc.Spec { program: launch.program.clone(), args: launch.args.clone(), cwd: launch.cwd.clone(), env: launch.env.entries.clone(), limits, state_dir: state_dir.clone() }
+    match move (try agentproc.spawn(spec)) {
+        .Ok(proc) => Link { proc }
+        .Err(_) => fail .Spawn { command }
+    }
+}
+
+fn Link.write(mut l: Link, line: str) needs { agentproc.Os } {
+    // A failed write means the child is gone; `pump` finds out why.
+    let _ = try l.proc.send(line)
+}
+
+fn frame(id: Option<str>, method: str, params: std.json.Value) -> str {
+    let out: str = "{"
+    if id is .Some(i) { out.push("\"id\":$i,") }
+    out.push("\"method\":")
+    out.push(std.json.encode(method.clone()))
+    if !params.is_null() {
+        out.push(",\"params\":")
+        out.push(std.json.encode(params.clone()))
+    }
+    out.push("}")
+    out
+}
+
+/// Sends what the core has for Codex and returns the rest, in order.
+pub fn Link.deliver(mut l: Link, mut core_: provider_codex.Core) -> Vec<provider_codex.Out> needs { agentproc.Os, std.sys.Net } {
+    let rest: Vec<provider_codex.Out> = []
+    for o in std.mem.take(mut core_.out) {
+        match o {
+            .Request { id, method, params } => l.write(frame(.Some("$id"), method, params))
+            .Notify { method } => l.write(frame(.None, method, .Null))
+            .Respond { rid, result } => l.write("{\"id\":${std.json.encode(rid.clone())},\"result\":${std.json.encode(result.clone())}}")
+            .Refuse { rid, message } => l.write("{\"id\":${std.json.encode(rid.clone())},\"error\":{\"code\":-32603,\"message\":${std.json.encode(message.clone())}}}")
+            .Fetch { id, url } => l.fetch(id, url)
+            _ => rest.push(o.clone())
+        }
+    }
+    rest
+}
+
+/// Reads what Codex sent, without waiting.
+pub fn Link.pump(mut l: Link, mut core_: provider_codex.Core, now_ms: u64) needs { agentproc.Os, provider_codex.Outside, std.sys.Net } {
+    let lines: Vec<str> = []
+    l.proc.pump(mut lines)
+    for line in lines { if !l.ended { l.receive(mut core_, line) } }
+    l.pump_fetches(mut core_)
+    if l.ended { return }
+    if l.proc.dropped_lines() > 0 {
+        l.end(mut core_, "Codex App Server transport operation 'read-input-stream' failed.")
+    } else if l.proc.finished() is .Some(exit) {
+        l.stderr = codex_host.stderr_excerpt(l.proc.stderr_tail())
+        l.exit_code = exit.code
+        let why = codex_host.AppServerError.Exited { code: exit.code ?? 0, stderr: l.stderr.clone() }
+        l.end(mut core_, if exit.code.is_some() { why.message() } else { "Codex App Server transport operation 'read-process-exit-status' failed." })
+    } else if !l.proc.is_connected() {
+        if l.closed_at == 0 { l.closed_at = now_ms }
+        if now_ms - l.closed_at >= EXIT_GRACE_MS { l.end(mut core_, "Codex App Server input stream ended.") }
+    }
+}
+
+fn Link.end(mut l: Link, mut core_: provider_codex.Core, why: str) needs { provider_codex.Outside } {
+    l.ended = true
+    core_.exited(why)
+}
+
+fn member(v: std.json.Value, key: str) -> std.json.Value { if v.get_view(key) is .Some(m) { m.to_owned() } else { .Null } }
+
+fn Link.receive(mut l: Link, mut core_: provider_codex.Core, line: str) needs { provider_codex.Outside } {
+    let read = try std.json.Value.parse(line)
+    let .Ok(v) = read else { l.end(mut core_, "Codex App Server protocol operation 'decode-wire-message' failed."); return }
+    let id = v.get_view("id").is_some()
+    if member(v, "method").as_str() is .Some(method) {
+        let params = member(v, "params")
+        if id { core_.server_request(member(v, "id"), method, params) } else { core_.notification(method, params) }
+        return
+    }
+    if !id { l.end(mut core_, "Codex App Server protocol operation 'route-wire-message' failed."); return }
+    // A late answer to a request nobody waits for any more is fine.
+    let asked = member(v, "id").as_u64() ?? return
+    let error = member(v, "error")
+    if error.is_object() { core_.refused(asked, member(error, "code").as_i64() ?? 0, member(error, "message").as_str() ?? "") } else { core_.response(asked, member(v, "result")) }
+}
+
+/// Descriptors to wait on; ask again after every `deliver` and `pump`.
+pub fn Link.watches(l: Link) -> Vec<agentproc.Watch> {
+    let out = l.proc.watches()
+    for f in l.fetches { out.push(agentproc.Watch { fd: f.fd, write: !f.open || f.sent < f.request.len() }) }
+    out
+}
+
+/// Stops the app-server and everything it started; it gets two seconds to end by itself.
+pub fn Link.close(mut l: Link) needs { agentproc.Os, std.sys.Clock } {
+    for f in l.fetches { std.sys.close_raw(f.fd) }
+    l.fetches = []
+    l.proc.terminate(codex_host.mono_ms())
+    let since = codex_host.mono_ms()
+    while l.proc.finished().is_none() && codex_host.mono_ms() - since < 5_000 {
+        l.proc.wait(20)
+        let ignored: Vec<str> = []
+        l.proc.pump(mut ignored)
+        let _ = l.proc.tick(codex_host.mono_ms())
+    }
+    if l.proc.finished().is_none() { l.proc.kill() }
+}
+
+/// Keeps track of the jobs Codex starts while it works, so that the end of the session finds them.
+pub fn Link.follow(mut l: Link, working: bool) needs { agentproc.Os, std.sys.Clock } {
+    if working { l.proc.work() } else { l.proc.settle() }
+    let _ = l.proc.tick(codex_host.mono_ms())
+}
+
+// ---- the sign-in page --------------------------------------------------------------------------
+
+/// host, port and target of a loopback http URL.
+fn loopback_parts(url: str) -> Option<(str, u16, str)> {
+    if !url.starts_with("http://") { return .None }
+    let rest: str = url[7..].clone()
+    let end = rest.find("/") ?? rest.len()
+    let authority: str = rest[0..end].clone()
+    let cut = std.text.rfind(authority, ":") ?? return .None
+    let port: Option<u64> = try std.num.parse_u64(authority[cut + 1..].clone())
+    let .Some(n) = port else { return .None }
+    if n == 0 || n > 65_535 { return .None }
+    .Some((authority[0..cut].clone(), n.to_u16(), if end < rest.len() { rest[end..].clone() } else { "/" }))
+}
+
+fn Link.fetch(mut l: Link, id: u64, url: str) needs { std.sys.Net } {
+    let request = std.bytes.Bytes.new()
+    let fd: i32 = -1
+    let open = false
+    if loopback_parts(url) is .Some(p) {
+        let (host, port, target) = p
+        request.push_str("GET $target HTTP/1.1\r\nHost: $host:$port\r\nConnection: close\r\nAccept: */*\r\n\r\n")
+        let address = std.sys.SocketAddr.localhost(port)
+        if host == "[::1]" {
+            let v6 = try std.sys.IpAddr.parse("::1")
+            if v6 is .Ok(ip) { address = std.sys.SocketAddr.from_ip(ip, port) }
+        }
+        let started = try std.sys.Net.connect_start(address)
+        match move started {
+            .Ok(c) => match move c {
+                .Connected { fd: made } => { fd = std.os.into_raw(move made); open = true }
+                .InProgress { fd: made } => { fd = std.os.into_raw(move made) }
+            }
+            .Err(_) => {}
+        }
+    }
+    l.fetches.push(Fetching { id, fd, open, request })
+}
+
+/// `.None` while a page's server has not answered.
+fn Fetching.reached(mut f: Fetching) -> Option<bool> needs { std.os.Libc, std.sys.Net } {
+    if f.fd < 0 { return .Some(false) }
+    let ready = std.os.poll_batch(f.fd, if f.open && f.sent >= f.request.len() { std.os.POLLIN } else { std.os.POLLOUT })
+    let n = try { std.os.Libc.poll(mut ready, std.ffi.CNfds.from_u64(1), 0)? } catch { std.os.Errno { .. } => 0 }
+    if n <= 0 { return .None }
+    let owned = std.os.from_raw(f.fd)
+    let end: Option<bool> = .None
+    if !f.open {
+        let connected = try std.sys.Net.connect_finish(owned)
+        if connected.is_ok() { f.open = true } else { end = .Some(false) }
+    } else if f.sent < f.request.len() {
+        let moved = try std.sys.Net.send_from(owned, f.request, f.sent)
+        match moved { .Ok(k) => { f.sent += k }, .Err(e) => if !(e.kind is std.sys.IoKind.WouldBlock) { end = .Some(false) } }
+    } else {
+        // Any answer means Codex got the code.
+        let some: [u8; 256] = [0; 256]
+        let read = try std.os.Libc.read(f.fd, mut some)
+        match read { .Ok(k) => { end = .Some(k > 0) }, .Err(e) => if e.code != std.os.EAGAIN && e.code != std.os.EINTR { end = .Some(false) } }
+    }
+    let _ = std.os.into_raw(move owned)
+    end
+}
+
+fn Link.pump_fetches(mut l: Link, mut core_: provider_codex.Core) needs { std.os.Libc, std.sys.Net, provider_codex.Outside } {
+    let i: u64 = 0
+    while i < l.fetches.len() {
+        if l.fetches[i].reached() is .Some(reached) {
+            let id = l.fetches[i].id
+            if l.fetches[i].fd >= 0 { std.sys.close_raw(l.fetches[i].fd) }
+            let _ = try l.fetches.remove(i)
+            core_.fetched(id, reached)
+            continue
+        }
+        i += 1
+    }
+}
+
+test "only this machine's sign-in page is opened" {
+    let p = loopback_parts("http://127.0.0.1:1455/cb?code=a") ?? ("", 0, "")
+    assert p.0 == "127.0.0.1" && p.1 == 1455 && p.2 == "/cb?code=a"
+    assert loopback_parts("https://127.0.0.1:1/").is_none() && loopback_parts("http://x/").is_none()
+    assert frame(.Some("3"), "a/b", .Null) == "{\"id\":3,\"method\":\"a/b\"}"
+}

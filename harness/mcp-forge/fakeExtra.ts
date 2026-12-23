@@ -93,6 +93,8 @@ const checkRun = { id: 11, name: "broken", status: "completed", conclusion: "fai
 /** REST: a body, a text, or nothing for a 404. */
 export const extraRest = (method: string, at: string, search: URLSearchParams, pulls: ReadonlyArray<{ number: number; head: string; oid: string }>): unknown => {
   const root = "repos/bench/project";
+  const host = process.env.FAKE_HOST ?? "github.com";
+  if (method === "POST" && at === "user/repos") return { id: 2, full_name: "bench/new", html_url: `https://${host}/bench/new`, ssh_url: `git@${host}:bench/new.git`, clone_url: `https://${host}/bench/new.git`, default_branch: "main" };
   if (!at.startsWith(root)) return undefined;
   const rest = at.slice(root.length + 1);
   if (rest === "actions/jobs/11/logs") return { text: Array.from({ length: 300 }, (_, i) => `2026-01-01T00:00:00.0000000Z line ${i + 1}`).join("\n") };

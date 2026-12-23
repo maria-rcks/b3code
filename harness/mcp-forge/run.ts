@@ -2,14 +2,14 @@
 // home while its threads run, with the threads' own credentials and as outside OAuth clients.
 //   harness/run.sh <vm> 'MCP_HOME=/tmp/t3-blood-forge/mcp-home node mcp-forge/run.ts [--only text] [--verbose]'
 import { spawn, execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
-import { createProject, launchThread, modelSelection } from "../lib/client.ts";
+import { createProject, dispatch, launchThread, modelSelection } from "../lib/client.ts";
 import { sleep } from "../lib/clock.ts";
 import { startFakeApi } from "../lib/fakeApi.ts";
 import { exchange, http, Rpc } from "../lib/rpc.ts";
@@ -189,11 +189,21 @@ try {
     // The server itself: its own threads in the same projects, with the credentials it gives Claude.
     await run([server, "serve", "--base-dir", copy, "--port", `${port}`, "--host", "127.0.0.1", ts.project], "Token: ");
     const other = await Rpc.connect(`http://127.0.0.1:${port}`, token);
-    for (const project of [forgeProject, plainProject]) {
-      await launchThread(other, project, `Wait. [[slow:900:1000]] bench-run-${100 + given.length}`);
-      given.push(await credential());
+    // The same threads as on the TypeScript side, each started again so its session gets a credential.
+    for (const who of ["agent", "plain"] as const) await dispatch(other, threads[who]!, randomUUID(), `Wait. [[slow:900:1000]] bench-run-${who.length + 100}`);
+    await sleep(3000);
+    // A server may resume a cut run by itself, so each credential is asked whose it is.
+    const probe: Side = { name: "probe", origin: `http://127.0.0.1:${port}`, tokens: {}, sessions: new Map(), id: 0 };
+    const mine: Record<string, string> = {};
+    for (let i = 0; i < 6 && Object.keys(mine).length < 2; i++) {
+      probe.tokens.p = await credential();
+      probe.sessions.delete("p");
+      await open(probe, "p");
+      const asked = await post(probe, "p", "tools/call", { name: "t3_worktree_status", arguments: {} });
+      const root: string = asked.body?.result?.structuredContent?.projectWorkspaceRoot ?? "";
+      if (root) mine[root === forgeDir ? "agent" : "plain"] = probe.tokens.p!;
     }
-    await sleep(1500);
+    given.push(mine.agent!, mine.plain!);
   } else {
     await run([binary, copy, `${port}`, `${threads.agent}:claudeAgent`, `${threads.plain}:claudeAgent`], "Listening");
     given.push(...[...said.matchAll(/^(\S+) Bearer (\S+)$/gm)].map((m) => m[2]!));

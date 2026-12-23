@@ -1,19 +1,25 @@
 // Turn control through a running server, judged by the rows it stored: queue, steer, interrupt,
-// parallel threads, approvals, a killed provider and a restart in the middle of a turn.
-//   node runs/scenarios.ts <server> [name...]
+// parallel threads, approvals, a killed provider, restarts, wakes, live output and usage limits. `compaction`
+// takes three minutes and runs only when named.
+//   [PROVIDER=codex] node runs/scenarios.ts <server> [name...]
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { createProject, modelSelection, reportActivity, session, TERMINAL_RUN } from "../lib/client.ts";
+import { CODEX, createProject, modelSelection, reportActivity, session, TERMINAL_RUN } from "../lib/client.ts";
 import { sleep } from "../lib/clock.ts";
+import { startFakeResponses } from "../lib/fakeResponses.mjs";
 import { type FakeApi, startFakeApi } from "../lib/fakeApi.ts";
 import { descendants } from "../lib/proc.ts";
 import type { Rpc } from "../lib/rpc.ts";
 import { removeRoot, type Server, start, target } from "../lib/server.ts";
 import * as fs from "node:fs";
+import * as os from "node:os";
 
 const [name = "blood", ...only] = process.argv.slice(2);
+const codexHome = CODEX ? fs.mkdtempSync(path.join(os.homedir(), ".t3h-codex-")) : "";
+const codexApi = CODEX ? await startFakeResponses(codexHome) : undefined;
+const env: Record<string, string> = CODEX ? { CODEX_HOME: codexHome } : {};
 
 class World {
   server: Server;
@@ -27,7 +33,7 @@ class World {
     this.projectId = projectId;
   }
   static async open(api: FakeApi, root?: string) {
-    const server = await start(target(name), api.port, root ? { root } : {});
+    const server = await start(target(name), api.port, root ? { root, env } : { env });
     const { rpc } = await session(server);
     await reportActivity(rpc, server.project);
     return { server, rpc };
@@ -139,6 +145,8 @@ class World {
 const expect = (what: string, got: unknown, wanted: unknown) => {
   if (JSON.stringify(got) !== JSON.stringify(wanted)) throw new Error(`${what}: got ${JSON.stringify(got)}, wanted ${JSON.stringify(wanted)}`);
 };
+/** Makes the fake API call a tool. */
+const call = (tool: string, input: object) => `[[tool:${tool}:${Buffer.from(JSON.stringify(input)).toString("base64url")}]]`;
 const outline = (world: World, threadId: string) =>
   world
     .rows("turn_items", threadId)
@@ -203,7 +211,7 @@ const scenarios: Record<string, (w: World) => Promise<string>> = {
     await w.command("runtime-request.respond", { threadId: t, requestId: request.id, decision: "accept" });
     expect("run", (await w.ended(t, a)).status, "completed");
     expect("request", w.rows("runtime_requests", t).map((r) => r.status), ["resolved"]);
-    if (!fs.existsSync(path.join(w.server.project, "bench"))) throw new Error("the approved write did not happen");
+    if (!fs.existsSync(path.join(w.server.project, "bench"))) throw new Error(`the approved write did not happen: ${JSON.stringify(w.rows("turn_items", t).filter((i) => i.type !== "user_message"))}`);
     return `${waiting} while asking; ${outline(w, t)}`;
   },
   async childExit(w) {
@@ -275,11 +283,64 @@ const scenarios: Record<string, (w: World) => Promise<string>> = {
     expect("run", (await w.ended(t, b)).status, "completed");
     return `${w.sessions(t).map((s) => s.status).join(",")}; ${outline(w, t)}`;
   },
+  // The CLI starts a turn by itself when the background command ends.
+  async wake(w) {
+    const t = await w.thread();
+    const a = await w.send(t, `start it ${call("Bash", { command: "sleep 2; echo finished", description: "wait", run_in_background: true })}`);
+    const first = await w.ended(t, a);
+    const second = await w.until("the wake's run", () => w.rows("runs", t).find((r) => r.id !== first.id && r.status === "completed"));
+    await sleep(500);
+    const note = w.rows("messages", t).find((m) => m.id === second.userMessageId);
+    const c = await w.send(t, "and on");
+    expect("next run", (await w.ended(t, c)).status, "completed");
+    return `${note.createdBy}/${note.creationSource} ${JSON.stringify(note.notification)} ${JSON.stringify(note.text)}; ${outline(w, t)}`;
+  },
+  // Output shows while the command runs, before the item is stored with it.
+  async output(w) {
+    const t = await w.thread();
+    const seen: Array<{ at: number; text: string }> = [];
+    const a = await w.send(t, `run it ${call("Bash", { command: "for i in 1 2 3 4 5 6 7 8; do echo line$i; sleep 0.5; done", description: "count" })}`);
+    const item = await w.until("the command", () => w.rows("turn_items", t).find((i) => i.type === "command_execution"));
+    const watch = await w.rpc.subscribe("orchestration.subscribeCommandOutput", { threadId: t, itemId: item.id }, () => true, (x: any, frame: string) => seen.push({ at: Date.now(), text: frame }));
+    const run = await w.ended(t, a);
+    const live = seen.filter((x) => x.at < Date.parse(run.completedAt) - 1000).map((x) => x.text).join("");
+    watch.interrupt();
+    if (!live.includes("line3")) throw new Error(`no live output, only ${JSON.stringify(seen.map((x) => x.text.slice(0, 200)))}`);
+    const stored = w.rows("turn_items", t).find((i) => i.type === "command_execution");
+    return `live before the end; stored ${JSON.stringify(stored.output)} exit ${stored.exitCode}; ${outline(w, t)}`;
+  },
+  // A run that failed at a usage limit is armed, and goes on by itself when the limit ends.
+  async limit(w) {
+    await w.rpc.call("server.updateSettings", { patch: { autoResumeLimitedThreads: true } });
+    const t = await w.thread();
+    const a = await w.send(t, "work [[limit:6]]");
+    const first = await w.ended(t, a);
+    const failure = w.rows("turn_items", t).find((i) => i.type === "error")?.failure;
+    const armed = await w.until("the thread is armed", () => w.rows("threads", t)[0]?.limitRecovery);
+    const second = await w.until("it goes on", () => w.rows("runs", t).find((r) => r.id !== first.id && TERMINAL_RUN.has(r.status)), 40_000);
+    const early = Date.parse(second.requestedAt) < Date.parse(failure.resetAt);
+    return `${first.status} ${failure?.class}; armed ${armed.autoResume}; ${early ? "TOO EARLY" : "resumed after the reset"}: ${second.status} ${second.usageLimitContinuationOfRunId === first.id}; ${outline(w, t)}`;
+  },
+};
+
+const slowScenarios: typeof scenarios = {
+  // Three minutes after a large turn, two before its five-minute cache expires.
+  async compaction(w) {
+    await w.rpc.call("server.updateSettings", { patch: { idleCompaction: "beforeCacheExpires" } });
+    const t = await w.thread();
+    const a = await w.send(t, "big [[tokens:205000]]");
+    const first = await w.ended(t, a);
+    const usage = w.rows("provider_turns", t).find((x) => x.tokenUsage)?.tokenUsage;
+    const second = await w.until("a compaction", () => w.rows("runs", t).find((r) => r.id !== first.id && TERMINAL_RUN.has(r.status)), 240_000);
+    const before = Math.round((Date.parse(usage.promptCacheExpiresAt) - Date.parse(second.requestedAt)) / 1000);
+    const prompt = w.rows("messages", t).find((m) => m.id === second.userMessageId);
+    return `${usage.usedTokens} tokens; ${prompt.text} ${prompt.createdBy}/${prompt.creationSource}/${prompt.idleCompaction} ${before} s before the cache expires: ${second.status}; ${outline(w, t)}`;
+  },
 };
 
 const api = await startFakeApi();
 let bad = 0;
-for (const [title, body] of Object.entries(scenarios)) {
+for (const [title, body] of [...Object.entries(scenarios), ...Object.entries(slowScenarios).filter(([title]) => only.includes(title))]) {
   if (only.length > 0 && !only.includes(title)) continue;
   const { server, rpc } = await World.open(api);
   const world = new World(server, api, rpc, await createProject(rpc, server.project));
@@ -300,4 +361,6 @@ for (const [title, body] of Object.entries(scenarios)) {
   removeRoot(world.server);
 }
 api.stop();
+codexApi?.stop();
+if (codexHome) fs.rmSync(codexHome, { recursive: true, force: true });
 process.exit(bad === 0 ? 0 : 1);

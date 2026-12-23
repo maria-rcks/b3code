@@ -55,6 +55,8 @@ text = swap(text, "if (request.url !== `${HOST}:443`)", "if (request.url !== `${
 text = swap(text, `const url = new URL(request.url, "https://127.0.0.1");`, `const url = new URL(request.url, "https://127.0.0.1");
     if ((request.headers.host ?? (request.headers as any)[":authority"] ?? "").startsWith("api.")) url.pathname = url.pathname === "/graphql" ? "/api/graphql" : \`/api/v3\${url.pathname}\`;`);
 if (host === "github.com") text = swap(text, `      GH_TOKEN: "",`, `      GH_TOKEN: TOKEN,`);
+// A repository lookup needs the SSH address too.
+text = swap(text, "        private: false,\n        default_branch: \"main\",\n", "        private: false,\n        default_branch: \"main\",\n        ssh_url: `git@${host}:${OWNER}/${REPO}.git`,\n");
 const file = fileURLToPath(new URL("./patched.ts", import.meta.url));
 fs.writeFileSync(file, text);
 const { serveFakeGitHub } = (await import(file)) as typeof import("../../metrics/core/forge.ts");

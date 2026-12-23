@@ -1,0 +1,500 @@
+/// The only way out for a previewed page (`htmlRender/publicProxy.ts`): a SOCKS5 proxy on loopback
+/// that reaches public addresses and nothing on this machine or its networks. Chrome sends every
+/// request through it, redirects and prefetches included, and leaves name resolution to it.
+///
+/// A name is resolved once, refused if any of its addresses is local, and the connection goes to the
+/// checked addresses themselves, so a second answer from DNS cannot redirect it (rebinding).
+///
+/// Covers [[blocked_v4]], [[blocked_v6]], [[embedded_v4]], [[is_local]], [[public_addresses]],
+/// [[FakeIp]], [[Listener]], [[listen]], [[serve]].
+namespace html_render
+
+const MAX_CONNECTIONS: u64 = 64
+const MAX_EARLY_BYTES: u64 = 65_536
+const HIGH_WATER: u64 = 262_144
+const READ_BYTES: u64 = 65_536
+const MAX_FAKE_IP_HOSTS: u64 = 3
+/// How long an address gets before the next one is tried (Node's `autoSelectFamily`).
+const ATTEMPT_NS: u64 = 250_000_000
+const TICK_NS: u64 = 25_000_000
+
+// ---- which addresses are local
+
+priv fn within(bits: u32, network: u32, prefix: u32) -> bool { (bits >> (32 - prefix)) == (network >> (32 - prefix)) }
+
+/// Clash and Mihomo fake-IP DNS answers from here, inside the blocked ranges.
+priv fn fake_range(bits: u32) -> bool { within(bits, 0xC612_0000, 15) }
+
+/// This network, private, carrier NAT, loopback, link local (cloud metadata), benchmarking,
+/// multicast and reserved.
+pub fn blocked_v4(bits: u32) -> bool {
+    within(bits, 0x0000_0000, 8) || within(bits, 0x0A00_0000, 8) || within(bits, 0x6440_0000, 10) || within(bits, 0x7F00_0000, 8)
+        || within(bits, 0xA9FE_0000, 16) || within(bits, 0xAC10_0000, 12) || within(bits, 0xC0A8_0000, 16) || fake_range(bits)
+        || within(bits, 0xE000_0000, 3)
+}
+
+priv fn zeros(o: [u8; 16], from: u64, to: u64) -> bool {
+    for i in from..to { if o[i] != 0 { return false } }
+    true
+}
+
+priv fn starts_64ff9b(o: [u8; 16]) -> bool { o[0] == 0 && o[1] == 0x64 && o[2] == 0xff && o[3] == 0x9b }
+
+/// The IPv6 ranges refused whole: `::/96` (loopback, unspecified, IPv4-compatible), local-use
+/// NAT64, Teredo, unique local, link local and multicast.
+pub fn blocked_v6(o: [u8; 16]) -> bool {
+    zeros(o, 0, 12)
+        || (starts_64ff9b(o) && o[4] == 0 && o[5] == 1)
+        || (o[0] == 0x20 && o[1] == 0x01 && o[2] == 0 && o[3] == 0)
+        || (o[0] & 0xfe) == 0xfc
+        || (o[0] == 0xfe && (o[1] & 0xc0) == 0x80)
+        || o[0] == 0xff
+}
+
+priv fn mapped_v4(o: [u8; 16]) -> bool { zeros(o, 0, 10) && o[10] == 0xff && o[11] == 0xff }
+
+priv fn v4_at(o: [u8; 16], at: u64) -> u32 {
+    (o[at].to_u32() << 24) | (o[at + 1].to_u32() << 16) | (o[at + 2].to_u32() << 8) | o[at + 3].to_u32()
+}
+
+/// The IPv4 target a NAT64 (`64:ff9b::/96`) or 6to4 (`2002::/16`) address is translated to.
+pub fn embedded_v4(o: [u8; 16]) -> Option<u32> {
+    if starts_64ff9b(o) && zeros(o, 4, 12) { return .Some(v4_at(o, 12)) }
+    if o[0] == 0x20 && o[1] == 0x02 { return .Some(v4_at(o, 2)) }
+    .None
+}
+
+/// Only an address of this machine can be bound, which covers interfaces that appear later and needs
+/// no list of them. Anything unclear counts as ours.
+priv fn own_address(ip: std.sys.IpAddr) -> bool needs { std.sys.Net } {
+    let family: std.sys.IpFamily = match ip { .V4(_) => .V4, .V6(_) => .V6 }
+    let .Ok(fd) = try std.sys.Net.socket(family, .Stream) else { return true }
+    let bound = try std.sys.Net.bind(fd, std.sys.SocketAddr.from_ip(ip, 0))
+    std.sys.Net.close_quiet(move fd)
+    match bound {
+        .Ok(_) => true
+        .Err(e) => match e.kind { .Other { code } => code != std.os.EADDRNOTAVAIL, _ => true }
+    }
+}
+
+priv fn local_v4(bits: u32) -> bool needs { std.sys.Net } {
+    blocked_v4(bits) || own_address(.V4(std.sys.Ipv4Addr.from_bits(bits)))
+}
+
+/// Whether a page must not reach `ip`. An IPv4-mapped address is judged as the IPv4 one it is.
+pub fn is_local(ip: std.sys.IpAddr) -> bool needs { std.sys.Net } {
+    match ip {
+        .V4(a) => local_v4(a.bits())
+        .V6(a) => {
+            let o = a.octets()
+            if mapped_v4(o) { return local_v4(v4_at(o, 12)) }
+            if blocked_v6(o) || own_address(ip) { return true }
+            match (embedded_v4(o)) { .Some(inner) => local_v4(inner), .None => false }
+        }
+    }
+}
+
+/// A host refused because DNS gave it only fake-IP addresses, with the first of them.
+pub struct FakeIp { pub host: str, pub address: str }
+
+priv fn literal(text: str) -> Option<std.sys.IpAddr> {
+    let bare: str = if text.contains("%") { text.split("%")[0].clone() } else { text.clone() }
+    let parsed: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(bare)
+    parsed
+}
+
+priv fn keep_fake(mut fakes: Vec<FakeIp>, host: str, address: str) {
+    if fakes.len() >= MAX_FAKE_IP_HOSTS { return }
+    for f in fakes { if f.host == host { return } }
+    fakes.push(FakeIp { host: host.clone(), address: address.clone() })
+}
+
+/// The addresses to connect to for `host`, or nothing when it may not be reached: unknown, or any
+/// one of its addresses is local.
+pub fn public_addresses(host: str, mut fakes: Vec<FakeIp>) -> Option<Vec<std.sys.IpAddr>> needs { std.sys.Net, std.sys.Dns } {
+    if literal(host) is .Some(ip) {
+        if is_local(ip) { return .None }
+        let one: Vec<std.sys.IpAddr> = [ip]
+        return .Some(one)
+    }
+    let .Ok(answers) = try std.sys.Dns.resolve(host) else { return .None }
+    let found: Vec<std.sys.IpAddr> = []
+    let local = false
+    let fake = true
+    for text in answers {
+        let .Some(ip) = literal(text) else { return .None }
+        if is_local(ip) { local = true }
+        match ip {
+            .V4(a) => if !fake_range(a.bits()) { fake = false }
+            .V6(_) => fake = false
+        }
+        found.push(ip)
+    }
+    if found.is_empty() { return .None }
+    if !local { return .Some(found) }
+    if fake { keep_fake(mut fakes, host, answers[0]) }
+    .None
+}
+
+// ---- SOCKS5 (RFC 1928)
+
+/// Replies: success, refused by rule, command unsupported.
+const SUCCEEDED: u8 = 0
+const REFUSED: u8 = 2
+const UNSUPPORTED: u8 = 7
+
+priv enum Asked { More, Bad, Host { command: u8, host: str, port: u16, used: u64 } }
+
+priv fn read_request(data: [u8]) -> Asked {
+    if data.len() < 5 { return .More }
+    if data[0] != 5 || data[2] != 0 { return .Bad }
+    let kind = data[3]
+    let end: u64 = if kind == 1 { 10 } else if kind == 3 { 7 + data[4].to_u64() } else if kind == 4 { 22 } else { 0 }
+    if end == 0 { return .Bad }
+    if data.len() < end { return .More }
+    let host: str = if kind == 1 {
+        std.sys.Ipv4Addr.from_octets([data[4], data[5], data[6], data[7]]).text()
+    } else if kind == 3 {
+        let name: Result<str, std.Malformed> = try { std.bytes.to_str(data[5..end - 2])? }
+        match name { .Ok(s) => s.clone(), .Err(_) => return .Bad }
+    } else {
+        let o: [u8; 16] = [0u8; 16]
+        for i in 0..16 { o[i] = data[4 + i] }
+        std.sys.Ipv6Addr.from_octets(o).text()
+    }
+    .Host { command: data[1], host, port: (data[end - 2].to_u16() << 8) | data[end - 1].to_u16(), used: end }
+}
+
+priv enum Phase { Greeting, Request, Connecting, Relay, Closing }
+
+priv struct Conn {
+    client: i32,
+    upstream: i32 = -1,
+    phase: Phase = .Greeting,
+    /// Client bytes of the handshake.
+    rx: std.bytes.Bytes,
+    up: std.bytes.Bytes,
+    up_sent: u64 = 0,
+    down: std.bytes.Bytes,
+    down_sent: u64 = 0,
+    addresses: Vec<std.sys.IpAddr> = [],
+    tried: u64 = 0,
+    port: u16 = 0,
+    attempted_at: u64 = 0,
+    dead: bool = false,
+}
+
+priv fn shut(fd: i32) needs { std.sys.Net } {
+    if fd < 0 { return }
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn not_yet(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .WouldBlock => true
+        .Other { code } => code == std.os.EINTR || code == std.os.EAGAIN
+        _ => false
+    }
+}
+
+/// One read. `false` at the end of the stream or on an error.
+priv fn take_in(fd: i32, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got = try std.sys.Net.recv_upto(f, mut into, READ_BYTES)
+    let _ = std.os.into_raw(move f)
+    match got {
+        .Ok(n) => n > 0
+        .Err(e) => not_yet(e)
+    }
+}
+
+priv fn send_out(fd: i32, mut buf: std.bytes.Bytes, mut sent: u64) -> bool needs { std.sys.Net } {
+    while sent < buf.len() {
+        let f = std.os.from_raw(fd)
+        let put = try std.sys.Net.send_from(f, buf, sent)
+        let _ = std.os.into_raw(move f)
+        match put {
+            .Ok(n) => sent += n
+            .Err(e) => return not_yet(e)
+        }
+    }
+    buf.clear()
+    sent = 0
+    true
+}
+
+priv fn reply(mut c: Conn, code: u8) {
+    let bytes: Vec<u8> = [5, code, 0, 1, 0, 0, 0, 0, 0, 0]
+    c.down.push_bytes(bytes.view_of())
+}
+
+priv fn refuse(mut c: Conn, code: u8) {
+    reply(mut c, code)
+    c.phase = .Closing
+}
+
+/// Reads the greeting and the request from what has arrived.
+priv fn handshake(mut c: Conn, mut fakes: Vec<FakeIp>) needs { std.sys.Net, std.sys.Dns } {
+    if c.phase is .Greeting {
+        let data = c.rx.view_of()
+        if data.len() < 2 || data.len() < 2 + data[1].to_u64() { return }
+        let used = 2 + data[1].to_u64()
+        let open = false
+        for i in 2..used { if data[i] == 0 { open = true } }
+        if data[0] != 5 || !open {
+            let no: Vec<u8> = [5, 255]
+            c.down.push_bytes(no.view_of())
+            c.phase = .Closing
+            return
+        }
+        c.rx.consume(used)
+        let yes: Vec<u8> = [5, 0]
+        c.down.push_bytes(yes.view_of())
+        c.phase = .Request
+    }
+    if !(c.phase is .Request) { return }
+    match (read_request(c.rx.view_of())) {
+        .More => {}
+        .Bad => refuse(mut c, UNSUPPORTED)
+        .Host { command, host, port, used } => {
+            c.rx.consume(used)
+            if command != 1 || port == 0 { return refuse(mut c, UNSUPPORTED) }
+            if c.rx.len() > MAX_EARLY_BYTES {
+                c.dead = true
+                return
+            }
+            let .Some(addresses) = public_addresses(host, mut fakes) else { return refuse(mut c, REFUSED) }
+            // One family, then the other, so a broken route does not use up every attempt first.
+            let first: Vec<std.sys.IpAddr> = []
+            let other: Vec<std.sys.IpAddr> = []
+            for a in addresses { if (a is .V4(_)) == (addresses[0] is .V4(_)) { first.push(a) } else { other.push(a) } }
+            let ordered: Vec<std.sys.IpAddr> = []
+            for i in 0..addresses.len() {
+                if i < first.len() { ordered.push(first[i]) }
+                if i < other.len() { ordered.push(other[i]) }
+            }
+            c.addresses = ordered
+            c.port = port
+            c.up.push_bytes(c.rx.view_of())
+            c.rx.clear()
+            c.phase = .Connecting
+        }
+    }
+}
+
+priv fn connected(mut c: Conn) {
+    c.phase = .Relay
+    reply(mut c, SUCCEEDED)
+}
+
+/// Starts the next address. With none left the client is dropped, as TypeScript does.
+priv fn attempt(mut poll: std.sys.Poller, mut c: Conn, id: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if c.upstream >= 0 {
+        let _ = try std.sys.Poll.deregister(mut poll, c.upstream)
+        shut(c.upstream)
+        c.upstream = -1
+    }
+    while c.tried < c.addresses.len() {
+        let to = std.sys.SocketAddr.from_ip(c.addresses[c.tried], c.port)
+        c.tried += 1
+        let started = try std.sys.Net.connect_start(to)
+        let .Ok(start) = move started else { continue }
+        let done = false
+        let fd: i32 = -1
+        match move start {
+            .Connected { fd: f } => {
+                done = true
+                fd = std.os.into_raw(move f)
+            }
+            .InProgress { fd: f } => fd = std.os.into_raw(move f)
+        }
+        if (try std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: id * 2 + 1 }, std.sys.Interest.of(.Writable))) is .Err(_) {
+            shut(fd)
+            continue
+        }
+        c.upstream = fd
+        c.attempted_at = now
+        if done { connected(mut c) }
+        return
+    }
+    c.dead = true
+}
+
+priv fn finish_connect(mut poll: std.sys.Poller, mut c: Conn, id: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let f = std.os.from_raw(c.upstream)
+    let done = try std.sys.Net.connect_finish(f)
+    let _ = std.os.into_raw(move f)
+    match done {
+        .Ok(_) => connected(mut c)
+        .Err(_) => attempt(mut poll, mut c, id, now)
+    }
+}
+
+priv fn from_client(mut c: Conn, mut fakes: Vec<FakeIp>) needs { std.sys.Net, std.sys.Dns } {
+    match (c.phase) {
+        .Greeting | .Request => {
+            if !take_in(c.client, mut c.rx) || c.rx.len() > MAX_EARLY_BYTES + 512 {
+                c.dead = true
+                return
+            }
+            handshake(mut c, mut fakes)
+        }
+        .Connecting => {
+            if !take_in(c.client, mut c.up) || c.up.len() > MAX_EARLY_BYTES { c.dead = true }
+        }
+        .Relay => {
+            if c.up.len() - c.up_sent < HIGH_WATER && !take_in(c.client, mut c.up) {
+                c.phase = .Closing
+                let _ = send_out(c.upstream, mut c.up, mut c.up_sent)
+                c.dead = true
+            }
+        }
+        .Closing => {}
+    }
+}
+
+priv fn from_upstream(mut c: Conn) needs { std.sys.Net } {
+    if c.phase is .Relay && c.down.len() - c.down_sent < HIGH_WATER {
+        if !take_in(c.upstream, mut c.down) { c.phase = .Closing }
+    }
+}
+
+priv fn interest(read: bool, write: bool) -> std.sys.Interest {
+    let bits = std.sys.Interest.empty()
+    if read { bits = bits.with(.Readable) }
+    if write { bits = bits.with(.Writable) }
+    // An empty interest is refused; errors and hangups arrive either way.
+    if bits.is_empty() { bits = bits.with(.Writable).with(.Edge) }
+    bits
+}
+
+/// Sends what is queued, then tells the poller what the connection now waits for.
+priv fn settle(mut poll: std.sys.Poller, mut c: Conn, id: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !c.dead && !send_out(c.client, mut c.down, mut c.down_sent) { c.dead = true }
+    if !c.dead && c.phase is .Relay && !send_out(c.upstream, mut c.up, mut c.up_sent) { c.dead = true }
+    if c.phase is .Closing && c.down_sent >= c.down.len() { c.dead = true }
+    if c.dead { return }
+    let open = !(c.phase is .Closing)
+    let wants = interest(open && c.up.len() - c.up_sent < HIGH_WATER, c.down_sent < c.down.len())
+    if (try std.sys.Poll.modify(mut poll, c.client, std.sys.Token { raw: id * 2 }, wants)) is .Err(_) { c.dead = true }
+    if c.upstream >= 0 {
+        let other = interest(c.phase is .Relay && c.down.len() - c.down_sent < HIGH_WATER, c.phase is .Connecting || (open && c.up_sent < c.up.len()))
+        if (try std.sys.Poll.modify(mut poll, c.upstream, std.sys.Token { raw: id * 2 + 1 }, other)) is .Err(_) { c.dead = true }
+    }
+}
+
+priv fn with_conn(mut conns: Map<u64, Conn>, id: u64, f: (mut Conn) -> ()) {
+    if conns.index_of_opt(id) is .Some(at) {
+        let all: [Conn] = conns.values_view_mut()
+        f(mut all[at])
+    }
+}
+
+priv fn drop_dead(mut poll: std.sys.Poller, mut conns: Map<u64, Conn>, id: u64) needs { std.sys.Net, std.sys.Poll } {
+    let client: i32 = -1
+    let upstream: i32 = -1
+    with_conn(mut conns, id, { mut c =>
+        if c.dead {
+            client = c.client
+            upstream = c.upstream
+        }
+    })
+    if client < 0 { return }
+    let _ = try std.sys.Poll.deregister(mut poll, client)
+    shut(client)
+    if upstream >= 0 {
+        let _ = try std.sys.Poll.deregister(mut poll, upstream)
+        shut(upstream)
+    }
+    let _ = conns.remove(id)
+}
+
+priv fn accept_all(mut poll: std.sys.Poller, mut conns: Map<u64, Conn>, listener: i32, mut next: u64) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let accepted = try std.sys.Net.accept_nonblocking(l)
+        let _ = std.os.into_raw(move l)
+        let .Ok(fd) = move accepted else { return }
+        let client = std.os.into_raw(move fd)
+        if conns.len() >= MAX_CONNECTIONS {
+            shut(client)
+            continue
+        }
+        if (try std.sys.Poll.register(mut poll, client, std.sys.Token { raw: next * 2 }, std.sys.Interest.of(.Readable))) is .Err(_) {
+            shut(client)
+            continue
+        }
+        conns.insert(next, Conn { client, rx: std.bytes.Bytes.new(), up: std.bytes.Bytes.new(), down: std.bytes.Bytes.new() })
+        next += 1
+    }
+}
+
+pub struct Listener { pub fd: i32, pub port: u16 }
+
+pub fn listen() -> Option<Listener> needs { std.sys.Net } {
+    let .Ok(fd) = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) else { return .None }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let port: u16 = (try std.sys.Net.local_port(fd)).ok() ?? 0
+    .Some(Listener { fd: std.os.into_raw(move fd), port })
+}
+
+priv fn run_proxy(listener: i32, deadline_ms: i64, mut fakes: Vec<FakeIp>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    let _ = try std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))
+    let conns: Map<u64, Conn> = Map.new()
+    let next: u64 = 1
+    let events: Vec<std.sys.PollEvent> = []
+    while !std.tasks.scope_cancelled() && core.now_ms() < deadline_ms {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(TICK_NS))?
+        for ev in events {
+            if ev.token.raw == 0 {
+                accept_all(mut poll, mut conns, listener, mut next)
+                continue
+            }
+            let id = ev.token.raw / 2
+            let now = std.sys.Clock.now()
+            let upstream = ev.token.raw % 2 == 1
+            let readable = ev.readable || ev.hangup || ev.error
+            with_conn(mut conns, id, { mut c =>
+                if upstream {
+                    if c.phase is .Connecting {
+                        if ev.writable || ev.error || ev.hangup { finish_connect(mut poll, mut c, id, now) }
+                    } else if readable {
+                        from_upstream(mut c)
+                    }
+                } else if readable {
+                    from_client(mut c, mut fakes)
+                }
+                if c.phase is .Connecting && c.upstream < 0 && !c.dead { attempt(mut poll, mut c, id, now) }
+                settle(mut poll, mut c, id)
+            })
+            drop_dead(mut poll, mut conns, id)
+        }
+        let now = std.sys.Clock.now()
+        for id in conns.keys() {
+            with_conn(mut conns, id, { mut c =>
+                if c.phase is .Connecting && c.tried < c.addresses.len() && now - c.attempted_at >= ATTEMPT_NS {
+                    attempt(mut poll, mut c, id, now)
+                    settle(mut poll, mut c, id)
+                }
+            })
+            drop_dead(mut poll, mut conns, id)
+        }
+    }
+    for id in conns.keys() {
+        with_conn(mut conns, id, { mut c => c.dead = true })
+        drop_dead(mut poll, mut conns, id)
+    }
+    std.sys.Poll.close(mut poll)?
+}
+
+/// Proxies until the surrounding task scope is cancelled or `deadline_ms` passes, then closes the
+/// listener. Answers the hosts fake-IP DNS had refused.
+pub fn serve(listener: i32, deadline_ms: i64) -> Vec<FakeIp> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    let fakes: Vec<FakeIp> = []
+    let _ = try run_proxy(listener, deadline_ms, mut fakes)
+    shut(listener)
+    fakes
+}
