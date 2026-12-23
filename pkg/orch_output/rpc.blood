@@ -1,0 +1,189 @@
+/// The methods of this package.
+///
+/// Covers [[Output.Rpc]].
+namespace orch_output
+
+pub layer Output.Rpc: rpc.Methods needs { rpc.Methods, CommandOutput, Viewers, orch_read.Transcripts, store.Store, core.Bus, std.Log, std.sys.Fs, std.sys.Clock } {
+    fn list(mut out: rpc.Table) {
+        out.add(.OrchestrationGetTurnItem, .Fast)
+        out.add(.OrchestrationSubscribeCommandOutput, .Fast)
+        out.add(.SubscribeHtmlPreviewTheme, .Fast)
+        rpc.Methods.list(mut out)
+    }
+
+    fn call(c: rpc.Call) -> rpc.Exit {
+        match c.method {
+            .OrchestrationGetTurnItem => get_turn_item(c)
+            _ => rpc.Methods.call(c)
+        }
+    }
+
+    fn open(c: rpc.Call) -> rpc.Exit {
+        match c.method {
+            .OrchestrationSubscribeCommandOutput => open_output(c)
+            .SubscribeHtmlPreviewTheme => open_theme(c)
+            _ => rpc.Methods.open(c)
+        }
+    }
+
+    fn pull(c: rpc.Call) -> rpc.Exit {
+        match c.method {
+            .OrchestrationSubscribeCommandOutput => pull_output(c)
+            _ => rpc.Methods.pull(c)
+        }
+    }
+}
+
+priv fn log_failure(what: str, e: ItemError) needs { std.Log } {
+    let why: str = match e {
+        .Storage { code, message } => "$message ($code)"
+        .Undecodable { expected } => "expected $expected"
+        .Transcript { message } => message.clone()
+    }
+    std.Log.warn(what, [std.log.Field.Str("error", why)])
+}
+
+priv fn get_turn_item(c: rpc.Call) -> rpc.Exit needs { orch_read.Transcripts, store.Store, std.Log, std.sys.Fs, std.sys.Clock } {
+    match (try c.input<contracts.OrchestrationV2GetTurnItemInput>()) {
+        .Err(bad) => bad.exit()
+        .Ok(input) => match move (try turn_item_detail(input.thread_id.value, input.item_id.value)) {
+            .Ok(item) => rpc.Exit.ok(contracts.OrchestrationV2GetTurnItemResult { item: move item })
+            .Err(e) => {
+                log_failure("could not read a turn item", e)
+                rpc.Exit.fail(contracts.OrchestrationGetTurnItemError.OrchestrationV2GetThreadProjectionError(contracts.OrchestrationV2GetThreadProjectionError { thread_id: input.thread_id.clone(), message: "Failed to load turn item" }))
+            }
+        }
+    }
+}
+
+priv fn open_theme(c: rpc.Call) -> rpc.Exit needs { Viewers, core.Bus } {
+    match (try c.input<contracts.SubscribeHtmlPreviewThemePayload>()) {
+        .Err(bad) => bad.exit()
+        .Ok(input) => {
+            Viewers.watch_theme(c.feed, input.thread_id.value, input.theme)
+            let _ = c.push_json("true")
+            .Open
+        }
+    }
+}
+
+// ---- subscribeCommandOutput ----------------------------------------------------------------------
+
+priv fn output_failed(thread_id: str, message: str) -> rpc.Exit {
+    rpc.Exit.fail(contracts.OrchestrationSubscribeCommandOutputError.OrchestrationV2CommandOutputError(contracts.OrchestrationV2CommandOutputError { thread_id: contracts.ThreadId { value: thread_id.clone() }, message: message.clone() }))
+}
+
+/// Checks the row and leaves the first frame to [[pull_output]], so that it counts for the interval.
+priv fn open_output(c: rpc.Call) -> rpc.Exit needs { CommandOutput, store.Store, core.Bus, std.Log, std.sys.Fs, std.sys.Clock } {
+    let .Ok(input) = try c.input<contracts.OrchestrationV2SubscribeCommandOutputInput>() else {
+        return match (try c.input<contracts.OrchestrationV2SubscribeCommandOutputInput>()) { .Err(bad) => bad.exit(), .Ok(_) => .Unknown }
+    }
+    let (thread_id, item_id): (str, str) = (input.thread_id.value.clone(), input.item_id.value.clone())
+    core.Bus.watch(c.feed, output_topic(thread_id, item_id))
+    core.Bus.watch(c.feed, orch_read.thread_topic(thread_id))
+    CommandOutput.follow(c.feed, thread_id, item_id)
+    match (try store.read { mut d => item_type(mut d, thread_id, item_id)? }) {
+        .Err(e) => {
+            log_failure("could not read command output", storage(e))
+            output_failed(thread_id, "Failed to read command output.")
+        }
+        // Any other row would hold the stream open for good.
+        .Ok(kind) => {
+            if kind != .Some("command_execution") { return output_failed(thread_id, "No such command.") }
+            core.Bus.again(c.feed)
+            .Open
+        }
+    }
+}
+
+priv fn item_type(mut d: db.Db, thread_id: str, item_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT type FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ? AND thread_id = ?", [db.text(item_id), db.text(thread_id)])?
+    if rows.is_empty() { .None } else { .Some(rows.text(0, 0)) }
+}
+
+/// Between pulls: the thread's sequence looked at so far, and the stored output already shown. Kept in the feed's memo.
+@derive(std.Json, Eq, Show)
+priv struct Seen { through: i64, output: str = "" }
+
+priv fn fingerprint(output: Option<str>) -> str { match output { .Some(o) => core.hex(std.hash.blake3(o)), .None => "" } }
+
+/// One frame, if there is one.
+priv fn pull_output(c: rpc.Call) -> rpc.Exit needs { CommandOutput, store.Store, core.Bus, std.Log, std.sys.Fs, std.sys.Clock } {
+    let .Ok(input) = try c.input<contracts.OrchestrationV2SubscribeCommandOutputInput>() else { return .Unknown }
+    let (thread_id, item_id): (str, str) = (input.thread_id.value.clone(), input.item_id.value.clone())
+    let memo = core.Bus.memo(c.feed)
+    let first = memo.is_empty()
+    let seen: Seen = std.json.decode(memo) ?? Seen { through: 0 }
+    let looked = try store.read { mut d => look(mut d, thread_id, item_id, seen.through, first)? }
+    let (through, changed): (i64, bool) = match looked {
+        .Ok(l) => l
+        .Err(e) => {
+            log_failure("a command output stream lost its thread", storage(e))
+            return output_failed(thread_id, "Lost the thread's event stream.")
+        }
+    }
+    seen.through = through
+    let item: Option<contracts.OrchestrationV2TurnItemCommandExecution> = .None
+    if changed {
+        match move (try find_command(thread_id, item_id)) {
+            .Err(e) => {
+                log_failure("could not read command output", e)
+                return output_failed(thread_id, "Failed to read command output.")
+            }
+            .Ok(found) => { item = move found }
+        }
+    }
+    if item is .Some(v) {
+        if !(v.status is .Pending | .Running | .Waiting) {
+            let shown = final_text(v, CommandOutput.tail(thread_id, item_id))
+            let _ = c.push(frame(.Replace, shown.text, shown.truncated, false))
+            return rpc.Exit.void()
+        }
+        let print = fingerprint(v.output)
+        if v.output.is_some() && print != seen.output {
+            seen.output = print
+            CommandOutput.refresh(c.feed, thread_id, item_id)
+        }
+    }
+    core.Bus.set_memo(c.feed, std.json.encode<Seen>(seen))
+    match CommandOutput.next(c.feed, thread_id, item_id) {
+        .Idle => {}
+        .Append { text, truncated } => {
+            let _ = c.push(frame(.Append, text, truncated, true))
+            core.Bus.rest(c.feed, FRAME_INTERVAL_MS)
+        }
+        .Replace { text, truncated, fell_behind } => {
+            let _ = c.push(frame(.Replace, text, truncated, true))
+            core.Bus.rest(c.feed, if fell_behind { REPLACE_INTERVAL_MS } else { FRAME_INTERVAL_MS })
+        }
+        .Stored { fell_behind } => {
+            if item.is_none() { item = find_command(thread_id, item_id) ?? .None }
+            let shown = persisted_output(match item { .Some(v) => v.output.clone(), .None => .None })
+            let _ = c.push(frame(.Replace, shown.text, shown.truncated, true))
+            core.Bus.rest(c.feed, if fell_behind { REPLACE_INTERVAL_MS } else { FRAME_INTERVAL_MS })
+        }
+    }
+    .Open
+}
+
+priv fn frame(kind: contracts.OrchestrationV2CommandOutputFrameKind, text: str, truncated: bool, running: bool) -> contracts.OrchestrationV2CommandOutputFrame {
+    contracts.OrchestrationV2CommandOutputFrame { kind, text: text.clone(), truncated, running }
+}
+
+/// A settled row shows what was stored, or the live tail when its provider stored nothing.
+priv fn final_text(v: contracts.OrchestrationV2TurnItemCommandExecution, tail: Option<Shown>) -> Shown {
+    if v.output.is_none() && tail is .Some(t) { return t.clone() }
+    persisted_output(command_item_output(v))
+}
+
+/// The thread's newest sequence, and whether the item changed after `through`.
+priv fn look(mut d: db.Db, thread_id: str, item_id: str, through: i64, first: bool) -> (i64, bool) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let latest = orch_read.latest_agent_sequence(mut d, thread_id)?
+    if first || latest <= through { return (latest, first) }
+    let rows = db.query(mut d, "SELECT 1 FROM orchestration_events INDEXED BY idx_orchestration_events_agent_stream_sequence WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ? AND sequence > ? AND event_type = 'turn-item.updated' AND json_extract(payload_json, '$$.id') = ? LIMIT 1", [db.text(thread_id), db.int(through), db.text(item_id)])?
+    (latest, !rows.is_empty())
+}
+
+priv fn find_command(thread_id: str, item_id: str) -> Option<contracts.OrchestrationV2TurnItemCommandExecution> needs { store.Store, std.sys.Fs, std.sys.Clock } fails { ItemError } {
+    match move find_turn_item(thread_id, item_id)? { .Some(.CommandExecution(v)) => .Some(move v), _ => .None }
+}

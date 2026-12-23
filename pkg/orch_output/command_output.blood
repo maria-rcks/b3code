@@ -1,0 +1,228 @@
+/// Live output of running commands: `CommandOutputHub.ts`. It never becomes an event. Whoever runs a command hands
+/// its output to [[CommandOutput.append]]; a client that opened the row gets the tail, then what is new at most every
+/// 100 ms, and at the end the stored output.
+///
+/// A provider calls `append` for each raw chunk, escapes included, and `finish` right BEFORE it commits the settled
+/// item, because some providers store no output for a stopped command and the row then shows this tail.
+///
+/// Covers [[CommandOutput]], [[CommandOutput.Live]], [[Step]], [[output_topic]].
+namespace orch_output
+
+/// Fastest a client gets frames while output flows.
+const FRAME_INTERVAL_MS: u64 = 100
+/// A client that fell behind and was sent the whole tail waits this long.
+const REPLACE_INTERVAL_MS: u64 = 500
+/// Raw text kept for one client before it is sent the tail instead.
+const MAX_APPEND_UNITS: u64 = 16_384
+/// Beyond this many the command written to longest ago is dropped.
+const MAX_LIVE_COMMANDS: u64 = 64
+/// Tails kept for items that settle without output.
+const MAX_FINISHED_COMMANDS: u64 = 16
+
+/// What a client's stream sends next.
+@derive(Eq, Show)
+pub enum Step {
+    /// Nothing happened since the last one.
+    Idle
+    Append { text: str, truncated: bool }
+    /// Everything so far, to be folded from nothing.
+    Replace { text: str, truncated: bool, fell_behind: bool }
+    /// No provider streams this command: show what the item holds.
+    Stored { fell_behind: bool }
+}
+
+pub shareable service CommandOutput {
+    fn append(thread_id: str, item_id: str, chunk: str)
+    /// The command ended. Its tail is kept a little longer for an item that settles without output.
+    fn finish(thread_id: str, item_id: str)
+    /// Registers a stream that watches [[output_topic]]. It is forgotten once the feed closes.
+    fn follow(feed: core.Feed, thread_id: str, item_id: str)
+    /// The stored item changed, so the next step replaces everything.
+    fn refresh(feed: core.Feed, thread_id: str, item_id: str)
+    fn next(feed: core.Feed, thread_id: str, item_id: str) -> Step
+    /// The display text a provider left behind.
+    fn tail(thread_id: str, item_id: str) -> Option<Shown>
+}
+
+/// Fires when a command printed something.
+pub fn output_topic(thread_id: str, item_id: str) -> str { "$OUTPUT_TOPIC${command_key(thread_id, item_id)}" }
+
+const OUTPUT_TOPIC: str = "orch.output.live:"
+
+priv fn command_key(thread_id: str, item_id: str) -> str { "$thread_id\u{0}$item_id" }
+
+priv struct Follower {
+    feed: core.Feed,
+    pending: str = "",
+    pending_units: u64 = 0,
+    replace: bool = true,
+    fell_behind: bool = false,
+    woken: bool = true,
+}
+
+priv struct Hub { live: Map<str, Screen>, finished: Map<str, Screen>, followers: Map<str, Vec<Follower>> }
+
+pub layer CommandOutput.Live: CommandOutput needs { core.Bus } {
+    let hub: std.sync.Shared<std.sync.Mutex<Hub>> = std.sync.Shared.new_mutex<Hub>(Hub { live: Map.new(), finished: Map.new(), followers: Map.new() })
+
+    fn append(thread_id: str, item_id: str, chunk: str) {
+        if append_shared(hub, command_key(thread_id, item_id), chunk) { ring_output(thread_id, item_id) }
+    }
+
+    fn finish(thread_id: str, item_id: str) {
+        let key = command_key(thread_id, item_id)
+        std.sync.Shared.with_mutex(hub, { mut h => finish_live(mut h, key) })
+    }
+
+    fn follow(feed: core.Feed, thread_id: str, item_id: str) {
+        let key = command_key(thread_id, item_id)
+        std.sync.Shared.with_mutex(hub, { mut h => add_follower(mut h, key, feed) })
+    }
+
+    fn refresh(feed: core.Feed, thread_id: str, item_id: str) {
+        let key = command_key(thread_id, item_id)
+        std.sync.Shared.with_mutex(hub, { mut h => mark_refresh(mut h.followers, key, feed) })
+    }
+
+    fn next(feed: core.Feed, thread_id: str, item_id: str) -> Step {
+        let key = command_key(thread_id, item_id)
+        std.sync.Shared.with_mutex(hub, { mut h => next_step(mut h, key, feed) })
+    }
+
+    fn tail(thread_id: str, item_id: str) -> Option<Shown> {
+        let key = command_key(thread_id, item_id)
+        std.sync.Shared.with_mutex(hub, { mut h => shown_tail(h, key) })
+    }
+}
+
+priv fn find_tail(h: Hub, key: str) -> Option<view Screen> from { h } {
+    if h.live.get_view(key) is .Some(s) { return .Some(s) }
+    h.finished.get_view(key)
+}
+
+/// Outside the lock, and only when somebody looks.
+priv fn ring_output(thread_id: str, item_id: str) needs { core.Bus } { core.Bus.publish(core.Event { topic: output_topic(thread_id, item_id), json: "" }) }
+
+priv fn append_shared(hub: std.sync.Shared<std.sync.Mutex<Hub>>, key: str, chunk: str) -> bool {
+    std.sync.Shared.with_mutex(hub, { mut h => append_chunk(mut h, key, chunk) })
+}
+
+/// Whether anyone follows the command.
+priv fn append_chunk(mut h: Hub, key: str, chunk: str) -> bool {
+    if chunk.is_empty() { return false }
+    append_live(mut h, key, chunk)
+    tell_followers(mut h.followers, key, chunk)
+}
+
+priv fn add_follower(mut h: Hub, key: str, feed: core.Feed) needs { core.Bus } {
+    drop_gone(mut h.followers)
+    let at = h.followers.ensure(key.clone(), [])
+    h.followers.push_at(at, Follower { feed })
+}
+
+priv fn shown_tail(h: Hub, key: str) -> Option<Shown> {
+    match find_tail(h, key) { .Some(s) => .Some(Shown { text: s.text(), truncated: s.is_truncated() }), .None => .None }
+}
+
+/// Appends and makes the command the most recently written one.
+priv fn append_live(mut h: Hub, key: str, chunk: str) {
+    let last = h.live.len()
+    if h.live.index_of_opt(key) is .Some(at) && at + 1 == last {
+        h.live.with_value_mut(at, { mut s => s.append(chunk) })
+        return
+    }
+    let screen = h.live.shift_remove(key) ?? Screen.new()
+    screen.append(chunk)
+    h.live.insert(key.clone(), move screen)
+    if h.live.len() <= MAX_LIVE_COMMANDS { return }
+    // What followers of the dropped command hold no longer matches, so their next frame starts over.
+    let oldest = h.live.keys_view()[0].clone()
+    let _ = h.live.shift_remove(oldest)
+    if h.followers.index_of_opt(oldest) is .Some(at) { h.followers.with_value_mut(at, { mut all => for f in mut all { f.start_over() } }) }
+}
+
+priv fn Follower.start_over(mut f: Follower) {
+    f.replace = true
+    f.pending = ""
+    f.pending_units = 0
+}
+
+priv fn tell_followers(mut followers: Map<str, Vec<Follower>>, key: str, chunk: str) -> bool {
+    let .Some(at) = followers.index_of_opt(key) else { return false }
+    let units = units_of(chunk)
+    followers.with_value_mut(at, { mut all => for f in mut all { f.tell(chunk, units) } })
+    true
+}
+
+priv fn Follower.tell(mut f: Follower, chunk: str, units: u64) {
+    f.woken = true
+    if f.replace { return }
+    if f.pending_units + units > MAX_APPEND_UNITS {
+        f.start_over()
+        f.fell_behind = true
+        return
+    }
+    f.pending.push(chunk)
+    f.pending_units += units
+}
+
+priv fn finish_live(mut h: Hub, key: str) {
+    let .Some(screen) = h.live.shift_remove(key) else { return }
+    let _ = h.finished.shift_remove(key)
+    h.finished.insert(key.clone(), move screen)
+    if h.finished.len() > MAX_FINISHED_COMMANDS {
+        let oldest = h.finished.keys_view()[0].clone()
+        let _ = h.finished.shift_remove(oldest)
+    }
+}
+
+priv fn keep_open(mut all: Vec<Follower>) needs { core.Bus } { all.retain { f => !core.Bus.is_cancelled(f.feed) } }
+
+/// Forgets the streams whose clients left.
+priv fn drop_gone(mut followers: Map<str, Vec<Follower>>) needs { core.Bus } {
+    let empty: Vec<str> = []
+    for i in 0..followers.len() {
+        let all: [Vec<Follower>] = followers.values_view_mut()
+        keep_open(mut all[i])
+        if all[i].is_empty() { empty.push(followers.keys_view()[i].clone()) }
+    }
+    for key in empty { let _ = followers.remove(key) }
+}
+
+priv fn mark_refresh(mut followers: Map<str, Vec<Follower>>, key: str, feed: core.Feed) {
+    let .Some(at) = followers.index_of_opt(key) else { return }
+    followers.with_value_mut(at, { mut all =>
+        for f in mut all {
+            if f.feed == feed {
+                f.replace = true
+                f.woken = true
+            }
+        }
+    })
+}
+
+priv fn next_step(mut h: Hub, key: str, feed: core.Feed) -> Step {
+    let .Some(at) = h.followers.index_of_opt(key) else { return .Idle }
+    let all: [Vec<Follower>] = h.followers.values_view_mut()
+    let got = take_pending(mut all[at], feed)
+    let .Some((replace, fell_behind, pending)) = got else { return .Idle }
+    match find_tail(h, key) {
+        .None => .Stored { fell_behind }
+        .Some(s) => if replace { .Replace { text: s.resume_text(), truncated: s.is_truncated(), fell_behind } } else { .Append { text: pending, truncated: s.is_truncated() } }
+    }
+}
+
+/// `.None` when nothing woke the stream.
+priv fn take_pending(mut all: Vec<Follower>, feed: core.Feed) -> Option<(bool, bool, str)> {
+    for f in mut all {
+        if f.feed != feed { continue }
+        if !f.woken { return .None }
+        let out = (f.replace, f.fell_behind, std.mem.take(mut f.pending))
+        f.pending_units = 0
+        f.replace = false
+        f.fell_behind = false
+        f.woken = false
+        return .Some(out)
+    }
+    .None
+}
