@@ -39,6 +39,16 @@ moment compare by keys and types (`shape` in the step). Errors always compare by
 Steps are in `parity/steps/`; add one beside its neighbors. Methods that would update the server,
 download software or reach the public network are only called without permission.
 
+## Managed policy
+
+```sh
+harness/run.sh <vm> 'T3_BLOOD=~/t3-blood node policy.ts'   # both servers under 17 policies, about 25 s
+```
+
+Compares starts, exit codes, refusals, what clients are told, effective settings, refused writes, the
+saved file and the `tailscale` commands run. `tools/policy/diff.sh ~/t3code` compares the rules alone on
+about 2300 generated policies and 12000 writes.
+
 ## Benchmark
 
 ```sh
