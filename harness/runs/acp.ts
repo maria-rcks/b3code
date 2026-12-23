@@ -91,6 +91,17 @@ if (driver === "kiro" || driver === "fx") {
     return `ready, ${found.version}, ${found.models.length} models`;
   });
 }
+if (driver === "antigravity" || driver === "fx") {
+  await step("skills", async () => {
+    const folder = path.join(server.project, ".agents/skills/harness-skill");
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "SKILL.md"), "---\nname: harness-skill\ndescription: From the harness.\n---\n");
+    const out: any = await rpc.call("server.refreshProviders", { instanceId: driver, cwd: server.project, fresh: true, workspaceSnapshotsOnDemand: true });
+    const listed = out.providers.find((p: any) => p.instanceId === driver)?.workspaceSnapshots?.find((w: any) => w.cwd === server.project);
+    expect("skills", listed?.skills.map((s: any) => s.name).filter((n: string) => n === "harness-skill"), ["harness-skill"]);
+    return "the folder's skill is listed";
+  });
+}
 await step("reply", async () => {
   first = await thread("full-access");
   const m = await send(first, "hello");
