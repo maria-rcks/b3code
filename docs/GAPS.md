@@ -548,7 +548,7 @@ Expo account or Simlock gateway.
   (catalog digests), rescans a session asks for itself, the git-root scan directory, and dropping the entry from
   other clients' config stream for those that asked for `workspaceSnapshotsOnDemand`.
 - **Document text** (`pkg/document_text`) covers docx, pptx, xlsx and ipynb, on claim only (not at upload, guest shares
-  or MCP attachment tools), in-process with no 15 s limit. Missing: epub, and rtf in code pages other than 1252 and UTF-8; image descriptions;
+  or MCP attachment tools), in-process with no 15 s limit. Missing: rtf in code pages other than 1252 and UTF-8, epub tables with column spans and image descriptions; image descriptions;
   heading levels from custom styles; `_xHHHH_` escapes;
   vMerge matching by column; notebook carriage-return and erase replay. So hidden content in those cases appears in the
   sidecar where TypeScript drops it. Four sample files in `extract_tests.blood` extract byte for byte as TypeScript does.
