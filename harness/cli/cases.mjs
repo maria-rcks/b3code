@@ -193,11 +193,164 @@ const threadSteps = (context) => {
   ];
 };
 
+const WORKFLOW = `
+const { workflow, step, ask, stop, title } = T3;
+export default workflow(
+  "release",
+  { version: 1, payload: Schema.Struct({ name: Schema.String }) },
+  Effect.fn(function* (payload) {
+    yield* title(\`Release \${payload.name}\`);
+    const notes = yield* step("notes", { returns: Schema.String }, Effect.succeed("3 fixes"));
+    const answer = yield* ask("ship", { title: \`Ship \${payload.name}? \${notes}\`, choices: ["Ship", "Hold"] });
+    if (Option.isNone(answer) || answer.value.choice !== "Ship") return yield* stop("held back");
+    return { shipped: payload.name };
+  }),
+);
+`;
+
+const workflowSteps = () => {
+  const at = ["--base-dir", "<base>"];
+  const wf = (...argv) => step(["workflow", ...argv, ...at]);
+  const run = (key) => (vars, out) => (vars[key] = /^(\S+)  /m.exec(out)?.[1] ?? JSON.parse(out || "{}").run?.runId);
+  const start = (key, extra = {}) => step(["workflow", "start", "release", "--input", '{ "name": "1.0" }', "--key", key, ...at], { keep: run(key), ...extra });
+  return [
+    wf("list"),
+    wf("list", "--json"),
+    wf("start", "release", "--input", "{", "--key", "k"),
+    wf("start", "release", "--input", "{}", "--key", " "),
+    wf("start", "release", "--input", "{}", "--key", "bad"),
+    wf("start", "nope", "--key", "k0"),
+    start("one"),
+    start("one"),
+    pause(3_000),
+    wf("show", "<one>"),
+    wf("questions"),
+    wf("questions", "--json"),
+    wf("questions", "--kind", "none"),
+    wf("signal", '{"choice":"Ship"}'),
+    wf("signal", '{"choice":"Ship"}', "--run", "<one>"),
+    wf("signal", '{"choice":"Ship"}', "--run", "<one>", "--wait", "ship", "--channel", "c"),
+    wf("signal", "nope", "--run", "<one>", "--wait", "ship"),
+    wf("signal", '{"choice":"Ship"}', "--run", "<one>", "--wait", "ship", "--id", "s1"),
+    wf("signal", '{"choice":"Ship"}', "--run", "<one>", "--wait", "ship", "--id", "s1"),
+    wf("signal", "1", "--workflow", "release", "--channel", "later"),
+    pause(3_000),
+    step(["workflow", "show", "<one>", "--json", ...at]),
+    wf("show", "<one>"),
+    wf("cancel", "<one>"),
+    wf("resume", "<one>", "--json"),
+    start("two"),
+    pause(3_000),
+    wf("withdraw", "--run", "<two>", "--wait", "other"),
+    wf("withdraw", "--run", "<two>", "--wait", "ship", "--reason", "no answer"),
+    start("three"),
+    wf("cancel", "<three>", "--reason", "not today"),
+    wf("list"),
+    wf("list", "--json"),
+    wf("list", "--status", "cancelled"),
+    wf("list", "--tag", "none", "--subject", "http://x.test/1"),
+    wf("show", "nope"),
+    wf("hooks"),
+    wf("hooks", "--json"),
+    wf("store", "list"),
+    wf("store", "set", "a/b", '{ "on": true }'),
+    wf("store", "set", "a/c", "[1, 2.50]"),
+    wf("store", "set", "a/d", "x"),
+    wf("store", "list"),
+    wf("store", "list", "a/c", "--json"),
+    wf("store", "delete", "a/b"),
+    wf("store", "delete", "a/b"),
+  ];
+};
+
+const span = (name, ms, end, more = {}) => JSON.stringify({ name, durationMs: ms, endTimeUnixNano: `${end}`, ...more });
+
 export const groups = {
+  async workflow(context) {
+    const s = server(context, "ts", 4936);
+    const seed = ({ base }) => {
+      fs.mkdirSync(path.join(base, "workflows"), { recursive: true });
+      fs.writeFileSync(path.join(base, "workflows/release.ts"), WORKFLOW);
+      fs.mkdirSync(path.join(base, "userdata"), { recursive: true });
+      fs.writeFileSync(path.join(base, "userdata/settings.json"), '{ "workflowsEnabled": true }');
+    };
+    return session(context, "workflow-ts", [seed, s.start, pause(5_000), ...workflowSteps(), s.stop])();
+  },
+
+  async trace(context) {
+    const at = ["--base-dir", "<base>"];
+    const file = ({ base }, name, lines) => {
+      fs.mkdirSync(path.join(base, "userdata/logs"), { recursive: true });
+      fs.writeFileSync(path.join(base, "userdata/logs", name), lines);
+    };
+    const t0 = 1_798_000_000_000_000_000n;
+    const many = Array.from({ length: 200 }, (_, i) => span(["sql.execute", "Sql_x", "sql-a", "Zeta", "alpha", "beta.1", "beta.10", "9lives", "$x"][i % 9], (i * 37.77) % 5000, t0 + BigInt(i) * 1_234_567_891n, i % 13 === 0 ? { exit: { _tag: "Failure" } } : i % 17 === 0 ? { exit: { _tag: "Interrupted" } } : {}));
+    return session(context, "trace", [
+      step(["trace", "summary", ...at]),
+      (v) => file(v, "server.trace.ndjson", "not json\n\n{}\n"),
+      step(["trace", "summary", ...at]),
+      (v) => file(v, "server.trace.ndjson", "junk\n"),
+      step(["trace", "summary", "--since", "1h", ...at]),
+      (v) => file(v, "server.trace.ndjson", `${span("one", 12.5, t0)}\n`),
+      step(["trace", "summary", ...at]),
+      (v) => {
+        file(v, "server.trace.ndjson", many.slice(100).join("\n"));
+        file(v, "server.trace.ndjson.1", `${many.slice(50, 100).join("\n")}\n`);
+        file(v, "server.trace.ndjson.2", `${many.slice(0, 50).join("\n")}\nbroken\n${span("float", 3, "1.7980000000000e18")}\n${span("otlp", 0.4, t0, { status: { code: "2" } })}\n${span("otlp", 999.5, t0, { status: { code: "1", message: "Interrupted" } })}\n${span("otlp", 1, t0, { attributes: { "effect.fiber.interrupted": true } })}`);
+      },
+      step(["trace", "summary", ...at]),
+      step(["trace", "summary", "--limit", "3", ...at]),
+      step(["trace", "summary", "--limit", "10", ...at]),
+      step(["trace", "summary", "--since", "1m", ...at]),
+      step(["trace", "summary", "--since", "9000 weeks", ...at]),
+      step(["trace", "summary", ...at], { env: { T3CODE_TRACE_MAX_FILES: "0" } }),
+      step(["trace", "summary", ...at], { env: { T3CODE_TRACE_MAX_FILES: "x" } }),
+      step(["trace", "summary", ...at], { env: { T3CODE_TRACE_FILE: "/nowhere/trace" } }),
+      ({ base }) => {
+        fs.rmSync(path.join(base, "userdata/logs/server.trace.ndjson"));
+        fs.mkdirSync(path.join(base, "userdata/logs/server.trace.ndjson"));
+      },
+      step(["trace", "summary", "--limit", "2", ...at]),
+    ])();
+  },
+
+  async doctor(context) {
+    const at = ["--base-dir", "<base>"];
+    const s = server(context, "ts", 4938);
+    const grow = (vars) =>
+      sql(vars.base, [
+        "CREATE TABLE junk (x)",
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) INSERT INTO junk SELECT zeroblob(1000) FROM n",
+        "DROP TABLE junk",
+      ]);
+    const old = ({ base }) => fs.copyFileSync(path.join(base, "userdata/statev2.sqlite"), path.join(base, "userdata/state.sqlite"));
+    return session(context, "doctor", [
+      step(["doctor", "--dry-run", ...at]),
+      step(["doctor", ...at]),
+      step(["auth", "pairing", "create", "--json", ...at], { by: "ts" }),
+      step(["doctor", ...at]),
+      step(["doctor", "--fix", ...at]),
+      grow,
+      step(["doctor", "--dry-run", ...at]),
+      step(["doctor", "--dry-run", "--fix", ...at]),
+      step(["doctor", ...at]),
+      step(["doctor", "--fix", ...at]),
+      step(["doctor", ...at]),
+      old,
+      step(["doctor", ...at]),
+      s.start,
+      step(["doctor", "--fix", ...at]),
+      s.stop,
+      (vars) => sql(vars.base, ["PRAGMA auto_vacuum = NONE", "VACUUM"]),
+      grow,
+      step(["doctor", "--fix", ...at]),
+    ])();
+  },
+
   async thread(context) {
     const s = server(context, "ts", 4934, ["--dev-url", "http://localhost:5733"]);
-    const none = await session(context, "thread-none", [step(["thread", "list", "--base-dir", "<base>"]), step(["thread", "show", "x", "--json", "--base-dir", "<base>"])])();
-    return [...none, ...(await session(context, "thread-ts", [s.start, pause(8_000), ...threadSteps(context), s.stop])())];
+    const none = session(context, "thread-none", [step(["thread", "list", "--base-dir", "<base>"]), step(["thread", "show", "x", "--json", "--base-dir", "<base>"])])();
+    return (await Promise.all([none, session(context, "thread-ts", [s.start, pause(8_000), ...threadSteps(context), s.stop])()])).flat();
   },
 
   async pair(context) {
@@ -209,23 +362,23 @@ export const groups = {
       step(["auth", "pairing", "list", ...at]),
       step(["auth", "session", "list", ...at]),
     ];
-    const none = await session(context, "pair-none", [step(["pair", ...at]), step(["pair"]), step(["pair", "--base-dir", " "]), step(["pair", "--base-dir", "<base>/with space"])])();
-    const out = [...none];
-    for (const [kind, port, extra] of [["ts", 4924, []], ["blood", 4926, []], ["ts", 4928, ["--host", "0.0.0.0"]], ["blood", 4930, ["--host", "0.0.0.0"]], ["ts", 4932, ["--dev-url", "http://localhost:5733"]]]) {
+    const none = session(context, "pair-none", [step(["pair", ...at]), step(["pair"]), step(["pair", "--base-dir", " "]), step(["pair", "--base-dir", "<base>/with space"])])();
+    const servers = [["ts", 4924, []], ["blood", 4926, []], ["ts", 4928, ["--host", "0.0.0.0"]], ["blood", 4930, ["--host", "0.0.0.0"]], ["ts", 4932, ["--dev-url", "http://localhost:5733"]]];
+    const runs = servers.map(([kind, port, extra]) => {
       const s = server(context, kind, port, extra);
-      out.push(...(await session(context, `pair-${kind}${extra.length > 0 ? `-${extra.at(-1).replace(/\W+/g, "-")}` : ""}`, [s.start, ...steps, s.stop, step(["pair", ...at])])()));
-    }
-    return out;
+      return session(context, `pair-${kind}${extra.length > 0 ? `-${extra.at(-1).replace(/\W+/g, "-")}` : ""}`, [s.start, ...steps, s.stop, step(["pair", ...at])])();
+    });
+    return (await Promise.all([none, ...runs])).flat();
   },
 
   async auth(context) {
     const at = ["--base-dir", "<base>"];
-    const offline = await session(context, "auth-offline", accessSteps(at))();
+    const offline = session(context, "auth-offline", accessSteps(at))();
     const against = async (kind, port) => {
       const s = server(context, kind, port);
       return session(context, `auth-against-${kind}`, [s.start, ...accessSteps(at), s.stop])();
     };
-    return [...offline, ...(await against("ts", 4920)), ...(await against("blood", 4922))];
+    return (await Promise.all([offline, against("ts", 4920), against("blood", 4922)])).flat();
   },
 
   async help(context) {

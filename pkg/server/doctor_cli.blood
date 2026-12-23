@@ -1,0 +1,159 @@
+/// `t3 doctor`: how big the database is, what can be reclaimed, and the repairs (`cli/doctor.ts`). The
+/// repairs are `storage`'s, the pause of the background service is `service`'s.
+///
+/// Covers [[doctor]].
+namespace server
+
+/// `DATABASE_COMPACTION_RECOMMENDED_BYTES`: below this, reclaiming is offered and not recommended.
+const RECLAIM_FROM: i64 = 1_073_741_824
+
+/// KiB, MiB or GiB, picked after rounding: just under 1 GiB reads `1.00 GiB`, not `1024.0 MiB`.
+priv fn size_text(bytes: i64) -> str {
+    let mib = std.text.fmt_f64_fixed(bytes.to_f64() / 1_048_576.0, 1)
+    let kib = (bytes + 1023) / 1024
+    if (std.num.parse_f64(mib) ?? 0.0) >= 1024.0 { return "${std.text.fmt_f64_fixed(bytes.to_f64() / 1_073_741_824.0, 2)} GiB" }
+    if kib >= 1024 { "$mib MiB" } else { "$kib KiB" }
+}
+
+/// `m:ss` since `from`, a monotonic time in nanoseconds.
+priv fn elapsed(from: u64) -> str needs { std.sys.Clock } {
+    let seconds = (std.sys.Clock.now() - from) / 1_000_000_000
+    let rest = seconds % 60
+    "${seconds / 60}:${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+/// Prints each step of the repair as it starts.
+priv layer StepLines(from: u64): storage.Progress needs { std.sys.Stdio, std.sys.Clock } {
+    fn step(s: storage.Step) {
+        let label = match s {
+            .PruneEvents => "Removing superseded events"
+            .Vacuum => "Rewriting the database file"
+            .RebuildSearch => "Rebuilding the search index"
+            .Checkpoint => "Flushing the write-ahead log"
+        }
+        t3cli.print("  [${elapsed(from)}] $label")
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum RepairKind { Database, Legacy }
+priv struct Repair { kind: RepairKind, title: str, about: str, recommended: bool }
+
+priv fn maintenance_failed(e: storage.MaintenanceError) -> t3cli.Failure {
+    let tag = match e {
+        .Missing => "DatabaseMissingError"
+        .InUse => "DatabaseInUseError"
+        .Inspect { .. } => "DatabaseInspectError"
+        .Compact { .. } => "DatabaseCompactError"
+        .LegacyRemove { .. } => "LegacyDatabaseRemoveError"
+        .LegacyUnmigrated { .. } => "LegacyDatabaseHasUnmigratedRecordsError"
+    }
+    t3cli.Failure { tag, message: e.message() }
+}
+
+priv fn repairs_for(s: storage.Inspection) -> Vec<Repair> {
+    let out: Vec<Repair> = []
+    if !s.incremental || s.reclaimable_bytes != 0 {
+        let gain = if s.incremental { "Returns unused space to disk." } else { "Returns unused space to disk and turns on automatic shrinking." }
+        out.push(Repair {
+            kind: .Database,
+            title: "Reclaim database space",
+            about: "$gain\n  Rewrites the whole ${size_text(s.database_bytes)} database, which can take more than an hour on a large database or slow disk.\n  Pauses the background service, if installed, while it runs and may need temporary disk space.",
+            recommended: !s.incremental || s.reclaimable_bytes >= RECLAIM_FROM,
+        })
+    }
+    if s.legacy_bytes is .Some(old) && s.legacy_only is .Some(m) && m.projects == 0 && m.threads == 0 {
+        out.push(Repair {
+            kind: .Legacy,
+            title: "Delete the database from before 0.1.0",
+            about: "Frees ${size_text(old)}.\n  Warning: after this, a T3 Code version before 0.1.0 starts with no threads or settings, so you can no longer roll back.",
+            recommended: false,
+        })
+    }
+    out
+}
+
+priv fn doctor(c: t3cli.Call) needs { std.sys.Host, std.tasks.Tasks } fails { t3cli.Failure } {
+    let dry = c.on("dry-run")
+    let info = if dry { t3cli.resolve_server(c, .Offline)?.info } else { t3cli.resolve_local(c)?.info }
+    let path = info.paths.db.clone()
+    let s = storage.inspect(path) catch { e => fail maintenance_failed(e) }
+    t3cli.print("Database: ${size_text(s.database_bytes)}, ${size_text(s.reclaimable_bytes)} reclaimable.")
+    if s.legacy_bytes is .Some(old) {
+        t3cli.print("Database from before 0.1.0: ${size_text(old)}, kept for rolling back.")
+        match s.legacy_only {
+            .None => t3cli.print("  Could not check for missing projects or threads. Keep the old database.")
+            .Some(m) => if m.projects > 0 || m.threads > 0 {
+                t3cli.print("  The current database is missing legacy records. Projects missing: ${m.projects}. Threads missing: ${m.threads}. Keep the old database for recovery.")
+            }
+        }
+    }
+    let repairs = repairs_for(s)
+    if repairs.is_empty() {
+        t3cli.print("Nothing to repair.")
+        return
+    }
+    for r in repairs { t3cli.print("\n${r.title}${if r.recommended { " (recommended)" } else { "" }}\n  ${r.about}") }
+    if dry {
+        t3cli.print("\nDry run: nothing changed.")
+        return
+    }
+    let chosen: Vec<RepairKind> = []
+    if c.on("fix") {
+        for r in repairs { if r.recommended { chosen.push(r.kind) } }
+    } else {
+        t3cli.print("\nRun in a terminal to choose repairs, or pass --fix for the recommended ones.")
+        return
+    }
+    if chosen.is_empty() {
+        t3cli.print(if c.on("fix") { "No recommended repairs; nothing changed." } else { "No repairs selected; nothing changed." })
+        return
+    }
+    if chosen.contains(.Database) { reclaim(info)? }
+    if chosen.contains(.Legacy) {
+        storage.remove_legacy(path) catch { e => fail maintenance_failed(e) }
+        t3cli.print("\nDeleted the database from before 0.1.0.")
+    }
+}
+
+priv fn service_failed(e: service.ServiceError) -> t3cli.Failure { t3cli.Failure { tag: "BootServiceCommandError", message: e.message.clone() } }
+
+/// Pauses this home's service around the repair. The repair is reported before the restart, which can
+/// fail on its own.
+priv fn reclaim(info: core.ServerInfo) needs { std.sys.Host, std.tasks.Tasks } fails { t3cli.Failure } {
+    t3cli.print("\nReclaiming database space. Each step is shown as it starts.")
+    let from = std.sys.Clock.now()
+    provide { core.Bus.Live } {
+        let m = service.machine(info.paths.base_dir, info.paths.logs_dir)
+        let again = service.stop_for_repair(m) catch { e => fail service_failed(e) }
+        let done = try compact_locked(info, from)
+        if done is .Ok(r) {
+            let n = r.pruned.events
+            t3cli.print("Done in ${elapsed(from)}: ${size_text(r.before)} -> ${size_text(r.after)}, $n superseded ${if n == 1 { "event" } else { "events" }} removed.")
+        }
+        if again {
+            let started = try service.start_after_repair(m)
+            if started is .Err(e) && done.is_ok() { fail service_failed(e) }
+        }
+        if done is .Err(f) { fail f.clone() }
+    }
+}
+
+/// Holding the server's lock refuses one launched midway, such as one started over SSH.
+priv fn compact_locked(info: core.ServerInfo, from: u64) -> storage.Compacted needs { std.sys.Host, std.tasks.Tasks } fails { t3cli.Failure } {
+    let held = try db.hold_lock(info.paths.owner_lock)
+    let lock: Option<db.Lock> = match move held {
+        .Ok(l) => move l,
+        .Err(_) => fail t3cli.Failure { tag: "ServerOwnershipError", message: "Could not acquire server ownership of ${info.paths.state_dir}." },
+    }
+    let .Some(owned) = move lock else {
+        let who = maintenance_failed(.InUse)
+        if t3cli.live_runtime(info.paths.runtime_state) is .Some(s) {
+            who.message = "Stop T3 Code server process ${s.pid}${if s.service_managed ?? false { "" } else { ", which the background service did not start," }} before repairing the database."
+        }
+        fail who
+    }
+    let done = provide { storage.History.Keep, orch_output.Output.OfflineHistory, StepLines(from) } { try storage.compact(info.paths.db) }
+    db.release_lock(move owned)
+    match done { .Ok(r) => r, .Err(e) => fail maintenance_failed(e) }
+}
