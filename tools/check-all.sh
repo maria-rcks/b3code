@@ -56,10 +56,13 @@ tools/weave/budget.sh "$vm" "$commit" || bad=1
 
 echo "== parity"
 boat ssh "$vm" 'cd ~/t3code/native/resource-monitor && CARGO_TARGET_DIR=~/monitor-target cargo build --release -q' || bad=1
-parity=$(harness/run.sh "$vm" "T3_BLOOD=/tmp/t3-budget T3CODE_RESOURCE_MONITOR_PATH=\$HOME/monitor-target/release/t3-resource-monitor timeout 540 node parity/parity.ts --out ~/check-parity.json" 2>&1)
-status=$?
+# The harness is copied first; the run itself takes longer than a `boat ssh` lives.
+harness/run.sh "$vm" true >/dev/null || bad=1
+boat ssh "$vm" "rm -f /tmp/check-parity.log ~/check-parity.json; cd ~/t3code/scripts/.blood-harness-$HARNESS_COPY && PATH=\$HOME/.local/share/vite-plus/bin:\$PATH T3_BLOOD=/tmp/t3-budget T3CODE_RESOURCE_MONITOR_PATH=\$HOME/monitor-target/release/t3-resource-monitor nohup sh -c 'node parity/parity.ts --out \$HOME/check-parity.json; echo DONE \$?' >/tmp/check-parity.log 2>&1 </dev/null &" || bad=1
+until boat ssh "$vm" 'grep -q "^DONE" /tmp/check-parity.log' >/dev/null 2>&1; do sleep 30; done
+parity=$(boat ssh "$vm" 'cat /tmp/check-parity.log')
 echo "$parity" | grep -E ' differ | not-implemented | blocked |"(methods|pass|passErrorOnly|differ|notImplemented|blocked|scopeDiffer)"'
-[ $status -eq 0 ] || bad=1
+echo "$parity" | grep -qx 'DONE 0' || bad=1
 
 [ $bad -eq 0 ] && echo "ALL GOOD $commit" || echo "NOT GOOD $commit"
 exit $bad

@@ -2,6 +2,9 @@
 
 ## What you would notice, in order
 
+`tools/check-all.sh <vm>` says whether a commit is good. In its parity run no row differs from the TypeScript server, but
+a quarter of the rows are proven only for the error both give (`pass-error`), so a success there has not been compared.
+
 1. **It runs on Linux only.** Agent processes are watched with Linux's `pidfd`, local server discovery and resource
    numbers read `/proc`, and nothing was run on macOS or Windows. There is no Windows build.
 2. **There is nothing to install.** No native releases are published, so `t3 update` from the default base installs the
