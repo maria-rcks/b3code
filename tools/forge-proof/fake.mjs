@@ -57,6 +57,8 @@ export async function startFake(dir) {
     log.push({ kind: "http", method: req.method, url, headers, body: text });
     const reply = take("http", { method: req.method, text: url, body: text });
     if (!reply) return void res.writeHead(599).end("no reply for this request");
+    // Lets requests sent beside this one arrive before a refusal cancels them.
+    if (reply.delay) await new Promise((resolve) => setTimeout(resolve, reply.delay));
     if (reply.drop) return void req.socket.destroy();
     // "times" repeats a text body, for answers past a size limit.
     if (reply.times) reply.body = reply.body.repeat(reply.times);
