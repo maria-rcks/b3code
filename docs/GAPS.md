@@ -872,23 +872,57 @@ made-up credentials, the TypeScript token helper and `proper-lockfile`. No real 
 
 ## speech
 
-- **Local transcription.** The TypeScript server starts a copy of itself (`__speech-worker`) that loads transcribe.cpp 0.4.1, a C++
-  library on ggml, through koffi: the `transcribe-cpp` npm package plus one of `@transcribe-cpp/<platform>` with `libtranscribe`, the
-  ggml CPU variants and Vulkan, Metal or CUDA. It also runs the Silero voice detector with the same library. That is an in-process
-  native library, not a program to start, so it is not linked. `/api/voice/status` says unsupported, `voiceTranscription` is
-  advertised as false, and `models/prepare` and `/api/voice/transcribe` answer `speech_unavailable`. What it would take: a `t3-blood
-  __speech-worker` mode that opens the library with Blood's FFI (the npm binding declares 131 C functions, plus struct
-  layouts), a pipe protocol to it, killing it on cancel as TypeScript does, shipping the per-platform libraries, and porting
-  `audio.ts` (silence planning), acceleration choice, the retry on CPU, idle unloading and GPU discovery.
-- **Live transcription** (`/ws/voice`) only exists for the local engine. After the same sign-in checks it answers 501 instead of
-  upgrading. Clients open it only when the status says a model can stream.
-- **Fuzzy matching of dictionary terms** (`Corrector` with terms, `normalize_words`) is ported and checked, but only local transcription
-  uses it. Cloud transcripts get exact aliases, as in TypeScript.
-- **Downloads** do not fetch the Silero helper file, which only the engine reads. At most four requests wait for one download; a fifth
-  is told `speech_busy`, because each holds one of the eight HTTP workers. Model files, `.verified` marks and partial files are the
-  TypeScript server's, so either server resumes and uses what the other downloaded.
+### What the TypeScript server runs (e381aa7c078)
+
+- **Engine.** transcribe.cpp 0.4.1 (MIT, C++ on ggml): `package.json` pins the npm package `transcribe-cpp`, which loads
+  `libtranscribe` through koffi from `@transcribe-cpp/<platform>` (`speech/native.ts`). It is not a program: the server starts a
+  copy of itself (`__speech-worker`, or `node -e`), which holds the library and the loaded model and talks over Node IPC.
+- **Models.** 59 GGUF files from `https://huggingface.co/<id>/resolve/<revision>/<file>` (`speech/catalog.json`), plus the Silero
+  v6.2 voice detector (`speech/silero.ts`, 1.2 MB), which runs in the same library.
+- **Audio.** Clients send 16 kHz mono Float32 samples only, at most five minutes, after a length-prefixed JSON of options.
+- **Acceleration.** `auto` and `cpu` are backend requests to the library (`cpu` also sets `TRANSCRIBE_BACKENDS=cpu`); `gpu:<id>`
+  is one of its GPU devices. A failed `auto` run is retried on the CPU.
+
+### What this server runs
+
+The same engine through its own command line, `transcribe-cli`, one run per recording; a library is not linked into the server.
+`tools/speech-engine/build.sh <folder>` builds it against the release's library files, byte for byte the npm package's
+(sha-256 of all 18 `.so` files compared). Upstream's example needs one added line for that build,
+`transcribe_init_backends_default()`: it is written for a static library, and without the line every model fails with
+`failed to initialize CPU backend`. The server finds the program in `T3CODE_TRANSCRIBE_CLI` or on `PATH`; without it, local
+transcription is reported unsupported, as before, and the five engine rows differ from TypeScript.
+
+The other option, inference written in Blood, was not taken: the catalog spans about twenty model families. Only the voice
+detector is in Blood (`speech/silero.blood`), because the program prints speech segments and the filter and the splits need
+the probability of each frame.
+
+Compared on one 16-core VM, CPU only (`harness/speech/local.ts`): moonshine-tiny, whisper-tiny.en, canary-180m-flash and
+parakeet-unified, 14 recordings each of synthetic speech and a public-domain address up to three minutes, 56 of 56 texts equal.
+All 17 voice rows of parity show no difference with the program on `PATH`.
+
+### Differences
+
+- **No model stays loaded.** The program exits after each run, so every request reads the model again: a 3 s recording took
+  0.2 to 0.4 s more with models of 35 to 220 MB and 0.4 to 0.6 s more with parakeet (730 MB). Status never says `loaded`, and the
+  unload timeout is kept as a setting with nothing to unload. `models/prepare` runs the model once over a second of silence.
+  Against that, after the runs the server holds 260 to 400 MB where TypeScript holds 1.2 to 2.1 GB; the peak during a
+  parakeet run is 1.3 to 1.6 GB against 1.9 to 2.4 GB.
+- **Whisper is not repeatable, in either server.** When whisper falls back to sampling it seeds from `std::random_device`
+  (`arch/whisper/model.cpp:1563`): the engine gave five different texts in five runs of the same 66 s clip, from Node and from
+  the program alike. All compared recordings above happened to agree.
+- **Live transcription** (`/ws/voice`) answers 501, and status says neither kind of streaming is supported, so clients send
+  whole recordings. The program takes a file, not audio as it arrives.
+- **A client that hangs up** does not stop its run (`pkg/http` gives a handler no sign of it); a server that stops does.
+- **Capabilities of each model** (languages as the engine spells them, long recordings, vocabulary, longest input) are a table,
+  `speech/abilities.blood`, read once from every catalog model with `tools/speech-data/abilities.mjs`. The program does not
+  report them all. Regenerate it with a new engine version or catalog.
+- **Not tried:** any GPU (the VM has none), macOS, Linux arm64. GPU ids and the CPU retry are covered by tests on fake output.
+- **Downloads.** At most four requests wait for one download; a fifth is told `speech_busy`, because each holds one of the eight
+  HTTP workers. Model files, `.verified` marks and partial files are the TypeScript server's, so either server resumes and uses
+  what the other downloaded.
 - **Cloud requests** go over IPv4, TLS 1.3 and HTTP/1.1 only, without a proxy, because that is what `pkg/http`'s client does. A client
   that hangs up does not stop its upload; the two-minute limit does.
+
 ## orch_core: effect worker
 - `delegated-tasks.stop` has no 30 s bound: a handler is a thread, and Blood cannot end one from outside. A stop that hangs keeps its thread's lane until it returns. It would take a deadline inside the handler.
 - The claim counters and queue-wait histogram (`orchestrationEffectClaimsTotal`, `orchestrationEffectQueueWait`) are not recorded.
