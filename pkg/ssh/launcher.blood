@@ -1,0 +1,229 @@
+/// The shell scripts that start, reuse and stop a T3 server on a remote host (`tunnel.ts`). Their text
+/// is `scripts.blood`, generated from the TypeScript; this fills in the blanks.
+///
+/// Covers [[RunnerOptions]], [[build_runner_script]], [[build_node_env_script]], [[build_launch_script]],
+/// [[build_pairing_script]], [[build_stop_script]], [[build_log_tail_script]], [[login_shell_args]].
+namespace ssh
+
+/// How the remote gets `t3`: a release archive of exactly `archive_version`, or a source checkout's
+/// script run by a Node in `node_engine_range`.
+@derive(Eq, Show)
+pub struct RunnerOptions {
+    pub node_script_path: Option<str> = .None,
+    pub node_engine_range: Option<str> = .None,
+    pub archive_version: Option<str> = .None,
+    pub release_base_url: Option<str> = .None,
+}
+
+priv fn trimmed(s: Option<str>) -> str { (s ?? "").trim() }
+
+pub fn RunnerOptions.is_node_script(o: RunnerOptions) -> bool { !trimmed(o.node_script_path).is_empty() }
+
+const DEFAULT_REMOTE_PORT: u64 = 3773
+const PORT_SCAN_WINDOW: u64 = 200
+const READY_PROBE_TIMEOUT_MS: u64 = 1_000
+const REMOTE_READY_TIMEOUT_MS: u64 = 60_000
+const LAUNCH_BASE_TIMEOUT_MS: u64 = 90_000
+// A first launch downloads about 70 MB and may wait on an install lock. The lock wait outlasts both
+// downloads and extraction; ssh outlasts the install or the wait, plus readiness.
+const ARCHIVE_CHECKSUMS_SECONDS: u64 = 30
+const ARCHIVE_DOWNLOAD_SECONDS: u64 = 240
+const ARCHIVE_LOCK_WAIT_SECONDS: u64 = 360
+const ARCHIVE_LAUNCH_TIMEOUT_MS: u64 = 900_000
+const REUSE_READY_TIMEOUT_MS: u64 = 2_000
+const PID_EXIT_WAIT_MS: u64 = 2_000
+const RUNTIME_RECORD_WAIT_SECONDS: u64 = 10
+/// `DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE` and `_TTL_MS` in `packages/contracts`.
+const UPDATE_MARKER_FILE: str = "desktop-update-in-progress"
+const UPDATE_TTL_MS: u64 = 60_000
+
+// The update wait runs under the home lock. Its last poll and the adoption after it each add a reuse
+// probe, and the poll adds one sleep.
+priv fn update_wait_ms() -> u64 { UPDATE_TTL_MS + 2 * (REUSE_READY_TIMEOUT_MS + READY_PROBE_TIMEOUT_MS) + 1_000 }
+priv fn owner_wait_ms() -> u64 { REMOTE_READY_TIMEOUT_MS + REUSE_READY_TIMEOUT_MS + READY_PROBE_TIMEOUT_MS }
+
+/// A launch holds the home lock through up to two reuse probes, readiness, two server exit waits, the
+/// runtime record wait, the update wait and the owner wait; each probe may overrun by one request.
+priv fn launch_lock_wait_seconds() -> u64 {
+    let ms = REMOTE_READY_TIMEOUT_MS + 2 * REUSE_READY_TIMEOUT_MS + 2 * PID_EXIT_WAIT_MS + RUNTIME_RECORD_WAIT_SECONDS * 1000 + 4 * READY_PROBE_TIMEOUT_MS + update_wait_ms() + owner_wait_ms()
+    (ms + 999) / 1000
+}
+
+priv fn launch_timeout_ms() -> u64 { launch_lock_wait_seconds() * 1000 + update_wait_ms() + owner_wait_ms() + LAUNCH_BASE_TIMEOUT_MS }
+
+priv fn strip_newlines(s: str) -> str {
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == '\n' { n -= 1 }
+    s[0..n].clone()
+}
+
+/// Replaces each `@@NAME@@`, in order.
+priv fn fill(template: str, blanks: [(str, str)]) -> str {
+    let out = template.clone()
+    for b in blanks { out = out.replace("@@${b.0}@@", b.1) }
+    out
+}
+
+priv fn ident(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-') { return false }
+    }
+    !s.is_empty()
+}
+
+/// One SemVer version with no build part. The runner removes and recreates a folder of this name, so
+/// nothing else may pass: no separators, no `..`, no shell characters.
+pub fn is_exact_version(v: str) -> bool {
+    let cut = v.find("-") ?? v.len()
+    let numbers = v[0..cut].clone().split(".")
+    if numbers.len() != 3 { return false }
+    for n in numbers {
+        if n.is_empty() || (n.len() > 1 && n.starts_with("0")) { return false }
+        for i in 0..n.len() { if !is_digit(n.byte(i)) { return false } }
+    }
+    if cut == v.len() { return true }
+    for part in v[cut + 1..].clone().split(".") { if !ident(part) { return false } }
+    true
+}
+
+const RELEASES: str = "https://github.com/pingdotgg/t3code/releases/download"
+
+priv fn release_base_url(asked: Option<str>) -> str {
+    let url = trimmed(asked)
+    if url.is_empty() { return RELEASES.clone() }
+    let n = url.len()
+    while n > 0 && url.byte(n - 1) == '/' { n -= 1 }
+    url[0..n].clone()
+}
+
+/// The URL with its user, password and every query value replaced, for messages (`redactConfiguredUrl`).
+pub fn redact_url(raw: str) -> str {
+    let url = redact_userinfo(raw)
+    let from: u64 = url.find("?") ?? return url
+    let hash = url.find("#") ?? url.len()
+    if hash < from { return url }
+    let parts: Vec<str> = []
+    for p in url[from + 1..hash].clone().split("&") {
+        match (try p.find("=")) {
+            .Ok(at) => parts.push("${p[0..at + 1]}REDACTED")
+            .Err(_) => parts.push(p.clone())
+        }
+    }
+    "${url[0..from + 1]}${std.text.join(parts, "&")}${url[hash..]}"
+}
+
+priv fn is_slash(c: u8) -> bool { c == '/' || c == '\\' }
+
+priv fn redact_userinfo(url: str) -> str {
+    if !url.contains("@") { return url.clone() }
+    // As a browser reads it: tabs and newlines do not count, nor leading spaces. `at` maps back.
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    let at: Vec<u64> = []
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c == 9 || c == 10 || c == 13 || (text.is_empty() && c <= 32) { continue }
+        text.push_byte(c)
+        at.push(i)
+    }
+    let t = text.to_str() ?? return url.clone()
+    let i: u64 = 0
+    while i < t.len() && !is_slash(t.byte(i)) && t.byte(i) != ':' { i += 1 }
+    let scheme = std.text.ascii_lower_str(t[0..i].clone()).clone()
+    let special = scheme == "http" || scheme == "https" || scheme == "ftp" || scheme == "ws" || scheme == "wss"
+    let start: u64 = 0
+    if i < t.len() && t.byte(i) == ':' && special {
+        start = i + 1
+        while start < t.len() && is_slash(t.byte(start)) { start += 1 }
+    } else if i > 0 && t[i..].starts_with("://") {
+        start = i + 3
+    } else {
+        while start < t.len() && is_slash(t.byte(start)) { start += 1 }
+        if start < 2 { return url.clone() }
+        special = true
+    }
+    let end = start
+    while end < t.len() && t.byte(end) != '/' && t.byte(end) != '?' && t.byte(end) != '#' && !(special && t.byte(end) == '\\') { end += 1 }
+    let mark: Option<u64> = .None
+    for j in start..end { if t.byte(j) == '@' { mark = .Some(j) } }
+    match mark { .Some(j) => "${url[0..at[start]]}REDACTED:REDACTED${url[at[j]..]}", .None => url.clone() }
+}
+
+pub fn build_node_env_script(o: RunnerOptions) -> str {
+    strip_newlines(fill(NODE_ENV, [
+        ("T3_NODE_ENGINE_RANGE", shell_quote(trimmed(o.node_engine_range))),
+        ("T3_NODE_ENGINE_CHECK_SCRIPT", strip_newlines(NODE_ENGINE_CHECK)),
+    ]))
+}
+
+/// `run-t3.sh`: finds or installs `t3` on the remote and becomes it.
+pub fn build_runner_script(o: RunnerOptions) -> str fails { Error } {
+    let script = trimmed(o.node_script_path)
+    let version = trimmed(o.archive_version)
+    if script.is_empty() && version.is_empty() { fail .MissingRunner }
+    if !version.is_empty() && !is_exact_version(version) { fail .InvalidArchiveVersion { version } }
+    let base = release_base_url(o.release_base_url)
+    strip_newlines(fill(RUNNER, [
+        ("T3_NODE_SCRIPT_PATH", shell_quote(script)),
+        ("T3_ARCHIVE_VERSION", shell_quote(version)),
+        ("T3_RELEASE_BASE_URL", shell_quote(base)),
+        // The download error reaches the user and the log, so it names the mirror without its credentials.
+        ("T3_RELEASE_BASE_URL_SHOWN", shell_quote(redact_url(base))),
+        ("T3_ARCHIVE_LOCK_WAIT_SECONDS", "$ARCHIVE_LOCK_WAIT_SECONDS"),
+        ("T3_ARCHIVE_DOWNLOAD_SECONDS", "$ARCHIVE_DOWNLOAD_SECONDS"),
+        ("T3_ARCHIVE_CHECKSUMS_SECONDS", "$ARCHIVE_CHECKSUMS_SECONDS"),
+        ("T3_NODE_ENV_SCRIPT", build_node_env_script(o)),
+    ]))
+}
+
+/// Starts a server or finds one to share, and prints `{"remotePort":...,"serverKind":...}`.
+pub fn build_launch_script(o: RunnerOptions) -> str fails { Error } {
+    let runner = build_runner_script(o)?
+    fill(LAUNCH, [
+        ("T3_UPDATE_MARKER_FILE", UPDATE_MARKER_FILE.clone()),
+        ("T3_UPDATE_TTL_MS", "$UPDATE_TTL_MS"),
+        ("T3_UPDATE_TTL_SECONDS", "${UPDATE_TTL_MS / 1000}"),
+        ("T3_ARCHIVE_MODE", if o.is_node_script() { "0" } else { "1" }),
+        ("T3_NODE_ENV_SCRIPT", build_node_env_script(o)),
+        ("T3_RUNNER_SCRIPT", runner),
+        ("T3_PICK_PORT_SCRIPT", strip_newlines(PICK_PORT)),
+        ("T3_WAIT_READY_SCRIPT", strip_newlines(WAIT_READY)),
+        ("T3_MANAGED_SERVER_RUNNING_SCRIPT", MANAGED_SERVER_RUNNING.clone()),
+        ("T3_ENSURE_T3_HOME_SCRIPT", ENSURE_T3_HOME.clone()),
+        ("T3_DEFAULT_REMOTE_PORT", "$DEFAULT_REMOTE_PORT"),
+        ("T3_REMOTE_PORT_SCAN_WINDOW", "$PORT_SCAN_WINDOW"),
+        ("T3_READY_TIMEOUT_MS", "$REMOTE_READY_TIMEOUT_MS"),
+        ("T3_READY_TIMEOUT_SECONDS", "${REMOTE_READY_TIMEOUT_MS / 1000}"),
+        ("T3_REUSE_READY_TIMEOUT_MS", "$REUSE_READY_TIMEOUT_MS"),
+        ("T3_READY_PROBE_TIMEOUT_MS", "$READY_PROBE_TIMEOUT_MS"),
+        ("T3_PID_EXIT_WAIT_TICKS", "${PID_EXIT_WAIT_MS / 100}"),
+        ("T3_LAUNCH_LOCK_WAIT_SECONDS", "${launch_lock_wait_seconds()}"),
+        ("T3_RUNTIME_RECORD_WAIT_SECONDS", "$RUNTIME_RECORD_WAIT_SECONDS"),
+    ])
+}
+
+pub fn build_pairing_script(state_key: str, o: RunnerOptions) -> str fails { Error } {
+    let runner = build_runner_script(o)?
+    fill(PAIRING, [("T3_STATE_KEY", state_key.clone()), ("T3_ENSURE_T3_HOME_SCRIPT", ENSURE_T3_HOME.clone()), ("T3_RUNNER_SCRIPT", runner)])
+}
+
+pub fn build_stop_script(state_key: str, launcher_id: Option<str>) -> str {
+    fill(STOP, [("T3_STATE_KEY", state_key.clone()), ("T3_LAUNCHER_ID", (launcher_id ?? "").clone()), ("T3_MANAGED_SERVER_RUNNING_SCRIPT", MANAGED_SERVER_RUNNING.clone())])
+}
+
+pub fn build_log_tail_script(state_key: str) -> str { fill(LOG_TAIL, [("T3_STATE_KEY", state_key.clone())]) }
+
+/// Launcher ids go into remote shell commands, so only 32 hex digits pass.
+priv fn valid_launcher_id(id: Option<str>) -> Option<str> {
+    let .Some(v) = id else { return .None }
+    if v.len() != 32 { return .None }
+    for i in 0..v.len() { if !(is_digit(v.byte(i)) || (v.byte(i) >= 'a' && v.byte(i) <= 'f')) { return .None } }
+    .Some(v.clone())
+}
+
+/// Shells known to take `-l -c` with a POSIX-style `exec` read their own login profiles first; any
+/// other (csh, pwsh, ...) gets a plain `sh -l`.
+pub fn login_shell_args(args: str = "") -> Vec<str> {
+    let rest = if args.is_empty() { "" } else { " -- $args" }
+    ["sh", "-c", shell_quote("case \"$${SHELL##*/}\" in bash|zsh|ksh|fish|nu) exec \"$$SHELL\" -l -c \"exec sh -s$rest\" ;; *) exec sh -l -s$rest ;; esac")]
+}

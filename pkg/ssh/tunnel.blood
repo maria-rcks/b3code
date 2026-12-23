@@ -1,0 +1,439 @@
+/// Environments on other machines (`SshEnvironmentManager` in `tunnel.ts`): one port forward per
+/// target, checked and reused while it works, with the remote server behind it.
+///
+/// Every call blocks its thread for as long as ssh takes. One lock per target keeps a reconnect from
+/// reusing a server while its stop is pending.
+///
+/// Covers [[Install]], [[Install.Of]], [[Environments]], [[Environments.Live]], [[EnsureOptions]].
+namespace ssh
+
+/// What the app that owns the environments decides.
+pub shareable service Install {
+    /// How a remote gets `t3`.
+    fn runner() -> RunnerOptions
+    /// 32 hex digits naming this install across edits of a connection; `.None` when unknown.
+    fn launcher_id() -> Option<str>
+}
+
+pub layer Install.Of(move runner_options: RunnerOptions, move launcher: Option<str>): Install {
+    fn runner() -> RunnerOptions { runner_options.clone() }
+    fn launcher_id() -> Option<str> { launcher.clone() }
+}
+
+@derive(Copy)
+pub struct EnsureOptions {
+    pub issue_pairing_token: bool = false,
+    /// Returns a claim: the caller settles it with `finish_claim`, and a tunnel nobody retains closes.
+    pub claim_tunnel: bool = false,
+}
+
+pub shareable service Environments {
+    fn ensure(t: Target, o: EnsureOptions) -> contracts.DesktopSshEnvironmentBootstrapSchema fails { Error }
+    fn finish_claim(claim: str, retain: bool)
+    /// Closes the forward and stops the remote server if this install started it.
+    fn disconnect(t: Target) fails { Error }
+    fn close_all()
+}
+
+const READY_TIMEOUT_MS: u64 = 20_000
+const READY_INTERVAL_MS: u64 = 100
+/// A probe through the forward pays several round trips: about 4 s on a 1 s link.
+const TUNNEL_PROBE_TIMEOUT_MS: u64 = 5_000
+/// ssh binds the forward only once it is connected, after `ConnectTimeout` for each dead address.
+const TUNNEL_CONNECT_TIMEOUT_MS: u64 = 90_000
+
+priv struct Tunnel {
+    id: u64,
+    key: str,
+    target: Target,
+    remote_port: u64,
+    kind: Option<ServerKind>,
+    local_port: u16,
+    child: u64,
+    /// Set when the forward belongs to the user's ControlMaster, which keeps it after the client that
+    /// asked for it exits.
+    control_path: Option<str>,
+}
+
+priv struct Pending { claims: Vec<str>, retained: bool }
+
+priv struct State {
+    next: u64,
+    tunnels: Map<str, Tunnel>,
+    /// Claim to tunnel key and id.
+    claims: Map<str, (str, u64)>,
+    pending: Map<u64, Pending>,
+    /// Passwords that worked or are being tried, by target. Memory only.
+    secrets: Map<str, str>,
+    busy: Set<str>,
+}
+
+priv fn nothing() -> Shared<Mutex<State>> {
+    std.sync.Shared.new_mutex<State>(State { next: 1, tunnels: Map.new(), claims: Map.new(), pending: Map.new(), secrets: Map.new(), busy: Set.new() })
+}
+
+pub layer Environments.Live: Environments needs { Runner, Askpass, PasswordPrompt, Link, Install, std.Log, std.sys.Clock, std.sys.Random } {
+    let st: Shared<Mutex<State>> = nothing()
+    defer close_tunnels(st)
+
+    fn ensure(t: Target, o: EnsureOptions) -> contracts.DesktopSshEnvironmentBootstrapSchema fails { Error } { ensure_environment(st, t, o)? }
+    fn finish_claim(claim: str, retain: bool) { settle_named(st, claim, retain) }
+    fn disconnect(t: Target) fails { Error } { disconnect_environment(st, t)? }
+    fn close_all() { close_tunnels(st) }
+}
+
+priv fn lock(st: Shared<Mutex<State>>, key: str) needs { std.sys.Clock } {
+    while !std.sync.Shared.with_mutex(st, { mut s => s.busy.insert(key.clone()) }) { std.sys.Clock.sleep(std.time.millis(20)) }
+}
+
+priv fn unlock(st: Shared<Mutex<State>>, key: str) { std.sync.Shared.with_mutex(st, { mut s => { let _ = s.busy.remove(key) } }) }
+
+priv fn current(st: Shared<Mutex<State>>, key: str) -> Option<Tunnel> { std.sync.Shared.with_mutex(st, { mut s => s.tunnels.lookup(key) }) }
+
+/// Takes the tunnel off the books if it is still the one there.
+priv fn forget(st: Shared<Mutex<State>>, t: Tunnel) -> bool {
+    std.sync.Shared.with_mutex(st, { mut s =>
+        let same = match s.tunnels.get_view(t.key) { .Some(found) => found.id == t.id, .None => false }
+        if same { let _ = s.tunnels.remove(t.key) }
+        same
+    })
+}
+
+priv fn drop_claims(st: Shared<Mutex<State>>, id: u64) {
+    std.sync.Shared.with_mutex(st, { mut s =>
+        if s.pending.remove(id) is .Some(p) { for c in p.claims { let _ = s.claims.remove(c) } }
+    })
+}
+
+/// Ends the forward. With `stop_server`, and only while it is still on the books, the remote server
+/// goes too.
+priv fn close_tunnel(st: Shared<Mutex<State>>, t: Tunnel, stop_server: bool) needs { Runner, Askpass, Install, std.Log } {
+    drop_claims(st, t.id)
+    let listed = forget(st, t)
+    Runner.stop(t.child)
+    if listed && stop_server {
+        let auth: Auth = match secret_of(st, t.key) {
+            .Some(s) => Auth { secret: .Some(s), batch: .Some(false), interactive: true }
+            .None => Auth { batch: .Some(true) }
+        }
+        let _ = try stop_remote(t.target, auth, Install.launcher_id())
+    }
+    if t.control_path is .Some(path) { cancel_forward(t.target, path, t.local_port, t.remote_port) }
+    std.Log.info("ssh.tunnel.close.succeeded", [std.log.Field.Str("alias", t.target.alias), std.log.Field.Uint("localPort", t.local_port.to_u64())])
+}
+
+priv fn close_tunnels(st: Shared<Mutex<State>>) needs { Runner, Askpass, Install, std.Log } {
+    let open = std.sync.Shared.with_mutex(st, { mut s => s.tunnels.values() })
+    for t in open { close_tunnel(st, t, true) }
+}
+
+priv fn secret_of(st: Shared<Mutex<State>>, key: str) -> Option<str> { std.sync.Shared.with_mutex(st, { mut s => s.secrets.lookup(key) }) }
+
+/// The master's own `GatewayPorts` would otherwise decide the address it binds.
+priv fn master_forward(local_port: u16, remote_port: u64) -> str { "127.0.0.1:$local_port:127.0.0.1:$remote_port" }
+
+priv fn cancel_forward(t: Target, path: str, local_port: u16, remote_port: u64) needs { Runner, Askpass, std.Log } {
+    let args = control_master_args(path)
+    for a in ["-O", "cancel", "-L", master_forward(local_port, remote_port)] { args.push(a.clone()) }
+    let _ = try run_command(t, RunOptions { pre_host_args: args })
+}
+
+/// Settles one claim. The last one settled closes a tunnel nobody asked to keep, without dialing the
+/// alias again: it may name another machine by now.
+priv fn settle(st: Shared<Mutex<State>>, key: str, id: u64, claim: str, retain: bool) needs { Runner, Askpass, Install, std.Log } {
+    let abandoned = std.sync.Shared.with_mutex(st, { mut s => settle_locked(mut s, id, claim, retain) })
+    if !abandoned { return }
+    let .Some(t) = current(st, key) else { return }
+    if t.id == id && forget(st, t) { close_tunnel(st, t, false) }
+}
+
+priv fn settle_locked(mut s: State, id: u64, claim: str, retain: bool) -> bool {
+    let .Some(p) = s.pending.lookup(id) else { return false }
+    if !p.claims.contains(claim) { return false }
+    let _ = s.claims.remove(claim)
+    let left = [c.clone() for c in p.claims if c != claim]
+    let retained = p.retained || retain
+    if !left.is_empty() {
+        s.pending.insert(id, Pending { claims: left, retained })
+        return false
+    }
+    let _ = s.pending.remove(id)
+    !retained
+}
+
+priv fn settle_named(st: Shared<Mutex<State>>, claim: str, retain: bool) needs { Runner, Askpass, Install, std.Log, std.sys.Clock } {
+    let .Some(at) = std.sync.Shared.with_mutex(st, { mut s => s.claims.lookup(claim) }) else { return }
+    lock(st, at.0)
+    defer unlock(st, at.0)
+    settle(st, at.0, at.1, claim, retain)
+}
+
+priv fn ask_password(t: Target, attempt: u64) -> str needs { PasswordPrompt } fails { Error } {
+    let spec = host_spec(t)?
+    let alias = t.alias.trim()
+    let answer = PasswordPrompt.request(PasswordRequest {
+        attempt,
+        destination: if alias.is_empty() { t.hostname.trim() } else { alias },
+        username: t.username.clone(),
+        prompt: "Enter the SSH password or verification code for $spec.",
+    })?
+    answer ?? fail .PasswordPrompt { message: "SSH authentication cancelled for $spec." }
+}
+
+/// Runs `op` without a password first, then with one the person gives, at most twice.
+priv fn with_auth<T>(st: Shared<Mutex<State>>, key: str, t: Target, op: Auth -> Result<T, Error> from { op }) -> T needs { PasswordPrompt, std.Log } fails { Error } {
+    let secret = secret_of(st, key)
+    let prompts: u64 = 0
+    loop {
+        let ask = PasswordPrompt.available()
+        let auth: Auth = match secret {
+            .Some(s) => Auth { secret: .Some(s.clone()), batch: .Some(false), interactive: true }
+            .None => Auth { batch: .Some(ask), interactive: !ask }
+        }
+        match move op(auth) {
+            .Ok(v) => return v
+            .Err(e) => {
+                let why = e.message()
+                if !is_auth_failure(why) { fail e }
+                std.Log.warn("ssh.auth.failed", [std.log.Field.Str("alias", t.alias), std.log.Field.Uint("promptCount", prompts)])
+                if !ask { fail e }
+                if secret.is_some() { std.sync.Shared.with_mutex(st, { mut s => { let _ = s.secrets.remove(key) } }) }
+                if prompts >= 2 || is_agent_signing_failure(why) { fail e }
+                prompts += 1
+                let given = ask_password(t, prompts)?
+                std.sync.Shared.with_mutex(st, { mut s => { let _ = s.secrets.insert(key.clone(), given.clone()) } })
+                secret = .Some(given)
+            }
+        }
+    }
+}
+
+priv struct Ready { failure: Option<Error>, answered: bool }
+
+/// Asks `url` until it answers with a 2xx. `answered` tells a far end that refuses or replies from one
+/// that is only slow. Stops early once `gone()`.
+priv fn wait_ready(url: str, timeout_ms: u64, gone: () -> bool) -> Ready needs { Link, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let answered = false
+    let tries: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        let left: u64 = if now >= deadline { 0 } else { (deadline - now) / 1_000_000 }
+        if left == 0 { return Ready { failure: .Some(.Readiness { message: "Timed out waiting ${timeout_ms}ms for backend readiness at $url." }), answered } }
+        let got = Link.get(url, std.num.min(TUNNEL_PROBE_TIMEOUT_MS, left))
+        let failure: str = match got {
+            .Status(s) if s >= 200 && s < 300 => return Ready { failure: .None, answered: true }
+            .TimedOut => "Backend readiness probe exceeded ${TUNNEL_PROBE_TIMEOUT_MS}ms at $url."
+            _ => {
+                answered = true
+                "Backend readiness probe failed at $url."
+            }
+        }
+        if tries * READY_INTERVAL_MS >= timeout_ms || gone() { return Ready { failure: .Some(.Readiness { message: failure }), answered } }
+        tries += 1
+        std.sys.Clock.sleep(std.time.millis(READY_INTERVAL_MS.to_i64()))
+    }
+}
+
+/// `.None` while the tunnel's ssh runs; otherwise why it ended.
+priv fn exit_failure(child: u64, t: Target, args: Vec<str>) -> Option<Error> needs { Runner } {
+    let .Some(c) = Runner.child(child) else { return .Some(.Readiness { message: "The SSH tunnel process exited." }) }
+    let .Some(ended) = c.ended else { return .None }
+    match ended {
+        .Code(code) => .Some(.Command {
+            message: plain_message(c.stderr, "", "SSH tunnel exited unexpectedly for ${t.alias} (exit $code)."),
+            command: full_command(args),
+            exit_code: .Some(code),
+            stderr: c.stderr,
+            stdout: .None,
+        })
+        _ => .Some(.Command { message: "Failed to monitor SSH tunnel for ${t.alias}.", command: full_command(args), exit_code: .None, stderr: "", stdout: .None })
+    }
+}
+
+priv fn base_url(local_port: u16) -> str { "http://127.0.0.1:$local_port/" }
+
+priv fn direct_args(t: Target, spec: str, auth: Auth, local_port: u16, remote_port: u64) -> Vec<str> {
+    let args = base_args(t, auth.batch ?? false)
+    for a in [
+        "-o", "ExitOnForwardFailure=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no",
+        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-n", "-N", "-L", "$local_port:127.0.0.1:$remote_port", "--", spec.clone(),
+    ] { args.push(a.clone()) }
+    args
+}
+
+/// A client of a master with `-N` exits once the master has the forward, so this one holds a session
+/// open on its input: a process whose end means the tunnel is gone.
+priv fn master_args(t: Target, spec: str, path: str, local_port: u16, remote_port: u64) -> Vec<str> {
+    let args = base_args(t, true)
+    for a in control_master_args(path) { args.push(a.clone()) }
+    for a in [
+        "-o", "ExitOnForwardFailure=yes", "-o", "ControlMaster=no", "-T", "-L", master_forward(local_port, remote_port), "--", spec.clone(), "sh -c 'exec cat >/dev/null'",
+    ] { args.push(a.clone()) }
+    args
+}
+
+/// Starts the forward and waits until the server behind it answers. A failure ends its ssh.
+priv fn start_forward(t: Target, auth: Auth, local_port: u16, remote_port: u64, control_path: Option<str>) -> u64 needs { Runner, Askpass, Link, std.Log, std.sys.Clock } fails { Error } {
+    let spec = host_spec(t)?
+    let env = Askpass.env(auth)?
+    let args = match control_path { .Some(p) => master_args(t, spec, p, local_port, remote_port), .None => direct_args(t, spec, auth, local_port, remote_port) }
+    let child: u64 = Runner.open(args, env, control_path.is_some()) catch {
+        core.SpawnFailed { message, .. } => fail .Command { message: message.clone(), command: full_command(args), exit_code: .None, stderr: "", stdout: .None }
+    }
+    let .Some(e) = await_forward(t, child, args, local_port) else {
+        std.Log.info("ssh.tunnel.ready", [std.log.Field.Str("alias", t.alias), std.log.Field.Uint("localPort", local_port.to_u64()), std.log.Field.Uint("remotePort", remote_port)])
+        return child
+    }
+    let running = match Runner.child(child) { .Some(c) => c.ended.is_none(), .None => false }
+    let why = e.message()
+    let remote_log = (try read_log_tail(t, auth)).ok() ?? ""
+    std.Log.warn("ssh.tunnel.ready.failed", [
+        std.log.Field.Str("alias", t.alias), std.log.Field.Uint("localPort", local_port.to_u64()), std.log.Field.Uint("remotePort", remote_port),
+        std.log.Field.Bool("processRunning", running), std.log.Field.Str("cause", why), std.log.Field.Str("remoteLogTail", remote_log),
+    ])
+    Runner.stop(child)
+    fail e
+}
+
+priv fn await_forward(t: Target, child: u64, args: Vec<str>, local_port: u16) -> Option<Error> needs { Runner, Link, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + TUNNEL_CONNECT_TIMEOUT_MS * 1_000_000
+    while !Link.listening(local_port) {
+        if exit_failure(child, t, args) is .Some(e) { return .Some(e.clone()) }
+        if std.sys.Clock.now() >= deadline || std.tasks.scope_cancelled() {
+            return .Some(.Readiness { message: "SSH connection to ${t.alias} did not come up within ${TUNNEL_CONNECT_TIMEOUT_MS}ms." })
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    let ready = wait_ready(base_url(local_port), READY_TIMEOUT_MS, { => exit_failure(child, t, args).is_some() })
+    let .Some(e) = ready.failure else { return .None }
+    // When ssh died, its own words explain more than the probe's.
+    .Some(exit_failure(child, t, args) ?? e.clone())
+}
+
+/// A fresh login cannot answer a second factor such as Duo, but the user's signed-in ControlMaster
+/// already has. Without one, the failure goes on to the password prompt.
+priv fn forward_either_way(t: Target, auth: Auth, local_port: u16, remote_port: u64) -> (u64, Option<str>) needs { Runner, Askpass, Link, std.Log, std.sys.Clock } fails { Error } {
+    let direct = try start_forward(t, auth, local_port, remote_port, .None)
+    match direct {
+        .Ok(child) => (child, .None)
+        .Err(e) => {
+            if !is_auth_failure(e.message()) { fail e.clone() }
+            let .Some(path) = find_live_control_path(t) else { fail e.clone() }
+            match (try start_forward(t, auth, local_port, remote_port, .Some(path.clone()))) {
+                .Ok(child) => (child, .Some(path))
+                .Err(second) => {
+                    cancel_forward(t, path, local_port, remote_port)
+                    fail second.clone()
+                }
+            }
+        }
+    }
+}
+
+priv fn create_tunnel(st: Shared<Mutex<State>>, key: str, t: Target, runner: RunnerOptions) -> Tunnel needs { Runner, Askpass, PasswordPrompt, Link, Install, std.Log, std.sys.Clock } fails { Error } {
+    let launcher = Install.launcher_id()
+    let launched = with_auth<Launched>(st, key, t, { auth => try launch_or_reuse(t, auth, runner, launcher) })?
+    let local_port = Link.reserve_port()?
+    let (child, control_path) = with_auth<(u64, Option<str>)>(st, key, t, { auth => try forward_either_way(t, auth, local_port, launched.remote_port) })?
+    std.sync.Shared.with_mutex(st, { mut s =>
+        let made = Tunnel { id: s.next, key: key.clone(), target: t.clone(), remote_port: launched.remote_port, kind: launched.kind, local_port, child, control_path: control_path.clone() }
+        s.next += 1
+        let _ = s.tunnels.insert(key.clone(), made.clone())
+        made
+    })
+}
+
+/// The tunnel there is, when it still leads to its server.
+priv fn ensure_tunnel(st: Shared<Mutex<State>>, key: str, t: Target, runner: RunnerOptions) -> Tunnel needs { Runner, Askpass, PasswordPrompt, Link, Install, std.Log, std.sys.Clock } fails { Error } {
+    if current(st, key) is .Some(found) {
+        // Once ssh exits its local port is free and another account may listen there, so whatever
+        // answers on it then is never asked or reused.
+        let running = match Runner.child(found.child) { .Some(c) => c.ended.is_none(), .None => false }
+        if running {
+            let ready = wait_ready(base_url(found.local_port), TUNNEL_PROBE_TIMEOUT_MS, { => false })
+            if ready.failure.is_none() { return found.clone() }
+            // ssh closes the connection when nothing listens remotely, so a forward that is up but got
+            // no answer leads to a live server that is only slow.
+            if !ready.answered && Link.listening(found.local_port) {
+                std.Log.warn("ssh.environment.tunnel.existing.slow", [std.log.Field.Str("alias", t.alias)])
+                return found.clone()
+            }
+        }
+        std.Log.warn("ssh.environment.tunnel.existing.stale", [std.log.Field.Str("alias", t.alias)])
+        // Only the forward is stale: the remote server stays.
+        close_tunnel(st, found, false)
+    }
+    create_tunnel(st, key, t, runner)?
+}
+
+/// `ssh -G`'s answer, under what the caller asked for by name.
+priv fn resolved(t: Target) -> Target needs { Runner, Askpass, std.Log } fails { Error } {
+    let base = resolve_target(if t.alias.is_empty() { t.hostname } else { t.alias })?
+    Target { alias: base.alias.clone(), hostname: base.hostname.clone(), username: if t.username.is_some() { t.username.clone() } else { base.username.clone() }, port: if t.port.is_some() { t.port } else { base.port } }
+}
+
+priv fn claim_tunnel(st: Shared<Mutex<State>>, entry: Tunnel, reused: bool, wanted: bool) -> Option<str> needs { std.sys.Random } {
+    let claim: Option<str> = if wanted { .Some(core.uuid()) } else { .None }
+    std.sync.Shared.with_mutex(st, { mut s =>
+        let had = s.pending.lookup(entry.id)
+        match claim {
+            .Some(c) => {
+                let p = had ?? Pending { claims: [], retained: reused }
+                let claims = p.claims.clone()
+                claims.push(c.clone())
+                s.pending.insert(entry.id, Pending { claims, retained: p.retained })
+                s.claims.insert(c.clone(), (entry.key.clone(), entry.id))
+            }
+            .None => if had is .Some(p) { s.pending.insert(entry.id, Pending { claims: p.claims.clone(), retained: true }) }
+        }
+    })
+    claim
+}
+
+priv fn ensure_environment(st: Shared<Mutex<State>>, asked: Target, o: EnsureOptions) -> contracts.DesktopSshEnvironmentBootstrapSchema needs { Runner, Askpass, PasswordPrompt, Link, Install, std.Log, std.sys.Clock, std.sys.Random } fails { Error } {
+    let t = resolved(asked)?
+    let key = connection_key(t)
+    let runner = Install.runner()
+    lock(st, key)
+    defer unlock(st, key)
+    let before: u64 = match current(st, key) { .Some(p) => p.id, .None => 0 }
+    let entry = ensure_tunnel(st, key, t, runner)?
+    let claim = claim_tunnel(st, entry, entry.id == before, o.claim_tunnel)
+    let pairing: Option<str> = .None
+    if o.issue_pairing_token {
+        let issued = try with_auth<str>(st, key, entry.target, { auth => try issue_pairing_token(entry.target, auth, runner) })
+        match issued {
+            .Ok(token) => pairing = .Some(token.clone())
+            .Err(e) => {
+                if claim is .Some(c) { settle(st, key, entry.id, c, false) }
+                fail e.clone()
+            }
+        }
+    }
+    // Callers save this target; the port `ssh -G` found would pin the alias's present one.
+    contracts.DesktopSshEnvironmentBootstrapSchema {
+        target: (Target { port: asked.port, ..entry.target.clone() }).wire(),
+        http_base_url: base_url(entry.local_port),
+        ws_base_url: "ws://127.0.0.1:${entry.local_port}/",
+        pairing_token: pairing,
+        tunnel_claim: claim,
+        remote_port: .Some(entry.remote_port.to_f64()),
+        remote_server_kind: match entry.kind { .Some(.External) => .Some(.External), .Some(.Managed) => .Some(.Managed), .None => .None },
+    }
+}
+
+priv fn disconnect_environment(st: Shared<Mutex<State>>, asked: Target) needs { Runner, Askpass, PasswordPrompt, Install, std.Log, std.sys.Clock } fails { Error } {
+    let t = resolved(asked)?
+    let key = connection_key(t)
+    lock(st, key)
+    defer unlock(st, key)
+    // Closed without its own remote stop, so that the stop's failure below reaches the caller.
+    if current(st, key) is .Some(found) { close_tunnel(st, found, false) }
+    let launcher = Install.launcher_id()
+    let _ = with_auth<bool>(st, key, t, { auth => stopped(t, auth, launcher) })?
+}
+
+priv fn stopped(t: Target, auth: Auth, launcher: Option<str>) -> Result<bool, Error> needs { Runner, Askpass, std.Log } {
+    match (try stop_remote(t, auth, launcher)) { .Ok(_) => .Ok(true), .Err(e) => .Err(e.clone()) }
+}
