@@ -94,6 +94,7 @@ export async function serve(side, argv, options = {}) {
 export function normalize(text) {
   return text
     .replace(/\/side-[ab]\//g, "/side/")
+    .replace(/\bpid \d+\b/g, "pid <pid>")
     .replace(/(:|%3A)49\d\d\b/g, "$1<port>")
     .replace(/^\[\d\d:\d\d:\d\d\.\d{3}\] ([A-Z]+) \(#\d+\)/gm, "[time] $1")
     .replace(/^ +at .*\n/gm, (line) => (/^ {2}at \["/.test(line) ? line : ""))
