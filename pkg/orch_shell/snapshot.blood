@@ -1,0 +1,109 @@
+/// Whole reads of the shell, each inside one read transaction so rows, projects and sequence agree.
+///
+/// Covers [[Failure]], [[Snapshot]], [[load_snapshot]], [[shells_json]], [[SCHEMA_VERSION]],
+/// [[can_resume]].
+namespace orch_shell
+
+/// `ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION`.
+pub const SCHEMA_VERSION: i64 = 2
+
+/// A shell read that failed: the database, or a stored row this build cannot read.
+@derive(Eq, Show)
+pub struct Failure { pub reason: str }
+
+priv fn sql_failure(e: db.SqlError) -> Failure { Failure { reason: "SQLite error ${e.code}: ${e.message}" } }
+priv fn row_failure(e: contracts.DecodeError) -> Failure { Failure { reason: "Expected ${e.expected} at byte ${e.at}" } }
+
+/// Runs `f` in one read snapshot of a pooled connection.
+pub fn reading<R>(f: (mut db.Db) -> R from { f } fails E) -> R needs { store.Store, std.sys.Fs } fails { db.SqlError, E } {
+    let d = store.Store.checkout(false)
+    defer store.Store.checkin(false, move d)
+    db.begin(mut d)?
+    defer end_snapshot(mut d)
+    f(mut d)?
+}
+
+priv fn end_snapshot(mut d: db.Db) needs { std.sys.Fs } { let _ = try db.rollback(mut d) }
+
+/// The rows of one snapshot, before anything is decoded.
+priv struct Parts { index: Option<Vec<Entry>>, kept: Facts, shells: ShellRows, projects: db.Rows, sequence: i64 }
+
+priv fn read_parts(mut d: db.Db, o: Options) -> Parts needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let trims = o.omit_idle_subagents || o.omit_older_settled
+    let index: Option<Vec<Entry>> = if trims { .Some(read_index(mut d)?) } else { .None }
+    let kept = if index is .Some(e) { facts(e) } else { facts([]) }
+    let pick: Pick = if index is .Some(e) { .ActiveIds(kept_ids(e, kept, o)) } else { .Active }
+    Parts { shells: read_shell_rows(mut d, pick)?, projects: project_rows(mut d, .All)?, sequence: orch_read.latest_application_sequence(mut d)?, index: move index, kept: move kept }
+}
+
+/// A subscriber's active shell.
+pub struct Snapshot {
+    pub shell: contracts.OrchestrationV2ShellSnapshot,
+    /// Project folders whose repository is known.
+    pub resolved: Vec<str>,
+    /// Every active subagent, sent or not.
+    pub subagents: Set<str>,
+}
+
+/// `loadSubscriberShellSnapshot`.
+pub fn load_snapshot(o: Options) -> Snapshot needs { store.Store, Identities, std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let parts = try { reading { mut d => read_parts(mut d, o)? }? } catch { e => fail sql_failure(e) }
+    try { finish_snapshot(move parts, o)? } catch { db.SqlError { code, message } => fail sql_failure(db.SqlError { code, message }), contracts.DecodeError { at, expected } => fail row_failure(contracts.DecodeError { at, expected }) }
+}
+
+priv fn finish_snapshot(move parts: Parts, o: Options) -> Snapshot needs { Identities, std.sys.Clock } fails { db.SqlError, contracts.DecodeError } {
+    let shells = parts.shells.shells()?
+    let projects = project_shells(parts.projects)?
+    let f = if parts.index.is_some() { move parts.kept } else { shell_facts(shells) }
+    let older_settled = trim(mut shells, f, o, core.now_ms(), parts.sequence)
+    let resolved = enrich(mut projects)
+    Snapshot {
+        shell: contracts.OrchestrationV2ShellSnapshot { schema_version: SCHEMA_VERSION, snapshot_sequence: parts.sequence, threads: move shells, archived_threads: [], projects: move projects, older_settled },
+        resolved,
+        subagents: f.subagents.clone(),
+    }
+}
+
+priv fn shell_facts(shells: [contracts.OrchestrationV2ThreadShell]) -> Facts {
+    let entries: Vec<Entry> = Vec.with_capacity(shells.len())
+    for s in shells { entries.push(entry_of(s)) }
+    facts(entries)
+}
+
+/// Shells of a pick, with the application sequence of the same moment.
+pub struct Listing { pub sequence: i64, pub shells: Vec<contracts.OrchestrationV2ThreadShell> }
+
+priv fn read_listing(mut d: db.Db, pick: Pick) -> (ShellRows, i64) needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    (read_shell_rows(mut d, pick)?, orch_read.latest_application_sequence(mut d)?)
+}
+
+priv fn decode_shells(rows: ShellRows) -> Vec<contracts.OrchestrationV2ThreadShell> fails { Failure } {
+    try { rows.shells()? } catch { db.SqlError { code, message } => fail sql_failure(db.SqlError { code, message }), contracts.DecodeError { at, expected } => fail row_failure(contracts.DecodeError { at, expected }) }
+}
+
+pub fn list_shells(pick: Pick) -> Listing needs { store.Store, std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let (rows, sequence) = try { reading { mut d => read_listing(mut d, pick)? }? } catch { e => fail sql_failure(e) }
+    Listing { sequence, shells: decode_shells(rows)? }
+}
+
+/// Active threads' shells as wire JSON, by thread id, for a caller already inside a read
+/// transaction. Archived, deleted and unknown ids are left out.
+pub fn shells_json(mut d: db.Db, ids: Vec<str>) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError, contracts.DecodeError } {
+    if ids.is_empty() { return [] }
+    let shells = read_shell_rows(mut d, .ActiveIds(ids.clone()))?.shells()?
+    [(s.id.value.clone(), contracts.encode(s)) for s in shells]
+}
+
+/// Replaying costs a shell read per changed thread; past this gap one snapshot is cheaper.
+priv const RESUME_MAX_GAP: i64 = 1_000
+priv const REPLAY_BUDGET_BYTES: i64 = 8_388_608
+
+/// `canResumeShellFrom`: whether the events after a client's cursor can be replayed. The socket and
+/// the HTTP route ask the same question, so a client told to resume is not refused.
+pub fn can_resume(mut d: db.Db, after: i64, head: i64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    // A cursor at the head missed nothing, even where pruning has passed the head.
+    if after == head { return true }
+    if after > head || head - after > RESUME_MAX_GAP { return false }
+    if after < orch_read.pruned_through(mut d)? { return false }
+    orch_read.replay_stats(mut d, after, head)?.bytes <= REPLAY_BUDGET_BYTES
+}

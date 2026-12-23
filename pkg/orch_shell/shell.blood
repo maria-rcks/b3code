@@ -1,0 +1,358 @@
+/// One thread's shell: `shellThreadStateFromRow`, `visibleItemCountForShell` and `shellFromState` in
+/// `ProjectionStore.ts`.
+///
+/// Covers [[ShellRows.shells]].
+namespace orch_shell
+
+/// The run a shell presents as the latest one.
+priv struct Latest {
+    run_id: Option<str>,
+    status: contracts.OrchestrationV2ShellThreadStatus,
+    requested_at: Option<contracts.DateTime>,
+    started_at: Option<contracts.DateTime>,
+    completed_at: Option<contracts.DateTime>,
+    stop_requested: bool,
+    background_wake: bool,
+}
+
+/// What a fork needs to know about the thread it came from.
+priv struct Origin {
+    id: str,
+    /// The thread and run its visible history starts in.
+    source: Option<(str, str)>,
+    created_at: i64,
+    imported: bool,
+    items: i64,
+    runless: i64,
+    inherited: Option<Set<str>>,
+}
+
+priv fn status_of(s: str) -> contracts.OrchestrationV2ShellThreadStatus {
+    match s {
+        "preparing" => .Preparing
+        "queued" => .Queued
+        "starting" => .Starting
+        "running" => .Running
+        "waiting" => .Waiting
+        "completed" => .Completed
+        "interrupted" => .Interrupted
+        "cancelled" => .Cancelled
+        "rolled_back" => .RolledBack
+        _ => .Failed
+    }
+}
+
+priv fn time(rows: db.Rows, row: u64, col: u64) -> Option<contracts.DateTime> fails { db.SqlError } {
+    if rows.is_null(row, col) { return .None }
+    .Some(contracts.DateTime { epoch_ms: ms(rows, row, col)? })
+}
+
+priv fn failure_of(payload: str) -> Option<contracts.OrchestrationV2ProviderFailure> fails { contracts.DecodeError } {
+    let item: contracts.OrchestrationV2TurnItemJson = contracts.decode(payload)?
+    if item is .Error(v) { .Some(v.failure.clone()) } else { .None }
+}
+
+/// `threadErrorSummary`: the session's own error wins, and only a failure with the same text
+/// explains it.
+priv fn explains(failure: Option<contracts.OrchestrationV2ProviderFailure>, session_error: Option<str>) -> bool {
+    let .Some(f) = failure else { return false }
+    if session_error is .Some(e) { e == f.message } else { true }
+}
+
+priv struct Card { id: str, asked: bool, created_at: i64, updated_at: i64 }
+
+priv fn read_card(payload: str) -> Card fails { contracts.DecodeError } {
+    let item: contracts.OrchestrationV2TurnItemJson = contracts.decode(payload)?
+    match item {
+        .SecretRequest(v) => Card { id: v.id.value.clone(), asked: v.node_id.is_some(), created_at: (v.started_at ?? v.updated_at).epoch_ms, updated_at: v.updated_at.epoch_ms }
+        .LinkRequest(v) => Card { id: v.id.value.clone(), asked: v.node_id.is_some(), created_at: (v.started_at ?? v.updated_at).epoch_ms, updated_at: v.updated_at.epoch_ms }
+        _ => fail contracts.DecodeError { at: 0, expected: "a waiting card" }
+    }
+}
+
+/// The request a thread waits on: a runtime request, or a card only the user can answer that was
+/// asked at least as late as the question it would replace.
+priv fn pending_request(rows: db.Rows, row: u64, authored_at: Option<contracts.DateTime>) -> Option<contracts.OrchestrationV2PendingRuntimeRequestSummary> fails { contracts.DecodeError } {
+    let pending: Option<contracts.OrchestrationV2PendingRuntimeRequestSummary> = .None
+    if !rows.is_null(row, C_REQUEST) {
+        let r: contracts.OrchestrationV2RuntimeRequestJson = contracts.decode(rows.text_view(row, C_REQUEST))?
+        pending = .Some(contracts.OrchestrationV2PendingRuntimeRequestSummary { id: r.id.clone(), kind: r.kind, created_at: r.created_at, blocking: .Some(!(r.response_capability is .Message(_))) })
+    }
+    let card: Option<Card> = if rows.is_null(row, C_SECRET) { .None } else { .Some(read_card(rows.text_view(row, C_SECRET))?) }
+    if !rows.is_null(row, C_LINK) {
+        let link = read_card(rows.text_view(row, C_LINK))?
+        // `linkCardStillAsks`: writing in the thread moves past the card.
+        let asks = if authored_at is .Some(at) { at.epoch_ms <= link.created_at } else { true }
+        let newer = if card is .Some(c) { link.updated_at > c.updated_at } else { true }
+        if asks && newer { card = .Some(move link) }
+    }
+    if card is .Some(c) && c.asked {
+        let wins = if pending is .Some(p) { p.kind is .UserInput && c.created_at >= p.created_at.epoch_ms } else { true }
+        if wins {
+            return .Some(contracts.OrchestrationV2PendingRuntimeRequestSummary { id: contracts.RuntimeRequestId { value: c.id.clone() }, kind: .UserInput, created_at: contracts.DateTime { epoch_ms: c.created_at }, blocking: .Some(true), user_only: .Some(true) })
+        }
+    }
+    pending
+}
+
+priv fn columns(rows: db.Rows, row: u64) -> Latest fails { db.SqlError } {
+    Latest {
+        run_id: rows.opt_text(row, C_LATEST),
+        status: if rows.is_null(row, C_LATEST + 1) { .Idle } else { status_of(rows.text_view(row, C_LATEST + 1)) },
+        requested_at: time(rows, row, C_LATEST + 2)?,
+        started_at: time(rows, row, C_LATEST + 3)?,
+        completed_at: time(rows, row, C_LATEST + 4)?,
+        stop_requested: rows.int(row, C_LATEST + 5) == 1,
+        background_wake: rows.int(row, C_LATEST + 6) == 1,
+    }
+}
+
+/// `threadPullRequestsOf`: payloads from before link lists stored one link.
+priv fn links_of(t: contracts.OrchestrationV2AppThreadJson) -> Vec<contracts.ThreadPullRequestLink> {
+    if t.pull_requests is .Some(v) { return v.clone() }
+    let .Some(.Some(linked)) = t.linked_pull_request else { return [] }
+    let (host, repository) = legacy_key(linked)
+    [contracts.ThreadPullRequestLink { host, repository, number: linked.number, url: linked.url.clone(), source: .Manual, linked_at: "1970-01-01T00:00:00.000Z", snapshot: .None, stack: .None }]
+}
+
+/// The host is the URL's; the repository is the one stored beside it.
+priv fn legacy_key(linked: contracts.ThreadLinkedPullRequest) -> (str, str) {
+    let host: str = "unknown"
+    let at: u64 = linked.url.find("://") ?? 0
+    if at > 0 {
+        let rest: view str = linked.url[at + 3..linked.url.len()]
+        let end: u64 = rest.len()
+        for i in 0..rest.len() {
+            let c = rest.byte(i)
+            if c == '/' || c == '?' || c == '#' {
+                end = i
+                break
+            }
+        }
+        let authority: view str = rest[0..end]
+        let user: u64 = authority.find("@") ?? authority.len()
+        let named: view str = if user < authority.len() { authority[user + 1..authority.len()] } else { authority }
+        let port: u64 = named.find(":") ?? named.len()
+        if port > 0 { host = std.text.lower(named[0..port]) }
+    }
+    (host, std.text.lower(contracts.trim_js(linked.repository)))
+}
+
+/// Everything read for one thread, by thread id.
+priv struct Work {
+    threads: Map<str, Vec<ProviderThread>>,
+    items: Map<str, Vec<Item>>,
+}
+
+priv fn work_of(r: ShellRows) -> Work fails { contracts.DecodeError } {
+    let w = Work { threads: Map.new(), items: Map.new() }
+    for i in 0..r.provider_threads.len() {
+        let t = read_provider_thread(r.provider_threads.text_view(i, 1))?
+        let slot = w.threads.ensure(r.provider_threads.text(i, 0), [])
+        w.threads.push_at(slot, move t)
+    }
+    for rows in r.items {
+        for i in 0..rows.len() {
+            let item = read_item(rows.text_view(i, 1), rows.opt_text(i, 2))?
+            let slot = w.items.ensure(rows.text(i, 0), [])
+            w.items.push_at(slot, move item)
+        }
+    }
+    w
+}
+
+/// The shells of the picked threads, in shell order (`updatedAt`, then id).
+pub fn ShellRows.shells(r: ShellRows) -> Vec<contracts.OrchestrationV2ThreadShell> fails { db.SqlError, contracts.DecodeError } {
+    let w = work_of(r)?
+    let origins: Map<str, Origin> = Map.new()
+    let out: Vec<contracts.OrchestrationV2ThreadShell> = Vec.with_capacity(r.picked)
+    for n in 0..r.at.len() {
+        let (set, row) = r.at[n]
+        let shell = build(r, r.sets[set], row, w, mut origins)?
+        if n < r.picked { out.push(move shell) }
+    }
+    for i in 0..out.len() {
+        let visible = visible_items(r, origins, out[i].id.value, [])
+        out[i].visible_item_count = visible
+    }
+    out
+}
+
+/// `visibleItemCountForShell`: a fork shows its source's rows through the run it forked from.
+priv fn visible_items(r: ShellRows, origins: Map<str, Origin>, id: str, seen: Vec<str>) -> i64 {
+    let .Some(o) = origins.get_view(id) else { return 0 }
+    let .Some((source, run)) = o.source else { return o.items }
+    if seen.contains(id) { return o.items }
+    let .Some(from) = origins.get_view(source) else { return o.items }
+    let through = seen.clone()
+    through.push(id.clone())
+    let prefix = if from.source.is_some() { visible_items(r, origins, source, through) - from.items } else { 0 }
+    prefix + items_through_run(r, from, run, o) + 1 + o.items
+}
+
+priv fn items_through_run(r: ShellRows, from: Origin, run_id: str, fork: Origin) -> i64 {
+    let .Some(runs) = r.runs.get_view(from.id) else { return 0 }
+    let .Some(last) = runs.get_view(run_id) else { return 0 }
+    let count: i64 = if from.imported { from.runless } else { 0 }
+    let .Some(per_run) = r.run_counts.get_view(from.id) else { return count }
+    for i in 0..per_run.len() {
+        let c = per_run[i]
+        let .Some(run) = runs.get_view(c.0) else { continue }
+        if run.ordinal > last.ordinal { continue }
+        let inherited = if fork.inherited is .Some(ids) { ids.contains(c.0) } else { !(run.rolled_back_at is .Some(at) && at < fork.created_at) }
+        if inherited { count += c.1 }
+    }
+    count
+}
+
+priv fn build(r: ShellRows, rows: db.Rows, row: u64, w: Work, mut origins: Map<str, Origin>) -> contracts.OrchestrationV2ThreadShell fails { db.SqlError, contracts.DecodeError } {
+    let t: contracts.OrchestrationV2AppThreadJson = contracts.decode(rows.text_view(row, C_PAYLOAD))?
+    let id: str = t.id.value.clone()
+    let authored_at = time(rows, row, C_AUTHORED_AT)?
+    let request = pending_request(rows, row, authored_at)?
+    let session_error = rows.opt_text(row, C_LAST_ERROR)
+    let failure: Option<contracts.OrchestrationV2ProviderFailure> = if rows.is_null(row, C_FAILURE) { .None } else { failure_of(rows.text_view(row, C_FAILURE))? }
+    let latest = columns(rows, row)?
+    if !rows.is_null(row, C_BLOCKING) && !rows.is_null(row, C_BLOCKING_FAILURE) {
+        // A usage limit holds the queue, so the run it stopped presents, not the ones behind it.
+        let blocking: Option<contracts.OrchestrationV2ProviderFailure> = try { failure_of(rows.text_view(row, C_BLOCKING_FAILURE))? } catch { contracts.DecodeError { .. } => .None }
+        if explains(blocking, session_error) && blocking is .Some(f) && f.class is .UsageLimit {
+            failure = blocking.clone()
+            latest = Latest {
+                run_id: rows.opt_text(row, C_BLOCKING),
+                status: .Failed,
+                requested_at: time(rows, row, C_BLOCKING + 1)?,
+                started_at: time(rows, row, C_BLOCKING + 2)?,
+                completed_at: time(rows, row, C_BLOCKING + 3)?,
+                stop_requested: rows.int(row, C_BLOCKING + 4) == 1,
+                background_wake: rows.int(row, C_BLOCKING + 5) == 1,
+            }
+        }
+    }
+    let cause: Option<contracts.OrchestrationV2ProviderFailure> = if explains(failure, session_error) { failure.clone() } else { .None }
+    let links = links_of(t)
+    let none_threads: Vec<ProviderThread> = []
+    let none_items: Vec<Item> = []
+    let threads: [ProviderThread] = if w.threads.get_view(id) is .Some(v) { v.view_of() } else { none_threads.view_of() }
+    let items: [Item] = if w.items.get_view(id) is .Some(v) { v.view_of() } else { none_items.view_of() }
+    let provider: Option<str> = if t.active_provider_thread_id is .Some(p) { .Some(p.value.clone()) } else { .None }
+    let active_run = rows.opt_text(row, C_ACTIVE)
+    let running: bool = rows.text_view(row, C_ACTIVE_STATUS) == "running"
+    let blocked: bool = running && active_run is .Some(run) && blocked_on_wait(run, items)
+    let tasks = pending_work(if latest.run_id.is_none() || latest.status is .Idle { .None } else { .Some(latest.status) }, active_run.is_some(), provider, threads, items, links)
+    let goal: Option<contracts.OrchestrationV2ProviderGoal> = .None
+    if provider is .Some(p) {
+        for v in threads {
+            if v.id == p {
+                goal = v.goal.clone()
+                break
+            }
+        }
+    }
+    let counts: (i64, i64) = if r.counts.get_view(rows.text_view(row, C_THREAD)) is .Some(c) { (c.items, c.runless) } else { (0, 0) }
+    let side_chat = t.lineage.side_chat == .Some(true)
+    origins.insert(id.clone(), Origin {
+        id: id.clone(),
+        source: if t.forked_from is .Some(.Run(f)) && !side_chat { .Some((f.thread_id.value.clone(), f.run_id.value.clone())) } else { .None },
+        created_at: t.created_at.epoch_ms,
+        imported: t.history_origin is .Some(.V1Import),
+        items: counts.0,
+        runless: counts.1,
+        inherited: if rows.is_null(row, C_FORK_RUNS) { .None } else { .Some(run_set(rows.text_view(row, C_FORK_RUNS))?) },
+    })
+    let guests: i64 = 0
+    if t.guest_share is .Some(.Some(share)) { for m in share.messages { if m.status is .Pending { guests += 1 } } }
+    contracts.OrchestrationV2ThreadShell {
+        created_by: t.created_by,
+        creation_source: t.creation_source,
+        id: t.id,
+        project_id: t.project_id,
+        title: t.title,
+        provider_instance_id: t.provider_instance_id,
+        model_selection: t.model_selection,
+        runtime_mode: t.runtime_mode,
+        interaction_mode: t.interaction_mode,
+        branch: t.branch,
+        worktree_path: t.worktree_path,
+        linked_pull_request: t.linked_pull_request,
+        pull_requests: .Some(links),
+        branch_pull_request: t.branch_pull_request,
+        issues: t.issues,
+        lineage: t.lineage,
+        forked_from: t.forked_from,
+        active_provider_thread_id: t.active_provider_thread_id,
+        history_origin: t.history_origin,
+        link_origin: t.link_origin,
+        delegated_from: t.delegated_from,
+        workflow_run: t.workflow_run,
+        handoff: t.handoff,
+        latest_run_id: to_run(latest.run_id),
+        latest_run_requested_at: .Some(latest.requested_at),
+        latest_run_started_at: .Some(latest.started_at),
+        latest_run_completed_at: .Some(latest.completed_at),
+        latest_run_stop_requested: .Some(latest.stop_requested),
+        latest_run_background_wake: .Some(latest.background_wake),
+        active_run_id: to_run(active_run),
+        activity_run_started_at: .Some(time(rows, row, C_ACTIVITY_STARTED)?),
+        activity_run_status: .Some(match rows.text_view(row, C_ACTIVITY_STATUS) { "preparing" => .Some(.Preparing), "starting" => .Some(.Starting), "running" => .Some(.Running), "waiting" => .Some(.Waiting), _ => .None }),
+        blocked_on_thread_wait: .Some(blocked),
+        status: latest.status,
+        last_error: .Some(if session_error.is_some() { session_error } else if failure is .Some(f) { .Some(f.message.clone()) } else { .None }),
+        last_error_class: .Some(if cause is .Some(f) { .Some(f.class) } else { .None }),
+        last_error_code: .Some(if cause is .Some(f) { f.code.clone() } else { .None }),
+        usage_limit_reset_at: .Some(if cause is .Some(f) && f.class is .UsageLimit { f.reset_at.clone() ?? .None } else { .None }),
+        pending_runtime_request: request,
+        pending_guest_message_count: .Some(guests),
+        latest_visible_message: .None,
+        latest_user_message_at: time(rows, row, C_USER_AT)?,
+        latest_user_authored_message_at: .Some(authored_at),
+        has_actionable_proposed_plan: rows.int(row, C_PLAN) == 1,
+        pending_background_tasks: tasks,
+        provider_instance_history: instance_history(id, threads),
+        goal: .Some(goal),
+        item_count: counts.0,
+        visible_item_count: 0,
+        created_at: t.created_at,
+        updated_at: t.updated_at,
+        archived_at: t.archived_at,
+        settled_override: t.settled_override,
+        settled_at: t.settled_at,
+        unsettled_at: .Some(t.unsettled_at ?? .None),
+        snoozed_until: .Some(t.snoozed_until ?? .None),
+        snoozed_at: .Some(t.snoozed_at ?? .None),
+        limit_recovery: .Some(t.limit_recovery ?? .None),
+        pinned_at: .Some(t.pinned_at ?? .None),
+        auto_settle_disabled_at: .Some(t.auto_settle_disabled_at ?? .None),
+        pin_order_key: .Some(t.pin_order_key ?? .None),
+        active_order_key: t.active_order_key,
+        tags: if t.tags is .Some(.Some(v)) && !v.is_empty() { t.tags } else { .None },
+        tool_overrides: t.tool_overrides,
+        last_visited_at: .Some(t.last_visited_at),
+        opens: .Some(t.opens ?? .None),
+        title_regeneration: .Some(t.title_regeneration ?? .None),
+        last_title_regeneration: .Some(t.last_title_regeneration ?? .None),
+        deleted_at: t.deleted_at,
+    }
+}
+
+priv fn to_run(v: Option<str>) -> Option<contracts.RunId> { if v is .Some(x) { .Some(contracts.RunId { value: x.clone() }) } else { .None } }
+
+priv fn run_set(json: str) -> Set<str> fails { contracts.DecodeError } {
+    let ids: Vec<contracts.RunId> = contracts.decode(json)?
+    let out: Set<str> = Set.new()
+    for r in ids { let _ = out.insert(r.value.clone()) }
+    out
+}
+
+/// `providerInstanceHistoryForShell`: the instances the thread ran on, oldest first.
+priv fn instance_history(id: str, threads: [ProviderThread]) -> Vec<contracts.ProviderInstanceId> {
+    let order: Vec<u64> = []
+    for i in 0..threads.len() { if threads[i].app_thread_id == id && !threads[i].owned { order.push(i) } }
+    order.sort_by { a, b => if threads[a].created_at == threads[b].created_at { threads[a].id.cmp(threads[b].id) } else { threads[a].created_at.cmp(threads[b].created_at) } }
+    let out: Vec<contracts.ProviderInstanceId> = []
+    for i in order {
+        let v = contracts.ProviderInstanceId { value: threads[i].instance.clone() }
+        if !out.contains(v) { out.push(move v) }
+    }
+    out
+}
