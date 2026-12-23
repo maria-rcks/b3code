@@ -49,16 +49,6 @@ const sorted = (v: any): any =>
         ? v.toWellFormed()
         : v;
 const canonical = (v: unknown) => JSON.stringify(sorted(v));
-/** Equal, except that `got` may leave out members `want` holds as `null`. */
-const onlyOmitsNulls = (got: any, want: any): boolean => {
-  if (got === null || want === null || typeof got !== "object" || typeof want !== "object") return canonical(got) === canonical(want);
-  if (Array.isArray(got) !== Array.isArray(want)) return false;
-  const g = sorted(got);
-  const w = sorted(want);
-  if (Array.isArray(g)) return g.length === w.length && g.every((x: any, i: number) => onlyOmitsNulls(x, w[i]));
-  return Object.keys(g).every((k) => k in w) && Object.keys(w).every((k) => (k in g ? onlyOmitsNulls(g[k], w[k]) : w[k] === null));
-};
-
 const paths = (v: any, at: (string | number)[] = [], out: (string | number)[][] = []) => {
   out.push(at);
   if (v && typeof v === "object") for (const k of Object.keys(v)) paths(v[k], [...at, Array.isArray(v) ? Number(k) : k], out);
@@ -103,7 +93,7 @@ const isStream = (s: any) => s.success !== undefined && s.error !== undefined;
 for (let i = shard; i < manifest.length; i += shards) {
   const entry = manifest[i];
   let schema: any;
-  if (entry.export) schema = (await load(path.join(src, entry.module)))[entry.export];
+  if (entry.export) schema = (await load(entry.module.includes("/") ? path.join(t3!, entry.module) : path.join(src, entry.module)))[entry.export];
   else {
     const [method, part] = entry.rpc;
     const rpc = rpcs.get(method);
@@ -207,7 +197,7 @@ try {
 const answers = crashed ? [] : fs.readFileSync(`${dir}/out`, "utf8").split("\n");
 fs.rmSync(dir, { recursive: true });
 
-const totals = { schemas: names.length, valid: 0, mutated: 0, fixture: 0, accepted: 0, rejected: 0, same: 0, nullVsAbsent: 0, emptyStruct: 0, decodeOnly: 0, mismatches: 0, crashed: crashed ? 1 : 0 };
+const totals = { schemas: names.length, valid: 0, mutated: 0, fixture: 0, accepted: 0, rejected: 0, same: 0, emptyStruct: 0, decodeOnly: 0, mismatches: 0, crashed: crashed ? 1 : 0 };
 const failures: { schema: string; type: string; what: string; input: string; expected?: string; got: string }[] = [];
 const perSchema = new Map<string, number>();
 cases.forEach((c, i) => {
@@ -231,8 +221,6 @@ cases.forEach((c, i) => {
     if (!what) {
       totals.accepted++;
       if (canonical(got) === c.expected) totals.same++;
-      // TypeScript writes `null` for an `optional` key decoded from `null`; Blood leaves it out.
-      else if (onlyOmitsNulls(got, JSON.parse(c.expected))) totals.nullVsAbsent++;
       // `Schema.Struct({})` hands any value back; Blood writes `{}`.
       else if (body === "{}" && emptyStruct.has(types[c.schema]!)) totals.emptyStruct++;
       else what = "different value";

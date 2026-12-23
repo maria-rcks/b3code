@@ -12,6 +12,8 @@ type CheckKind =
 export type Field = {
   wire: string;
   ir: IR;
+  /** The decoded object may lack the key, so TypeScript's constructors leave it out. */
+  optional: boolean;
   /** Key may be absent on the wire. */
   absent: boolean;
   /** `null` also means absent (`Schema.optional` in the JSON codec). */
@@ -571,7 +573,7 @@ function field(p: any, path: string): Field {
   let encoded = p.type;
   while (encoded.encoding) encoded = encoded.encoding.at(-1).to;
   let ir = build(p.type, path);
-  const out: Field = { wire: String(p.name), ir, absent: !!encoded.context?.isOptional, nullAbsent: false };
+  const out: Field = { wire: String(p.name), ir, optional: !!p.type.context?.isOptional, absent: !!encoded.context?.isOptional, nullAbsent: false };
   let d = deref(ir);
   while (d.k === "maybe") {
     out.nullAbsent = true;

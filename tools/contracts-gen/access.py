@@ -32,7 +32,8 @@ for union, prefix, skip in [("OrchestrationV2TurnItem", "item", set()), ("Orches
         f = fields(s)
         shared = f if shared is None else {k: t for k, t in shared.items() if f.get(k) == t}
     for name, type_ in shared.items():
-        if name in skip: continue
+        # `held` is the codec's own bookkeeping.
+        if name in skip or name in ("held", "held2"): continue
         ret, get, opt = result(type_)
         out.append(f"pub fn {prefix}_{name.rstrip('_')}(x: contracts.{union}) -> {ret} {{\n    match x {{")
         for v, _ in vs:

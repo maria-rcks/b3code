@@ -64,8 +64,7 @@ for (const [file, moduleName, only] of sources) {
       continue;
     }
     const type = emitter.root(name, ir, moduleName, false);
-    // The corpus loads modules from packages/contracts/src only.
-    if (type && !only) manifest.push({ key: name, module: path.basename(file), export: name, type });
+    if (type) manifest.push({ key: name, module: only ? path.relative(t3, file) : path.basename(file), export: name, type });
   }
 }
 

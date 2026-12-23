@@ -312,6 +312,8 @@ export class Emitter {
         return d.checks.length === 0 && d.clampMax === undefined;
       case "num":
         return d.checks.length === 0;
+      case "duration":
+        return false;
       case "bool":
       case "datetime":
       case "base64":
@@ -440,7 +442,8 @@ export class Emitter {
         lines.push("    v");
         break;
       case "duration":
-        lines.push("    contracts.rd(s, mut at)?");
+        // `Duration.millis(NaN)` is zero.
+        lines.push("    let v: f64 = contracts.rd(s, mut at)?", "    if v != v { 0.0 } else { v }");
         break;
       case "raw":
       case "empty":
@@ -501,7 +504,10 @@ export class Emitter {
             cond = "key_fits";
           }
         } else cond = key.wire.map((w) => `k == ${lit(String(w))}`).join(" || ");
-        if (cond) lines.push(`        if !(${cond}) { contracts.skip(s, mut at); continue }`);
+        if (cond) {
+          const transformed = key.k === "str" && key.ops.length > 0;
+          lines.push(transformed ? `        contracts.need(${cond}, at, "a key")?` : `        if !(${cond}) { contracts.skip(s, mut at); continue }`);
+        }
         const value = deref(d.value);
         if (value.k === "maybe") lines.push("        if contracts.is_null(s, at) { contracts.skip(s, mut at); continue }");
         lines.push(`        v.insert(move k, ${this.read(value.k === "maybe" ? value.inner : value, `${hint} Value`)})`, "    }", ...this.checkLines(d.checks, "v", "record"), "    v");
@@ -750,7 +756,19 @@ export class Emitter {
     const finals: string[] = [];
     const inits: string[] = [];
     const writes: string[] = [];
-    const used = new Set<string>();
+    const used = new Set<string>(["held", "held2"]);
+    // One bit for each member the value can hold as a key while it has nothing to write:
+    // `null` for `undefined`, or a `null`/`[]`/`{}` default that construction leaves out.
+    let bits = 0;
+    /** Bits decoding sets whatever the input held, because a default fills the key. */
+    const filled = [0n, 0n];
+    const bit = () => {
+      const n = bits++;
+      if (n >= 128) throw new Error(`${t.name}: more than 128 members to track`);
+      const word = n < 64 ? "held" : "held2";
+      const mask = 1n << BigInt(n % 64);
+      return { n, mask, word, set: `f_${word} |= ${mask}`, test: `(x.${word} & ${mask}) != 0` };
+    };
     for (const f of d.fields) {
       let prop = snake(f.wire);
       for (let i = 2; used.has(prop); i++) prop = `${snake(f.wire)}${i}`;
@@ -770,19 +788,32 @@ export class Emitter {
           writes.push(`        out.push_str(${lit(`,${JSON.stringify(f.wire)}:${token}`)})`);
         } else if (f.def !== undefined) {
           arms.push(f.nullAbsent ? `if !contracts.take_null(s, mut at) { contracts.expect(s, mut at, ${lit(token)})? }` : `contracts.expect(s, mut at, ${lit(token)})?`);
-          writes.push(`        out.push_str(${lit(`,${JSON.stringify(f.wire)}:${token}`)})`);
+          const whole = `out.push_str(${lit(`,${JSON.stringify(f.wire)}:${token}`)})`;
+          if (f.optional) {
+            const held = bit();
+            filled[held.n < 64 ? 0 : 1]! |= held.mask;
+            writes.push(`        if ${held.test} { ${whole} }`);
+          } else writes.push(`        ${whole}`);
         } else {
           decls.push(`    /// Present on the wire as ${token.replace(/\n/g, " ")} when true.\n    pub ${prop}: bool = false,`);
           locals.push(`        let ${v}: bool = false`);
-          const null_ = f.nullAbsent ? "if !contracts.take_null(s, mut at) { " : "";
-          arms.push(`${null_}contracts.expect(s, mut at, ${lit(token)})?\n                ${v} = true${null_ ? " }" : ""}`);
+          const present = `contracts.expect(s, mut at, ${lit(token)})?\n                ${v} = true`;
+          const whole = `if x.${prop} { out.push_str(${lit(`,${JSON.stringify(f.wire)}:${token}`)}) }`;
           inits.push(`${prop}: ${v}`);
-          writes.push(`        if x.${prop} { out.push_str(${lit(`,${JSON.stringify(f.wire)}:${token}`)}) }`);
+          if (f.nullAbsent) {
+            const held = bit();
+            arms.push(`if contracts.take_null(s, mut at) { ${held.set} } else {\n                ${present}\n                }`);
+            writes.push(`        ${whole} else if ${held.test} { out.push_str(${lit(`,${JSON.stringify(f.wire)}:null`)}) }`);
+          } else {
+            arms.push(present);
+            writes.push(`        ${whole}`);
+          }
         }
         arms[arms.length - 1] = `${lit(f.wire)}\u0000${arms.at(-1)}`;
         continue;
       }
-      const nullable = ir.k === "nullable";
+      const nullable = ir.k === "nullable" || ir.k === "lenientNull";
+      const nullKey = lit(`,${JSON.stringify(f.wire)}:null`);
       const base = this.typeOf(ir, hint, t);
       const boxed = base.includes("Box<") ? base : "";
       const read = this.read(ir, hint, boxed);
@@ -793,10 +824,11 @@ export class Emitter {
       if (f.omitNull || f.lenient) {
         type = `Option<${base}>`;
         locals.push(`        let ${v}: ${type} = .None`);
-        arm =
-          `if !contracts.take_null(s, mut at) {\n                    let from: u64 = at\n` +
-          `                    try { ${set(read)} } catch { contracts.DecodeError { .. } => { at = from; contracts.skip(s, mut at); ${v} = .None } }\n` +
-          `                } else { ${v} = .None }`;
+        const attempt =
+          `let from: u64 = at\n` +
+          `                    try { ${set(read)} } catch { contracts.DecodeError { .. } => { at = from; contracts.skip(s, mut at); ${v} = .None } }`;
+        // Where the value itself may be `null`, the reader takes it.
+        arm = nullable ? attempt : `if !contracts.take_null(s, mut at) {\n                    ${attempt}\n                } else { ${v} = .None }`;
         finals.push("");
         inits.push(`${prop}: ${v}`);
         write = `        if x.${prop} is .Some(v) {\n            out.push_str(${key})\n            ${this.write(ir, "v", hint)}\n        }`;
@@ -808,13 +840,28 @@ export class Emitter {
         finals.push(`        let v_${prop}: ${type} = if move ${v} is .Some(got) { got } else ${this.sub(lit(f.def), ir, hint)}`);
         inits.push(`${prop}: v_${prop}`);
         write = `        out.push_str(${key})\n        ${this.write(ir, `x.${prop}`, hint)}`;
+        // A constructor may leave the key out, and decoding its absence gives the same value back.
+        const empty = !f.optional ? undefined : f.def === "null" && type.startsWith("Option<") ? "option" : f.def === "[]" && type.startsWith("Vec<") ? "len" : f.def === "{}" && type.startsWith("Map<") ? "len" : undefined;
+        if (empty) {
+          const held = bit();
+          filled[held.n < 64 ? 0 : 1]! |= held.mask;
+          write =
+            empty === "option"
+              ? `        if x.${prop} is .Some(v) {\n            out.push_str(${key})\n            ${this.write(withoutNull(ir), "v", hint)}\n        } else if ${held.test} { out.push_str(${nullKey}) }`
+              : `        if x.${prop}.len() > 0 || ${held.test} {\n            out.push_str(${key})\n            ${this.write(ir, `x.${prop}`, hint)}\n        }`;
+        }
       } else if (f.absent) {
         type = `Option<${base}>`;
         locals.push(`        let ${v}: ${type} = .None`);
-        const skipNull = f.nullAbsent && !nullable ? "if !contracts.take_null(s, mut at) { " : "";
-        arm = `${skipNull}${set(read)}${skipNull ? " }" : ""}`;
+        arm = set(read);
         inits.push(`${prop}: ${v}`);
         write = `        if x.${prop} is .Some(v) {\n            out.push_str(${key})\n            ${this.write(ir, "v", hint)}\n        }`;
+        if (f.nullAbsent && !nullable) {
+          // `null` is a key holding `undefined`: TypeScript writes it back.
+          const held = bit();
+          arm = `if contracts.take_null(s, mut at) {\n                    ${held.set}\n                    ${v} = .None\n                } else { ${set(read)} }`;
+          write += ` else if ${held.test} { out.push_str(${nullKey}) }`;
+        }
       } else if (f.nullAbsent && !nullable) {
         // Required key holding `T | undefined`.
         type = `Option<${base}>`;
@@ -857,6 +904,12 @@ export class Emitter {
           "        }",
         ].join("\n"),
       );
+    }
+    for (let word = 0; word * 64 < bits; word++) {
+      const prop = word === 0 ? "held" : "held2";
+      decls.push(`    /// Members written although empty, one bit each in the order of their writers below. Decoding\n    /// sets it; a value built here leaves those keys out. See docs/CONTRACTS.md.\n    pub ${prop}: u64 = 0,`);
+      locals.push(`        let f_${prop}: u64 = ${filled[word]}`);
+      inits.push(`${prop}: f_${prop}`);
     }
     const custom = d.checks.filter((c) => c.c === "custom");
     const read: string[] = [];
@@ -1068,6 +1121,13 @@ function isAlias(member: IR, union: Extract<IR, { k: "union" }>): boolean {
   const inner = deref(m.inner);
   if (inner.k === "union") return true;
   return union.members.some((o) => o !== member && sameMember(o, inner));
+}
+
+/** The shape behind the `Option`: `v` in `.Some(v)`. */
+function withoutNull(ir: IR): IR {
+  let d = deref(ir);
+  while (d.k === "nullable" || d.k === "lenientNull") d = deref(d.inner);
+  return d;
 }
 
 /** Unions of unions dispatch as one. */
