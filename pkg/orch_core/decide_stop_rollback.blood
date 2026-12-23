@@ -1,0 +1,90 @@
+/// `checkpoint.rollback`: rewinds the conversation, and the files where nothing else works in them. The
+/// decision only records the request; the `provider-thread.rollback` effect does the work.
+///
+/// Covers [[request_rollback]], [[fail_rollback]], [[repository_rewind]].
+namespace orch_core
+
+/// Shown when a file restore could overwrite somebody else's work.
+pub const SHARED_WORKSPACE: str = "File restore requires an isolated worktree. This workspace may contain changes from another thread or a side chat. Rewind the conversation without restoring files instead, or delete side chats you no longer need."
+
+priv fn request_rollback(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandCheckpointRollback) needs { Decides } fails { Refusal, db.SqlError } {
+    let id = c.thread_id.value
+    let all = thread_records(mut d, p, id, [.ProviderThreads, .Checkpoints, .CheckpointScopes, .Runs, .ProviderTurns, .Attempts], orch_model.Filter { turn_item_types: .Some([]), message_roles: .Some(["user"]) })?
+    if all.thread.deleted_at.is_some() { fail p.refuse("Thread $id is deleted.") }
+    let .Some(owner) = find_provider_thread(all.provider_threads, all.thread.active_provider_thread_id) else { fail p.refuse("No active provider thread exists for rollback.") }
+    if owner.provider_session_id.is_none() { fail p.refuse("Provider thread ${owner.id.value} has no provider session.") }
+    let instance_id = all.thread.model_selection.instance_id
+    let instance = adapter_instance(p, instance_id.value, .AsAdapter)?
+    ensure_rollback(p, instance_id.value, adapter_capabilities(p, instance, .AsAdapter)?)?
+
+    let checkpoint: Option<contracts.OrchestrationV2Checkpoint> = .None
+    for x in all.checkpoints { if x.id == c.checkpoint_id { checkpoint = .Some(x.clone()) } }
+    let .Some(target) = checkpoint else { fail p.refuse("Checkpoint ${c.checkpoint_id.value} was not found.") }
+    let files = c.restore_files != .Some(false)
+    let ordinal: i64 = target.app_run_ordinal ?? 0
+    if !can_restore(target.status, files, files && restores_repositories(p, all, ordinal)) { fail p.refuse("Checkpoint ${c.checkpoint_id.value} is ${wire_name(target.status)} and cannot be restored.") }
+    let found: Option<contracts.OrchestrationV2CheckpointScope> = .None
+    for s in all.checkpoint_scopes { if s.id == target.scope_id { found = .Some(s.clone()) } }
+    let .Some(scope) = found else { fail p.refuse("Checkpoint scope ${target.scope_id.value} was not found.") }
+    if scope.id != c.scope_id { fail p.refuse("Checkpoint ${c.checkpoint_id.value} belongs to scope ${scope.id.value}, not ${c.scope_id.value}.") }
+    // A repository's checkpoints follow the thread's; they are not a place to rewind to.
+    if scope.repository_path.is_some() { fail p.refuse("Checkpoint ${c.checkpoint_id.value} belongs to a tracked repository; roll back to the thread's own checkpoint instead.") }
+    if files && !(p.probes.restore is .Some(r) && r.isolated) { fail p.refuse(SHARED_WORKSPACE) }
+    if ordinal > 0 { check_target_turn(p, all, owner, target, ordinal)? }
+
+    let at = p.now
+    p.thread_changed(Scope { thread_id: c.thread_id.clone(), provider_instance_id: .Some(all.thread.provider_instance_id.clone()), occurred_at: at }, .ThreadMetadataUpdated,
+        contracts.OrchestrationV2AppThread { rollback_request_id: .Some(c.command_id.clone()), rollback_failure: .Some(.None), rollback_unrestored: .Some(.None), updated_at: at, ..all.thread.clone() })
+    p.checkpoint_rollback_requested(Scope { thread_id: c.thread_id.clone(), provider_instance_id: .Some(instance_id.clone()), occurred_at: at },
+        contracts.OrchestrationV2CheckpointRollbackRequest { scope_id: scope.id.clone(), checkpoint_id: target.id.clone(), requested_at: at })
+    p.effect("effect:${p.command_id}:provider-thread.rollback:${owner.id.value}:${target.id.value}", id, .ProviderThreadRollback(contracts.OrchestrationEffectRequestV2ProviderThreadRollback {
+        restore_files: c.restore_files, provider_thread_id: owner.id.clone(), checkpoint_id: target.id.clone(), scope_id: scope.id.clone(),
+    }))
+}
+
+/// Missing or failed snapshots support a conversation rewind only. A task folder's linked project folder
+/// has no snapshot of its own; its repositories can still restore.
+priv fn can_restore(s: contracts.OrchestrationV2CheckpointStatus, files: bool, repositories: bool) -> bool {
+    match s { .Ready => true, .Error => !files, .Missing => !files || repositories, .Stale => false }
+}
+
+priv fn restores_repositories(p: Plan, all: contracts.OrchestrationV2ThreadProjection, ordinal: i64) -> bool {
+    let linked = p.probes.restore is .Some(r) && r.task_folder is .Some(f) && !f.project_is_worktree
+    linked && all.checkpoint_scopes.any({ s => s.repository_path.is_some() && repository_rewind([c.clone() for c in all.checkpoints if c.scope_id == s.id], ordinal).is_some() })
+}
+
+/// `repositoryRewindCheckpoint`: what a file rewind to run `target` restores a tracked repository to. Its
+/// records are sparse: the first snapshot at or after the target is the target's own, or the baseline taken
+/// before the first later run that changed the repository.
+pub fn repository_rewind(checkpoints: Vec<contracts.OrchestrationV2Checkpoint>, target: i64) -> Option<contracts.OrchestrationV2Checkpoint> {
+    let first: Option<contracts.OrchestrationV2Checkpoint> = .None
+    for c in checkpoints {
+        if !(c.status is .Ready) || c.ordinal_within_scope < target || (first is .Some(f) && f.ordinal_within_scope <= c.ordinal_within_scope) { continue }
+        first = .Some(c.clone())
+    }
+    let .Some(f) = first else { return .None }
+    // A later run's own checkpoint holds that run's changes, not the state before them.
+    if f.ordinal_within_scope != target && f.run_id.is_some() { return .None }
+    // A run whose snapshot failed in between may have changed the repository unrecorded.
+    if checkpoints.any({ c => c.run_id.is_some() && c.status is .Error | .Missing && c.ordinal_within_scope > target && c.ordinal_within_scope < f.ordinal_within_scope }) { return .None }
+    .Some(f.clone())
+}
+
+priv fn check_target_turn(p: Plan, all: contracts.OrchestrationV2ThreadProjection, owner: contracts.OrchestrationV2ProviderThread, target: contracts.OrchestrationV2Checkpoint, ordinal: i64) fails { Refusal } {
+    let turn: Option<contracts.OrchestrationV2ProviderTurn> = .None
+    for r in all.runs {
+        if r.ordinal != ordinal { continue }
+        if !(r.status is .RolledBack) { turn = provider_turn_for_run(all, r) }
+        break
+    }
+    let .Some(t) = turn else { fail p.refuse("Cannot roll back to checkpoint ${target.id.value}: its provider turn is unavailable.") }
+    if t.provider_thread_id != owner.id { fail p.refuse("Cannot roll back provider thread ${owner.id.value} to checkpoint ${target.id.value}: target provider turn ${t.id.value} belongs to provider thread ${t.provider_thread_id.value}.") }
+}
+
+priv fn fail_rollback(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2InternalCommandCheckpointRollbackFail) needs { Decides } fails { Refusal, db.SqlError } {
+    let thread = thread_row(mut d, p, c.thread_id.value)?
+    if thread.deleted_at.is_some() { return }
+    if thread.rollback_request_id != .Some(c.request_id.clone()) { fail p.refuse("Rollback ${c.request_id.value} is no longer the thread's current rollback.") }
+    p.thread_changed(Scope { thread_id: c.thread_id.clone(), provider_instance_id: .Some(thread.provider_instance_id.clone()), occurred_at: p.now }, .ThreadMetadataUpdated,
+        contracts.OrchestrationV2AppThread { rollback_failure: .Some(.Some(contracts.OrchestrationV2AppThreadRollbackFailure { request_id: c.request_id.clone(), message: c.message.clone() })), updated_at: p.now, ..thread.clone() })
+}

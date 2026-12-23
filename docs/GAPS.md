@@ -296,6 +296,9 @@ Gaps in what is ported:
 - **An imported thread's provider thread** is stored with `"pendingBackgroundTasks":[]`, which TypeScript leaves out. Both
   decode to the same row; the contract types cannot tell the two apart.
 - **Run outcome metrics** (`RunMetrics`) are not recorded when a run ends.
+- **Capabilities of a live session** (may it be interrupted, does it take steering) come from its stored row. TypeScript asks
+  the running session object. They are the same unless an adapter changes them without attaching the session again.
+- **Malformed answers** to a question are refused with one fixed text naming the question; TypeScript shows the schema library's own.
 
 ## preview
 

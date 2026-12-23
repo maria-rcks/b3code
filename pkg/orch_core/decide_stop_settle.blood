@@ -1,0 +1,189 @@
+/// `thread.background-work.settle`: what a delivered Stop leaves behind. The interrupt effect sends it
+/// once the provider stopped; a Stop without a live session settles in its own decision with the same
+/// functions.
+///
+/// Covers [[settle_work]], [[settle_background_work]], [[settle_interrupted_run]], [[interrupt_result]],
+/// [[flag_unresponsive]].
+namespace orch_core
+
+const STOPPED_BY_USER: str = "Stopped by user"
+
+priv fn background_types() -> Option<Vec<str>> { .Some(["command_execution", "dynamic_tool", "subagent", "assistant_message", "reasoning"]) }
+
+priv fn stored_turn(mut d: db.Db, thread_id: str, turn_id: str) -> Option<contracts.OrchestrationV2ProviderTurn> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    one_payload(mut d, "SELECT payload_json FROM orchestration_v2_projection_provider_turns WHERE thread_id = ? AND provider_turn_id = ?", [db.text(thread_id), db.text(turn_id)], "provider turn")?
+}
+
+priv fn settle_work(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2InternalCommandThreadBackgroundWorkSettle) needs { Decides } fails { Refusal, db.SqlError } {
+    p.may_be_empty = true
+    let id = c.thread_id.value
+    let all = thread_records(mut d, p, id, [.Runs, .Attempts, .Nodes, .Subagents, .RuntimeRequests, .TurnItems, .ProviderThreads], orch_model.Filter { turn_item_types: background_types(), turn_item_statuses: open_statuses() })?
+    if c.subagent is .Some(x) {
+        settle_subagent(mut d, mut p, all, x)?
+        return
+    }
+    let found = stored_turn(mut d, id, c.provider_turn_id.value)?
+    let .Some(turn) = found else { return }
+    let run_id: Option<contracts.RunId> = .None
+    for a in all.attempts { if turn.run_attempt_id == .Some(a.id.clone()) { run_id = .Some(a.run_id.clone()) } }
+    let .Some(stopped_id) = run_id else { return }
+    let .Some(run) = find_run(all.runs, stopped_id.value) else { return }
+    if is_live_run(run) && run.active_attempt_id != turn.run_attempt_id { return }
+    if run.status is .Running {
+        all.messages = thread_records(mut d, p, id, [.Messages], orch_model.Filter { message_run_ids: .Some([run.id.value.clone()]), message_roles: .Some(["assistant"]) })?.messages
+        settle_interrupted_run(mut d, mut p, all, turn, c.reason)?
+    }
+    // A new turn may have started since Stop; its work is not this Stop's.
+    if all.runs.any({ r => r.id != run.id && is_live_run(r) }) { return }
+    settle_background_work(mut d, mut p, all, .Some(c.provider_thread_id.clone()), run.ordinal)?
+}
+
+/// One native subagent the user stopped, with the outcome its provider confirmed.
+priv fn settle_subagent(mut d: db.Db, mut p: Plan, all: contracts.OrchestrationV2ThreadProjection, x: contracts.OrchestrationV2InternalCommandThreadBackgroundWorkSettleSubagent) needs { Decides } fails { db.SqlError } {
+    for s in all.subagents {
+        if s.id != x.id { continue }
+        if !(s.origin is .ProviderNative) || !is_work_active(s.status) { return }
+        // Resumed since: that work is not this Stop's.
+        if s.started_at is .Some(at) && at.epoch_ms > x.stopped_at.epoch_ms { return }
+        let ending = WorkEnd { status: match x.outcome.status { .Completed => .Completed, .Failed => .Failed, .Cancelled => .Cancelled }, completed_at: x.outcome.completed_at, result: .Some(x.outcome.result.clone()) }
+        end_native_subagent(mut p, all, s.id.value, ending)
+        let .Some(child_id) = s.child_thread_id else { return }
+        let found = runless_work(mut d, child_id.value, false)?
+        if found is .Some(child) { end_runless_turns(mut p, child, s.provider_instance_id, ending) }
+        return
+    }
+}
+
+/// Whether the session behind a provider thread runs in this process.
+priv fn has_live_session(p: Plan, all: contracts.OrchestrationV2ThreadProjection, provider_thread_id: str) -> bool {
+    for t in all.provider_threads { if t.id.value == provider_thread_id { return t.provider_session_id is .Some(s) && p.probes.live_sessions.contains(s.value) } }
+    false
+}
+
+/// `settleBackgroundWork`: background items and rosters whose process is gone, through run
+/// `through_ordinal`. Work on another provider thread that still has a live session goes on.
+priv fn settle_background_work(mut d: db.Db, mut p: Plan, all: contracts.OrchestrationV2ThreadProjection, stopped: Option<contracts.ProviderThreadId>, through_ordinal: i64) needs { Decides } fails { db.SqlError } {
+    let at = p.now
+    let seen: Vec<str> = []
+    let stopped_id: Option<str> = match stopped { .Some(s) => .Some(s.value.clone()), .None => .None }
+    for item in pending_background_items(all.turn_items, all.runs) {
+        let run: Option<contracts.OrchestrationV2Run> = match orch_model.item_run_id(item) { .Some(id) => find_run(all.runs, id), .None => .None }
+        if run is .Some(r) && r.ordinal > through_ordinal { continue }
+        let owner = orch_model.item_provider_thread_id(item)
+        if owner is .Some(o) && stopped_id != .Some(o.clone()) && has_live_session(p, all, o) { continue }
+        p.turn_item_updated(Scope {
+            thread_id: all.thread.id.clone(), run_id: id_of_run(orch_model.item_run_id(item)), node_id: id_of_node(orch_model.item_node_id(item)),
+            provider_instance_id: match run { .Some(r) => .Some(r.provider_instance_id.clone()), .None => .None }, occurred_at: at,
+        }, orch_model.item_ended(item, .Interrupted, .Some(at), at))
+        // A native subagent died with the process too.
+        if item is .Subagent(card) { end_native_trees(mut d, mut p, all, [dying_card(0, card)], mut seen)? }
+    }
+    for t in all.provider_threads {
+        if t.pending_background_tasks.is_empty() { continue }
+        if stopped == .Some(t.id.clone()) {
+            // A refused newer start can take ownership and reject the stopped turn's roster clear.
+            // Reconcile it without hiding surviving work.
+            if t.provider_session_id is .Some(s) && p.probes.busy_sessions.contains(s.value) { continue }
+        } else if has_live_session(p, all, t.id.value) {
+            continue
+        }
+        let idle = t.status is .Active && t.last_run_ordinal is .Some(n) && n <= through_ordinal
+        p.provider_thread_updated(Scope { thread_id: all.thread.id.clone(), driver: .Some(t.driver.clone()), provider_instance_id: .Some(t.provider_instance_id.clone()), occurred_at: at },
+            contracts.OrchestrationV2ProviderThread { status: if idle { .Idle } else { t.status }, pending_background_tasks: [], updated_at: at, ..t.clone() })
+    }
+}
+
+/// `settleInterruptedRun`: a successful Stop may have no terminal event to ingest: the session or native
+/// turn already died, or its final write failed when storage filled. `reason` is the settle command's own.
+/// Needs `runs`, `attempts`, `nodes`, `subagents`, `runtime_requests`, `messages`, `turn_items` and
+/// `provider_threads`.
+priv fn settle_interrupted_run(mut d: db.Db, mut p: Plan, all: contracts.OrchestrationV2ThreadProjection, turn: contracts.OrchestrationV2ProviderTurn, reason: Option<str>) needs { Decides } fails { Refusal, db.SqlError } {
+    let attempt: Option<contracts.OrchestrationV2RunAttempt> = .None
+    for a in all.attempts { if turn.run_attempt_id == .Some(a.id.clone()) { attempt = .Some(a.clone()) } }
+    let .Some(tried) = attempt else { return }
+    let .Some(run) = find_run(all.runs, tried.run_id.value) else { return }
+    let root: Option<contracts.OrchestrationV2ExecutionNode> = .None
+    for n in all.nodes { if run.root_node_id == .Some(n.id.clone()) { root = .Some(n.clone()) } }
+    let .Some(node) = root else { return }
+    if run.active_attempt_id != .Some(tried.id.clone()) || !(run.status is .Running) || tried.status is .Pending { return }
+    let at = p.now
+    let base = Scope { thread_id: all.thread.id.clone(), run_id: .Some(run.id.clone()), node_id: .Some(node.id.clone()), provider_instance_id: .Some(run.provider_instance_id.clone()), occurred_at: at }
+    if turn.status is .Running { p.provider_turn_updated(base, contracts.OrchestrationV2ProviderTurn { status: .Interrupted, completed_at: .Some(at), ..turn.clone() }) }
+    // An attempt that already ended keeps its status; only its run was left running.
+    if tried.status is .Running { p.run_attempt_updated(base, contracts.OrchestrationV2RunAttempt { status: .Interrupted, completed_at: .Some(at), ..tried.clone() }) }
+    let owner = find_provider_thread(all.provider_threads, .Some(turn.provider_thread_id.clone()))
+    if owner is .Some(t) && t.status is .Active && t.last_run_ordinal == .Some(run.ordinal) { p.provider_thread_updated(base, contracts.OrchestrationV2ProviderThread { status: .Idle, updated_at: at, ..t.clone() }) }
+    for m in all.messages {
+        if m.run_id != .Some(run.id.clone()) || !m.streaming { continue }
+        p.message_updated(Scope { node_id: if m.node_id.is_some() { m.node_id.clone() } else { base.node_id.clone() }, ..base.clone() }, contracts.OrchestrationV2ConversationMessage { streaming: false, updated_at: at, ..m.clone() })
+    }
+    let cards = thread_records(mut d, p, run.thread_id.value, [.TurnItems], orch_model.Filter { turn_item_types: .Some(["approval_request", "user_input_request"]), turn_item_run_ids: .Some([.Some(run.id.value.clone())]), turn_item_statuses: .Some(["waiting"]) })?.turn_items
+    end_run_owned_work(mut p, all, run, cards)
+    for r in all.runtime_requests {
+        if !(r.status is .Pending) || !all.nodes.any({ n => n.id == r.node_id && n.run_id == .Some(run.id.clone()) }) { continue }
+        p.runtime_request_updated(Scope { node_id: .Some(r.node_id.clone()), ..base.clone() }, contracts.OrchestrationV2RuntimeRequest {
+            status: .Cancelled, resolved_at: .Some(at), response_capability: .NotResumable(contracts.OrchestrationV2RuntimeRequestResponseCapabilityNotResumable { reason: "The run was interrupted." }), ..r.clone()
+        })
+    }
+    if owner is .Some(t) {
+        let why = if reason.is_some() { reason.clone() } else { interrupt_reason(mut d, p, run)? }
+        p.turn_item_updated(base, interrupt_result(run, node, t, why, at))
+    }
+    p.run_updated(base, contracts.OrchestrationV2Run { status: .Interrupted, completed_at: .Some(at), delegated_completion: .None, ..run.clone() })
+    capture_checkpoint(mut p, all.thread.id.value, run, node)
+}
+
+/// The checkpoint a run owes once it ended. Its id is the run's, so it is taken once whoever asks first.
+priv fn capture_checkpoint(mut p: Plan, thread_id: str, run: contracts.OrchestrationV2Run, root: contracts.OrchestrationV2ExecutionNode) {
+    let .Some(scope_id) = root.checkpoint_scope_id else { return }
+    let id: str = "effect:checkpoint.capture:${run.id.value}"
+    p.effects.push(orch_model.PendingEffect {
+        id: id.clone(), command_id: "command:$id", thread_id: thread_id.clone(),
+        request: .CheckpointCapture(contracts.OrchestrationEffectRequestV2CheckpointCapture { run_id: run.id.clone(), scope_id: scope_id.clone() }),
+    })
+}
+
+/// `runInterruptReason`: what the Stop that reached this run said.
+priv fn interrupt_reason(mut d: db.Db, p: Plan, run: contracts.OrchestrationV2Run) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    let said: Option<str> = .None
+    for e in p.events { if e is .TurnItemUpdated(x) && x.payload is .RunInterruptRequest(r) && r.run_id == .Some(run.id.clone()) { said = .Some(r.message.clone()) } }
+    if said.is_some() { return said }
+    for item in stop_items(mut d, p, run, ["run_interrupt_request"], ["completed"])? { if item is .RunInterruptRequest(r) { return .Some(r.message.clone()) } }
+    .None
+}
+
+priv fn stop_items(mut d: db.Db, p: Plan, run: contracts.OrchestrationV2Run, types: Vec<str>, statuses: Vec<str>) -> Vec<contracts.OrchestrationV2TurnItem> needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    thread_records(mut d, p, run.thread_id.value, [.TurnItems], orch_model.Filter { turn_item_types: .Some(types.clone()), turn_item_statuses: .Some(statuses.clone()), turn_item_run_ids: .Some([.Some(run.id.value.clone())]) })?.turn_items
+}
+
+/// `makeInterruptResultTurnItem`. Finalizing a run uses it too, with the same id and place.
+pub fn interrupt_result(run: contracts.OrchestrationV2Run, root: contracts.OrchestrationV2ExecutionNode, owner: contracts.OrchestrationV2ProviderThread, reason: Option<str>, at: contracts.DateTime) -> contracts.OrchestrationV2TurnItem {
+    .RunInterruptResult(contracts.OrchestrationV2TurnItemRunInterruptResult {
+        id: contracts.TurnItemId { value: orch_model.run_signal_turn_item_id(run.id.value, "interrupt-result") }, thread_id: run.thread_id.clone(), run_id: .Some(run.id.clone()), node_id: .Some(root.id.clone()),
+        provider_thread_id: .Some(owner.id.clone()), provider_turn_id: root.provider_turn_id.clone(), native_item_ref: .None,
+        parent_item_id: .Some(contracts.TurnItemId { value: orch_model.run_signal_turn_item_id(run.id.value, "interrupt-request") }), ordinal: run.ordinal * 100 + 98, status: .Interrupted, title: .Some("Interrupted"),
+        started_at: .Some(at), completed_at: .Some(at), updated_at: at, message: (reason ?? "Stopped by the provider").clone(),
+    })
+}
+
+/// `thread.interrupt.unresponsive`: the provider did not confirm a Stop in time, so the user may force it.
+priv fn flag_unresponsive(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2InternalCommandThreadInterruptUnresponsive) needs { Decides } fails { Refusal, db.SqlError } {
+    p.may_be_empty = true
+    let _ = thread_row(mut d, p, c.thread_id.value)?
+    let found = stored_turn(mut d, c.thread_id.value, c.provider_turn_id.value)?
+    let .Some(turn) = found else { return }
+    // A settled run still counts: Stop may have targeted its background work.
+    for run in thread_records(mut d, p, c.thread_id.value, [.Runs], orch_model.Filter {})?.runs {
+        if run.active_attempt_id != turn.run_attempt_id { continue }
+        let items = stop_items(mut d, p, run, ["run_interrupt_request", "run_interrupt_result"], ["completed", "interrupted"])?
+        // A provider that stopped late already wrote the result; it needs no Force stop.
+        if items.any({ i => i is .RunInterruptResult(_) }) { return }
+        for item in items {
+            let .RunInterruptRequest(asked) = item else { continue }
+            if asked.unresponsive_at.is_some() { return }
+            p.turn_item_updated(Scope { node_id: asked.node_id.clone(), ..run_scope(run, p.now) }, .RunInterruptRequest(contracts.OrchestrationV2TurnItemRunInterruptRequest { unresponsive_at: .Some(p.now), updated_at: p.now, ..asked.clone() }))
+            return
+        }
+        return
+    }
+}

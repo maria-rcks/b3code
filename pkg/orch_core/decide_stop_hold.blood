@@ -1,0 +1,308 @@
+/// What a Stop does to the thread around the run: the queue is held, watches end, results of delegated
+/// tasks wake nobody, and tasks nobody works on are cancelled.
+///
+/// Covers [[hold_thread]], [[mark_stopped_run]], [[dispose_stopped]], [[cancel_idle_orphans]],
+/// [[stop_subagent]], [[run_awaits_continuation]], [[RestartStop]], [[cancellable_task]], [[cancelled_task]].
+namespace orch_core
+
+/// `awaitsRestartContinuation`: a restarted server still owes this run its continuation.
+pub fn run_awaits_continuation(mut d: db.Db, run_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    !db.query(mut d, "SELECT 1 FROM orchestration_v2_effect_outbox WHERE effect_id = ? AND status IN ('pending', 'running')", [db.text("effect:restart-continuation:$run_id")])?.is_empty()
+}
+
+/// `markStoppedRun`: the request item alone, for a run no interrupt can reach.
+priv fn mark_stopped_run(mut d: db.Db, mut p: Plan, run: contracts.OrchestrationV2Run, reason: Option<str>) needs { Decides } fails { db.SqlError } {
+    let .Some(root) = run.root_node_id else { return }
+    let .Some(owner) = run.provider_thread_id else { return }
+    let ordinal = next_turn_item_ordinal(mut d, run.thread_id.value)?
+    for e in p.events {
+        let .TurnItemUpdated(x) = e else { continue }
+        if x.payload is .RunInterruptRequest(r) && r.run_id == .Some(run.id.clone()) { return }
+        ordinal = std.num.max(ordinal, orch_model.item_ordinal(x.payload) + 1)
+    }
+    if stop_reached_run(mut d, run.thread_id.value, run.id.value)? { return }
+    p.turn_item_updated(run_scope(run, p.now), stop_request(run, root, owner, .None, ordinal, reason, p.now))
+}
+
+/// `disposeStoppedCompletionCohort`: the results of the tasks `parent_run_id` delegated wake nobody. With
+/// `carried`, only those an interrupted wake brought.
+priv fn dispose_stopped(mut d: db.Db, mut p: Plan, all: contracts.OrchestrationV2ThreadProjection, parent_run_id: str, carried: Option<Vec<str>>) needs { Decides } fails { Refusal, db.SqlError } {
+    let id = all.thread.id.value
+    let parent = find_run(all.runs, parent_run_id)
+    if parent.is_none() { parent = stored_run(mut d, id, parent_run_id)? }
+    let .Some(run) = parent else { return }
+    if run.delegated_completion.is_none() && !all.subagents.any({ s => s.origin is .AppOwned && s.run_id == .Some(run.id.clone()) }) { return }
+    // Each disposal reads the events the ones before it wrote.
+    let now = command_projection(mut d, p, id, .None)?
+    dispose_cohort(mut p, now, Disposal { parent_run_id: parent_run_id.clone(), disposition: .Stopped, interrupted_wake_task_ids: carried.clone() })
+}
+
+/// `holdStoppedThread`. `cohorts` are parent runs whose results end whatever their state. `all` needs `runs`
+/// and `subagents`.
+priv fn hold_thread(mut d: db.Db, mut p: Plan, all: contracts.OrchestrationV2ThreadProjection, move cohorts: Vec<str>, reason: Option<str>) needs { Decides } fails { Refusal, db.SqlError } {
+    let at = p.now
+    let thread = disarm_limit_recovery(mut d, mut p, all)?
+    let queued: Vec<str> = [r.user_message_id.value.clone() for r in all.runs if r.status is .Queued]
+    let messages: Vec<contracts.OrchestrationV2ConversationMessage> = if queued.is_empty() { [] } else { thread_records(mut d, p, thread.id.value, [.Messages], orch_model.Filter { message_ids: .Some(queued) })?.messages }
+    for r in all.runs {
+        // A resumed queue can have a lower ordinal than a pending continuation source. Stop must reach those
+        // sources even when interrupting the resumed run succeeds.
+        if (r.status is .Cancelled || (r.status is .Failed && r.restart_continuation_of_run_id.is_some())) && run_awaits_continuation(mut d, r.id.value)? { mark_stopped_run(mut d, mut p, r, reason)? }
+        if !(r.status is .Queued) { continue }
+        if find_message(messages, r.user_message_id.value) is .Some(m) && is_buffered_notification(m) {
+            cancel_queued_run(mut d, mut p, thread.id.value, r.id.value, false)?
+            continue
+        }
+        if is_held_run(r) { continue }
+        p.run_updated(Scope { node_id: .None, ..run_scope(r, at) }, contracts.OrchestrationV2Run { queue_held: .Some(true), ..r.clone() })
+    }
+    end_watches(mut p, thread)
+    for r in all.runs { if r.delegated_completion is .Some(cohort) && cohort.delivery.is_some() && !cohorts.contains(r.id.value) { cohorts.push(r.id.value.clone()) } }
+    for s in all.subagents {
+        if !(s.origin is .AppOwned) || (s.completion_delivery is .Some(x) && x.state is .Acknowledged | .Delivered | .Disposed) { continue }
+        if s.run_id is .Some(id) && !cohorts.contains(id.value) { cohorts.push(id.value.clone()) }
+    }
+    for parent in cohorts { dispose_stopped(mut d, mut p, all, parent, .None)? }
+    close_pending_links(mut d, mut p, thread.id.value)?
+}
+
+/// A Stop also declines the automatic resume after a usage limit. Answers the thread as it is then.
+priv fn disarm_limit_recovery(mut d: db.Db, mut p: Plan, all: contracts.OrchestrationV2ThreadProjection) -> contracts.OrchestrationV2AppThread needs { Decides } fails { Refusal, db.SqlError } {
+    let thread = all.thread.clone()
+    let recovery: Option<contracts.OrchestrationV2LimitRecovery> = thread.limit_recovery ?? .None
+    let changed = recovery is .Some(r) && r.auto_resume
+    if latest_executed_run(all.runs) is .Some(run) && run.status is .Failed {
+        let items = thread_records(mut d, p, thread.id.value, [.TurnItems], orch_model.Filter { turn_item_types: .Some(["error"]), turn_item_run_ids: .Some([.Some(run.id.value.clone())]) })?.turn_items
+        if root_failure(run, items) is .Some(f) && f.class is .UsageLimit && f.reset_at is .Some(.Some(reset)) && (try contracts.DateTime.parse(reset)).is_ok() {
+            if !(recovery is .Some(r) && r.run_id == run.id && r.reset_at == reset) {
+                recovery = .Some(contracts.OrchestrationV2LimitRecovery { run_id: run.id.clone(), reset_at: reset.clone(), auto_resume: false, snooze: .Some(false) })
+                changed = true
+            }
+        }
+    }
+    if recovery is .Some(r) && changed {
+        thread.limit_recovery = .Some(.Some(contracts.OrchestrationV2LimitRecovery { auto_resume: false, request_id: .Some(contracts.CommandId { value: p.command_id.clone() }), ..r.clone() }))
+        thread.updated_at = p.now
+        p.thread_changed(Scope { thread_id: thread.id.clone(), occurred_at: p.now }, .ThreadMetadataUpdated, thread)
+    }
+    thread
+}
+
+/// Ends every pull request watch, keeping what it was for a later resume.
+priv fn end_watches(mut p: Plan, thread: contracts.OrchestrationV2AppThread) needs { std.sys.Random } {
+    let .Some(links) = thread.pull_requests else { return }
+    if !links.any({ l => l.watch.is_some() }) { return }
+    let next: Vec<contracts.ThreadPullRequestLink> = []
+    for l in links { next.push(contracts.ThreadPullRequestLink { watch: .None, ended_watch: if l.watch.is_some() { l.watch.clone() } else { l.ended_watch.clone() }, ..l.clone() }) }
+    p.thread_changed(Scope { thread_id: thread.id.clone(), provider_instance_id: .Some(thread.provider_instance_id.clone()), occurred_at: p.now }, .ThreadPullRequestSynced, contracts.OrchestrationV2AppThread { pull_requests: .Some(next), ..thread.clone() })
+}
+
+// ---- delegated tasks ---------------------------------------------------------------------------
+
+/// Stop ended this task, so its result is not delivered to the parent agent.
+priv fn cancelled_app_task(t: contracts.OrchestrationV2Subagent, at: contracts.DateTime) -> contracts.OrchestrationV2Subagent {
+    contracts.OrchestrationV2Subagent { status: .Cancelled, completed_at: .Some(at), updated_at: at, completion_delivery: .Some(contracts.OrchestrationV2DelegatedCompletionTaskDelivery { state: .Disposed, observed_by_run_id: .None }), ..t.clone() }
+}
+
+/// `writeAppOwnedTask`: a parent's task, with its node and cards set to the task's status.
+priv fn write_app_task(mut p: Plan, thread_id: contracts.ThreadId, t: contracts.OrchestrationV2Subagent, nodes: Vec<contracts.OrchestrationV2ExecutionNode>, items: Vec<contracts.OrchestrationV2TurnItem>) needs { std.sys.Random } {
+    let scope = Scope { thread_id: thread_id.clone(), node_id: .Some(t.id.clone()), occurred_at: p.now }
+    p.subagent_updated(scope, t)
+    for n in nodes {
+        if n.id != t.id { continue }
+        p.node_updated(scope, contracts.OrchestrationV2ExecutionNode { status: node_status(t.status), completed_at: t.completed_at, ..n.clone() })
+        break
+    }
+    for item in items { if item is .Subagent(card) && card.subagent_id == t.id { p.turn_item_updated(scope, orch_model.item_ended(item, t.status, t.completed_at, p.now)) } }
+}
+
+/// Stop must still commit when a child cannot be read, so a failed repair leaves nothing behind.
+priv fn cancel_orphans_of_run(mut d: db.Db, mut p: Plan, thread_id: str) needs { Decides } fails { Refusal, db.SqlError } {
+    let all = thread_records(mut d, p, thread_id, [.Subagents, .TurnItems], orch_model.Filter { turn_item_types: .Some(["subagent"]), turn_item_statuses: open_statuses() })?
+    let q = p.branch()
+    q.events = p.events.clone()
+    let repaired = try {
+        cancel_idle_orphans(mut d, mut q, all)?
+        true
+    } catch {
+        Refusal { .. } => false
+        // An unreadable row; anything else would fail the commit as well.
+        db.SqlError { code, message } => if code == UNREADABLE { false } else { fail db.SqlError { code, message } }
+    }
+    if repaired { p.events = q.events.clone() }
+}
+
+/// `cancelIdleOrphans`: a follow-up task whose child has nothing left to do and no run of its own for it.
+/// Stop can cancel it without guessing which completed run owned its result.
+priv fn cancel_idle_orphans(mut d: db.Db, mut p: Plan, all: contracts.OrchestrationV2ThreadProjection) needs { Decides } fails { Refusal, db.SqlError } {
+    let id = all.thread.id
+    let before: Map<str, contracts.OrchestrationV2Subagent> = Map.new()
+    for e in p.events { if e is .SubagentUpdated(x) { before.insert(x.payload.id.value.clone(), x.payload.clone()) } }
+    let children: Map<str, Option<contracts.OrchestrationV2ThreadProjection>> = Map.new()
+    let idle: Map<str, bool> = Map.new()
+    let nodes: Option<Vec<contracts.OrchestrationV2ExecutionNode>> = .None
+    for recorded in all.subagents {
+        let task = before.get_cloned(recorded.id.value) ?? recorded.clone()
+        if !(task.origin is .AppOwned) || !is_work_active(task.status) { continue }
+        let .Some(child_id) = task.child_thread_id else { continue }
+        if !children.contains(child_id.value) {
+            children.insert(child_id.value.clone(), records(mut d, child_id.value, [.Runs, .ProviderThreads, .RuntimeRequests, .TurnItems], orch_model.Filter { turn_item_types: .Some(["command_execution", "dynamic_tool", "subagent"]), turn_item_statuses: open_statuses() })?)
+        }
+        let .Some(.Some(child)) = children.get_cloned(child_id.value) else { continue }
+        if child.thread.lineage.parent_thread_id != .Some(id.clone()) || !(child.thread.lineage.relationship_to_parent is .Some(.Subagent)) || owns_task(child, task.id) { continue }
+        if !idle.contains(child_id.value) { idle.insert(child_id.value.clone(), is_idle_child(mut d, child)?) }
+        if idle.get_cloned(child_id.value) != .Some(true) { continue }
+        if nodes.is_none() { nodes = .Some(thread_records(mut d, p, id.value, [.Nodes], orch_model.Filter {})?.nodes) }
+        write_app_task(mut p, id, cancelled_app_task(task, p.now), (nodes ?? []).clone(), all.turn_items)
+    }
+}
+
+/// The child's own first task, or one a run of it is bound to: those settle with that run.
+priv fn owns_task(child: contracts.OrchestrationV2ThreadProjection, task_id: contracts.NodeId) -> bool {
+    (child.thread.forked_from is .Some(.Node(n)) && n.node_id == task_id) || child.runs.any({ r => r.delegated_task_id == .Some(task_id.clone()) })
+}
+
+priv fn is_idle_child(mut d: db.Db, child: contracts.OrchestrationV2ThreadProjection) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    if child.runs.any({ r => r.status is .Queued || is_active_run(r) }) || !child.turn_items.is_empty() || has_pending_request(child.runtime_requests) { return false }
+    if child.provider_threads.any({ t => t.status is .Active || !t.pending_background_tasks.is_empty() }) { return false }
+    for r in child.runs { if run_awaits_continuation(mut d, r.id.value)? { return false } }
+    true
+}
+
+/// `subagent.stop`. A delegated task without a bound child run ends here; a bound one keeps its settlement
+/// path, because its result may still arrive. A native one is asked to stop through its session.
+priv fn stop_subagent(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandSubagentStop) needs { Decides } fails { Refusal, db.SqlError } {
+    p.may_be_empty = true
+    let id = c.thread_id.value
+    let at = p.now
+    let all = thread_records(mut d, p, id, [.Runs, .Subagents, .ProviderThreads, .ProviderTurns], orch_model.Filter {})?
+    let refusal = p.refuse("The requested native subagent cannot be stopped on this run.")
+    let task: Option<contracts.OrchestrationV2Subagent> = .None
+    for s in all.subagents { if s.id == c.subagent_id { task = .Some(s.clone()) } }
+    let .Some(t) = task else { fail refusal }
+    if t.run_id != .Some(c.run_id.clone()) { fail refusal }
+    if t.origin is .AppOwned && t.child_thread_id is .Some(child_id) {
+        let child = records(mut d, child_id.value, [.Runs], orch_model.Filter {})?
+        let active = is_work_active(t.status)
+        if active && child is .Some(x) && owns_task(x, t.id) { return }
+        let rows = thread_records(mut d, p, id, [.Nodes, .TurnItems], orch_model.Filter { turn_item_types: .Some(["subagent"]), turn_item_run_ids: .Some([.Some(c.run_id.value.clone())]), omit_settled_leaf_nodes: true })?
+        // An ended task is written again so clients with stale copies see it end.
+        write_app_task(mut p, c.thread_id, if active { cancelled_app_task(t, at) } else { t.clone() }, rows.nodes, rows.turn_items)
+        return
+    }
+    let native: Option<str> = match t.native_task_ref { .Some(r) => if r.strength is .Strong { r.native_id.clone() } else { .None }, .None => .None }
+    let .Some(native_id) = native else { fail refusal }
+    if !(t.origin is .ProviderNative) || t.driver.value != "claudeAgent" { fail refusal }
+    if !is_work_active(t.status) { return }
+    let lost = p.refuse("The requested native subagent has no owning provider session.")
+    let .Some(run) = find_run(all.runs, c.run_id.value) else { fail lost }
+    let .Some(owner) = find_provider_thread(all.provider_threads, run.provider_thread_id) else { fail lost }
+    let .Some(session_id) = owner.provider_session_id else { fail lost }
+    let turn: Option<contracts.OrchestrationV2ProviderTurn> = .None
+    for x in all.provider_turns { if x.provider_thread_id == owner.id { turn = .Some(x.clone()) } }
+    let .Some(last) = turn else { fail lost }
+    if owner.driver != t.driver || owner.provider_instance_id != t.provider_instance_id { fail lost }
+    p.subagent_updated(Scope { thread_id: c.thread_id.clone(), run_id: .Some(c.run_id.clone()), node_id: .Some(t.id.clone()), provider_instance_id: .Some(t.provider_instance_id.clone()), occurred_at: at }, contracts.OrchestrationV2Subagent { updated_at: at, ..t.clone() })
+    p.effect("effect:${p.command_id}:subagent.stop:${t.id.value}", id, .ProviderTurnInterrupt(contracts.OrchestrationEffectRequestV2ProviderTurnInterrupt {
+        provider_session_id: session_id.clone(), provider_thread_id: owner.id.clone(), provider_turn_id: last.id.clone(),
+        subagent: .Some(contracts.OrchestrationEffectRequestV2ProviderTurnInterruptSubagent { id: t.id.clone(), native_task_id: native_id }),
+    }))
+}
+
+// ---- operations around a Stop ------------------------------------------------------------------
+
+/// What `interruptRunFollowingRestart` does with the run a Stop names. The run is the one that continues
+/// it after a restart, when there is one.
+pub enum RestartStop {
+    /// Nothing is left to stop.
+    Ended(contracts.OrchestrationV2Run),
+    /// Send `queued-run.cancel` for it, under the Stop's command id.
+    CancelQueued(contracts.OrchestrationV2Run),
+    /// Send the `run.interrupt` for it.
+    Interrupt(contracts.OrchestrationV2Run),
+    /// The continuation has not been queued yet: commit [[mark_restart_stopped]] as the `run.interrupt`.
+    Mark(contracts.OrchestrationV2Run),
+}
+
+pub fn restart_stop(mut d: db.Db, p: Plan, c: contracts.OrchestrationV2CommandRunInterrupt) -> RestartStop needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    let runs = thread_records(mut d, p, c.thread_id.value, [.Runs], orch_model.Filter {})?.runs
+    let .Some(source) = find_run(runs, c.run_id.value) else { fail p.refuse("Run ${c.run_id.value} no longer exists.") }
+    let run = latest_continuation(runs, source)
+    if run.status is .Queued { return .CancelQueued(run) }
+    if is_active_run(run) { return if runs.any({ r => r.ordinal > run.ordinal && is_active_run(r) }) { .Ended(run) } else { .Interrupt(run) } }
+    let settled = effect(mut d, "effect:restart-continuation:${run.id.value}")?
+    let owes = match settled {
+        .Some(e) => e.status is .Pending | .Running
+        // The failure reactor may not have queued its retry yet.
+        .None => run.status is .Failed && run.restart_continuation_of_run_id.is_some() && continuation_retry_delay(mut d, p, run.thread_id.value, run.id.value)?.is_some()
+    }
+    if !owes { return .Ended(run) }
+    if run.root_node_id.is_none() || run.provider_thread_id.is_none() { fail p.refuse("Run ${run.id.value} is not interruptible.") }
+    .Mark(run)
+}
+
+/// `latestRestartContinuation`
+priv fn latest_continuation(runs: Vec<contracts.OrchestrationV2Run>, run: contracts.OrchestrationV2Run) -> contracts.OrchestrationV2Run {
+    let current = run.clone()
+    for _i in 0..runs.len() {
+        let next: Option<contracts.OrchestrationV2Run> = .None
+        for r in runs { if next.is_none() && r.restart_continuation_of_run_id == .Some(current.id.clone()) { next = .Some(r.clone()) } }
+        let .Some(n) = next else { break }
+        current = n.clone()
+    }
+    current
+}
+
+/// The decision of [[RestartStop.Mark]]. Another command may have marked the run already.
+pub fn mark_restart_stopped(mut d: db.Db, mut p: Plan, run: contracts.OrchestrationV2Run, reason: Option<str>) needs { Decides } fails { Refusal, db.SqlError } {
+    p.may_be_empty = true
+    mark_stopped_run(mut d, mut p, run, reason)?
+}
+
+/// `cancelDelegatedTask`, first half: the parent's task when a cancel still has something to stop. Ask it
+/// before the child's descendants stop, since their end settles the task.
+pub fn cancellable_task(mut d: db.Db, p: Plan, parent_thread_id: str, task_id: str, child_thread_id: str) -> Option<contracts.OrchestrationV2Subagent> needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    let parent = thread_records(mut d, p, parent_thread_id, [.Subagents], orch_model.Filter { subagent_ids: .Some([task_id.clone()]) })?
+    for t in parent.subagents {
+        if t.id.value != task_id || !(t.origin is .AppOwned) || !is_work_active(t.status) || !(t.child_thread_id is .Some(c) && c.value == child_thread_id) { continue }
+        let child = task_child(mut d, p, child_thread_id)?
+        let unsettled = match newest_run(child.runs, .Some(t.id.clone())) {
+            .Some(b) => task_terminal_status(run_outcome(b)).is_none() || task_awaits_work(task_runs(child, task_id), child.subagents, child.provider_threads)
+            .None => child.thread.forked_from is .Some(.Node(n)) && n.node_id == t.id && !(progress_after_turn(child).state is .ResultAvailable)
+        }
+        return if unsettled { .Some(t.clone()) } else { .None }
+    }
+    .None
+}
+
+/// Second half, once the descendants stopped: the task marked with the run whose end is its cancel. Commit
+/// `subagent.updated` with it in front of the child's own Stop.
+pub fn cancelled_task(mut d: db.Db, p: Plan, task: contracts.OrchestrationV2Subagent) -> Option<contracts.OrchestrationV2Subagent> needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    let .Some(child_id) = task.child_thread_id else { return .None }
+    let child = task_child(mut d, p, child_id.value)?
+    let run = newest_run(child.runs, .Some(task.id.clone()))
+    if run.is_none() { run = newest_run(child.runs, .None) }
+    if run.is_none() { run = progress_after_turn(child).result_run.clone() }
+    match run { .Some(r) => .Some(contracts.OrchestrationV2Subagent { cancelled_run_id: .Some(r.id.clone()), updated_at: p.now, ..task.clone() }), .None => .None }
+}
+
+priv fn task_child(mut d: db.Db, p: Plan, thread_id: str) -> contracts.OrchestrationV2ThreadProjection needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    thread_records(mut d, p, thread_id, [.Runs, .Messages, .Subagents, .ProviderThreads], orch_model.Filter { message_roles: .Some(["user"]) })?
+}
+
+/// The newest run bound to `task`, or the newest live one.
+priv fn newest_run(runs: Vec<contracts.OrchestrationV2Run>, task: Option<contracts.NodeId>) -> Option<contracts.OrchestrationV2Run> {
+    let out: Option<contracts.OrchestrationV2Run> = .None
+    for r in runs {
+        let fits = if task.is_some() { r.delegated_task_id == task } else { is_live_run(r) }
+        if fits && !(out is .Some(o) && o.ordinal >= r.ordinal) { out = .Some(r.clone()) }
+    }
+    out
+}
+
+/// `progressAfterTurn`: a waiting run has ended its turn, so its task waits only on the work it left.
+priv fn progress_after_turn(child: contracts.OrchestrationV2ThreadProjection) -> TaskProgress {
+    let all = child.clone()
+    for r in mut all.runs { if r.status is .Waiting { r.status = .Completed } }
+    task_progress(all, false)
+}

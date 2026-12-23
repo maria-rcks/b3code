@@ -1,0 +1,180 @@
+/// Whether a file restore touches only its own thread's work. Checkpoints restore whole checkouts, which may
+/// have become shared, so it is asked when the rollback is requested and again when it runs. It resolves
+/// paths on disk and reads every thread: never inside the write transaction.
+///
+/// Covers [[restore_view]], [[restore_isolated]], [[containing_task_folder]].
+namespace orch_core
+
+/// What a rollback that restores files needs to know before it is decided.
+pub struct RestoreView { pub isolated: bool = false, pub task_folder: Option<contracts.TaskFolder> = .None }
+
+pub fn restore_view(mut d: db.Db, c: contracts.OrchestrationV2CommandCheckpointRollback) -> Option<RestoreView> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    if c.restore_files == .Some(false) { return .None }
+    let found = find_thread(mut d, c.thread_id.value)?
+    let .Some(thread) = found else { return .None }
+    let .Some(worktree) = thread.worktree_path else { return .Some(RestoreView {}) }
+    let folder = containing_task_folder(mut d, worktree)?
+    let scope: Option<contracts.OrchestrationV2CheckpointScope> = one_payload(mut d, "SELECT payload_json FROM orchestration_v2_projection_checkpoint_scopes WHERE scope_id = ?", [db.text(c.scope_id.value)], "checkpoint scope")?
+    let isolated = match scope { .Some(s) => restore_isolated(mut d, thread, s.cwd, folder)?, .None => false }
+    .Some(RestoreView { isolated, task_folder: folder })
+}
+
+/// The task folder that is, or contains, `target`. Both spellings on both sides: a worktrees directory
+/// reached through a link is stored as named and as resolved, and a caller may hold either.
+pub fn containing_task_folder(mut d: db.Db, target: str) -> Option<contracts.TaskFolder> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    if !target.starts_with("/") { return .None }
+    let named = std.path.normalize(target)
+    let folders: Vec<str> = []
+    for start in [named.clone(), real_or_parent(named)] {
+        let at: str = start.clone()
+        loop {
+            if !folders.contains(at) { folders.push(at.clone()) }
+            let up = std.path.parent(at) ?? at.clone()
+            if up == at { break }
+            at = up
+        }
+    }
+    let rows = db.query(mut d, "SELECT root, project_id, project_root, anchor, project_path, project_is_worktree, repositories_json FROM task_folders WHERE root IN (SELECT value FROM json_each(?1)) OR real_root IN (SELECT value FROM json_each(?1)) ORDER BY length(root) DESC LIMIT 1", [id_list(folders)])?
+    if rows.is_empty() { return .None }
+    let repositories: Vec<contracts.TaskFolderRepository> = contracts.decode(rows.text(0, 6)) catch { contracts.DecodeError { .. } => fail unreadable("task folder") }
+    .Some(contracts.TaskFolder {
+        root: rows.text(0, 0), project_id: contracts.ProjectId { value: rows.text(0, 1) }, project_root: rows.text(0, 2), anchor: rows.text(0, 3),
+        project_path: rows.text(0, 4), project_is_worktree: rows.int(0, 5) != 0, repositories,
+    })
+}
+
+/// `realPath`: `.None` when nothing is there.
+priv fn real(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(at) = try std.sys.Fs.resolve(path) else { return .None }
+    if (try std.sys.Fs.stat(at)) is .Ok(_) { .Some(at.clone()) } else { .None }
+}
+
+/// The nearest real ancestor plus what is missing below it.
+priv fn real_or_parent(path: str) -> str needs { std.sys.Fs } {
+    if real(path) is .Some(r) { return r.clone() }
+    let up = std.path.parent(path) ?? path.clone()
+    if up == path { return path.clone() }
+    let names = path.split("/")
+    std.path.join(real_or_parent(up), names[names.len() - 1])
+}
+
+/// Whether one folder is, or holds, the other.
+priv fn overlaps(a: str, b: str) -> bool { holds_path(a, b) || holds_path(b, a) }
+priv fn holds_path(parent: str, child: str) -> bool { parent == child || parent == "/" || child.starts_with("$parent/") }
+
+/// `isCheckpointRestoreIsolated`. `task_folder` is the one the thread works in: a file restore reaches its
+/// repository worktrees too.
+pub fn restore_isolated(mut d: db.Db, thread: contracts.OrchestrationV2AppThread, scope_cwd: str, task_folder: Option<contracts.TaskFolder>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let .Some(worktree) = thread.worktree_path else { return false }
+    // Storage cleanup may have removed the worktree; rollback recreates it.
+    let cwd = real(scope_cwd) ?? std.path.normalize(scope_cwd)
+    if cwd != (real(worktree) ?? std.path.normalize(worktree)) { return false }
+    let restored: Vec<str> = [cwd]
+    if task_folder is .Some(f) { for r in f.repositories { restored.push(real(r.worktree_path) ?? std.path.normalize(r.worktree_path)) } }
+
+    let threads: Vec<contracts.OrchestrationV2AppThread> = decode_all(db.query(mut d, "SELECT payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL ORDER BY updated_at ASC, thread_id ASC", [])?, "thread")?
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0..threads.len() { by_id.insert(threads[i].id.value.clone(), i) }
+    let checked: Set<str> = Set.new()
+    for i in 0..threads.len() {
+        let other = threads[i].clone()
+        if other.id == thread.id { continue }
+        if other.worktree_path == thread.worktree_path && leaves_files_alone(mut d, thread, other, threads, by_id)? { continue }
+        let folders = folders_of(mut d, other)?
+        let .Some(all) = folders else { return false }
+        for path in all {
+            if !checked.insert(path.clone()) { continue }
+            if real(path) is .Some(r) && restored.any({ f => overlaps(f, r) }) { return false }
+        }
+    }
+    true
+}
+
+/// Every folder a thread may write in. `.None` when its project is unknown.
+priv fn folders_of(mut d: db.Db, t: contracts.OrchestrationV2AppThread) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let out: Vec<str> = []
+    if t.worktree_path is .Some(w) { out.push(w.clone()) }
+    let scopes = db.query(mut d, "SELECT DISTINCT json_extract(payload_json, '$$.cwd') FROM orchestration_v2_projection_checkpoint_scopes WHERE thread_id = ?", [db.text(t.id.value)])?
+    for i in 0..scopes.len() { if scopes.opt_text(i, 0) is .Some(cwd) { out.push(cwd.clone()) } }
+    // Errored sessions can still stream. Shared sessions keep another thread's opening folder; turn worktrees
+    // and project roots are already covered here.
+    for s in read_provider_sessions(mut d, t.id.value)? { if !(s.status is .Stopped) && !s.capabilities.sessions.supports_multiple_provider_threads_per_session { out.push(s.cwd.clone()) } }
+    if t.worktree_path.is_none() {
+        let project = project_row(mut d, t.project_id.value, true)?
+        let .Some(row) = project else { return .None }
+        out.push(row.shell.workspace_root.clone())
+    }
+    .Some(out)
+}
+
+/// Whether a thread in the same worktree changed nothing there that is not the thread's own work: a side
+/// chat that only answered, or a subagent of it that finished.
+priv fn leaves_files_alone(mut d: db.Db, thread: contracts.OrchestrationV2AppThread, other: contracts.OrchestrationV2AppThread, threads: Vec<contracts.OrchestrationV2AppThread>, by_id: Map<str, u64>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let id = other.id.value
+    let tools: Vec<str> = ["command_execution", "file_change", "dynamic_tool"]
+    let loaded = records(mut d, id, [.Runs, .RuntimeRequests, .ProviderThreads], orch_model.Filter {})?
+    let .Some(own) = loaded else { return false }
+    if other.lineage.side_chat == .Some(true) && !own.runs.any({ r => is_live_run(r) }) && !has_item(mut d, id, tools, false)? { return true }
+
+    let .Some(ancestors) = subagent_ancestors(thread, other, threads, by_id) else { return false }
+    let .Some(parent_id) = other.lineage.parent_thread_id else { return false }
+    let .Some(.Node(origin)) = other.forked_from else { return false }
+    let native = is_native_subagent(other)
+    // Native children can be runless; their completion lives on the parent's task record.
+    let done = if own.runs.is_empty() { native } else { ended_well(mut d, own.runs)? }
+    if !done || has_unfinished_work(own) || has_item(mut d, id, ["link_request"], true)? { return false }
+    if other.pull_requests is .Some(links) && links.any({ l => l.watch.is_some() && !(l.source is .StackDismissed) }) { return false }
+    let owner = records(mut d, parent_id.value, [.Subagents], orch_model.Filter { subagent_ids: .Some([origin.node_id.value.clone()]) })?
+    let .Some(parent) = owner else { return false }
+    let task: Option<contracts.OrchestrationV2Subagent> = .None
+    for s in parent.subagents { if s.id == origin.node_id && s.child_thread_id == .Some(other.id.clone()) { task = .Some(s.clone()) } }
+    let .Some(t) = task else { return false }
+    if !(t.status is .Completed) || (t.origin is .ProviderNative) != native { return false }
+    // Background work can outlive the task on the child's own provider thread.
+    if own.provider_threads.any({ x => (native && x.status is .Active) || !x.pending_background_tasks.is_empty() }) { return false }
+    tools.push("subagent")
+    if has_item(mut d, id, tools, true)? { return false }
+    if !native { return true }
+    // Claude can keep a child's unattributed background commands on an ancestor session.
+    for a in ancestors {
+        let above = records(mut d, a, [.ProviderThreads], orch_model.Filter {})?
+        if above is .Some(x) && x.provider_threads.any({ h => h.provider_instance_id == t.provider_instance_id && !h.pending_background_tasks.is_empty() }) { return false }
+    }
+    true
+}
+
+priv fn has_item(mut d: db.Db, thread_id: str, types: Vec<str>, open: bool) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let only: str = if open { " AND status IN ('pending', 'running', 'waiting')" } else { "" }
+    !db.query(mut d, "SELECT 1 FROM orchestration_v2_projection_turn_items WHERE thread_id = ? AND type IN (SELECT value FROM json_each(?))$only LIMIT 1", [db.text(thread_id), id_list(types)])?.is_empty()
+}
+
+/// Whether the run a client shows as the thread's latest completed: T3 Code's own idle compactions and runs
+/// cancelled before they started are not shown.
+priv fn ended_well(mut d: db.Db, runs: Vec<contracts.OrchestrationV2Run>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    for i in 0..runs.len() {
+        let r = runs[runs.len() - 1 - i].clone()
+        if r.status is .Cancelled && r.started_at.is_none() { continue }
+        if !(r.status is .Failed) {
+            let prompt: Option<contracts.OrchestrationV2ConversationMessage> = one_payload(mut d, "SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id = ?", [db.text(r.user_message_id.value)], "message")?
+            if prompt is .Some(m) && is_compaction(m.text, m.attachments.len()) && (m.idle_compaction.is_some() || (m.created_by is .Agent && m.creation_source is .Server)) { continue }
+        }
+        return r.status is .Completed
+    }
+    false
+}
+
+/// The threads between a subagent and `thread`, nearest first; `.None` when it does not work for `thread`.
+priv fn subagent_ancestors(thread: contracts.OrchestrationV2AppThread, other: contracts.OrchestrationV2AppThread, threads: Vec<contracts.OrchestrationV2AppThread>, by_id: Map<str, u64>) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let at = other.clone()
+    while seen.insert(at.id.value.clone()) {
+        if !(at.lineage.relationship_to_parent is .Some(.Subagent)) { return .None }
+        let .Some(parent) = at.lineage.parent_thread_id else { return .None }
+        out.push(parent.value.clone())
+        if parent == thread.id { return .Some(out) }
+        let .Some(i) = by_id.get_cloned(parent.value) else { return .None }
+        at = threads[i].clone()
+    }
+    .None
+}
