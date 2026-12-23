@@ -66,7 +66,7 @@ try {
   const client = await Rpc.connect(origin, session);
 
   check("the server's /mcp refuses without a credential", (await post(`${origin}/mcp`, rpc(1, "ping"))).status === 401);
-  const apps = await client.call("mcpApps.toolInfo", { threadId: "t", itemId: "i" }).catch((e) => e.message);
+  const apps = await client.call("mcpApps.toolInfo", { threadId: "t", itemId: "i", name: "x" }).catch((e) => e.message);
   check("mcpApps answers a typed error", String(apps).includes("McpAppRequestError"), String(apps).slice(0, 200));
 
   const states = async () => Object.fromEntries((await client.call("mcpGateway.servers")).servers.map((s) => [s.name, [s.signIn, s.unavailable ?? "", Boolean(s.icon)]]));
