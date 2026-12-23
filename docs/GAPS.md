@@ -2,8 +2,6 @@
 
 ## foundation (core, rpc, web, auth, environment, server)
 
-- **DPoP.** No proof checks, so proof-bound tokens and tickets are refused, `dpop-access-token` is not in the auth
-  descriptor and `accessTokenRenewal` is not advertised. Needs ES256 verification and replay markers.
 - **Auth routes.** Missing: `pairing-token`, pairing link and client revocation, T3 Connect devices, everything under
   `/oauth/mcp`, `subscribeAuthAccess`, the reusable dev token and desktop bootstrap tokens. `Auth.revoke` exists and
   closes a session's sockets, but only re-pairing a browser uses it.
@@ -894,6 +892,47 @@ and Cursor's dashboard from local fakes) and by the `usage` and `usage-hubs` par
 - **Windows and macOS** paths (drive letters, `%APPDATA%`, `~/Library`) are ported where they are plain path rules, and none
   of it has run there.
 
+## DPoP (pkg/auth/dpop.blood)
+
+**Security decisions that rest on Blood's unaudited cryptography.** Proof checks are what make a stolen
+proof-bound token useless, so read this before trusting one:
+
+- **Whether a proof was signed by the key it carries:** ECDSA P-256 verification by `pkg/tls`
+  (`tls.ecdsa_verify`), Blood's own field and point arithmetic. A verifier that accepts a forged signature
+  lets anyone holding a bound token or ticket use it, and renew its session. Checked against the RFC 7515
+  A.3 ES256 example, proofs signed by WebCrypto that the TypeScript verifier accepts, and altered ones.
+- **Which key that is, and which token the proof names:** SHA-256 (`std.crypto.sha256`) over the JWK and
+  over the token. A collision is the only way it goes wrong.
+- **That a proof counts once:** the replay mark's file name is a SHA-256 of key and `jti`; the file is
+  created with an exclusive link, as in TypeScript, and removed after a day.
+- **That the session token itself is genuine:** `std.crypto.hmac_sha256_verify`, as for every session.
+
+ECDSA verification takes public inputs only, so its variable time leaks nothing. The method, URL, time
+window and thumbprint checks are plain comparisons.
+
+## peer (links between environments)
+
+**Unaudited code this rests on:** `pkg/tls` for every connection to another environment (its certificate
+check is what keeps the link's token and pairing code from a stranger), `std.crypto.sha256` for the PKCE
+challenge, and `std.sys.Random` for verifiers, states and secret names. Plain HTTP is used only to
+loopback and Tailscale addresses.
+
+`harness/runs/peer.ts` links a Blood server with a TypeScript one, both ways, and two Blood servers, and
+reads, hands off, pairs, answers the agent's cards and unlinks on each. Missing or different:
+
+- **Calling tools on a linked environment** (`PeerForwarding.ts`, `RemoteDelegation.ts`): `delegate_task`,
+  `t3_thread_*` and `t3_project_*` with an `environmentId` still answer that this server does not call
+  linked environments. `peer.Peer.call` is the transport they need; it serves only the thread move today.
+- **A linked session is not renewed by use** and `T3-Link-Expires-At` is not sent, so a link to this
+  server ends after 30 days. Renewal belongs to `auth.McpSessions.verify`.
+- **Listing links** asks them one after another, so each one that is down adds up to 3 seconds; a fork in a
+  recursive function is refused by `blood build` 0.0.19 (`bad_callback`).
+- **An open linked thread holds a thread here**, and only 32 may be open at once. The TypeScript server
+  has no such limit.
+- **A failed import** of a thread move can leave the branch the bundle created, at the sender's tip; the
+  checkout is removed.
+- **Certificate refusals** are reported as "did not answer", without the TLS code.
+
 ## guest
 
 Guest links (`pkg/guest`, `pkg/guest_model`). A link opens a thread to someone without an account, so read this list before
@@ -915,8 +954,6 @@ absence of flaws. Everything else (expiry, one use, revocation, the host check) 
 
 **Not ported or different:**
 
-- **T3 Connect.** `Connect.None` reports no tunnel, so `guestShare.create` answers `connect_unavailable`, as the TypeScript server does
-  without one. The package that runs the tunnel provides `guest.Connect` with the hostname the tunnel itself reports.
 - **Document text.** Guests' office files are stored, but no `.txt` is made beside them (`DocumentText.ensure`), so agents do not read them
   as text.
 - **Which images load** is decided by `pkg/md`, not by the clients' Markdown pipeline, and refuses when unsure: images in a reply that
@@ -1029,8 +1066,6 @@ Security decisions that rest on code nobody has audited:
 
 Missing or different:
 
-- **Pairing codes for linked devices.** `remote.Credentials.Unavailable` answers a valid mint request with 500 "Failed to
-  create pairing link." until `auth` can bind a code to a device's key. Every refusal is in place.
 - **Built-in relay and sign-in values.** TypeScript releases have them compiled in. Here they come from the environment
   only, as in TypeScript source builds, so an installed binary needs them set.
 - **Signing in** (`t3 connect`: browser and device login, its page) belongs to the CLI. The server reads, refreshes and
@@ -1070,8 +1105,6 @@ Missing or different:
 
 ## tailscale
 
-- **Not registered yet**: main's server does not build for want of memory, so the lines wait in docs/STATUS.md. Until they are in,
-  `--tailscale-serve` is accepted and does nothing.
 - **Two readers of `serve status`.** `pkg/policy/serve_routes.blood` has its own beside `tailscale.parse_routes_to`; policy
   could use this one.
 - **`read_exit_node`** has no caller: `cloud/ConnectReachability.ts` is `remote`'s.
