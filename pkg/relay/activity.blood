@@ -1,0 +1,159 @@
+/// When publishing runs, and the request for webhooks the relay held (`AgentAwarenessRelay.start`,
+/// `relay/HeldHooksWaker.ts`).
+///
+/// Nothing runs while the environment is unlinked or publishing is off, except a look at two small files:
+/// every five seconds while linked, because `t3 connect publish` can turn it on from another process, and
+/// ever less often, down to once a minute, while not.
+///
+/// Covers [[Activity]], [[Activity.Live]], [[Relay.Loops]], [[Live]].
+namespace relay
+
+const POLL_MS: i64 = 5_000
+const POLL_MAX_MS: i64 = 60_000
+/// How soon a change of link or preferences is noticed while publishing runs.
+const LOOK_MS: i64 = 1_000
+const SETTLE_MS: i64 = 3_000
+
+pub shareable service Activity {
+    /// `relay.poll`: starts publishing when it became possible.
+    fn poll()
+    /// `relay.catch-up`: the link or the preferences changed.
+    fn catch_up()
+    /// `relay.publish`: publishes until it is turned off.
+    fn publish()
+    /// `relay.connected`: the tunnel is up again.
+    fn connected()
+}
+
+priv struct ActivityState {
+    started_ms: i64 = 0,
+    running: bool = false,
+    again: bool = false,
+    due_ms: i64 = 0,
+    wait: i64 = 5_000,
+    connected_ms: i64 = 0,
+    waking: bool = false,
+    alerts: Map<str, Alert>,
+}
+
+priv fn begin_state() -> std.sync.Shared<std.sync.Mutex<ActivityState>> needs { std.sys.Clock } { std.sync.Shared.new_mutex<ActivityState>(ActivityState { started_ms: core.now_ms(), alerts: Map.new() }) }
+
+pub layer Activity.Live: Activity needs { Threads, core.Secrets, core.Identity, core.Spawner, remote.SigningKey, remote.Net, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let st: std.sync.Shared<std.sync.Mutex<ActivityState>> = begin_state()
+
+    fn poll() {
+        let now = core.now_ms()
+        if !std.sync.Shared.with_mutex(st, { mut s => !s.running && now >= s.due_ms }) { return }
+        let r = read_state()
+        if r is .Ready { core.Spawner.start("relay.publish", ""); return }
+        std.sync.Shared.with_mutex(st, { mut s =>
+            if r is .Off { s.wait = POLL_MS }
+            // The loop comes by every five seconds and a little late.
+            s.due_ms = now + s.wait - POLL_MS / 2
+            if r is .Unlinked { s.wait = std.num.min(s.wait * 2, POLL_MAX_MS) }
+        })
+    }
+    fn catch_up() {
+        let running = std.sync.Shared.with_mutex(st, { mut s =>
+            s.again = true
+            s.wait = POLL_MS
+            s.due_ms = 0
+            s.running
+        })
+        if !running && read_state() is .Ready { core.Spawner.start("relay.publish", "") }
+    }
+    fn publish() {
+        if std.sync.Shared.with_mutex(st, { mut s => std.mem.replace(mut s.running, true) }) { return }
+        keep_publishing(st)
+        std.sync.Shared.with_mutex(st, { mut s => s.running = false })
+    }
+    fn connected() {
+        let now = core.now_ms()
+        let mine = std.sync.Shared.with_mutex(st, { mut s =>
+            s.connected_ms = now
+            !std.mem.replace(mut s.waking, true)
+        })
+        if !mine { return }
+        // cloudflared registers several connections at a time; they are one return.
+        while true {
+            let left = std.sync.Shared.with_mutex(st, { mut s => s.connected_ms }) + SETTLE_MS - core.now_ms()
+            if left <= 0 || (try std.tasks.sleep(std.time.millis(left))).is_err() { break }
+        }
+        std.sync.Shared.with_mutex(st, { mut s => s.waking = false })
+        if !std.tasks.scope_cancelled() { wake_held_hooks() }
+    }
+}
+
+priv fn keep_publishing(st: std.sync.Shared<std.sync.Mutex<ActivityState>>) needs { Threads, core.Secrets, core.Identity, remote.SigningKey, remote.Net, std.Log, std.sys.Clock, std.sys.Random } {
+    let started = std.sync.Shared.with_mutex(st, { mut s => s.again = true; s.started_ms })
+    let p = Publisher.new(started, std.sync.Shared.with_mutex(st, { mut s => s.alerts.clone() }))
+    // Before the first look at the threads, so nothing that happens meanwhile is missed.
+    let at = Threads.latest()
+    std.Log.info("agent activity publishing enabled")
+    while !std.tasks.scope_cancelled() {
+        if std.sync.Shared.with_mutex(st, { mut s => std.mem.replace(mut s.again, false) }) {
+            if !(read_state() is .Ready) { break }
+            want_active(mut p, started)
+        }
+        if !p.advance(core.now_ms()) { break }
+        let wait = LOOK_MS
+        if p.next_due() is .Some(due) { wait = std.num.clamp(due - core.now_ms(), 0, LOOK_MS) }
+        let (next, ids) = Threads.changes(at, wait.to_u64())
+        at = next
+        for id in ids { p.want(id) }
+    }
+    let alerts = p.alerts()
+    std.sync.Shared.with_mutex(st, { mut s => s.alerts = alerts.clone() })
+    std.Log.info("agent activity publishing stopped")
+}
+
+priv fn want_active(mut p: Publisher, started: i64) needs { Threads, core.Identity, std.Log } {
+    let env = core.Identity.environment_id()
+    match (try Threads.active()) {
+        .Err(e) => std.Log.warn("could not read threads for agent activity", [std.log.Field.Str("error", e.why)])
+        .Ok(all) => for t in all { if is_active(env, t, Threads.project_title(t.project_id.value) ?? .None, started) { p.want(t.id.value) } }
+    }
+}
+
+/// The relay holds webhooks while the environment is away, if the person asked it to.
+priv fn wake_held_hooks() needs { core.Secrets, core.Identity, remote.Net, std.Log, std.sys.Clock, std.tasks.Tasks } {
+    if !remote.holds_webhooks() { return }
+    let .Some(c) = remote.relay_connection() else { return }
+    let url = "${c.url}/v1/environments/${remote.escape_segment(core.Identity.environment_id())}/hooks/wake"
+    let wait: i64 = 2_000
+    for i in 0..4 {
+        match (try remote.relay_post<contracts.RelayWakeHeldHooksResponse>(url, c.credential, "")) {
+            .Ok(r) => {
+                if r.pending { std.Log.info("T3 Connect is delivering held webhook requests") }
+                return
+            }
+            .Err(e) => {
+                if i == 3 || (try std.tasks.sleep(std.time.millis(wait))).is_err() {
+                    std.Log.warn("Could not ask T3 Connect to deliver held webhook requests", [std.log.Field.Str("cause", e.message)])
+                    return
+                }
+                wait *= 2
+            }
+        }
+    }
+}
+
+pub layer Relay.Loops: core.Loops needs { core.Loops, Activity } {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: "relay.poll", every_ms: 5_000, first_ms: 1_000 })
+        for name in ["relay.catch-up", "relay.publish", "relay.connected"] { out.push(core.Loop { name: name.clone(), on_demand: true }) }
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) {
+        match name {
+            "relay.poll" => Activity.poll()
+            "relay.catch-up" => Activity.catch_up()
+            "relay.publish" => Activity.publish()
+            "relay.connected" => Activity.connected()
+            _ => core.Loops.run(name, arg)
+        }
+    }
+}
+
+/// What a server lists beside `remote.Live`.
+pub bundle Live = { Threads.Live, Activity.Live, Relay.Loops }

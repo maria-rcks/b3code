@@ -1,0 +1,289 @@
+/// Keeps T3 Connect told about threads (`relay/AgentAwarenessRelay.ts`). One loop owns a [[Publisher]], so
+/// updates of a thread can never overtake each other; time comes in from outside, so tests do not wait.
+///
+/// - The same state is published once.
+/// - A completion, and the removal of a card, is held for five seconds and looked at again: a run can end a
+///   moment before its continuation starts, and the relay alerts on every completion.
+/// - A publication that failed is tried again until it lands: nothing else would bring a thread back up when
+///   the network returns.
+///
+/// Covers [[Publisher]], [[Publisher.want]], [[Publisher.advance]], [[Publisher.next_due]], [[Reading]].
+namespace relay
+
+const HOLD_MS: i64 = 5_000
+const RETRY_MS: [i64; 5] = [1_000, 2_000, 4_000, 8_000, 16_000]
+const RETRY_STEADY_MS: i64 = 60_000
+
+@derive(Copy)
+priv struct Retry { attempts: u64, due_ms: Option<i64> }
+/// A subagent's wait, and the thread the user sees it under.
+priv struct Wait { top: str, request: str }
+pub struct Alert { request: str, updated_at: str }
+priv struct Later { at_ms: i64, id: str }
+
+pub struct Publisher {
+    priv started_ms: i64,
+    priv link: Option<Link> = .None,
+    priv queue: Vec<str> = [],
+    /// What the relay was last told, by thread. `CLEARED` is remembered so that is said once too.
+    priv published: Map<str, str>,
+    priv holds: Map<str, i64>,
+    /// Threads whose hold is a completion: one that settles meanwhile is still announced.
+    priv held_completions: Set<str>,
+    priv confirmations: Vec<Later> = [],
+    priv retries: Map<str, Retry>,
+    priv waits: Map<str, Wait>,
+    /// A child's unchanged request keeps its first alert time, or a rename of its parent would alert again.
+    priv alerts: Map<str, Alert>,
+}
+
+priv struct Link { url: str, issuer: str, credential: str }
+
+/// Whether publishing is possible right now.
+@derive(Copy, Eq, Show)
+pub enum Reading { Ready, Unlinked, Off }
+
+/// `alerts` are those of the publisher before this one: the phone still has them after a relink.
+pub fn Publisher.new(started_ms: i64, alerts: Map<str, Alert>) -> Publisher { Publisher { started_ms, published: Map.new(), holds: Map.new(), held_completions: Set.new(), retries: Map.new(), waits: Map.new(), alerts: alerts.clone() } }
+pub fn Publisher.alerts(p: Publisher) -> Map<str, Alert> { p.alerts.clone() }
+
+priv fn secret(name: str) -> str needs { core.Secrets } fails { Unreadable } {
+    match (try remote.read_text(name)) { .Ok(v) => match v { .Some(t) => t.clone(), .None => "" }, .Err(e) => fail Unreadable { why: "secret ${e.name}" } }
+}
+
+priv fn read_link() -> Option<Link> needs { core.Secrets } fails { Unreadable } {
+    let url = secret(remote.RELAY_URL)?
+    let credential = secret(remote.ENVIRONMENT_CREDENTIAL)?
+    if url.is_empty() || credential.is_empty() { return .None }
+    let issuer: Option<str> = match (try remote.read_text(remote.RELAY_ISSUER)) { .Ok(v) => v.clone(), .Err(e) => fail Unreadable { why: "secret ${e.name}" } }
+    .Some(Link { issuer: issuer ?? url.clone(), url, credential })
+}
+
+/// Read each time: `t3 connect` changes both from its own process.
+pub fn read_state() -> Reading needs { core.Secrets } {
+    if (try read_link()) is .Ok(.Some(_)) { if (secret(remote.PUBLISH_ACTIVITY) ?? "") == "true" { .Ready } else { .Off } } else { .Unlinked }
+}
+
+/// Publishes the thread soon. A request like this starts its retries over.
+pub fn Publisher.want(mut p: Publisher, id: str) {
+    let _ = p.retries.remove(id)
+    p.line_up(id)
+}
+priv fn Publisher.line_up(mut p: Publisher, id: str) { if !p.queue.contains(id) { p.queue.push(id.clone()) } }
+
+/// When something is due next.
+pub fn Publisher.next_due(p: Publisher) -> Option<i64> {
+    let at: Option<i64> = .None
+    for c in p.confirmations { at = .Some(std.num.min(at ?? c.at_ms, c.at_ms)) }
+    for r in p.retries.values_view() { if r.due_ms is .Some(due) { at = .Some(std.num.min(at ?? due, due)) } }
+    at
+}
+
+priv fn Publisher.forget_link(mut p: Publisher) {
+    p.link = .None
+    p.holds = Map.new()
+    p.held_completions = Set.new()
+    p.published = Map.new()
+}
+
+priv fn Publisher.wake_due(mut p: Publisher, now: i64) {
+    let due: Vec<str> = []
+    for c in p.confirmations { if c.at_ms <= now { due.push(c.id.clone()) } }
+    p.confirmations.retain { c => c.at_ms > now }
+    for id in p.retries.keys() {
+        if p.retries.get_cloned(id) is .Some(r) && r.due_ms is .Some(at) && at <= now {
+            p.retries.insert(id.clone(), Retry { attempts: r.attempts, due_ms: .None })
+            due.push(id.clone())
+        }
+    }
+    for id in due { p.line_up(id) }
+}
+
+/// Publishes everything asked for and everything due at `now`. `false` when publishing was turned off or
+/// the link is gone, which ends the publisher.
+pub fn Publisher.advance(mut p: Publisher, now: i64) -> bool needs { Threads, core.Secrets, core.Identity, remote.SigningKey, remote.Net, std.Log, std.sys.Clock, std.sys.Random } {
+    p.wake_due(now)
+    while !p.queue.is_empty() {
+        let id = p.queue[0].clone()
+        p.queue = p.queue.slice(1, p.queue.len())
+        // Later updates of this thread queue it once more, behind this one.
+        if p.retries.get_cloned(id) is .Some(r) { p.retries.insert(id.clone(), Retry { attempts: r.attempts, due_ms: .None }) }
+        match (try p.publish(id, now)) {
+            .Ok(going) => {
+                if !going { return false }
+                let _ = p.retries.remove(id)
+            }
+            .Err(e) => p.retry_later(id, now, e.why)
+        }
+    }
+    true
+}
+
+priv fn Publisher.retry_later(mut p: Publisher, id: str, now: i64, why: str) needs { std.Log } {
+    let attempts: u64 = match p.retries.get_view(id) { .Some(r) => r.attempts, .None => 0 }
+    std.Log.warn("agent activity publish failed", [std.log.Field.Str("thread", id), std.log.Field.Str("cause", why)])
+    if attempts == RETRY_MS.len() { std.Log.warn("agent activity publish retry budget exhausted; retrying every minute", [std.log.Field.Str("thread", id)]) }
+    let wait = if attempts < RETRY_MS.len() { RETRY_MS[attempts] } else { RETRY_STEADY_MS }
+    p.retries.insert(id.clone(), Retry { attempts: attempts + 1, due_ms: .Some(now + wait) })
+}
+
+priv fn Publisher.is_live(p: Publisher, id: str) -> bool { match p.published.get_view(id) { .Some(s) => s != CLEARED, .None => false } }
+
+/// The request a waiting subagent has, by id.
+priv fn waiting_on(t: Option<contracts.OrchestrationV2ThreadShell>) -> Option<str> {
+    let .Some(s) = t else { return .None }
+    if s.archived_at.is_some() || !awaits_user(s) { return .None }
+    match s.pending_runtime_request { .Some(r) => .Some(r.id.value.clone()), .None => .None }
+}
+
+/// The thread at the top of a subagent's or side chat's family; `.None` when the way up is broken.
+priv fn top_of(child: contracts.OrchestrationV2ThreadShell) -> Option<str> needs { Threads } fails { Unreadable } {
+    let seen: Vec<str> = [child.id.value.clone()]
+    let at = child.clone()
+    while is_subagent(at) || is_side_chat(at) {
+        let .Some(parent) = at.lineage.parent_thread_id else { return .None }
+        if seen.contains(parent.value) { return .None }
+        seen.push(parent.value.clone())
+        let .Some(next) = Threads.thread(parent.value)? else { return .None }
+        at = next
+    }
+    .Some(at.id.value.clone())
+}
+
+/// Notes whether this thread is a subagent that waits, and publishes the thread above it. An unchanged
+/// wait does so too: after a relink that is the only way it is heard of.
+priv fn Publisher.track(mut p: Publisher, id: str, t: Option<contracts.OrchestrationV2ThreadShell>) needs { Threads } fails { Unreadable } {
+    let before: Option<str> = match p.waits.get_view(id) { .Some(w) => .Some(w.top.clone()), .None => .None }
+    let .Some(request) = waiting_on(t) else {
+        if before is .Some(top) {
+            let _ = p.waits.remove(id)
+            p.want(top)
+        }
+        return
+    }
+    let top: Option<str> = match before { .Some(b) => .Some(b.clone()), .None => match t { .Some(s) => top_of(s)?, .None => .None } }
+    let .Some(above) = top else { return }
+    p.waits.insert(id.clone(), Wait { top: above.clone(), request })
+    p.want(above)
+}
+
+/// The newest wait below a thread. Children are read again: their updates are missed while publishing is off.
+priv fn Publisher.child_request(mut p: Publisher, top: str) -> Option<ChildRequest> needs { Threads } fails { Unreadable } {
+    let newest: Option<ChildRequest> = .None
+    for id in p.waits.keys() {
+        let .Some(w) = p.waits.get_cloned(id) else { continue }
+        if w.top != top { continue }
+        let child = Threads.thread(id)?
+        let .Some(request) = waiting_on(child) else {
+            let _ = p.waits.remove(id)
+            continue
+        }
+        if request != w.request { p.waits.insert(id.clone(), Wait { top: w.top.clone(), request: request.clone() }) }
+        let .Some(c) = child else { continue }
+        let later = match newest { .Some(n) => c.updated_at.epoch_ms > n.updated_ms, .None => true }
+        if later { newest = .Some(ChildRequest { id: request, updated_ms: c.updated_at.epoch_ms, input: c.pending_runtime_request is .Some(r) && r.kind is .UserInput }) }
+    }
+    newest
+}
+
+priv fn Publisher.publish(mut p: Publisher, id: str, now: i64) -> bool needs { Threads, core.Secrets, core.Identity, remote.SigningKey, remote.Net, std.Log, std.sys.Clock, std.sys.Random } fails { Unreadable } {
+    if secret(remote.PUBLISH_ACTIVITY)? != "true" { return false }
+    let .Some(link) = read_link()? else { return false }
+    let same = match p.link { .Some(l) => l.url == link.url && l.issuer == link.issuer && l.credential == link.credential, .None => false }
+    if !same {
+        // Another account or relay has heard nothing yet.
+        p.forget_link()
+        p.link = .Some(Link { url: link.url.clone(), issuer: link.issuer.clone(), credential: link.credential.clone() })
+    }
+    let shell = Threads.thread(id)?
+    p.track(id, shell)?
+    // Subagents and side chats have no card of their own to clear.
+    if shell is .Some(s) { if !is_listed(s) && !p.is_live(id) { return true } }
+    let shown: Option<contracts.OrchestrationV2ThreadShell> = match shell { .Some(s) => if s.archived_at.is_some() { .None } else { .Some(s.clone()) }, .None => .None }
+    let project: Option<str> = match shown { .Some(s) => Threads.project_title(s.project_id.value)?, .None => .None }
+    let env = core.Identity.environment_id()
+    let child = p.child_request(id)?
+    let told = tell(env, shown, project, child)
+    let ended = told.state is .Some(s) && (s.phase is .Completed | .Failed)
+    let completed = told.state is .Some(s) && s.phase is .Completed
+    // An outcome from before this server started is old news, unless its work was shown.
+    if ended && !p.is_live(id) {
+        let fresh = match shown { .Some(s) => ended_since(s, p.started_ms), .None => false }
+        if !fresh { return true }
+    }
+    let mark = identity(told.state, told.child)
+    if p.published.get_cloned(id) == .Some(mark.clone()) && !(told.state.is_none() && p.held_completions.contains(id)) {
+        let _ = p.holds.remove(id)
+        let _ = p.held_completions.remove(id)
+        return true
+    }
+    if told.state.is_none() || completed {
+        if completed { let _ = p.held_completions.insert(id.clone()) }
+        let .Some(until) = p.holds.get_cloned(id) else {
+            p.hold(id, now)
+            return true
+        }
+        if now < until { return true }
+        // Settled during the hold rather than resumed: the completion is announced, and the card goes after
+        // another hold. Queued and silent runs look the same, so only settling counts.
+        if told.state.is_none() && p.held_completions.contains(id) && shown is .Some(s) {
+            if s.settled_override is .Some(.Settled) {
+                let before = s.clone()
+                before.settled_override = .None
+                let done = tell(env, .Some(before), project, .None)
+                if done.state is .Some(d) {
+                    if d.phase is .Completed {
+                        p.send(link, env, id, done.state)?
+                        let _ = p.held_completions.remove(id)
+                        p.published.insert(id.clone(), identity(done.state, .None))
+                        p.hold(id, now)
+                        return true
+                    }
+                }
+            }
+        }
+    } else {
+        let _ = p.holds.remove(id)
+        let _ = p.held_completions.remove(id)
+    }
+    let state = told.state.clone()
+    if state is .Some(s) && told.child is .Some(c) {
+        if p.alerts.get_view(id) is .Some(a) { if a.request == c.id { state = .Some(at_time(s, a.updated_at)) } }
+    }
+    p.send(link, env, id, state)?
+    if state is .Some(s) && told.child is .Some(c) { p.alerts.insert(id.clone(), Alert { request: c.id.clone(), updated_at: s.updated_at.clone() }) }
+    let _ = p.holds.remove(id)
+    let _ = p.held_completions.remove(id)
+    p.published.insert(id.clone(), mark)
+    true
+}
+
+priv fn at_time(s: contracts.RelayAgentActivityState, at: str) -> contracts.RelayAgentActivityState {
+    let out = s.clone()
+    out.updated_at = at.clone()
+    out
+}
+
+priv fn Publisher.hold(mut p: Publisher, id: str, now: i64) {
+    p.holds.insert(id.clone(), now + HOLD_MS)
+    p.confirmations.push(Later { at_ms: now + HOLD_MS, id: id.clone() })
+}
+
+priv fn Publisher.send(mut p: Publisher, link: Link, env: str, id: str, state: Option<contracts.RelayAgentActivityState>) needs { remote.SigningKey, remote.Net, std.Log, std.sys.Clock, std.sys.Random } fails { Unreadable } {
+    let at = core.now_ms() / 1000
+    let claims = contracts.RelayAgentActivityPublishProofPayload {
+        iss: "t3-env:$env", aud: remote.normal_issuer(link.issuer), sub: env.clone(), jti: core.uuid(), iat: at, exp: at + 300,
+        environment_id: contracts.EnvironmentId { value: env.clone() }, thread_id: contracts.ThreadId { value: id.clone() }, state: state.clone(),
+    }
+    let proof = remote.SigningKey.sign(remote.ACTIVITY, contracts.encode(claims)) catch { remote.SignError { .. } => fail Unreadable { why: "the environment's signing key cannot be used" } }
+    let body = contracts.encode(contracts.RelayAgentActivityPublishRequest { state: state.clone(), proof })
+    let answer = try remote.relay_post<contracts.RelayPublishResponse>("${link.url}/v1/environments/${remote.escape_segment(env)}/threads/${remote.escape_segment(id)}/agent-activity", link.credential, body)
+    match answer {
+        .Err(e) => fail Unreadable { why: e.message.clone() }
+        .Ok(r) => {
+            let failed: u64 = 0
+            for d in r.deliveries { if !d.ok && d.queued != .Some(true) { failed += 1 } }
+            std.Log.info("agent activity published", [std.log.Field.Str("thread", id), std.log.Field.Bool("cleared", state.is_none()), std.log.Field.Uint("deliveries", r.deliveries.len()), std.log.Field.Uint("failed", failed)])
+        }
+    }
+}
