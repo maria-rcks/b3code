@@ -1,0 +1,247 @@
+/// From flags, environment variables, the desktop app's envelope and defaults to a
+/// `core.ServerInfo` (`cli/config.ts`), in that order of precedence.
+///
+/// Covers [[resolve_server]], [[Startup]], [[Resolved]], [[check_environment]], [[config_error]].
+namespace t3cli
+
+/// How the server was asked to start.
+@derive(Copy, Eq, Show)
+pub enum Startup {
+    /// `t3` and `t3 start`: refuses when a server already runs for this home.
+    Interactive,
+    /// `t3 serve`.
+    Headless,
+    /// A command that only needs the paths.
+    Offline,
+}
+
+pub struct Resolved {
+    pub info: core.ServerInfo,
+    /// `All`, `Trace`, `Debug`, `Info`, `Warn`, `Error`, `Fatal` or `None`.
+    pub log_level: str,
+}
+
+/// `Config.ConfigError` for one variable.
+pub fn config_error(name: str, why: str) -> Failure { Failure { tag: "ConfigError", message: "SchemaError($why\n  at [\"$name\"])" } }
+
+/// A variable that is set and not empty.
+pub fn variable(name: str) -> Option<str> needs { std.sys.Env } {
+    let v = std.sys.Env.var(name)
+    if v is .Some(text) && !text.is_empty() { v } else { .None }
+}
+
+const LEVELS: [str; 8] = ["All", "Fatal", "Error", "Warn", "Info", "Debug", "Trace", "None"]
+const NUMBERS: [str; 4] = ["T3CODE_TRACE_MAX_BYTES", "T3CODE_TRACE_MAX_FILES", "T3CODE_TRACE_BATCH_WINDOW_MS", "T3CODE_OTLP_EXPORT_INTERVAL_MS"]
+const SWITCHES: [str; 6] = ["T3CODE_NO_BROWSER", "T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD", "T3CODE_LOG_WS_EVENTS", "T3CODE_TAILSCALE_SERVE", "T3CODE_LAN", "T3CODE_TRACE_TIMING_ENABLED"]
+
+priv fn check_variable(name: str, p: Param) needs { std.sys.Env } fails { Failure } {
+    let .Some(v) = variable(name) else { return }
+    if (try check_value(p, v)) is .Err(.InvalidValue { expected, .. }) {
+        let why = expected.clone()
+        let plain: Option<str> = try std.text.strip_prefix(why, "Schema validation failed: ")
+        if plain is .Some(rest) { why = rest.clone() } else if !why.starts_with("Expected ") { why = "Expected $why" }
+        fail config_error(name, why)
+    }
+}
+
+/// Every variable is read before any is used, so a bad one stops a command it does not concern.
+pub fn check_environment() needs { std.sys.Env } fails { Failure } {
+    let levels: Vec<str> = []
+    for l in LEVELS { levels.push(l.clone()) }
+    let level = Param { name: "", type_: .Choice, choices: levels }
+    check_variable("T3CODE_LOG_LEVEL", level)?
+    check_variable("T3CODE_TRACE_MIN_LEVEL", level)?
+    for n in NUMBERS { check_variable(n, Param { name: "", type_: .Int })? }
+    check_variable("T3CODE_OTLP_PROTOCOL", Param { name: "", type_: .Choice, choices: ["http/json", "http/protobuf"] })?
+    check_variable("T3CODE_MODE", Param { name: "", type_: .Choice, choices: ["web", "desktop"] })?
+    check_variable("T3CODE_PORT", Param { name: "", type_: .Int, check: .Port })?
+    check_variable("VITE_DEV_SERVER_URL", Param { name: "", check: .Url })?
+    check_variable("T3CODE_BOOTSTRAP_FD", Param { name: "", type_: .Int })?
+    check_variable("T3CODE_TAILSCALE_SERVE_PORT", Param { name: "", type_: .Int, check: .Port })?
+    for n in SWITCHES { check_variable(n, Param { name: "", type_: .Bool })? }
+}
+
+priv fn switch_of(c: Call, flag: str, name: str) -> Option<bool> needs { std.sys.Env } {
+    let given = c.switch(flag)
+    if given.is_some() { return given }
+    match variable(name) { .Some(v) => .Some(is_true(v)), .None => .None }
+}
+
+priv fn number_of(c: Call, flag: str, name: str) -> Option<i64> needs { std.sys.Env } {
+    let given = c.int(flag)
+    if given.is_some() { return given }
+    match variable(name) { .Some(v) => parse_int(v), .None => .None }
+}
+
+/// A flag, or else a variable.
+priv fn text_of(c: Call, flag: str, name: str) -> Option<str> needs { std.sys.Env } {
+    let given = c.text(flag)
+    if given.is_some() { given } else { variable(name) }
+}
+
+/// The folder argument: a relative path keeps leading spaces, which may be part of its name.
+pub fn normalize_cwd(argument: str) -> str needs { std.sys.Env } {
+    let cwd = argument.trim_end()
+    let trimmed = cwd.trim_start()
+    if cwd == trimmed || trimmed == "." || trimmed == ".." { return trimmed }
+    if expand_home(trimmed).starts_with("/") { trimmed } else { cwd }
+}
+
+/// The web app's files: beside this program, or where `--static-dir` or `T3CODE_STATIC_DIR` says.
+priv fn static_dir(c: Call) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if text_of(c, "static-dir", "T3CODE_STATIC_DIR") is .Some(d) { return .Some(resolve_path(expand_home(d))) }
+    let own: str = std.sys.Fs.resolve(std.sys.Process.self_path() ?? return .None) ?? return .None
+    let beside = std.path.join(std.path.parent(own) ?? return .None, "client")
+    if std.sys.Fs.exists(std.path.join(beside, "index.html")) ?? false { .Some(beside) } else { .None }
+}
+
+/// How long a parent has to write the envelope.
+const ENVELOPE_WAIT_NS: u64 = 1_000_000_000
+
+/// Reads the one-line JSON envelope from a descriptor this process inherited. `.None` when the
+/// descriptor is not open, closes without a line, or stays silent.
+priv fn read_envelope(fd: i64) -> Option<str> needs { std.sys.Fs, std.sys.Poll } fails { Failure } {
+    // Reopened where that works, so the inherited descriptor is left alone; a socket or a pipe of
+    // another user can only be read directly.
+    let opened = try std.sys.Fs.open("/proc/self/fd/$fd", .Read)
+    let file: std.os.Fd = match move opened {
+        .Ok(f) => move f,
+        .Err(e) => {
+            if e.kind is .NotFound { return .None }
+            std.os.from_raw(fd.to_i32())
+        }
+    }
+    let text = std.bytes.Bytes.new()
+    let bad = false
+    let silent = false
+    while !ends_line(text) {
+        if !readable_soon(file) {
+            silent = true
+            break
+        }
+        match (try std.sys.Fs.read_some(file, mut text)) {
+            .Ok(0) => break,
+            .Ok(_) => {}
+            .Err(_) => {
+                bad = true
+                break
+            }
+        }
+    }
+    std.sys.Fs.close_quiet(move file)
+    if bad { fail Failure { tag: "BootstrapEnvelopeReadError", message: "Failed to read bootstrap envelope from file descriptor $fd." } }
+    if silent || text.is_empty() { return .None }
+    let all = std.text.from_utf8_lossy(text)
+    .Some(all[0..all.find("\n") ?? all.len()].trim_end())
+}
+
+/// Waits for data or the end. A plain file cannot be waited on and is always ready.
+priv fn readable_soon(file: std.os.Fd) -> bool needs { std.sys.Poll } {
+    let poll: std.sys.Poller = std.sys.Poll.open() ?? return true
+    let events: Vec<std.sys.PollEvent> = []
+    let watched = try std.sys.Poll.register_fd(mut poll, file.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+    let ready = if watched.is_ok() { std.sys.Poll.wait(mut poll, mut events, .Some(ENVELOPE_WAIT_NS)) ?? 0 } else { 1 }
+    let _ = try std.sys.Poll.close(mut poll)
+    ready > 0
+}
+
+priv fn ends_line(b: std.bytes.Bytes) -> bool { b.view_of().any({ c => c == '\n' }) }
+
+/// `path` with the state of a server that is already running refused.
+priv fn refuse_running(paths: core.Paths, base_dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Failure } {
+    let .Some(running) = live_runtime(paths.runtime_state) else { return }
+    if running.pid == std.sys.Process.pid().to_i64() { return }
+    // A killed container can leave a record whose process id now belongs to something else.
+    if running.owner_id.is_some() && !db.lock_is_held(paths.owner_lock) { return }
+    let pair = host_command("pair", ["--base-dir", base_dir.clone()])
+    fail Failure.user("A T3 Code server is already running for $base_dir (pid ${running.pid}, ${running.origin}). To open it, run `$pair` and open the pairing URL it prints. To start another server, stop this one first or use a different --base-dir.")
+}
+
+/// `supervised` servers of the background service listen on private networks unless told otherwise.
+pub fn resolve_server(c: Call, startup: Startup, supervised: bool = false) -> Resolved needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Failure } {
+    check_environment()?
+    let bootstrap_json: Option<str> = match number_of(c, "bootstrap-fd", "T3CODE_BOOTSTRAP_FD") { .Some(fd) => read_envelope(fd)?, .None => .None }
+    let bootstrap: Option<contracts.DesktopBackendBootstrap> = match bootstrap_json {
+        .Some(text) => .Some(contracts.decode<contracts.DesktopBackendBootstrap>(text) ?? fail Failure {
+            tag: "BootstrapEnvelopeDecodeError",
+            message: "Failed to decode bootstrap envelope from file descriptor ${number_of(c, "bootstrap-fd", "T3CODE_BOOTSTRAP_FD") ?? 0}.",
+        }),
+        .None => .None,
+    }
+    let mode_name = text_of(c, "mode", "T3CODE_MODE") ?? if bootstrap.is_some() { "desktop" } else { "web" }
+    let desktop = mode_name == "desktop"
+    let dev_text = text_of(c, "dev-url", "VITE_DEV_SERVER_URL")
+    let dev_url: Option<str> = match dev_text { .Some(t) => .Some((std.url.parse(t) ?? fail config_error("VITE_DEV_SERVER_URL", "Expected a valid URL string")).href()), .None => .None }
+    let dev_auth_token: Option<str> = .None
+    if !desktop && dev_url.is_some() {
+        let token = (std.sys.Env.var("T3CODE_DEV_AUTH_TOKEN") ?? "").trim()
+        if token.len() > 0 && token.len() < 32 { fail Failure { tag: "ConfigError", message: "SchemaError(T3CODE_DEV_AUTH_TOKEN must contain at least 32 characters.)" } }
+        if !token.is_empty() { dev_auth_token = .Some(token) }
+    }
+    let explicit = text_of(c, "base-dir", "T3CODE_HOME")
+    if explicit is .Some(e) && e.trim().is_empty() { explicit = .None }
+    let from_desktop: Option<str> = match bootstrap { .Some(b) => b.t3_home.clone(), .None => .None }
+    let base_dir = resolve_base_dir(if explicit.is_some() { explicit } else { from_desktop })
+    let raw_cwd = match c.arg("cwd") { .Some(a) => normalize_cwd(a), .None => current_dir() }
+    let cwd = resolve_path(expand_home(raw_cwd))
+    let paths = core.Paths.derive(base_dir, dev_url.is_some() && explicit.is_none())
+    if startup is .Interactive && !desktop { refuse_running(paths, base_dir)? }
+
+    let explicit_host = text_of(c, "host", "T3CODE_HOST")
+    if explicit_host.is_none() && bootstrap is .Some(b) { explicit_host = .Some(b.host.clone()) }
+    if explicit_host is .Some(h) {
+        // `localhost` is either loopback family; bind and announce one address.
+        if is_wildcard(h) { explicit_host = .Some(normalize_host(h)) } else if normalize_host(h) == "localhost" { explicit_host = .Some("127.0.0.1") }
+    }
+    let private_network_only = explicit_host.is_none() && !desktop && (switch_of(c, "lan", "T3CODE_LAN") ?? supervised)
+    let host: Option<str> = if explicit_host.is_some() { explicit_host } else if private_network_only { .Some("0.0.0.0") } else if desktop { .Some("127.0.0.1") } else { .None }
+
+    let headless = startup is .Headless
+    let wanted = number_of(c, "port", "T3CODE_PORT")
+    if wanted.is_none() && bootstrap is .Some(b) { wanted = .Some(b.port) }
+    let port: u16 = match wanted {
+        .Some(p) => p.to_u16(),
+        .None => if desktop || startup is .Offline { core.DEFAULT_PORT } else { find_port(core.DEFAULT_PORT, host)? },
+    }
+    let no_browser: bool = if headless { true } else { switch_of(c, "no-browser", "T3CODE_NO_BROWSER") ?? match bootstrap { .Some(b) => b.no_browser, .None => desktop } }
+    let serve_port = number_of(c, "tailscale-serve-port", "T3CODE_TAILSCALE_SERVE_PORT") ?? match bootstrap { .Some(b) => b.tailscale_serve_port, .None => 443 }
+    let level = "Info"
+    if variable("T3CODE_LOG_LEVEL") is .Some(l) { level = l }
+    if c.log_level is .Some(l) { level = level_name(l) }
+    Resolved {
+        info: core.ServerInfo {
+            mode: if desktop { .Desktop } else { .Web },
+            host,
+            port,
+            cwd,
+            static_dir: if dev_url.is_some() { .None } else { static_dir(c) },
+            private_network_only,
+            no_browser,
+            headless,
+            auto_bootstrap_project: if headless { false } else { switch_of(c, "auto-bootstrap-project-from-cwd", "T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD") ?? !desktop },
+            log_ws_events: switch_of(c, "log-websocket-events", "T3CODE_LOG_WS_EVENTS") ?? dev_url.is_some(),
+            tailscale_serve: switch_of(c, "tailscale-serve", "T3CODE_TAILSCALE_SERVE") ?? match bootstrap { .Some(b) => b.tailscale_serve_enabled, .None => false },
+            tailscale_serve_port: serve_port.to_u16(),
+            dev_auth_token,
+            dev_allowed_origins: allowed_origins(),
+            desktop_bootstrap_token: match bootstrap { .Some(b) => .Some(b.desktop_bootstrap_token.clone()), .None => .None },
+            desktop_bootstrap_secret: match bootstrap { .Some(b) => b.desktop_bootstrap_secret.clone(), .None => .None },
+            desktop_readiness_secret: match bootstrap { .Some(b) => b.desktop_readiness_secret.clone(), .None => .None },
+            bootstrap_json,
+            paths,
+            dev_url,
+        },
+        log_level: level,
+    }
+}
+
+priv fn allowed_origins() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for o in (std.sys.Env.var("T3CODE_DEV_ALLOWED_ORIGINS") ?? "").split(",") { if !o.trim().is_empty() { out.push(o.trim()) } }
+    out
+}
+
+/// `--log-level`'s words, in the names the configuration uses.
+priv fn level_name(word: str) -> str {
+    match word { "all" => "All", "trace" => "Trace", "debug" => "Debug", "warn" | "warning" => "Warn", "error" => "Error", "fatal" => "Fatal", "none" => "None", _ => "Info" }
+}

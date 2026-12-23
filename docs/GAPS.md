@@ -13,13 +13,20 @@
   bandwidth on remote links, not correctness. `std.compress` has the codecs.
 - **IPv6.** `pkg/http` listens on IPv4 only; `--host ::1` is refused with a message.
 - **Defect texts** for undecodable payloads and invalid JSON are worded differently from Effect's.
-- **`serve` flags** not accepted: `--bootstrap-fd`, `--log-websocket-events`, `--tailscale-serve`, `--lan`,
-  `--completions`. `serve` prints the pairing URL but no QR code or app link.
+- **`serve` output.** `serve` prints the pairing URL but no QR code or app link. The flags are parsed into
+  `core.ServerInfo`; what each one does is the server's part.
 - **Startup.** No older-service check, legacy-owner check, managed policy, expired-upload sweep, no-copy-on-write
   mark, tracing, OTLP export, analytics or `anonymous-id`. The lock file is not watched for being replaced.
 - **Server config** has empty `providers`, `keybindings` and `availableEditors` and default settings until the
   packages that own them add a `Contrib` layer.
 - **Machine kind and label** are detected on Linux only.
+
+## t3cli (the command line)
+
+- **`--wizard`** is refused. It needs Effect's interactive prompts.
+- **Log lines** name fiber 2 always, and an error's JavaScript stack and `[cause]` block are not printed.
+- **Automatic port under WSL** does not ask Windows which ports it uses.
+- **Command wording** assumes a standalone program: a copy started by `npx`, `pnpm dlx` or `bunx` is not recognized.
 
 ## agentproc
 

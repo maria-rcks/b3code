@@ -16,7 +16,8 @@ from it.
 | `store` | the database pool |
 | `auth` | pairing, sessions, tickets, and the checks routes use |
 | `environment` | descriptor, lifecycle events, server config |
-| `server` | command line, startup, shutdown, the registry |
+| `t3cli` (`pkg/cli`) | the command line: parsing, help, completions, configuration, the commands |
+| `server` | startup, shutdown, the registry |
 | `db` | one connection to `statev2.sqlite`, its migrations ([DB.md](DB.md)); the engine is `vendor/bsqlite/engine` |
 | `contracts` | the contract's types and codecs ([CONTRACTS.md](CONTRACTS.md)) |
 | `example` | the template; not in the registry |
@@ -68,6 +69,24 @@ with a defect naming it, and the log says so.
 
 Set a capability flag in `Contrib.capabilities` only when the feature works. Clients hide what is
 not advertised, which is the honest form of "not ported yet".
+
+## Commands
+
+`t3cli` parses the command line the way Effect CLI does. `pkg/cli/tree.blood` declares every command
+of the TypeScript CLI and is written by `tools/cli-gen/gen.mjs`, so help, usage errors and
+completions of a command exist before its port does. A command runs when a layer over
+`t3cli.Commands` in `CliCommands` (`registry.blood`) handles its path; until then it says that it is
+not available. The head of [`pkg/cli/commands.blood`](../pkg/cli/commands.blood) shows such a layer.
+`main` parses with `t3cli.begin`, runs `serve`, `start` and the bare invocation itself because the
+server's threads may not use services a layer holds, and ends with `t3cli.finish`.
+
+`harness/cli/compare.mjs` runs the same command lines through both CLIs and compares exit status,
+standard output and standard error:
+
+```sh
+T3_BLOOD=/tmp/t3-blood node harness/cli/compare.mjs            # everything
+T3_BLOOD=/tmp/t3-blood node harness/cli/compare.mjs usage --only 'auth pairing'
+```
 
 ## 1. Concurrency
 
