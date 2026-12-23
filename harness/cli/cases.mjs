@@ -50,6 +50,10 @@ const session = (context, name, steps) => async () => {
         await step(vars, side);
         continue;
       }
+      if (step.note) {
+        results.push({ name: `${name}: ${step.note}`, result: { code: 0, stdout: step.value(vars), stderr: "" } });
+        continue;
+      }
       const result = await context.run(step.by ?? side, step.argv.map(fill), { ...step, cwd: step.cwd && fill(step.cwd) });
       if (step.keep) step.keep(vars, result.stdout, result.stderr);
       results.push({ name: `${name}: ${quote(step.argv)}`, result });
@@ -266,7 +270,63 @@ const workflowSteps = () => {
 
 const span = (name, ms, end, more = {}) => JSON.stringify({ name, durationMs: ms, endTimeUnixNano: `${end}`, ...more });
 
+const projectSteps = () => {
+  const at = ["--base-dir", "<base>"];
+  const pr = (...argv) => step(["project", ...argv, ...at]);
+  const add = (key, ...argv) => step(["project", "add", ...argv, ...at], { keep: id(key) });
+  const git = (cwd) => execFileSync("git", ["init", "-q", "-b", "main"], { cwd, stdio: "ignore" });
+  return [
+    ({ root }) => {
+      for (const dir of ["one", "two/api", "two/web", "three", "extra/lib", " spaced"]) fs.mkdirSync(path.join(root, dir), { recursive: true });
+      for (const dir of ["one", "two/api", "two/web"]) git(path.join(root, dir));
+      fs.writeFileSync(path.join(root, "file"), "");
+    },
+    pr("add", "  "),
+    pr("add", "<root>/missing"),
+    pr("add", "<root>/file"),
+    pr("add", "<root>/one", "--track", " "),
+    pr("add", "<root>/one", "--title", " "),
+    pr("remove", " "),
+    pr("remove", "nope"),
+    pr("rename", "nope", "x"),
+    add("one", "<root>/one"),
+    pr("add", "<root>/one/"),
+    add("two", "<root>/two", "--title", " Two  repos "),
+    add("three", "<root>/three", "--track", "<root>/extra", "--track", "<root>/extra/", "--track", "<root>/one"),
+    step(["project", "add", " spaced", ...at], { cwd: "<root>" }),
+    step(["project", "add", "extra", ...at], { cwd: "<root>" }),
+    pr("rename", "<one>", "First"),
+    pr("rename", "<root>/one", "First"),
+    pr("rename", "<root>/one/../two", "  "),
+    pr("rename", "<root>/two", "Second"),
+    (vars) => sql(vars.base, [`UPDATE projection_projects SET archived_at = '2026-01-01T00:00:00.000Z' WHERE workspace_root = '${vars.root}/three'`]),
+    pr("add", "<root>/three", "--track", "<root>/one", "--track", "<root>/two", "--title", "Third"),
+    ({ root }) => fs.rmSync(path.join(root, "extra"), { recursive: true }),
+    pr("remove", "<root>/extra"),
+    pr("remove", "<one>"),
+    pr("remove", "<one>"),
+    pr("remove", "<root>/two", "--force"),
+    (vars) => (vars.rows = rows(vars.base, "SELECT title, has_custom_title, replace(workspace_root, '" + vars.root + "', '') AS root, replace(tracked_folders_json, '" + vars.root + "', '') AS folders, archived_at IS NULL AS live, deleted_at IS NULL AS kept FROM projection_projects ORDER BY created_at, title")),
+    { note: "projection_projects", value: (vars) => vars.rows },
+  ];
+};
+
+const rows = (base, query) => {
+  const db = new DatabaseSync(path.join(base, "userdata/statev2.sqlite"), { readOnly: true });
+  const out = db.prepare(query).all();
+  db.close();
+  return JSON.stringify(out, null, 1);
+};
+
 export const groups = {
+  async project(context) {
+    const against = (kind, port) => {
+      const s = server(context, kind, port);
+      return session(context, `project-against-${kind}`, [s.start, ...projectSteps(), s.stop])();
+    };
+    return (await Promise.all([session(context, "project-offline", projectSteps())(), against("ts", 4940), against("blood", 4942)])).flat();
+  },
+
   async workflow(context) {
     const s = server(context, "ts", 4936);
     const seed = ({ base }) => {
