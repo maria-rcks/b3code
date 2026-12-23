@@ -1,0 +1,372 @@
+/// Spawning and supervising one long-lived child: nonblocking pipes, its own process group,
+/// graceful then forced stop, exit report. No thread per child; see README.md.
+namespace agentproc;
+
+@derive(Copy)
+pub struct Limits {
+    max_line: u64 = 67_108_864
+    /// Bytes queued for a child that isn't reading stdin.
+    max_pending_input: u64 = 67_108_864
+    stderr_tail: u64 = 16_384
+    /// Most stdout bytes taken per `pump`, so one child can't starve the loop.
+    read_budget: u64 = 1_048_576
+    /// How long `stop` waits after closing stdin before SIGTERM, and after SIGTERM before SIGKILL.
+    stop_grace_ms: u64 = 2_000
+    kill_grace_ms: u64 = 5_000
+}
+
+pub struct Spec {
+    program: str
+    args: Vec<str>
+    cwd: str
+    env: Vec<str>
+    limits: Limits
+}
+
+pub fn Spec.new(program: str) -> Spec {
+    Spec { program: program.clone(), args: [], cwd: "", env: [], limits: Limits {} }
+}
+
+pub struct SpawnError {
+    program: str
+    code: i32
+}
+
+@derive(Copy)
+pub enum SendError {
+    /// The child reads too slowly: `max_pending_input` would be passed.
+    Full
+    /// Stdin is closed or the child is gone.
+    Closed
+}
+
+@derive(Copy)
+pub struct Exit {
+    /// Exit code, when it exited by itself.
+    code: Option<u64>
+    /// Signal number, when a signal ended it.
+    signal: Option<u64>
+}
+
+pub fn Exit.success(e: Exit) -> bool {
+    if e.code is .Some(c) { c == 0 } else { false }
+}
+
+@derive(Copy)
+enum Stop {
+    Running
+    Closing { deadline_ms: u64 }
+    Terminating { deadline_ms: u64 }
+    Killed
+}
+
+pub struct Proc {
+    pid: i32
+    limits: Limits
+    /// Raw descriptors, `-1` once closed.
+    in_fd: i32
+    out_fd: i32
+    err_fd: i32
+    life_fd: i32
+    /// Readable when the child exits (Linux `pidfd`), or `-1`.
+    exit_fd: i32
+    input: std.bytes.Bytes
+    lines: LineBuffer
+    tail: Tail
+    exit: Option<Exit>
+    stop: Stop
+}
+
+const SCRIPT: str = "{ trap '' TERM; read -r _ <&3; kill -TERM 0; sleep 5; kill -KILL 0; } </dev/null >/dev/null 2>&1 &\ncd -P -- \"$$1\" || exit 125\nshift\nexec \"$$@\" 3<&-"
+
+const F_DUPFD_CLOEXEC: i32 = 1030
+const O_CLOEXEC: i32 = 524288
+const SIGTERM: i32 = 15
+const SIGKILL: i32 = 9
+/// `SYS_pidfd_open`, the same number on x86-64 and arm64.
+const SYS_PIDFD_OPEN: i64 = 434
+
+/// What every function here that touches the child needs; wire it once at the root.
+pub bundle Os = { std.os.Libc, std.sys.ProcSys, PidfdSys, std.sys.SystemProcess }
+
+pub extern service PidfdSys {
+    fn pidfd_open(nr: i64, ...pid: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall";
+}
+
+/// A pipe whose two ends are close-on-exec and numbered 10 or higher, so `dup2` onto 0-3 in the
+/// child never lands on a descriptor another action still needs.
+fn pipe_high(program: str) -> (i32, i32) needs { std.os.Libc, std.sys.ProcSys } fails { SpawnError } {
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    try {
+        let _ = std.sys.ProcSys.pipe2(mut pair, O_CLOEXEC)?
+        let read = std.os.Libc.fcntl(pair.read, F_DUPFD_CLOEXEC, 10)?
+        let write = std.os.Libc.fcntl(pair.write, F_DUPFD_CLOEXEC, 10)?
+        std.sys.close_raw(pair.read)
+        std.sys.close_raw(pair.write)
+        (read, write)
+    } catch {
+        std.os.Errno { code } => fail SpawnError { program: program.clone(), code },
+    }
+}
+
+fn nonblocking(fd: i32) needs { std.os.Libc } {
+    // Cannot fail on a pipe this process just made.
+    let _ = try std.os.fcntl_nonblocking(fd, true)
+}
+
+pub fn spawn(spec: Spec) -> Proc needs { Os } fails { SpawnError } {
+    // A write to a child that has exited must answer EPIPE, not end the server.
+    std.sys.Process.ignore_sigpipe()
+    let (in_read, in_write) = pipe_high(spec.program)?
+    let (out_read, out_write) = pipe_high(spec.program)?
+    let (err_read, err_write) = pipe_high(spec.program)?
+    let (life_read, life_write) = pipe_high(spec.program)?
+
+    let argv: Vec<str> = []
+    // The child runs under a `/bin/sh` watcher that stops its group when this process dies.
+    argv.push("/bin/sh")
+    argv.push("-c")
+    argv.push(SCRIPT.clone())
+    argv.push("t3-agent")
+    // Relative to this process's directory; the `./` keeps CDPATH out of it.
+    argv.push(if spec.cwd.is_empty() { "." } else if spec.cwd.starts_with("/") { spec.cwd.clone() } else { "./${spec.cwd}" })
+    argv.push(spec.program.clone())
+    for a in spec.args { argv.push(a.clone()) }
+
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let rc = std.sys.ProcSys.actions_init(mut actions)
+    if rc == 0 { rc = std.sys.ProcSys.actions_dup(mut actions, in_read, 0) }
+    if rc == 0 { rc = std.sys.ProcSys.actions_dup(mut actions, out_write, 1) }
+    if rc == 0 { rc = std.sys.ProcSys.actions_dup(mut actions, err_write, 2) }
+    if rc == 0 { rc = std.sys.ProcSys.actions_dup(mut actions, life_read, 3) }
+    if rc == 0 { rc = std.sys.ProcSys.attrs_init(mut attrs) }
+    let flags = std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK
+    if rc == 0 { rc = std.sys.ProcSys.attrs_flags(mut attrs, flags) }
+    if rc == 0 { rc = std.sys.ProcSys.attrs_pgroup(mut attrs, 0) }
+    let none = std.sys.SigSet { words: [0; 16] }
+    if rc == 0 { rc = std.sys.ProcSys.attrs_sigmask(mut attrs, mut none) }
+    let pipes = std.sys.SigSet { words: [0; 16] }
+    pipes.words[0] = 1u64 << 12
+    if rc == 0 { rc = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut pipes) }
+
+    let pid = std.sys.SpawnPid { value: 0 }
+    if rc == 0 {
+        rc = try {
+            std.sys.ProcSys.spawn_attrs(mut pid, argv[0], .Some(actions), .Some(attrs), argv, spec.env)?
+        } catch { std.os.Errno { code } => code }
+    }
+    std.sys.ProcSys.actions_destroy(mut actions)
+    std.sys.ProcSys.attrs_destroy(mut attrs)
+    std.sys.close_raw(in_read)
+    std.sys.close_raw(out_write)
+    std.sys.close_raw(err_write)
+    std.sys.close_raw(life_read)
+    if rc != 0 {
+        std.sys.close_raw(in_write)
+        std.sys.close_raw(out_read)
+        std.sys.close_raw(err_read)
+        std.sys.close_raw(life_write)
+        fail SpawnError { program: spec.program.clone(), code: rc }
+    }
+    nonblocking(in_write)
+    nonblocking(out_read)
+    nonblocking(err_read)
+    let exit_fd = try {
+        PidfdSys.pidfd_open(SYS_PIDFD_OPEN, pid.value.to_i64(), 0i64)?.to_i32()
+    } catch { std.os.Errno { .. } => -1 }
+    Proc {
+        pid: pid.value
+        limits: spec.limits
+        in_fd: in_write
+        out_fd: out_read
+        err_fd: err_read
+        life_fd: life_write
+        exit_fd
+        input: std.bytes.Bytes.new()
+        lines: LineBuffer.new(spec.limits.max_line)
+        tail: Tail.new(spec.limits.stderr_tail)
+        exit: .None
+        stop: .Running
+    }
+}
+
+/// Queues `line` plus a newline for stdin and writes what the pipe takes now.
+pub fn Proc.send(mut p: Proc, line: str) needs { Os } fails { SendError } {
+    if p.in_fd < 0 || p.exit.is_some() { fail .Closed }
+    if p.input.len() + line.len() + 1 > p.limits.max_pending_input { fail .Full }
+    p.input.push_str(line)
+    p.input.push_byte('\n')
+    p.flush()
+}
+
+/// Whether stdin has bytes waiting for the pipe to drain, so it must be polled for writing.
+pub fn Proc.wants_write(p: Proc) -> bool { p.in_fd >= 0 && !p.input.is_empty() }
+
+fn Proc.flush(mut p: Proc) needs { std.os.Libc } {
+    while p.in_fd >= 0 && !p.input.is_empty() {
+        let wrote: i64 = try {
+            std.os.Libc.write(p.in_fd, p.input.view_of())?
+        } catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN {
+                return
+            } else if code == std.os.EINTR {
+                0i64
+            } else {
+                p.close_input_now()
+                return
+            }
+        }
+        p.input.consume(wrote.to_u64())
+    }
+    if p.stop is .Closing { .. } && p.input.is_empty() { p.close_input_now() }
+}
+
+fn Proc.close_input_now(mut p: Proc) needs { std.os.Libc } {
+    std.sys.close_raw(p.in_fd)
+    p.in_fd = -1
+    p.input.clear()
+}
+
+/// Reads at most `budget` bytes. Returns `false` once the stream is at end of file.
+fn drain_fd(fd: i32, budget: u64, mut into: std.bytes.Bytes) -> bool needs { std.os.Libc } {
+    let chunk: [u8; 8192] = [0; 8192]
+    let taken: u64 = 0
+    while taken < budget {
+        let n: i64 = try {
+            std.os.Libc.read(fd, mut chunk)?
+        } catch {
+            std.os.Errno { code } => return code == std.os.EAGAIN || code == std.os.EINTR
+        }
+        if n <= 0 { return false }
+        into.push_bytes(chunk[0..n.to_u64()])
+        taken += n.to_u64()
+    }
+    true
+}
+
+/// Moves bytes both ways without blocking, appends complete stdout lines to `out`, and notes the
+/// exit. Call it whenever a watched descriptor is ready and after `stop`'s deadlines.
+pub fn Proc.pump(mut p: Proc, mut out: Vec<str>) needs { Os } {
+    p.flush()
+    if p.err_fd >= 0 {
+        let bytes = std.bytes.Bytes.new()
+        let open = drain_fd(p.err_fd, p.limits.read_budget, mut bytes)
+        p.tail.push(bytes.view_of())
+        if !open {
+            std.sys.close_raw(p.err_fd)
+            p.err_fd = -1
+        }
+    }
+    // Reap before reading stdout, so an exited child's last output is read in this same call.
+    p.reap()
+    if p.out_fd >= 0 {
+        let bytes = std.bytes.Bytes.new()
+        let open = drain_fd(p.out_fd, p.limits.read_budget, mut bytes)
+        p.lines.feed(bytes.view_of(), mut out)
+        if !open {
+            p.lines.finish(mut out)
+            std.sys.close_raw(p.out_fd)
+            p.out_fd = -1
+            p.reap()
+        }
+    }
+}
+
+fn Proc.reap(mut p: Proc) needs { std.os.Libc, std.sys.ProcSys } {
+    if p.exit.is_some() { return }
+    let status = std.sys.SpawnStatus { value: 0 }
+    let got: i32 = try {
+        std.sys.ProcSys.wait(p.pid, mut status, std.sys.WNOHANG)?
+    } catch {
+        std.os.Errno { code } => if code == std.os.EINTR { 0 } else { -1 }
+    }
+    if got == 0 { return }
+    p.exit = .Some(
+        match if got < 0 { std.sys.Exit.Unknown } else { std.sys.wait_exit(status.value) } {
+            std.sys.Exit.Code { code } => Exit { code: .Some(code.to_u64()), signal: .None },
+            std.sys.Exit.Signal { number } => Exit { code: .None, signal: .Some(number.to_u64()) },
+            std.sys.Exit.Unknown => Exit { code: .None, signal: .None },
+        }
+    )
+    // Stops what the child left behind in its group, including the watcher.
+    let _ = std.sys.ProcSys.kill(-p.pid, SIGKILL)
+    p.close_input_now()
+    std.sys.close_raw(p.life_fd)
+    p.life_fd = -1
+    std.sys.close_raw(p.exit_fd)
+    p.exit_fd = -1
+}
+
+/// The exit status once the child has ended and its stdout is fully read.
+pub fn Proc.finished(p: Proc) -> Option<Exit> {
+    if p.out_fd >= 0 { return .None }
+    if p.exit is .Some(e) { .Some(Exit { code: e.code, signal: e.signal }) } else { .None }
+}
+
+pub fn Proc.stderr_tail(mut p: Proc) -> str { p.tail.text() }
+
+/// Starts a graceful stop: close stdin, then SIGTERM, then SIGKILL, each after its grace.
+/// `tick` drives the escalation.
+pub fn Proc.stop(mut p: Proc, now_ms: u64) needs { Os } {
+    if !(p.stop is .Running) || p.exit.is_some() { return }
+    p.stop = .Closing { deadline_ms: now_ms + p.limits.stop_grace_ms }
+    p.flush()
+}
+
+/// SIGKILLs the whole group now.
+pub fn Proc.kill(mut p: Proc) needs { Os } {
+    if p.exit.is_some() { return }
+    p.stop = .Killed
+    let _ = std.sys.ProcSys.kill(-p.pid, SIGKILL)
+}
+
+/// Escalates a `stop` whose grace ran out. Returns when to call again.
+pub fn Proc.tick(mut p: Proc, now_ms: u64) -> Option<u64> needs { Os } {
+    if p.exit.is_some() { return .None }
+    match p.stop {
+        .Running => .None,
+        .Killed => .None,
+        .Closing { deadline_ms } => {
+            if now_ms < deadline_ms { return .Some(deadline_ms) }
+            let next = now_ms + p.limits.kill_grace_ms
+            p.stop = .Terminating { deadline_ms: next }
+            let _ = std.sys.ProcSys.kill(-p.pid, SIGTERM)
+            .Some(next)
+        }
+        .Terminating { deadline_ms } => {
+            if now_ms < deadline_ms { return .Some(deadline_ms) }
+            p.kill()
+            .None
+        }
+    }
+}
+
+/// One descriptor an event loop should watch for this child.
+@derive(Copy)
+pub struct Watch {
+    fd: i32
+    write: bool
+}
+
+pub fn Proc.watches(p: Proc) -> Vec<Watch> {
+    let out: Vec<Watch> = []
+    if p.out_fd >= 0 { out.push(Watch { fd: p.out_fd, write: false }) }
+    if p.err_fd >= 0 { out.push(Watch { fd: p.err_fd, write: false }) }
+    if p.wants_write() { out.push(Watch { fd: p.in_fd, write: true }) }
+    if p.exit_fd >= 0 { out.push(Watch { fd: p.exit_fd, write: false }) }
+    out
+}
+
+/// Blocks up to `timeout_ms` for something to do on this child. For callers that own one child
+/// and no event loop, and for tests.
+pub fn Proc.wait(p: Proc, timeout_ms: i32) needs { Os } {
+    let watches = p.watches()
+    if watches.is_empty() { return }
+    let fds = std.os.poll_batch(watches[0].fd, if watches[0].write { std.os.POLLOUT } else { std.os.POLLIN })
+    for i in 1..watches.len() {
+        fds.items[i] = std.os.PollFd { fd: watches[i].fd, events: if watches[i].write { std.os.POLLOUT } else { std.os.POLLIN }, revents: 0i16 }
+    }
+    // An interrupted or failed poll just means the caller pumps early.
+    let _ = try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(watches.len()), timeout_ms)
+}
