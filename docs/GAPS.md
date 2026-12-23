@@ -52,6 +52,24 @@ The adapter reproduces the TypeScript event stream for the 37 recorded Claude tr
 - Task-list tools (`TaskCreate`/`TaskUpdate`) do not feed the todo list; `TodoWrite` does.
 - Most of `ClaudeAdapterV2.test.ts` (116 cases): ported are the runtime query policy, approval presentation and permission-decision cases; behavior is otherwise pinned by the replay fixtures.
 
+Around the adapter (catalog, homes, skills, status, limits, resets, transcripts):
+
+- Finding Claude behind Windows launcher shims (npm, pnpm, WinGet). `agentproc` does not run on Windows; the lookup needs
+  Windows path rules and `PATHEXT`.
+- Update commands. `maintenance.blood` has Claude's part: npm and mise names, native install paths, update channel and the native
+  feed. Working out who owns an install (npm, Homebrew, mise, pnpm, bun, MacPorts, Nix) is `maintenanceResolver.ts`, shared by all
+  drivers and not ported, so nobody fills `versionAdvisory` and `scope_upgrade_message` has no caller yet.
+- With gateway model discovery on, a status check takes the discovery grace (3 s by default) longer: the CLI is kept alive before
+  the answer is returned, where TypeScript returns first and stops the CLI later. Needs a background task that owns the process.
+- Model routes compare the user, project, local and managed settings files. The agent SDK also reads managed settings from macOS
+  and Windows device management and from its remote cache; a turn is routed as if those were absent. They are the same for every
+  folder, so they matter only when they override a project's model settings.
+- Plugin names compare lowercased but without Unicode NFC, which Blood has no function for. Skill names with letters outside ASCII
+  sort by byte, not by `localeCompare`.
+- Which runtime modes Claude's settings turn off for a folder (`resolveClaudeModeAvailability`) belongs to the adapter.
+- The model manifest's fetch, disk cache and schema belong to the providers package; `resolve_catalog` takes its
+  `providers.claudeAgent` value and falls back to the bundled models.
+
 ## contracts
 
 Where `pkg/contracts` differs from the Effect schemas, or does not cover something:

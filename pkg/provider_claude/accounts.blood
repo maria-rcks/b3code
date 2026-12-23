@@ -1,0 +1,312 @@
+/// Claude instances outside their sessions (`ClaudeDriver.ts`): status checks with their cache, usage
+/// refreshes, reset credits, workspace commands and model routes. The provider registry owns
+/// timing, publishing and the version advisory; this answers its questions.
+///
+/// Covers [[ClaudeInstance]], [[Accounts]], [[Accounts.Live]], [[UsageCheck]], [[reset_confirmed]].
+namespace provider_claude;
+
+/// One configured instance, secrets resolved.
+pub struct ClaudeInstance {
+    pub instance_id: str
+    pub settings: contracts.ClaudeSettings
+    pub variables: Vec<contracts.ProviderInstanceEnvironmentVariable> = []
+    /// Whether the user lets the server open Claude's sign-in files. Without it, reset credits and
+    /// the organization are not read.
+    pub usage_access: bool = false
+}
+
+/// A usage refresh between full checks.
+pub struct UsageCheck {
+    pub limits: contracts.ServerProviderUsageLimits
+    /// "" when unknown.
+    pub email: str = ""
+    pub workspace_id: str = ""
+}
+
+pub shareable service Accounts {
+    /// The full status check. It may start the CLI twice and take seconds.
+    fn check(i: ClaudeInstance, catalog: ClaudeCatalog) -> contracts.ServerProvider
+    /// Usage alone. `current` is the published status.
+    fn check_usage(i: ClaudeInstance, current: contracts.ServerProvider) -> UsageCheck
+    fn workspace(i: ClaudeInstance, current: contracts.ServerProvider, cwd: str) -> WorkspaceCommands
+    /// Uses one reset: `credit_id`, or the next one when it is "". Refresh usage afterwards until
+    /// [[reset_confirmed]].
+    fn redeem(i: ClaudeInstance, current: contracts.ServerProvider, credit_id: str) -> contracts.ProviderConsumeResetCreditOutcome fails { ResetError }
+    /// The catalog a turn in `cwd` runs with. The first turns wait for the first check, at most two
+    /// minutes. `launch_settings` is the settings object from the launch arguments, or null.
+    fn turn_catalog(i: ClaudeInstance, catalog: ClaudeCatalog, cwd: str, launch_settings: std.json.Value) -> ClaudeCatalog
+    /// For [[rate_limit_update]].
+    fn overage_name(instance_id: str) -> str
+    /// Forgets cached account answers, such as after a sign-in.
+    fn invalidate(instance_id: str)
+}
+
+const CAPABILITIES_TTL_MS: u64 = 300_000
+const FIRST_PROBE_WAIT_MS: u64 = 120_000
+
+struct Account {
+    /// What [[Account.cached]] was asked for: binary, home and usage access.
+    key: str = ""
+    cached: Option<Capabilities> = .None
+    cached_at_ms: u64 = 0
+    /// A transient miss may reuse the last account once; its usage windows would be stale.
+    last_good: Option<Capabilities> = .None
+    overage_name: str = ""
+    models: Vec<ReportedModel> = []
+    models_key: Option<str> = .None
+    /// The first check ended, whatever its outcome.
+    settled: bool = false
+}
+
+/// Redemptions, serialized per login folder because instances can share one.
+struct Claims {
+    busy: Set<str> = Set.new()
+    /// The request id kept until Claude answers, so a retry addresses the same claim.
+    pending: Map<str, str> = Map.new()
+}
+
+struct AccountState {
+    accounts: Map<str, Account> = Map.new()
+    claims: Claims = Claims {}
+}
+
+/// Removes an account from the map to change it; [[AccountState.put]] brings it back.
+fn AccountState.take(mut s: AccountState, id: str) -> Account { s.accounts.remove(id) ?? Account {} }
+
+fn AccountState.put(mut s: AccountState, id: str, move a: Account) { s.accounts.insert(id.clone(), a) }
+
+/// The cached answer to `key`, while it is young enough.
+fn recall(state: std.sync.Shared<std.sync.Mutex<AccountState>>, id: str, key: str, now: u64) -> Option<Capabilities> {
+    std.sync.Shared.with_mutex(state, { st =>
+        let found = st.accounts.lookup(id) ?? Account {}
+        if found.key == key && now < found.cached_at_ms + CAPABILITIES_TTL_MS { found.cached } else { .None }
+    })
+}
+
+fn remember(state: std.sync.Shared<std.sync.Mutex<AccountState>>, id: str, key: str, now: u64, c: Capabilities, models_key: Option<str>) {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let a = st.take(id)
+        a.last_good = .Some(c.clone())
+        a.models = c.models.clone()
+        a.models_key = models_key.clone()
+        a.key = key.clone()
+        a.cached_at_ms = now
+        // Only an answer with usage is kept; one without is asked again.
+        a.cached = if c.usage.is_null() { .None } else { .Some(c.clone()) }
+        st.put(id, a)
+    })
+}
+
+fn forget(state: std.sync.Shared<std.sync.Mutex<AccountState>>, id: str) {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let a = st.take(id)
+        a.cached = .None
+        st.put(id, a)
+    })
+}
+
+/// Hands out the last good answer, once, and forgets the account.
+fn take_last_good(state: std.sync.Shared<std.sync.Mutex<AccountState>>, id: str) -> Option<Capabilities> {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let a = st.take(id)
+        a.cached = .None
+        let last = std.mem.take(mut a.last_good)
+        st.put(id, a)
+        last
+    })
+}
+
+fn set_overage_name(state: std.sync.Shared<std.sync.Mutex<AccountState>>, id: str, name: str) {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let a = st.take(id)
+        a.overage_name = name.clone()
+        st.put(id, a)
+    })
+}
+
+fn settle(state: std.sync.Shared<std.sync.Mutex<AccountState>>, id: str) {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let a = st.take(id)
+        a.settled = true
+        st.put(id, a)
+    })
+}
+
+fn account_of(state: std.sync.Shared<std.sync.Mutex<AccountState>>, id: str) -> Account { std.sync.Shared.with_mutex(state, { st => st.accounts.lookup(id) ?? Account {} }) }
+
+/// What a call needs to know about an instance.
+struct Setup {
+    m: Machine
+    settings: contracts.ClaudeSettings
+    env: agentproc.Env
+    config_dir: str
+    account_path: str
+    /// Checks run here, never in the server's own folder: `claude` wrappers that scope themselves to
+    /// their folder refuse to run in a home folder.
+    state_dir: str
+    /// The SDK's user source is the host's home, not a custom one.
+    custom_home: bool
+}
+
+fn setup(i: ClaudeInstance, state_dir: str) -> Setup needs { std.sys.Fs, std.sys.ProcSys } {
+    let m = Machine.current()
+    let settings = i.settings.clone()
+    settings.binary_path = expand_home(settings.binary_path, m.home)
+    let env = process_environment(m, settings, i.variables)
+    let config_dir = resolve_home(m, settings.home_path, env)
+    let custom_home = !trimmed(settings.home_path).is_empty() || env.get("CLAUDE_CONFIG_DIR") != m.env.get("CLAUDE_CONFIG_DIR")
+    Setup { account_path: account_config_path(m, settings.home_path, config_dir, env), m, settings, env, config_dir, state_dir: state_dir.clone(), custom_home }
+}
+
+fn organization_if_allowed(i: ClaudeInstance, s: Setup) -> str needs { std.sys.Fs } { if i.usage_access { organization_id(s.account_path) ?? "" } else { "" } }
+
+fn resolve_capabilities(state: std.sync.Shared<std.sync.Mutex<AccountState>>, i: ClaudeInstance, s: Setup) -> ProbeOutcome needs { agentproc.Os, std.sys.Fs, std.sys.Clock } {
+    // A changed answer about usage access probes again, for the organization.
+    let key = "${capabilities_cache_key(s.m, s.settings.binary_path, s.settings.home_path, s.state_dir, s.env)}\0${i.usage_access}"
+    if recall(state, i.instance_id, key, clock_ms()) is .Some(c) { return .Answered(c.clone()) }
+    let got = try probe(s.m, s.settings, s.env, s.state_dir, .Machine)
+    match got {
+        .Ok(found) => {
+            let c = found.clone()
+            c.workspace_id = organization_if_allowed(i, s)
+            remember(state, i.instance_id, key, clock_ms(), c, model_settings_key_for(s.m, s.state_dir, !s.custom_home))
+            .Answered(c)
+        }
+        .Err(e) => {
+            if take_last_good(state, i.instance_id) is .Some(c) && organization_if_allowed(i, s) == c.workspace_id {
+                let again = c.clone()
+                again.usage = .Null
+                return .Answered(again)
+            }
+            if e is .TimedOut { .TimedOut } else { .Failed }
+        }
+    }
+}
+
+fn check_instance(state: std.sync.Shared<std.sync.Mutex<AccountState>>, i: ClaudeInstance, catalog: ClaudeCatalog, s: Setup) -> contracts.ServerProvider needs { core.Bus, agentproc.Os, std.sys.Fs, std.sys.Clock, http.Client } {
+    let input = StatusInput { instance_id: i.instance_id.clone(), settings: s.settings.clone(), env: s.env.clone(), cwd: s.state_dir.clone(), catalog: catalog.clone(), checked_at: core.now_iso() }
+    if !s.settings.enabled { return instance_status(s.m, input, .Missing, .Failed).provider }
+    let version = check_version(s.m, s.settings, s.env, s.state_dir)
+    let probed = if version is .Found { .. } { resolve_capabilities(state, i, s) } else { ProbeOutcome.Failed }
+    let status = instance_status(s.m, input, version, probed)
+    let provider = status.provider.clone()
+    if provider.auth.status == .Unauthenticated { forget(state, i.instance_id) }
+    set_overage_name(state, i.instance_id, status.overage_name)
+    if i.usage_access && probed is .Answered(c) && wants_reset_credits(c, provider) { provider.usage_limits = add_resets(provider.usage_limits, s, provider.version ?? "") }
+    provider
+}
+
+fn add_resets(limits: Option<contracts.ServerProviderUsageLimits>, s: Setup, version: str) -> Option<contracts.ServerProviderUsageLimits> needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let .Some(l) = limits else { return .None }
+    let out = l.clone()
+    out.reset_credits = read_reset_credits(s.m, s.config_dir, version)
+    .Some(out)
+}
+
+fn refresh_usage(state: std.sync.Shared<std.sync.Mutex<AccountState>>, i: ClaudeInstance, current: contracts.ServerProvider, s: Setup) -> UsageCheck needs { agentproc.Os, std.sys.Fs, std.sys.Clock, http.Client } {
+    let checked_at = core.now_iso()
+    let got = try probe(s.m, s.settings, s.env, s.state_dir, .Usage)
+    let .Ok(c) = got else { return UsageCheck { limits: unavailable_limits(checked_at, .ProbeFailed) } }
+    let saved_login = !c.subscription_type.is_empty() && c.api_key_source.is_empty() && env_trimmed(s.env, "CLAUDE_CODE_OAUTH_TOKEN").is_none()
+    let workspace = if saved_login { organization_if_allowed(i, s) } else { "" }
+    let before_email = current.auth.email ?? ""
+    let before_workspace = current.auth.workspace_id ?? ""
+    let switched = (!c.email.is_empty() && !before_email.is_empty() && lower_text(c.email) != lower_text(before_email))
+        || (!workspace.is_empty() && !before_workspace.is_empty() && workspace != before_workspace)
+    if switched { let _ = take_last_good(state, i.instance_id) }
+    let reading = reading_of(c, checked_at)
+    let limits = reading.limits.clone()
+    if !c.usage.is_null() {
+        set_overage_name(state, i.instance_id, reading.overage_name)
+        let version = current.version ?? ""
+        if saved_login && i.usage_access && limits.unavailable.is_none() && !version.is_empty() { limits.reset_credits = read_reset_credits(s.m, s.config_dir, version) }
+    }
+    UsageCheck { limits, email: c.email.clone(), workspace_id: workspace }
+}
+
+/// The grant to claim: the one asked for if it is offered, or the next.
+fn chosen_credit(current: contracts.ServerProvider, credit_id: str) -> str {
+    let .Some(limits) = current.usage_limits else { return "" }
+    let .Some(credits) = limits.reset_credits else { return "" }
+    if credit_id.is_empty() { return credits.next_credit_id.clone() ?? "" }
+    for o in credits.options ?? [] { if o.credit_id == credit_id { return credit_id.clone() } }
+    ""
+}
+
+/// `true` once a refresh after a redemption shows new limits. A failed read republishes the old
+/// windows, so retry it up to three times, one, two and four seconds apart.
+pub fn reset_confirmed(outcome: contracts.ProviderConsumeResetCreditOutcome, checked_before: str, limits: contracts.ServerProviderUsageLimits) -> bool {
+    if outcome != .Reset { return true }
+    let failed = if limits.unavailable is .Some(u) { u.reason == .ProbeFailed } else { false }
+    limits.checked_at != checked_before && !failed
+}
+
+fn claim_serialized(state: std.sync.Shared<std.sync.Mutex<AccountState>>, s: Setup, version: str, grant_id: str) -> contracts.ProviderConsumeResetCreditOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } fails { ResetError } {
+    let folder = s.config_dir
+    while !std.sync.Shared.with_mutex(state, { mut st => st.claims.busy.insert(folder.clone()) }) {
+        if std.tasks.scope_cancelled() { fail .RequestFailed }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    let fresh = core.uuid()
+    let request_id = std.sync.Shared.with_mutex(state, { mut st =>
+        let id = st.claims.pending.lookup(folder) ?? fresh.clone()
+        st.claims.pending.insert(folder.clone(), id.clone())
+        id
+    })
+    let got = try claim_reset_credit(s.m, Claim { config_dir: folder.clone(), account_path: s.account_path.clone(), version: version.clone(), grant_id: grant_id.clone(), request_id })
+    let settled = match got { .Ok(_) => true, .Err(e) => e.is_settled() }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let _ = st.claims.busy.remove(folder)
+        if settled { let _ = st.claims.pending.remove(folder) }
+    })
+    match got { .Ok(o) => o, .Err(e) => fail e }
+}
+
+fn route_turn(state: std.sync.Shared<std.sync.Mutex<AccountState>>, i: ClaudeInstance, catalog: ClaudeCatalog, cwd: str, launch_settings: std.json.Value, s: Setup) -> ClaudeCatalog needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = clock_ms() + FIRST_PROBE_WAIT_MS
+    while !account_of(state, i.instance_id).settled {
+        if clock_ms() >= deadline || std.tasks.scope_cancelled() { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    // An expired wait counts as settled, so later turns do not wait again.
+    settle(state, i.instance_id)
+    let account = account_of(state, i.instance_id)
+    if model_settings_key(launch_settings) != NO_MODEL_SETTINGS { return catalog.clone() }
+    let .Some(probe_key) = account.models_key else { return catalog.clone() }
+    let .Some(routed) = with_code_routes(catalog, account.models) else { return catalog.clone() }
+    // Project settings can point an alias at another model.
+    if model_settings_key_for(s.m, if cwd.is_empty() { s.m.cwd } else { cwd }, !s.custom_home) == .Some(probe_key) { routed } else { catalog.clone() }
+}
+
+pub layer Accounts.Live: Accounts needs { core.Bus, core.Config, agentproc.Os, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let state: std.sync.Shared<std.sync.Mutex<AccountState>> = std.sync.Shared.new_mutex<AccountState>(AccountState {})
+
+    fn check(i: ClaudeInstance, catalog: ClaudeCatalog) -> contracts.ServerProvider {
+        let out = check_instance(state, i, catalog, setup(i, core.Config.paths().state_dir))
+        settle(state, i.instance_id)
+        out
+    }
+
+    fn check_usage(i: ClaudeInstance, current: contracts.ServerProvider) -> UsageCheck { refresh_usage(state, i, current, setup(i, core.Config.paths().state_dir)) }
+
+    fn workspace(i: ClaudeInstance, current: contracts.ServerProvider, cwd: str) -> WorkspaceCommands {
+        if !i.settings.enabled { return WorkspaceCommands { skills: current.skills.clone(), slash_commands: current.slash_commands.clone() } }
+        let s = setup(i, core.Config.paths().state_dir)
+        workspace_commands(s.m, s.settings, s.env, cwd, current.slash_commands)
+    }
+
+    fn redeem(i: ClaudeInstance, current: contracts.ServerProvider, credit_id: str) -> contracts.ProviderConsumeResetCreditOutcome fails { ResetError } {
+        let grant = chosen_credit(current, credit_id)
+        let version = current.version ?? ""
+        if grant.is_empty() || version.is_empty() { return .NoCredit }
+        claim_serialized(state, setup(i, core.Config.paths().state_dir), version, grant)?
+    }
+
+    fn turn_catalog(i: ClaudeInstance, catalog: ClaudeCatalog, cwd: str, launch_settings: std.json.Value) -> ClaudeCatalog {
+        route_turn(state, i, catalog, cwd, launch_settings, setup(i, core.Config.paths().state_dir))
+    }
+
+    fn overage_name(instance_id: str) -> str { account_of(state, instance_id).overage_name }
+
+    fn invalidate(instance_id: str) { forget(state, instance_id) }
+}
