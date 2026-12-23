@@ -61,7 +61,7 @@ Around the adapter (catalog, homes, skills, status, limits, resets, transcripts)
   feed. Working out who owns an install (npm, Homebrew, mise, pnpm, bun, MacPorts, Nix) is `maintenanceResolver.ts`, shared by all
   drivers and not ported, so nobody fills `versionAdvisory` and `scope_upgrade_message` has no caller yet. Nor does anybody
   fill `compatibilityAdvisory`. Both are the only differences from the TypeScript server's status for the same CLI.
-- The registry has no call for a usage-only refresh or for runtime mode limits. `Accounts.check_usage` and
+- The registry has no call for a usage-only refresh (runtime mode limits are answered). `Accounts.check_usage` and
   `mode_availability` answer them and wait for a caller, as `transcript_usage` waits for the usage page.
 - With gateway model discovery on, a status check takes the discovery grace (3 s by default) longer: the CLI is kept alive before
   the answer is returned, where TypeScript returns first and stops the CLI later. Needs a background task that owns the process.
@@ -523,7 +523,6 @@ Gaps in what is ported:
   Missing: scans for the other drivers and managed Codex, per-folder models and options, `providerCatalogsOnDemand`
   (catalog digests), rescans a session asks for itself, the git-root scan directory, and dropping the entry from
   other clients' config stream for those that asked for `workspaceSnapshotsOnDemand`.
-- **Runtime mode limits** (`getProviderRuntimeModeLimits`) are always empty.
 - **Document text** (`pkg/document_text`) covers docx, pptx, xlsx and ipynb, on claim only (not at upload, guest shares
   or MCP attachment tools), in-process with no 15 s limit. Missing: odt, ods, odp, rtf and epub; image descriptions;
   hidden text set through Word styles, hidden shapes and rows; heading levels from custom styles; `_xHHHH_` escapes;
