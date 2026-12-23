@@ -120,6 +120,24 @@ const verification = (thumbprint) => {
 };
 
 export const groups = {
+  async pair(context) {
+    const at = ["--base-dir", "<base>"];
+    const steps = [
+      step(["pair", ...at]),
+      step(["pair", "--label", "phone", "--scope", "orchestration:read", "--ttl", "1h", ...at]),
+      step(["pair", "--log-level", "info", ...at]),
+      step(["auth", "pairing", "list", ...at]),
+      step(["auth", "session", "list", ...at]),
+    ];
+    const none = await session(context, "pair-none", [step(["pair", ...at]), step(["pair"]), step(["pair", "--base-dir", " "]), step(["pair", "--base-dir", "<base>/with space"])])();
+    const out = [...none];
+    for (const [kind, port, extra] of [["ts", 4922, []], ["blood", 4923, []], ["ts", 4924, ["--host", "0.0.0.0"]], ["blood", 4925, ["--host", "0.0.0.0"]], ["ts", 4926, ["--dev-url", "http://localhost:5733"]]]) {
+      const s = server(context, kind, port, extra);
+      out.push(...(await session(context, `pair-${kind}${extra.length > 0 ? `-${extra.at(-1).replace(/\W+/g, "-")}` : ""}`, [s.start, ...steps, s.stop, step(["pair", ...at])])()));
+    }
+    return out;
+  },
+
   async auth(context) {
     const at = ["--base-dir", "<base>"];
     const offline = await session(context, "auth-offline", accessSteps(at))();
