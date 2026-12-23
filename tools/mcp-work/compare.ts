@@ -382,11 +382,13 @@ const script = async (c: Client) => {
   await c.call("t3_thread_launch", { projectId: "nope", title: "x", modelSelection: model }, { label: "no project" });
   await c.call("t3_thread_launch", { projectId: "seed-project", title: "x" }, { label: "no model" });
   await c.call("t3_thread_launch", { projectId: "seed-project", title: "x", modelSelection: model, scratch: true }, { label: "scratch and a project" });
-  const imported = { source: { environmentId: "far", threadId: "t-1", handoffId: "h-1" }, projectId: "seed-project", title: "Moved", modelSelection: model, messages: [{ role: "user", text: "hi", createdAt: "2026-01-01T00:00:00.000Z" }, { role: "assistant", text: "hello", createdAt: "2026-01-01T00:00:01.000Z" }] };
-  await c.call("t3_thread_import", imported, { label: "not a link" });
   const links = await Rpc.connect(c.server.origin, c.owner);
   await links.call("server.updateSettings", { patch: { linkedEnvironmentsEnabled: true } });
   links.close();
+  await c.call("t3_environment_links", {}, { label: "no links" });
+  await c.call("t3_environment_unlink", { environmentId: "far" }, { label: "not linked" });
+  const imported = { source: { environmentId: "far", threadId: "t-1", handoffId: "h-1" }, projectId: "seed-project", title: "Moved", modelSelection: model, messages: [{ role: "user", text: "hi", createdAt: "2026-01-01T00:00:00.000Z" }, { role: "assistant", text: "hello", createdAt: "2026-01-01T00:00:01.000Z" }] };
+  await c.call("t3_thread_import", imported, { label: "not a link" });
   await c.call("t3_thread_import", imported, { label: "over a link", as: "link" as Access });
   await c.call("t3_thread_import", imported, { label: "over a link again", as: "link" as Access });
   const deferred = async (method: string, params: object, label: string) => {

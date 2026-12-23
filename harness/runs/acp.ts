@@ -1,6 +1,7 @@
 // Turns of an ACP driver through a running server, with the scripted agent of acp/agent.mjs: a reply,
 // an approval, Stop, a restart that resumes the native session, and an agent that dies.
-//   [DRIVER=kiro|fx] node runs/acp.ts <server>
+//   [DRIVER=kiro|fx|acpRegistry|antigravity] node runs/acp.ts <server>
+// Antigravity uses the stand-in `agy` of AGY (pkg/provider_antigravity/testdata/bin/agy).
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -15,8 +16,14 @@ const [name = "blood"] = process.argv.slice(2);
 const driver = process.env.DRIVER ?? "kiro";
 const agent = path.join(import.meta.dirname, "../acp/agent.mjs");
 fs.chmodSync(agent, 0o755);
-const settings = { providerInstances: { [driver]: { driver, config: { enabled: true, binaryPath: agent } } } };
-const modelSelection = { instanceId: driver, model: driver === "fx" ? "default" : "auto" };
+const antigravity = driver === "antigravity";
+if (antigravity) fs.chmodSync(process.env.AGY!, 0o755);
+const config = driver === "acpRegistry" ? { source: "local", commandPath: agent }
+  : antigravity ? { authMethod: "gemini-api-key", apiKey: "test-key", binaryPath: process.env.AGY }
+  : { enabled: true, binaryPath: agent };
+const environment = antigravity ? [{ name: "AGY_UNIQUE", value: "1", sensitive: false }, { name: "AGY_LOG", value: path.join(process.env.TMPDIR ?? "/tmp", `agy-${randomUUID()}.log`), sensitive: false }] : [];
+const settings = { providerInstances: { [driver]: { driver, enabled: true, environment, config } } };
+const modelSelection = { instanceId: driver, model: driver === "kiro" ? "auto" : driver === "antigravity" ? "antigravity-default" : "default" };
 const api = await startFakeApi();
 let server = await start(target(name), api.port, { settings });
 let { rpc } = await session(server);
@@ -76,7 +83,7 @@ await step("reply", async () => {
   first = await thread("full-access");
   const m = await send(first, "hello");
   expect("run", (await ended(first, m)).status, "completed");
-  expect("replies", replies(first), ["reply 1: hello"]);
+  expect("replies", replies(first), [antigravity ? "reply: hello" : "reply 1: hello"]);
   return "completed, one reply stored";
 });
 await step("permission", async () => {
@@ -97,7 +104,7 @@ await step("cancel", async () => {
   expect("run", (await ended(t, m)).status, "interrupted");
   const next = await send(t, "again");
   expect("next", (await ended(t, next)).status, "completed");
-  expect("replies", replies(t), ["working", "reply 2: again"]);
+  expect("replies", replies(t), ["working", antigravity ? "reply: again" : "reply 2: again"]);
   return "interrupted, the next turn runs in the same session";
 });
 await step("restart", async () => {
@@ -107,7 +114,7 @@ await step("restart", async () => {
   await reportActivity(rpc, server.project);
   const m = await send(first, "after the restart");
   expect("run", (await ended(first, m)).status, "completed");
-  expect("replies", replies(first), ["reply 1: hello", "reply 2 after load: after the restart"]);
+  expect("replies", replies(first), antigravity ? ["reply: hello", "reply after resume: after the restart"] : ["reply 1: hello", "reply 2 after load: after the restart"]);
   return "the native session was loaded and continued";
 });
 await step("crash", async () => {

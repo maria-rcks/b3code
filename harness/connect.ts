@@ -18,8 +18,16 @@ import { freePort, removeRoot, SERVER_DIR, start, target } from "./lib/server.ts
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-connect-"));
 const pem = (name: string) => path.join(dir, name);
-const openssl = spawnSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2", "-subj", "/CN=fake relay", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost", "-keyout", pem("key.pem"), "-out", pem("cert.pem")]);
-if (openssl.status !== 0) throw new Error(String(openssl.stderr));
+const openssl = (...args: string[]) => {
+  const done = spawnSync("openssl", args, { cwd: dir });
+  if (done.status !== 0) throw new Error(String(done.stderr));
+};
+// A root and a certificate it signed, as a real relay has.
+const ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"];
+openssl("req", "-x509", ...ec, "-days", "2", "-subj", "/CN=fake root", "-addext", "keyUsage=critical,keyCertSign", "-keyout", "ca-key.pem", "-out", "ca.pem");
+fs.writeFileSync(pem("leaf.cnf"), "subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n");
+openssl("req", ...ec, "-subj", "/CN=fake relay", "-keyout", "key.pem", "-out", "leaf.csr");
+openssl("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca-key.pem", "-CAcreateserial", "-days", "2", "-extfile", "leaf.cnf", "-out", "cert.pem");
 
 const relayKey = NodeCrypto.generateKeyPairSync("ed25519");
 const b64 = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -27,6 +35,80 @@ const claimsOf = (token: string) => JSON.parse(Buffer.from(token.split(".")[1]!,
 const verified = (token: string, key: string) => {
   const [head, body, signature] = token.split(".");
   return NodeCrypto.verify(null, Buffer.from(`${head}.${body}`), NodeCrypto.createPublicKey(key), Buffer.from(signature!, "base64url"));
+};
+
+/** A guest link over the running tunnel: what each request is answered, allowed and refused. */
+const guests = async (origin: string, rpc: any, threadId: string, seen: string[]) => {
+  const attempt = async (payload: object) => {
+    try {
+      return await rpc.call("guestShare.create", payload);
+    } catch (error: any) {
+      return { error: error.exit?.cause?.[0]?.error?.reason ?? error.message };
+    }
+  };
+  const made = await attempt({ threadId });
+  const url = new URL(made.url ?? "https://none.invalid/#");
+  const credential = url.hash.slice(1);
+  const share = made.share?.id as string;
+  seen.push(`guest create host=${url.host} path=${url.pathname} named=${credential.startsWith(`${share}.`)}`);
+  seen.push(`guest create missing thread ${JSON.stringify(await attempt({ threadId: "nope" }))}`);
+  const item = async () => {
+    const response = await fetch(`${origin}/api/guest/session?share=${share}`, { headers: { cookie } });
+    return (await response.text()).length;
+  };
+  let cookie = "";
+  const say = async (label: string, route: string, init: RequestInit = {}) => {
+    const response = await fetch(origin + route, { ...init, signal: AbortSignal.timeout(5_000) });
+    let body = "";
+    if (route.includes("/stream") && response.ok) {
+      const { value } = await response.body!.getReader().read();
+      body = `starts ${new TextDecoder().decode(value).slice(0, 22)}`;
+    } else {
+      const text = await response.text();
+      body = response.ok ? (text ? "a body" : "") : text.replace(/"traceId":"\w+"/, "");
+    }
+    seen.push(`guest ${label}: ${response.status} ${body}`);
+    return response;
+  };
+  const json = (body: unknown, headers: Record<string, string> = {}) => ({ method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+  const reads = async (label: string) => {
+    await say(`${label}: session`, `/api/guest/session?share=${share}`, { headers: { cookie } });
+    await say(`${label}: stream`, `/api/guest/stream?share=${share}`, { headers: { cookie } });
+    await say(`${label}: item`, `/api/guest/item?share=${share}&item=nope`, { headers: { cookie } });
+    await say(`${label}: render`, `/api/guest/render?share=${share}&item=nope`, { headers: { cookie } });
+    await say(`${label}: output`, `/api/guest/command-output?share=${share}&item=nope`, { headers: { cookie } });
+    await say(`${label}: attachment`, `/api/guest/attachment?share=${share}&id=nope`, { headers: { cookie } });
+    await say(`${label}: media`, `/api/guest/media?share=${share}&path=/etc/passwd`, { headers: { cookie } });
+    await say(`${label}: message`, `/api/guest/messages?share=${share}`, json({ shareId: share, text: `hello ${label}` }, { cookie }));
+  };
+  await reads("before joining");
+  await say("the invite as a cookie", `/api/guest/session?share=${share}`, { headers: { cookie: `t3_guest_${share}=${credential}` } });
+  await say("redeem a forged invite", "/api/guest/redeem", json({ credential: `${credential.slice(0, -2)}AA`, name: "Eve" }));
+  await say("redeem with a two-line name", "/api/guest/redeem", json({ credential, name: "a\nb" }));
+  const joined = await say("redeem", "/api/guest/redeem", json({ credential, name: "Ada" }));
+  cookie = (joined.headers.get("set-cookie") ?? "").split(";")[0]!;
+  seen.push(`guest cookie ${(joined.headers.get("set-cookie") ?? "").replace(/=[^;]+/, "=<v>").replace(share, "<share>").replace(/Expires=[^;]+/, "Expires=<t>")}`);
+  await say("redeem twice", "/api/guest/redeem", json({ credential, name: "Bob" }));
+  await reads("joined");
+  await say("message for another link", `/api/guest/messages?share=${share}`, json({ shareId: "other", text: "x" }, { cookie }));
+  await say("a tampered cookie", `/api/guest/session?share=${share}`, { headers: { cookie: `${cookie.slice(0, -2)}AA` } });
+  await say("an RPC ticket with the cookie", "/api/auth/websocket-ticket", { method: "POST", headers: { cookie } });
+  await say("a thread snapshot with the cookie", `/api/orchestration/threads/${threadId}`, { headers: { cookie, "x-t3-orchestration-protocol": "2" } });
+  await say("a second message", `/api/guest/messages?share=${share}`, json({ shareId: share, text: "two" }, { cookie }));
+  await say("a third message", `/api/guest/messages?share=${share}`, json({ shareId: share, text: "three" }, { cookie }));
+  await say("a fourth waiting message", `/api/guest/messages?share=${share}`, json({ shareId: share, text: "four" }, { cookie }));
+  seen.push(`guest session has a view ${(await item()) > 0}`);
+  await rpc.call("orchestration.dispatchCommand", { type: "thread.guest-share.close", commandId: NodeCrypto.randomUUID(), threadId, shareId: share });
+  await reads("closed");
+  const second = await attempt({ threadId });
+  await say("the old cookie on the new link", `/api/guest/session?share=${second.share?.id}`, { headers: { cookie } });
+  await rpc.call("orchestration.dispatchCommand", { type: "thread.archive", commandId: NodeCrypto.randomUUID(), threadId });
+  await say("redeem on an archived thread", "/api/guest/redeem", json({ credential: new URL(second.url).hash.slice(1), name: "Ada" }));
+  await rpc.call("orchestration.dispatchCommand", { type: "thread.unarchive", commandId: NodeCrypto.randomUUID(), threadId });
+  await rpc.call("server.updateSettings", { patch: { guestSharingEnabled: false } });
+  seen.push(`guest create with the beta off ${JSON.stringify(await attempt({ threadId }))}`);
+  await say("session with the beta off", `/api/guest/session?share=${share}`, { headers: { cookie } });
+  await rpc.call("server.updateSettings", { patch: { guestSharingEnabled: true } });
 };
 
 const run = async (name: string) => {
@@ -98,6 +180,7 @@ const run = async (name: string) => {
       response.end(JSON.stringify(body));
     });
   });
+  relay.on("tlsClientError", (error) => void (seen.at(-1) !== `TLS ${error.message}` && seen.push(`TLS ${error.message}`)));
   await new Promise<void>((resolve) => relay.listen(port, "127.0.0.1", resolve));
 
   const tunnelLog = pem(`tunnel-${name}.log`);
@@ -118,7 +201,7 @@ const run = async (name: string) => {
   fs.mkdirSync(secrets, { recursive: true, mode: 0o700 });
   fs.mkdirSync(path.join(root, "home"));
   fs.mkdirSync(path.join(root, "project"));
-  fs.writeFileSync(path.join(root, "base/userdata/settings.json"), JSON.stringify({ providerInstances: { devReplay: { driver: "acpRegistry", displayName: "Replay (dev)", config: { source: "local", commandPath: process.execPath, commandArgs: [agent] } } } }));
+  fs.writeFileSync(path.join(root, "base/userdata/settings.json"), JSON.stringify({ guestSharingEnabled: true, providerInstances: { devReplay: { driver: "acpRegistry", displayName: "Replay (dev)", config: { source: "local", commandPath: process.execPath, commandArgs: [agent] } } } }));
   // What `t3 connect` leaves behind: a sign-in that is good for a while, and the wish to be linked.
   fs.writeFileSync(path.join(secrets, "cloud-cli-oauth-token.bin"), JSON.stringify({ accessToken: "cli-access", refreshToken: "cli-refresh", expiresAtEpochMs: Date.now() + 86_400_000 }), { mode: 0o600 });
   fs.writeFileSync(path.join(secrets, "cloud-cli-desired-link.bin"), "managed", { mode: 0o600 });
@@ -128,7 +211,7 @@ const run = async (name: string) => {
       T3CODE_RELAY_URL: relayUrl,
       T3CODE_CLERK_PUBLISHABLE_KEY: `pk_test_${Buffer.from("clerk.t3.invalid$").toString("base64")}`,
       T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: "client",
-      NODE_EXTRA_CA_CERTS: pem("cert.pem"),
+      NODE_EXTRA_CA_CERTS: pem("ca.pem"),
       T3CODE_CLOUDFLARED_PATH: program,
       FAKE_TUNNEL_LOG: tunnelLog,
       FAKE_TUNNEL_ORIGIN: "http://127.0.0.1:1",
@@ -178,6 +261,7 @@ const run = async (name: string) => {
     await command({ type: "runtime-request.respond", requestId: pending.id, decision: "accept" });
     await until("the end of the run", () => payloads("runs").some((r) => TERMINAL_RUN.has(r.status)));
     await until("the completion", () => said('"completed"'));
+    await guests(server.origin, rpc, threadId, seen);
     await command({ type: "thread.settle" });
     await until("the cleared card", () => seen.at(-1)!.endsWith(" null"));
     await rpc.close?.();

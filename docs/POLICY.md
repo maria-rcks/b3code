@@ -31,24 +31,14 @@ In tests: `policy.Policy.Of(policy.unmanaged())`, or `policy.Policy.Of(policy.of
 | `folders` | worktree layout commands off, or no thread in Full access |
 | `server` (managed.blood) | `Decisions` gives `orch_core` the ceiling for every command that sets a mode or starts a run |
 | `server` (policy_cli.blood) | `t3-blood policy show, check, settings, templates` |
+| `orch_run` | the mode ceiling before every turn |
+| `mcp` | an outside client's access is lowered to the ceiling, and its consent page is told of it |
+| `preview`, `remote`, `telemetry`, `cli` | the preview tunnel, T3 Connect, analytics, `pair`, `up`, `connect` and `update` |
 
-## What each owner must ask
+## Not enforced
 
-TypeScript file on the left, the call that replaces its check on the right. `doc` is `policy.Policy.document()`.
-
-| TypeScript | Owner | Call |
-|---|---|---|
-| auth/http.ts `pairing-token`, auth/EnvironmentAuth.ts `createPairingLink` | cli (auth routes) | `auth.refuse_pairing_link()`; answer 403 `EnvironmentHttpForbiddenError { message }` |
-| auth/McpOAuth.ts, mcp/McpHttpServer.ts, mcp/WorktreeMcpService.ts, mcp/toolkits/pullRequests | mcp | `policy.ceiling(doc)` for the listed modes, `policy.mode_denial(doc, mode)` before a write |
-| o2/RuntimePolicy.ts (before every turn) | orch-run | `policy.mode_denial(doc, mode)` then " Switch this thread's mode to continue." |
-| o2/ThreadLaunchService.ts, project/AgentSessionImporter.ts, peer/PeerClientPairing.ts | orch-threads, remote | `policy.clamp_mode(doc, mode, modes)`; `.None` means refuse |
-| textGeneration/TextGenerators.ts | misc | `policy.restricts_drivers(doc)`: no text generator runs under an allow-list |
-| preview/PreviewTunnel.ts | preview | `policy.denied_by(doc, .PreviewTunnel)` beside the `enablePreviewTunnel` setting |
-| telemetry/AnalyticsService.ts, cloud/relayTracing.ts, ws.ts `relayTracingAllowed` | misc, remote | `policy.denied_by(doc, .Telemetry)`: record nothing |
-| cloud/CloudLink.ts, ManagedEndpointRuntime.ts, http.ts, server.ts (relay client, link reconcile), cli/connect.ts | remote, cli | `policy.allows_connect(doc)`; refuse with `policy.refuse_connect(doc).message()`, unlink at startup, and refuse the connector install with reason `managed_by_policy` |
-| cloud/selfUpdate.ts, cli/update.ts | cli, lifecycle | `policy.update_refusal(doc, channel)` and `policy.update_mirror(doc)`, which wins over the environment |
-| cli/pair.ts, cli/up.ts | cli | `policy.allows_remote_clients(doc)`; `policy.refuse_remote_clients(doc, detail).message()` |
-| cli/project.ts, environment.ts, feedback.ts (offline settings) | cli | provide `policy.Policy.Of(policy.load(...)?)` with `policy.Machine.Live` beside `Settings.Live` |
+- `mcp`: `pull_request_create` is not ported; when it is, repository hooks follow `folders.commands_for_agent`.
+- `text_generation` is not registered yet; it refuses text generators under a driver allow-list.
 
 `limits.browserCookieImport` is enforced by the desktop app, which reads the file itself.
 

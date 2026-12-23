@@ -8,6 +8,13 @@ import type { Group } from "./index.ts";
 
 const volatile = { ignore: ["expiresAt", "expires_in", "issuedAt", "lastConnectedAt", "serverVersion"] };
 
+const exchangeForm = (code: string) => ({
+  grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+  subject_token: code,
+  subject_token_type: "urn:t3:params:oauth:token-type:environment-bootstrap",
+  requested_token_type: "urn:ietf:params:oauth:token-type:access_token",
+});
+
 export const httpGroups: Group[] = [
   {
     name: "discovery",
@@ -67,6 +74,50 @@ export const httpGroups: Group[] = [
       await t.http("HTTP POST /api/auth/clients/revoke", "POST", "/api/auth/clients/revoke", { token, json: { sessionId: "nope" } });
       // Ends every session but the harness's own, so it runs after the others above.
       await t.http("HTTP POST /api/auth/clients/revoke-others", "POST", "/api/auth/clients/revoke-others", { token });
+    },
+  },
+  {
+    name: "auth-access",
+    async run(t) {
+      const post = (url: string, options: object) => t.http(`HTTP POST ${url}`, "POST", url, { token: t.token, ignore: ["id", "expiresAt", "revokedCount"], ...options });
+      const ids = { ignore: ["id", "sessionId", "createdAt", "expiresAt", "issuedAt", "lastConnectedAt", "ipAddress", "userAgent"] };
+      const link = async (label: string) =>
+        (await post("/api/auth/pairing-token", { json: { label, scopes: ["orchestration:read"] }, label }))?.body as { id: string; credential: string } | undefined;
+      let session = "";
+      await t.stream("subscribeAuthAccess", {}, {
+        ...ids,
+        during: async () => {
+          const revoked = await link("to revoke");
+          await post("/api/auth/pairing-links/revoke", { json: { id: revoked?.id ?? "x" } });
+          await post("/api/auth/pairing-links/revoke", { json: { id: revoked?.id ?? "x" }, label: "again" });
+          await t.http("HTTP POST /oauth/token", "POST", "/oauth/token", { label: "revoked code", form: exchangeForm(revoked?.credential ?? "x") });
+          const used = await link("to use");
+          const made = await t.http("HTTP POST /oauth/token", "POST", "/oauth/token", { label: "watched", form: exchangeForm(used?.credential ?? "x"), ignore: ["access_token", "expires_in"] });
+          session = (made?.body as { access_token?: string })?.access_token ?? "";
+          const state = (await t.http("HTTP GET /api/auth/session", "GET", "/api/auth/session", { token: session, label: "watched", ignore: ["sessionId", "expiresAt"] }))?.body as { sessionId?: string };
+          await t.http("HTTP POST /api/auth/clients/revoke", "POST", "/api/auth/clients/revoke", { token: session, label: "no scope", json: { sessionId: state?.sessionId ?? "x" } });
+          await t.http("HTTP POST /api/auth/pairing-links/revoke", "POST", "/api/auth/pairing-links/revoke", { token: session, label: "no scope", json: { id: "x" } });
+          await t.http("HTTP POST /api/auth/clients/revoke-others", "POST", "/api/auth/clients/revoke-others", { token: session, label: "no scope" });
+          await post("/api/auth/clients/revoke", { json: { sessionId: state?.sessionId ?? "x" }, label: "watched" });
+          await t.http("HTTP GET /api/auth/session", "GET", "/api/auth/session", { token: session, label: "after revoke", ignore: ["sessionId", "expiresAt"] });
+        },
+      });
+      const me = (await t.http("HTTP GET /api/auth/session", "GET", "/api/auth/session", { token: t.token, label: "own", ignore: ["sessionId", "expiresAt"] }))?.body as { sessionId?: string };
+      await post("/api/auth/clients/revoke", { json: { sessionId: me?.sessionId ?? "x" }, label: "own session" });
+      // A cookie from another site is refused even though the browser sends it.
+      const cookie = await link("cookie");
+      const browser = await t.http("HTTP POST /api/auth/browser-session", "POST", "/api/auth/browser-session", { json: { credential: cookie?.credential ?? "x" }, label: "cookie", ignore: ["expiresAt"] });
+      const sent = browser?.headers["set-cookie"]?.split(";")[0] ?? "a=b";
+      const state = { ignore: ["sessionId", "expiresAt"] };
+      for (const [label, headers] of [
+        ["cookie other origin", { cookie: sent, origin: "http://localhost:1" }],
+        ["cookie own origin", { cookie: sent, origin: t.server.origin }],
+        ["cookie desktop origin", { cookie: sent, origin: "t3code://app" }],
+        ["cookie with dpop scheme", { cookie: sent, authorization: "DPoP abc" }],
+        ["basic scheme", { authorization: "Basic abc" }],
+      ] as const)
+        await t.http("HTTP GET /api/auth/session", "GET", "/api/auth/session", { headers, label, ...state });
+      await t.http("HTTP POST /api/auth/websocket-ticket", "POST", "/api/auth/websocket-ticket", { headers: { cookie: sent, origin: "http://localhost:1" }, label: "cookie other origin" });
     },
   },
   {

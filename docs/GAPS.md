@@ -571,22 +571,11 @@ Expo account or Simlock gateway.
   `RegEnumKeyExW` behind `policy.Machine.registry`.
 - **macOS profile.** The `plutil` path is written and its answers are tested, never run on a Mac.
 - **IPv6.** A policy that approves `::1` returns it, and the server then refuses it as `pkg/http` binds IPv4 only.
-- **Enforcement points in packages that had not landed** are listed with their call in docs/POLICY.md. Until an owner makes
-  its call, that limit is not enforced: runtime mode ceiling on threads and MCP callers, preview tunnel, T3 Connect,
-  updates, telemetry, text generators under an allow-list, `t3 pair` and `t3 up`.
+- **The mode ceiling** is applied to thread commands, scheduled tasks, before every turn and to outside MCP clients. It has
+  no differential run for the last two: `harness/policy.ts` compares the commands.
 
 ## feedback
 
-- **Nothing is sent yet.** The TypeScript server sends a report as the analytics event `agent.feedback` and nowhere else.
-  `feedback.Delivery.Off` refuses every one, so reports are stored as not sent and cards close as cancelled, as with
-  telemetry off. Telemetry replaces it with a layer that records the event anonymously and adds `dimensions` of the
-  selection it is given.
-- **`provider.uploadFeedback`** answers "The provider session is no longer running" for every session until `orch_run`
-  replaces `feedback.Uploads.NoSessions` with one that sends `UploadFeedback` to a live session.
-- **`t3_feedback`** is not a tool here yet: `mcp` calls `feedback.decode_input` and `feedback.Feedback.submit`, answers
-  `Submitted.json()` or `Fault.code()` and `Fault.message()`, and notes failed calls with `feedback.Failures.note`.
-- **`t3 feedback`** is wired (pkg/server/feedback_cli.blood); sending a report from it goes through `t3_feedback`, so it waits
-  for that tool.
 - **Switching to Off while a report is stored** is caught by reading the mode again and taking the report back, where
   TypeScript holds the settings lock. The outcome is the same.
 - **Input no client can build** (a missing or misspelt field) is refused with the generated decoder's text (`Expected
@@ -802,6 +791,8 @@ Every operation of `packages/source-control-forgejo` is ported and compared (`to
   their end. The answer is the same.
 - **Sizes (TanStack Source).** An answer or asset past 64 MiB fails (an asset is cut, with `truncated` set), because it is
   held in memory. TypeScript has no limit and streams assets.
+- **TanStack's checks, files and activity are read one after another**, where TypeScript reads them at once: with the
+  server's gates `blood build` 0.0.19 refused those `all` blocks (UseUninit).
 
 ## codex_account
 
@@ -957,9 +948,11 @@ TypeScript testkit to run. What is missing:
   webhooks and secrets.
 - **A command sent again after a restart** counts twice. The TypeScript server knows it was a replay; here only the ids
   seen since the start are known, because the answer on the wire does not say.
-- **SQL spans.** The TypeScript server traces every statement and samples the fast ones. `db` has no hook for it.
-- **Spans inside a request** exist only where a package opens one with `std.Log.span`; the TypeScript server has one per
-  service call.
+- **SQL spans.** `db` keeps one statement in 256, and every slow or failed one, and a span per write transaction. They
+  have no parent and no `db.name`.
+- **Spans inside a request.** Requests, child processes and calls through the weave gates have one; the TypeScript server
+  also has one per function inside a service, about five times as many records (969 against 4,694 over six Claude turns).
+  Spans noted by `db`, `core.run` and the gates are roots: they are written after the fact, without their caller.
 - **The WebSocket's span** has no user agent, and no HTTP span has `client.address`: `pkg/http` does not say who connected.
   Requests refused before a route runs (failed upgrades, 404s from the router, bodies over the limit) have no span.
 - **Event loop monitor, heap attribution, heap snapshots.** They watch Node's one loop and V8's heap. There is no
@@ -1023,7 +1016,8 @@ Missing or different:
   `serviceProtection`, `serviceSelectionLock`, `serviceLauncher*`, `serviceProtocol`, `updateHandoff` and
   `userManagerOom` are the service's, in pkg/lifecycle and pkg/service.
 - **Relay traces** (`traceRelayRequest`, `withRelayClientTracing`) are not sent, and debug lines are not written.
-- **Network:** IPv4 only and no `HTTPS_PROXY`. Relay requests do not follow redirects. A client install that is under way
+- **Network:** IPv4 only and no `HTTPS_PROXY`. Relay requests do not follow redirects. A server certificate that is its own
+  root is refused even when `NODE_EXTRA_CA_CERTS` lists it; node takes it. A client install that is under way
   cannot be stopped in the middle of its download, only between steps.
 - **A signing key that cannot be read** makes T3 Connect fail when it is used. The TypeScript server does not start.
 - **Windows** gets no cloudflared download.

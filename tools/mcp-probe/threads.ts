@@ -593,6 +593,7 @@ if (!args.only || args.only.includes("agent")) {
     await compare("agent", "t3_thread_configure", {});
     await compare("agent", "t3_queue", { action: "list" });
     await compare("agent", "t3_background_wait", { taskIds: ["nope"] });
+    await compare("agent", "t3_environment_link", { url: "https://other.example.test", reason: "to read its threads", clientRequestId: "link-1" }, "asks for a link");
     await compare("agent", "t3_submit_output", { json: "{}" });
     for (const more of [{}, { subject: "task_status" }, { subject: "t3_thread_read", kind: "confusing" }]) await compare("agent", "t3_feedback", { kind: "bug", subject: "x", expected: "a", actual: "b", workaround: "c", ...more });
     await compare("agent", "task_status", { taskId: "nope" });

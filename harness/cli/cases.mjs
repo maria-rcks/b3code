@@ -50,7 +50,7 @@ const session = (context, name, steps) => async () => {
         await step(vars, side);
         continue;
       }
-      if (step.note) {
+      if (step.value) {
         results.push({ name: `${name}: ${step.note}`, result: { code: 0, stdout: step.value(vars), stderr: "" } });
         continue;
       }
@@ -666,6 +666,85 @@ export const groups = {
     const s = server(context, "ts", 4934, ["--dev-url", "http://localhost:5733"]);
     const none = session(context, "thread-none", [step(["thread", "list", "--base-dir", "<base>"]), step(["thread", "show", "x", "--json", "--base-dir", "<base>"])])();
     return (await Promise.all([none, session(context, "thread-ts", [s.start, pause(8_000), ...threadSteps(context), s.stop])()])).flat();
+  },
+
+  /** Policy, linked environments, install and the unlisted commands, run for real. */
+  async rest(context) {
+    const at = ["--base-dir", "<base>"];
+    const policy = (vars) => {
+      fs.writeFileSync(path.join(vars.root, "good.json"), JSON.stringify({ schemaVersion: 1, organization: "Example Corp", limits: { maxRuntimeMode: "auto-accept-edits", clients: ["desktop"], telemetry: false }, settings: { enableAssistantStreaming: false } }));
+      fs.writeFileSync(path.join(vars.root, "bad.json"), '{ "schemaVersion": 1, "organization": "X", "settings": { "nope": 1 } }');
+      fs.writeFileSync(path.join(vars.root, "garbage.json"), "not json");
+    };
+    const files = { note: "templates", value: (vars) => ["out/windows/t3code.admx", "out/windows/en-US/t3code.adml", "out/macos/t3code.mobileconfig"].map((f) => `${f}\n${fs.existsSync(path.join(vars.root, f)) ? fs.readFileSync(path.join(vars.root, f), "utf8") : "(missing)"}`).join("\n") };
+    const offline = session(context, "rest-offline", [
+      policy,
+      step(["policy", "settings"]),
+      step(["policy", "show", ...at]),
+      step(["policy", "check", "<root>/good.json"]),
+      step(["policy", "check", "<root>/bad.json"]),
+      step(["policy", "check", "<root>/garbage.json"]),
+      step(["policy", "check", "<root>/none.json"]),
+      step(["policy", "templates", "<root>/out"]),
+      files,
+      step(["policy", "templates", "<root>/out", "--policy", "<root>/good.json"]),
+      files,
+      step(["policy", "templates", " "]),
+      step(["policy", "templates", "<root>/out", "--policy", "<root>/none.json"]),
+      step(["environment", "list", ...at]),
+      step(["environment", "list", "--json", ...at]),
+      step(["environment", "unlink", "nobody", ...at]),
+      step(["environment", "link", ...at]),
+      step(["environment", "link", "http://127.0.0.1:1", ...at]),
+      step(["environment", "link", "http://127.0.0.1:1", "--pairing-code", "ABCDEFGHJKLM", ...at]),
+      step(["environment", "link", "ftp://x", "--pairing-code", "ABCDEFGHJKLM", ...at]),
+      step(["environment", "link", "http://127.0.0.1:1", "--from", "-", ...at]),
+      step(["environment", "link", "--from", "-", ...at], { stdin: "# none\n\n" }),
+      step(["environment", "link", "--from", "-", ...at], { stdin: "http://127.0.0.1:1 ABCDEFGHJKLM\nonlyone\n" }),
+      step(["environment", "link", "--from", "<root>/none", ...at]),
+      step(["acp-mcp-call", "t3_thread_list", "{}"]),
+      step(["acp-mcp-call", "t3_thread_list", "nope"]),
+      step(["acp-mcp-bridge"]),
+      step(["__claude-history", "getSessionMessages", "00000000-0000-4000-8000-000000000000"]),
+      step(["__claude-history", "nope", "x"]),
+      step(["install", ...at]),
+    ])();
+    // One server links another, lists it and forgets it.
+    const link = (kind, port) => {
+      const far = server(context, kind, port + 10);
+      const near = server(context, kind, port);
+      const code = async (vars) => {
+        vars.farBase = path.join(vars.root, "far");
+      };
+      const startFar = async (vars) => {
+        const mine = { ...vars, base: vars.farBase };
+        await far.start(mine);
+        vars.far = mine.server;
+        vars.farUrl = `http://127.0.0.1:${vars.side === "ts" ? port + 10 : port + 11}`;
+      };
+      const pairing = step(["auth", "pairing", "create", "--base-dir", "<farBase>", "--json"], { keep: (vars, out) => { vars.code = JSON.parse(out).credential; } });
+      return session(context, `link-${kind}`, [
+        code, near.start, startFar, pairing,
+        step(["environment", "link", "<farUrl>", "--pairing-code", "<code>", "--access", "read-only", ...at]),
+        step(["environment", "link", "<farUrl>", "--pairing-code", "<code>", ...at]),
+        step(["environment", "list", ...at]),
+        step(["environment", "list", "--json", ...at]),
+        step(["serve", ...at, "--port", "4998"]),
+        step([...at]),
+        step(["start", ...at]),
+        async (vars) => vars.far.stop(),
+        step(["environment", "list", ...at]),
+        near.stop,
+      ])();
+    };
+    // Each side's own server: what it prints when it starts. Log lines interleave by chance.
+    const printed = (port, extra) => {
+      const start = async (vars) => (vars.server = await context.serve(vars.side, ["serve", "--base-dir", vars.base, "--port", `${vars.side === "ts" ? port : port + 1}`, ...extra]));
+      const pick = { note: "output", value: (vars) => vars.server.output().split("\n").filter((l) => !/^(\[[\d:.]+\]|\d{4}-|  )/.test(l)).join("\n") };
+      const stop = async (vars) => vars.server.stop();
+      return session(context, `serve ${extra.join(" ")}`, [async (vars) => vars.side === "blood" && (await pause(8_000)()), start, pause(1_500), pick, stop])();
+    };
+    return (await Promise.all([offline, link("ts", 4940), link("blood", 4960), printed(4980, []), printed(4982, ["--host", "0.0.0.0"])])).flat();
   },
 
   async pair(context) {

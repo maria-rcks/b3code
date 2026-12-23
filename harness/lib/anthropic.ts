@@ -5,6 +5,7 @@
 //   [[tokens:N]]        the reply reports N input tokens, written to a five-minute prompt cache
 //   [[limit:SECONDS]]   refused at a usage limit that ends so long from now; only the first request
 //   [[tool:NAME:JSON]]  a short reply ending in that tool call (base64url JSON input), then a short answer
+//   [[job:JSON]]        a structured-output job (title, branch name) answers with this object
 // GET /_log?from=K returns request records; /_stats reports this process's own loop delay and CPU.
 import * as http from "node:http";
 import { monitorEventLoopDelay } from "node:perf_hooks";
@@ -18,6 +19,7 @@ interface Entry {
   marker: string | undefined;
   toolResult: boolean;
   endedAt?: number;
+  prompt?: string;
   /** When each word of a slow reply was written. */
   words?: number[];
 }
@@ -103,7 +105,13 @@ const reply = async (
   const slow = [...newest.matchAll(/\[\[slow:(\d+):(\d+)\]\]/g)].at(-1);
   const cwd = /Primary working directory: ([^\\"\n]+)/.exec(raw)?.[1]?.trim();
   const edit = entry.agent && newest.includes("[[edit-files]]") && !entry.toolResult && cwd !== undefined;
-  const tool = entry.agent && !entry.toolResult ? /\[\[tool:([\w-]+):([\w-]+)\]\]/.exec(newest) : null;
+  let tool = entry.agent && !entry.toolResult ? /\[\[tool:([\w-]+):([\w-]+)\]\]/.exec(newest) : null;
+  const job = !entry.agent && !entry.toolResult && (body.tools ?? []).some((t: any) => t.name === "StructuredOutput") ? /\[\[job:([\w-]+)\]\]/.exec(newest) : null;
+  if (job) {
+    tool = ["", "StructuredOutput", job[1]!] as unknown as RegExpExecArray;
+    // Jobs keep what they were asked, so two servers' prompts can be compared.
+    entry.prompt = newest;
+  }
   const tokens = Number(/\[\[tokens:(\d+)\]\]/.exec(newest)?.[1] ?? 0);
   const words = slow ? Number(slow[1]) : edit ? 150 : 40;
   const gap = slow ? Number(slow[2]) : edit ? 10 : 5;
