@@ -1,0 +1,292 @@
+/// Background commands and monitors (the roster on the provider thread), wake buffering between
+/// turns, compaction and CLI notices.
+namespace provider_claude;
+
+struct Background {
+    /// Running background tasks by task id, as `OrchestrationV2PendingBackgroundTask`.
+    roster: Map<str, std.json.Value> = Map.new()
+    awaited: Map<str, bool> = Map.new()
+    tool_uses: Map<str, str> = Map.new()
+    /// Tasks whose completion still owes the thread a wake.
+    owed: Map<str, bool> = Map.new()
+    /// Completions reported inside the running turn that no tool result has consumed yet. If the
+    /// turn completes first, the thread still owes a wake for them.
+    held: Map<str, std.json.Value> = Map.new()
+    /// The provider turn `held` belongs to.
+    held_turn: str = ""
+    /// Tool calls of the `Monitor` tool.
+    monitors: Map<str, bool> = Map.new()
+    /// Command of each shell or monitor call, by tool use id.
+    commands: Map<str, std.json.Value> = Map.new()
+}
+
+fn opaque_kind(task_type: str) -> bool { task_type == "local_bash" }
+
+fn sleep_timer(command: str) -> bool {
+    let trimmed = command.trim()
+    if !trimmed.starts_with("sleep ") { return false }
+    let steps = trimmed.replace("&&", ";").replace("\n", ";").split(";")
+    for i in 1..steps.len() {
+        let step = steps[i].trim()
+        if !(step.is_empty() || step == ":" || step == "date" || step == "true" || step.starts_with("echo") || step.starts_with("printf") || step.starts_with("date ")) {
+            return false
+        }
+    }
+    true
+}
+
+fn Adapter.pending_task(a: Adapter, task_id: str, task_type: str, description: str, parent: str, tool_use: str) -> std.json.Value {
+    let o = obj()
+    o.s("taskId", task_id)
+    o.s("kind", if a.bg.monitors.contains(tool_use.clone()) { "monitor" } else if task_type == "local_bash" { "command" } else { "background_task" })
+    if !description.trim().is_empty() { o.s("description", description) }
+    if !parent.trim().is_empty() { o.s("parentTaskId", parent) }
+    if !tool_use.is_empty() { o.s("nativeItemId", tool_use) }
+    let task = o.done()
+    if a.bg.commands.get_view(tool_use.clone()) is .Some(launch) {
+        task = with(task, "command", get(launch, "command"))
+        task = with(task, "itemId", jstr(turn_item_id(tool_use)))
+        task = with(task, "sourceThreadId", get(launch, "thread"))
+    }
+    task
+}
+
+/// Publishes the roster on the provider thread.
+fn Adapter.emit_roster(mut a: Adapter, now: str, mut out: Vec<std.json.Value>) {
+    let thread: std.json.Value = if a.active { a.input("providerThread") } else { a.thread.clone() }
+    if thread.is_null() { return }
+    let status: str = if !a.active { "idle" } else if text(thread, "status") == "idle" { "active" } else { text(thread, "status") }
+    let pending: Vec<std.json.Value> = []
+    for id in a.bg.roster.keys() {
+        if a.bg.roster.get_view(id.clone()) is .Some(task) {
+            pending.push(if a.bg.awaited.contains(id.clone()) { with(task.to_owned(), "awaited", jbool(true)) } else { task.to_owned() })
+        }
+    }
+    let owed = a.push_owed(mut pending)
+    thread = with(thread, "providerSessionId", get(a.session, "id"))
+    if !has(thread, "goal") { thread = with(thread, "goal", null()) }
+    thread = with(thread, "status", jstr(status))
+    thread = with(thread, "pendingBackgroundTasks", list(pending))
+    thread = with(thread, "updatedAt", jstr(now))
+    if a.active { a.turn.input = with(a.turn.input, "providerThread", thread.clone()) }
+    a.thread = thread.clone()
+    let o = obj()
+    o.s("type", "provider_thread.updated")
+    o.s("driver", "claudeAgent")
+    o.v("providerThread", thread)
+    o.b("pendingBackgroundWork", owed > 0)
+    out.push(o.done())
+}
+
+/// Appends the tasks no longer running whose completion still owes a wake; returns how many.
+fn Adapter.push_owed(a: Adapter, mut pending: Vec<std.json.Value>) -> u64 {
+    let candidates = items(get(a.thread, "pendingBackgroundTasks"))
+    for task in a.bg.held.values_view() { candidates.push(task.clone()) }
+    let seen: Map<str, bool> = Map.new()
+    let owed: u64 = 0
+    for task in candidates {
+        let id: str = text(task, "taskId")
+        if seen.contains(id.clone()) || a.bg.roster.contains(id.clone()) || !a.bg.owed.contains(id.clone()) { continue }
+        seen.insert(id.clone(), true)
+        pending.push(task.clone())
+        owed += 1
+    }
+    owed
+}
+
+fn Adapter.forget_task(mut a: Adapter, task_id: str) -> bool {
+    let _ = a.bg.awaited.shift_remove(task_id.clone())
+    a.bg.roster.shift_remove(task_id.clone()).is_some()
+}
+
+/// `background_tasks_changed`, `task_started` and `task_notification` as roster changes.
+fn Adapter.roster_message(mut a: Adapter, msg: std.json.Value, now: str, mut out: Vec<std.json.Value>) {
+    let subtype = text(msg, "subtype")
+    if subtype == "background_tasks_changed" {
+        let next: Map<str, std.json.Value> = Map.new()
+        let awaited: Map<str, bool> = Map.new()
+        for entry in items(get(msg, "tasks")) {
+            let id: str = text(entry, "task_id")
+            if id.is_empty() || !opaque_kind(text(entry, "task_type")) { continue }
+            let tool_use: str = a.bg.tool_uses.lookup(id.clone()) ?? ""
+            let task = a.pending_task(id, text(entry, "task_type"), text(entry, "description"), text(entry, "parent_task_id"), tool_use)
+            if a.bg.roster.get_view(id.clone()) is .Some(previous) {
+                let merged = previous.to_owned()
+                match task {
+                    .Object { keys, values } => {
+                        for i in 0..keys.len() { merged = with(merged, keys.get(i), values.get(i).clone()) }
+                    }
+                    _ => {}
+                }
+                task = merged
+            }
+            if a.bg.awaited.contains(id.clone()) { awaited.insert(id.clone(), true) }
+            a.bg.owed.insert(id.clone(), true)
+            next.insert(id.clone(), task)
+        }
+        a.bg.roster = next
+        a.bg.awaited = awaited
+    } else if subtype == "task_started" {
+        if !opaque_kind(text(msg, "task_type")) { return }
+        let id: str = text(msg, "task_id")
+        let tool_use: str = text(msg, "tool_use_id").trim().clone()
+        if !tool_use.is_empty() { a.bg.tool_uses.insert(id.clone(), tool_use.clone()) }
+        if has(msg, "is_backgrounded") && !flag(msg, "is_backgrounded") { return }
+        let task = a.pending_task(id, text(msg, "task_type"), text(msg, "description"), text(msg, "parent_task_id"), tool_use)
+        let previous_command = if a.bg.roster.get_view(id.clone()) is .Some(p) { text(p, "command") } else { "" }
+        let waits = text(task, "kind") == "monitor" || (text(task, "kind") == "command" && previous_command.is_empty() && sleep_timer(text(task, "command")))
+        a.bg.roster.insert(id.clone(), task)
+        if waits { a.bg.awaited.insert(id.clone(), true) }
+        a.bg.owed.insert(id.clone(), true)
+    } else if subtype == "task_notification" {
+        let id: str = text(msg, "task_id")
+        let _ = a.bg.tool_uses.shift_remove(id.clone())
+        if a.active && a.bg.owed.shift_remove(id.clone()).is_some() {
+            if a.bg.held_turn != a.turn.id {
+                a.bg.held = Map.new()
+                a.bg.held_turn = a.turn.id.clone()
+            }
+            if a.bg.roster.get_view(id.clone()) is .Some(task) {
+                a.bg.held.insert(id.clone(), task.to_owned())
+            } else {
+                for task in items(get(a.thread, "pendingBackgroundTasks")) {
+                    if text(task, "taskId") == id { a.bg.held.insert(id.clone(), task.clone()) }
+                }
+            }
+        }
+        if !a.forget_task(id) { return }
+    } else {
+        return
+    }
+    a.emit_roster(now, mut out)
+}
+
+// Wakes.
+
+/// A frame that arrived with no turn running: kept for the continuation turn.
+fn Adapter.buffer_wake(mut a: Adapter, msg: std.json.Value) {
+    let kind = text(msg, "type")
+    let subtype = text(msg, "subtype")
+    let notification = kind == "system" && subtype == "task_notification"
+    let id: str = text(msg, "task_id")
+    let pending_task = notification && a.bg.owed.contains(id.clone())
+    let started_buffered = a.wake_buffer_has("task_started", id)
+    let running = if a.subs.by_task.get_view(id.clone()) is .Some(sub) { text(sub.task, "status") == "running" } else { false }
+    let pending_sub = notification && !pending_task && (running || started_buffered)
+    let new_sub = kind == "system" && subtype == "task_started" && !opaque_kind(text(msg, "task_type"))
+    let start = kind == "system" && subtype == "init"
+    let evidence = pending_task || pending_sub || new_sub || start || kind == "assistant" || kind == "user" || kind == "result" || kind == "rate_limit_event"
+    if !evidence { return }
+    if notification && !text(msg, "summary").is_empty() { a.wake_detail = text(msg, "summary") }
+    a.wake.push(msg.clone())
+    if pending_task { let _ = a.bg.owed.shift_remove(id.clone()) }
+    let noted = false
+    for entry in a.wake {
+        if text(entry, "subtype") == "task_notification" { noted = true }
+    }
+    let native_frame = noted && (kind == "assistant" || kind == "user") && get(msg, "parent_tool_use_id").is_null()
+    if pending_sub || native_frame || start || kind == "result" { a.wake_wanted = true }
+}
+
+fn Adapter.wake_buffer_has(a: Adapter, subtype: str, task_id: str) -> bool {
+    for entry in a.wake {
+        if text(entry, "subtype") == subtype && text(entry, "task_id") == task_id { return true }
+    }
+    false
+}
+
+/// Set once buffered work needs a continuation turn: the text to open it with. The host then
+/// calls `start_turn` with a message created by the agent and provider.
+pub fn Adapter.wants_continuation(a: Adapter) -> Option<str> {
+    if a.wake_wanted && !a.active { .Some(a.wake_detail.clone()) } else { .None }
+}
+
+// Compaction and notices.
+
+/// A `status` frame that reports how a compaction ended.
+fn Adapter.compaction_status(mut a: Adapter, msg: std.json.Value, now: str, mut out: Vec<std.json.Value>) {
+    if a.turn.compaction.is_null() { return }
+    let result = text(msg, "compact_result")
+    let failed = result == "failed" && !a.turn.interrupted
+    let item = a.turn.compaction.clone()
+    item = with(item, "status", jstr(if result == "success" { "completed" } else if failed { "failed" } else { "interrupted" }))
+    item = with(item, "title", jstr(if result == "success" { "Context compacted" } else if failed { "Context compaction failed" } else { "Context compaction stopped" }))
+    if failed && !text(msg, "compact_error").is_empty() { item = with(item, "summary", jstr(text(msg, "compact_error"))) }
+    item = with(item, "completedAt", jstr(now))
+    item = with(item, "updatedAt", jstr(now))
+    out.push(event("turn_item.updated", "turnItem", item.clone()))
+    if result == "success" {
+        a.turn.compaction = item
+    } else {
+        a.turn.compaction = .Null
+        a.turn.compacting_bytes = 0
+    }
+}
+
+fn Adapter.compaction(mut a: Adapter, msg: std.json.Value, now: str, mut out: Vec<std.json.Value>) {
+    let subtype = text(msg, "subtype")
+    if subtype == "status" && !a.turn.compaction.is_null() { return }
+    let native = text(msg, "uuid")
+    let item = if subtype == "compact_boundary" { a.turn.compaction.clone() } else { null() }
+    if item.is_null() {
+        let ordinal = a.ordinal(native)
+        let o = obj()
+        o.s("id", turn_item_id(native))
+        a.scope(mut o, a.root_node())
+        o.v("nativeItemRef", native_ref(native, "strong"))
+        o.null("parentItemId")
+        o.n("ordinal", ordinal)
+        o.s("type", "compaction")
+        o.s("driver", "claudeAgent")
+        o.s("status", "running")
+        o.s("title", "Compacting context")
+        o.s("startedAt", now)
+        o.null("completedAt")
+        o.s("updatedAt", now)
+        item = o.done()
+    }
+    if subtype == "status" {
+        a.turn.compaction = item.clone()
+        a.turn.compacting_bytes = a.budget_bytes()
+        out.push(event("turn_item.updated", "turnItem", item))
+        return
+    }
+    let meta = get(msg, "compact_metadata")
+    if !has(meta, "preserved_segment") && !has(meta, "preserved_messages") {
+        let compacted = if a.turn.compacting_bytes > 0 { a.turn.compacting_bytes } else { a.budget_bytes() }
+        let left = a.budget_bytes()
+        a.set_budget_bytes(if left > compacted { left - compacted } else { 0 }, now)
+    }
+    a.turn.compacting_bytes = 0
+    out.push(event("provider_thread.updated", "providerThread", a.thread.clone()))
+    a.turn.usage = .Null
+    let after = number_at(meta, "post_tokens") ?? 0
+    a.turn.compaction_tokens = after
+    if after > 0 {
+        let usage = obj()
+        usage.n("usedTokens", after)
+        usage.n("maxTokens", a.context_window())
+        usage.s("updatedAt", now)
+        a.emit_usage_record(usage.done(), mut out)
+    }
+    item = with(item, "status", jstr("completed"))
+    item = with(item, "title", jstr("Context compacted"))
+    if get(item, "completedAt").is_null() { item = with(item, "completedAt", jstr(now)) }
+    item = with(item, "updatedAt", jstr(now))
+    if number_at(meta, "pre_tokens") is .Some(before) { item = with(item, "beforeTokenCount", jnum(before)) }
+    if after > 0 { item = with(item, "afterTokenCount", jnum(after)) }
+    out.push(event("turn_item.updated", "turnItem", item))
+    a.turn.compaction = .Null
+}
+
+fn Adapter.budget_bytes(a: Adapter) -> u64 {
+    number_at(get(get(a.thread, "nativeMetadata"), "claudeAttachmentBudget"), "bytesUsed") ?? 0
+}
+
+fn Adapter.set_budget_bytes(mut a: Adapter, bytes: u64, now: str) {
+    let metadata = get(a.thread, "nativeMetadata")
+    let budget = with(get(metadata, "claudeAttachmentBudget"), "bytesUsed", jnum(bytes))
+    let updated = with(metadata, "claudeAttachmentBudget", budget)
+    a.thread = with(with(a.thread, "nativeMetadata", updated.clone()), "updatedAt", jstr(now))
+    a.turn.input = with(a.turn.input, "providerThread", with(a.input("providerThread"), "nativeMetadata", updated))
+}
