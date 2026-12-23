@@ -5,8 +5,9 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
-import { createProject, session } from "../lib/client.ts";
+import { createProject, dispatch, modelSelection, reportActivity, session, TERMINAL_RUN } from "../lib/client.ts";
 import { sleep } from "../lib/clock.ts";
 import { type FakeApi, startFakeApi } from "../lib/fakeApi.ts";
 import { http, type Rpc } from "../lib/rpc.ts";
@@ -102,6 +103,61 @@ const attempt = async (env: Env, method: string, payload: object): Promise<{ val
   }
 };
 
+const rows = (env: Env, table: string, threadId: string): any[] => {
+  const db = new DatabaseSync(path.join(env.server.baseDir, "userdata/statev2.sqlite"), { readOnly: true });
+  try {
+    return db.prepare(`SELECT payload_json p FROM orchestration_v2_projection_${table} WHERE thread_id = ?`).all(threadId).map((r: any) => JSON.parse(r.p));
+  } finally {
+    db.close();
+  }
+};
+
+/** The cards an agent's tools put in its thread: the fake model calls the tool, the user answers. */
+const cards = async (here: Env, there: Env) => {
+  await reportActivity(here.rpc, here.server.project);
+  const threadId = randomUUID();
+  await here.rpc.call("orchestration.dispatchCommand", {
+    type: "thread.create", commandId: randomUUID(), threadId, projectId: here.projectId, title: "asks", modelSelection, runtimeMode: "full-access",
+    interactionMode: "default", branch: null, worktreePath: null, createdBy: "user", creationSource: "web",
+  });
+  let turns = 0;
+  const call = async (tool: string, input: object) => {
+    await dispatch(here.rpc, threadId, randomUUID(), `[[tool:mcp__t3-code__${tool}:${Buffer.from(JSON.stringify(input)).toString("base64url")}]]`);
+    turns++;
+    for (let i = 0; i < 400; i++) {
+      const runs = rows(here, "runs", threadId);
+      if (runs.length >= turns && runs.every((run) => TERMINAL_RUN.has(run.status))) break;
+      await sleep(100);
+    }
+    return rows(here, "turn_items", threadId).filter((item) => item.type === "dynamic_tool").at(-1);
+  };
+  const card = (type: string) => rows(here, "turn_items", threadId).find((item) => item.type === type);
+
+  const asked = await call("t3_environment_link", { url: there.server.origin, reason: "to work there" });
+  check("an agent's request to link shows a pending card", card("link_request")?.linkStatus === "pending", asked?.output ?? asked);
+  const code = (await http(there.server.origin, "POST", "/api/auth/pairing-token", { token: there.token, json: { access: "full-access", purpose: "peer-link" } })).body.credential;
+  const answered = await attempt(here, "peerLinks.answerRequest", {
+    threadId, turnItemId: card("link_request")?.id, answer: { type: "link", urls: [there.server.origin], access: "full-access", pairingCode: code },
+  });
+  check("the user's answer links and closes the card", answered.error === undefined && card("link_request")?.linkStatus === "linked", answered.error ?? card("link_request"));
+  const again = await attempt(here, "peerLinks.answerRequest", { threadId, turnItemId: card("link_request")?.id, answer: { type: "decline" } });
+  check("an answered card is not answered twice", again.error?.reason === "already_answered", again);
+  for (let i = 0; i < 100 && rows(here, "runs", threadId).some((run) => !TERMINAL_RUN.has(run.status)); i++) await sleep(100);
+  turns = rows(here, "runs", threadId).length;
+  const listed = await call("t3_environment_links", {});
+  check("the agent sees the link", JSON.stringify(listed?.output ?? "").includes(there.id), listed);
+  await call("t3_thread_handoff", { environmentId: there.id });
+  check("an agent's request to move shows a card", card("handoff_request")?.handoffStatus === "pending", card("handoff_request"));
+  const moved = await attempt(here, "threadHandoff.start", { threadId, environmentId: there.id, turnItemId: card("handoff_request")?.id });
+  check("accepting the card moves the thread", moved.value?.state === "departed" || moved.value?.state === "pending", moved);
+  let state: string | undefined;
+  for (let i = 0; i < 100 && state !== "departed"; i++) {
+    await sleep(100);
+    state = rows(here, "threads", threadId)[0]?.handoff?.state;
+  }
+  check("and it departs", state === "departed", state);
+};
+
 const direction = async (a: string, b: string, api: FakeApi) => {
   console.log(`\n== ${a} links to ${b}`);
   const here = await boot(a, api);
@@ -180,6 +236,7 @@ const direction = async (a: string, b: string, api: FakeApi) => {
     check("unlinked, and ended there", gone.value?.removed === true && gone.value?.endedThere === true, gone);
     const after = await snapshotOf(here, "peerLinks.subscribeThread", { environmentId: there.id, threadId: remote });
     check("after which nothing is read", after.failure?.cause?.[0]?.error?.reason === "unknown_link", after.failure ?? after.snapshot);
+    await cards(here, there);
   } finally {
     if (failed) for (const env of [here, there]) fs.writeFileSync(`/tmp/peer-${env === here ? "here" : "there"}-${env.name}.log`, env.server.output());
     for (const env of [here, there]) {
