@@ -29,6 +29,41 @@ process.stdin.on("data", (d) => {
   }
 });
 `;
+/** A Codex signed in to ChatGPT, without a login: scripted answers for what the real one needs an account for. */
+const signedIn = (script = {}) => `#!${process.execPath}
+const fs = require("node:fs");
+const script = ${JSON.stringify(script)};
+if (process.argv[2] === "--version") { console.log("codex-cli 0.170.0"); process.exit(0); }
+const model = (id, extra) => ({ id, model: id, displayName: id.toUpperCase(), description: "d", hidden: false, isDefault: false, defaultReasoningEffort: "medium",
+  supportedReasoningEfforts: ["none", "low", "medium", "high", "xhigh", "odd"].map((reasoningEffort) => ({ description: "", reasoningEffort })), ...extra });
+let lists = 0;
+const answers = {
+  initialize: () => ({ codexHome: process.env.CODEX_HOME, platformFamily: "unix", platformOs: "linux", userAgent: "T3 Code/0.170.0 (x)" }),
+  "account/read": () => ({ requiresOpenaiAuth: true, account: { type: "chatgpt", email: "a@example.com", planType: "plus" } }),
+  "skills/list": (p) => ({ data: [{ cwd: p.cwds[0], errors: [], skills: [{ name: "s", path: "/s", enabled: false, description: "d", scope: "system", shortDescription: null, interface: { displayName: "S", shortDescription: "short" } }] }] }),
+  "model/list": (p) => {
+    if (!p.cursor && ++lists === 1 && !script.stale) fs.writeFileSync(process.env.CODEX_HOME + "/models_cache.json", JSON.stringify({ fetched_at: new Date(Date.now() + 1000).toISOString() }));
+    return p.cursor
+      ? { data: [model("openai.gpt-6-astra", { availableAccessPrograms: { cyber: ["daybreakRed", "daybreakBlue"] } }), model("gpt-old", { additionalSpeedTiers: ["fast", "slow"] })], nextCursor: null }
+      : { data: [model("gpt-" + lists, { isDefault: true, defaultServiceTier: "flex", serviceTiers: [{ id: "priority", name: "Fast", description: "quick" }, { id: "flex", name: "Flex", description: "" }, { id: "ultrafast", name: "Ultrafast", description: "x" }] })], nextCursor: "2" };
+  },
+  "config/read": () => ({ config: { service_tier: "fast", daybreak: true }, origins: {} }),
+  "account/rateLimits/read": () => ({ accountId: " ws-1 ", rateLimits: { limitId: "codex", planType: "pro", primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: 1900000000 }, secondary: { usedPercent: 101, windowDurationMins: 10080, resetsAt: null } }, rateLimitResetCredits: { availableCount: 2, credits: [{ id: "c", grantedAt: 1, resetType: "codexRateLimits", status: "available", expiresAt: 1900000100 }] } }),
+};
+let rest = "";
+process.stdin.on("data", (d) => {
+  const lines = (rest + d).split("\\n");
+  rest = lines.pop();
+  for (const line of lines) {
+    const { id, method, params } = JSON.parse(line);
+    if (id === undefined) continue;
+    const own = script[method];
+    if (own === "silent") continue;
+    console.log(JSON.stringify(own?.error ? { id, error: own.error } : { id, result: own ?? answers[method](params) }));
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`;
 // `key` is a made-up API key: it makes Codex answer as signed in without any login or request.
 const key = { "auth.json": '{"OPENAI_API_KEY":"sk-not-a-key"}' };
 
@@ -51,6 +86,18 @@ const cases = [
   { name: "wrapper without an interpreter", what: "check", bin: "#!/nowhere/sh\n" },
   { name: "what the child receives", what: "check", bin: SPY, config: { launchArgs: "--strict-config -c 'a=\"b c\"'" } },
   { name: "what the child receives in a shadow home", what: "check", bin: SPY, shadow: {} },
+  { name: "ChatGPT", what: "check", bin: signedIn() },
+  { name: "ChatGPT, usage", what: "usage", bin: signedIn() },
+  { name: "ChatGPT, skills", what: "skills", bin: signedIn() },
+  { name: "ChatGPT, usage refused", what: "check", bin: signedIn({ "account/rateLimits/read": { error: { code: -32000, message: "no" } } }) },
+  { name: "ChatGPT, usage of another shape", what: "check", bin: signedIn({ "account/rateLimits/read": { rateLimits: { primary: { usedPercent: "12" } } } }) },
+  { name: "ChatGPT, config refused", what: "check", bin: signedIn({ "config/read": { error: { code: -1, message: "no" } } }) },
+  { name: "ChatGPT, config of another shape", what: "check", bin: signedIn({ "config/read": { config: { features: [], model_providers: 3 }, origins: {} } }) },
+  { name: "ChatGPT, stale catalog", what: "check", bin: signedIn({ stale: true }) },
+  { name: "ChatGPT, models of another shape", what: "check", bin: signedIn({ "model/list": { data: [{}] } }) },
+  { name: "ChatGPT, account refused", what: "check", bin: signedIn({ "account/read": { error: { code: -5, message: "account trouble" } } }) },
+  { name: "ChatGPT, models never answer", what: "check", bin: signedIn({ "model/list": "silent", "skills/list": "silent" }) },
+  { name: "ChatGPT, account never answers", what: "check", bin: signedIn({ "account/read": "silent" }) },
   { name: "disabled", what: "check", config: { enabled: false } },
 ];
 
@@ -99,7 +146,7 @@ for (const c of cases) {
     const started = Date.now();
     const stdout = execFileSync(side === "ts" ? process.execPath : live, side === "ts" ? ["--experimental-import-meta-resolve", probe, checkout, ...args] : args, { env, cwd: project, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     const seen = path.join(c.shadow ? shadow : home, "seen");
-    results.push({ seen: fs.existsSync(seen) ? fs.readFileSync(seen, "utf8").trim().split("\n").map((l) => sorted(JSON.parse(l))) : [], value: sorted(JSON.parse(stdout.split("\n")[0])), ms: Date.now() - started, shadow: c.shadow ? tree(shadow) : {}, home: c.shadow ? Object.fromEntries(Object.entries(tree(home)).filter(([k]) => !k.includes("/") && !/sqlite|installation|^\.?tmp|lock|version|models_cache/.test(k))) : {} });
+    results.push({ seen: fs.existsSync(seen) ? fs.readFileSync(seen, "utf8").trim().split("\n").map((l) => sorted(JSON.parse(l))) : [], value: sorted(JSON.parse(stdout.split("\n").find((l) => /^(\{|\[[{"\]]|null)/.test(l)))), ms: Date.now() - started, shadow: c.shadow ? tree(shadow) : {}, home: c.shadow ? Object.fromEntries(Object.entries(tree(home)).filter(([k]) => !k.includes("/") && !/sqlite|installation|^\.?tmp|lock|version|models_cache/.test(k))) : {} });
   }
   const [ts, blood] = results;
   const runtime = (t) => Object.fromEntries(Object.entries(t).filter(([k]) => !/\/|sqlite-|installation|^\.?tmp|version|models_cache/.test(k)));
