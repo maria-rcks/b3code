@@ -1,0 +1,374 @@
+/// The session's side of the protocol (`AcpSessionRuntime.ts`): initialize, set a session up, write
+/// its mode, model and options. Calls wait; what arrives meanwhile is kept in `inbox` for the adapter.
+///
+/// Covers [[Link]], [[AcpError]], [[Host]].
+namespace provider_acp;
+
+/// A failed request. `code` 0 is the transport.
+pub struct AcpError { pub code: i64, pub message: str, pub data: std.json.Value = .Null }
+
+pub fn AcpError.transport(message: str) -> AcpError { AcpError { code: 0, message: message.clone() } }
+
+/// What a session needs from the server around it. Calls may touch the disk, so they are made on the
+/// session's own thread.
+pub shareable service Host {
+    /// T3's MCP server and the user's own for this thread; `.None` leaves MCP out.
+    fn mcp_setup(thread_id: str, instance_id: str, held: Option<mcp.SessionSetup>) -> Option<mcp.SessionSetup>
+    fn end_mcp(setup: mcp.SessionSetup)
+    /// Where an attachment is saved, or `.None` for an id that resolves to nothing.
+    fn attachment_path(attachment: std.json.Value) -> Option<str>
+    /// The text extracted from a saved attachment, when there is a file of it.
+    fn extracted_text_path(path: str) -> Option<str>
+    fn warn(thread_id: str, message: str)
+    /// Where a running agent is recorded, so that the next server can stop it if this one dies.
+    fn state_dir() -> str
+}
+
+/// Nothing around the session: no MCP, no attachments. For tests and one-off probes.
+pub layer Host.None: Host {
+    fn mcp_setup(_thread_id: str, _instance_id: str, _held: Option<mcp.SessionSetup>) -> Option<mcp.SessionSetup> { .None }
+    fn end_mcp(_setup: mcp.SessionSetup) {}
+    fn attachment_path(_attachment: std.json.Value) -> Option<str> { .None }
+    fn extracted_text_path(_path: str) -> Option<str> { .None }
+    fn warn(_thread_id: str, _message: str) {}
+    fn state_dir() -> str { "" }
+}
+
+/// What waiting on the agent needs; a flavor that writes its own settings asks for this.
+pub bundle LinkEnv = { agentproc.Os, std.sys.Clock }
+
+pub bundle AcpHost = { agentproc.Os, Host, Flavor, std.sys.Clock, std.sys.Random, std.sys.Fs }
+
+const STARTUP_MS: u64 = 90_000
+const LOAD_IDLE_MS: u64 = 2000
+const WRITE_MS: u64 = 60_000
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+pub struct Link {
+    pub wire: Wire,
+    pub session: str = "",
+    /// The `initialize` answer, in ACP 1 shape.
+    pub hello: std.json.Value = .Null,
+    /// The answer to `session/new`, `load`, `resume` or `fork`.
+    pub setup: std.json.Value = .Null,
+    pub options: Vec<std.json.Value> = [],
+    pub modes: Option<ModeState> = .None,
+    /// Frames that arrived while a call waited.
+    pub inbox: Vec<Frame> = [],
+    /// A mode was not written since the session was set up.
+    priv mode_unwritten: bool = true,
+}
+
+pub fn Link.new(move wire: Wire) -> Link { Link { wire: move wire } }
+
+/// The answer to request `id`, when `frame` is it.
+fn reply_to(frame: Frame, id: u64) -> Option<Result<std.json.Value, AcpError>> {
+    match frame {
+        .Response { id: of, result, error } => {
+            if of != id { return .None }
+            if error.is_null() { return .Some(.Ok(result.clone())) }
+            .Some(.Err(AcpError { code: get(error, "code").as_i64() ?? -32603, message: text(error, "message"), data: get(error, "data") }))
+        }
+        _ => .None,
+    }
+}
+
+/// Keeps modes and options current from whatever arrives.
+fn Link.observe(mut l: Link, frame: Frame) {
+    if frame is .Response { result, .. } {
+        let listed = get(result, "configOptions")
+        if listed.is_array() {
+            l.options = items(if l.wire.v2 { normalize_options(listed) } else { listed })
+            if mode_state(with(obj().done(), "configOptions", list(l.options.clone()))) is .Some(m) { l.modes = .Some(m) }
+        }
+    }
+    let .Notification { method, params } = frame else { return }
+    if method != "session/update" { return }
+    if !l.session.is_empty() && text(params, "sessionId") != l.session { return }
+    let update = get(params, "update")
+    match text(update, "sessionUpdate") {
+        "config_option_update" => {
+            let listed = get(update, "configOptions")
+            l.options = items(if l.wire.v2 { normalize_options(listed) } else { listed })
+            if mode_state(with(obj().done(), "configOptions", list(l.options.clone()))) is .Some(m) { l.modes = .Some(m) }
+        }
+        "current_mode_update" => {
+            let id = trimmed(text(update, "currentModeId"))
+            if !id.is_empty() {
+                let known = l.modes.clone()
+                if known is .Some(m) { l.modes = .Some(ModeState { current: id, available: [Mode { id: x.id.clone(), name: x.name.clone() } for x in m.available] }) }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Waits up to `ms` for anything and files it: replies of others stay in the inbox.
+pub fn Link.step(mut l: Link, ms: u64) -> Vec<Frame> needs { LinkEnv } {
+    let frames = l.wire.take(now_ms())
+    if frames.is_empty() && ms > 0 {
+        l.wire.wait(-1, ms)
+        frames = l.wire.take(now_ms())
+    }
+    for f in frames { l.observe(f) }
+    frames
+}
+
+/// Sends a request and waits for its answer.
+pub fn Link.call(mut l: Link, method: str, params: std.json.Value, timeout_ms: u64) -> Result<std.json.Value, AcpError> needs { LinkEnv } {
+    let id = l.wire.request(method, params)
+    let deadline = now_ms() + timeout_ms
+    let found: Option<Result<std.json.Value, AcpError>> = .None
+    let quiet_since: u64 = 0
+    loop {
+        let frames = l.step(20)
+        let quiet = frames.is_empty()
+        for f in frames {
+            if reply_to(f, id) is .Some(r) && found.is_none() {
+                found = .Some(r.clone())
+                continue
+            }
+            l.inbox.push(f.clone())
+        }
+        if found is .Some(r) { return r.clone() }
+        if l.wire.gone() is .Some(why) { return .Err(AcpError.transport(why)) }
+        if now_ms() >= deadline { return .Err(AcpError.transport("$method timed out")) }
+        // A tape that wants another frame first will never answer.
+        if quiet && l.wire.is_replay() {
+            quiet_since += 1
+            if quiet_since > 2 { return .Err(AcpError.transport("the recording holds no answer to $method: ${l.wire.problem()}")) }
+        }
+    }
+}
+
+/// `initialize`, negotiating the protocol generation.
+pub fn Link.initialize(mut l: Link, client_capabilities: std.json.Value) -> Result<(), AcpError> needs { LinkEnv } {
+    let info = obj()
+    info.s("name", "t3-code")
+    info.s("version", "0.0.0")
+    let answered = l.call("initialize", initialize_params(client_capabilities, info.done()), STARTUP_MS)
+    let response = match answered { .Ok(v) => v.clone(), .Err(e) => return .Err(e.clone()) }
+    l.wire.v2 = has(response, "info")
+    l.hello = if l.wire.v2 { normalize_initialize(response) } else { response }
+    .Ok(())
+}
+
+pub fn Link.agent_capability(l: Link, key: str) -> std.json.Value { get(get(l.hello, "agentCapabilities"), key) }
+
+fn Link.adopt(mut l: Link, session: str, setup: std.json.Value) {
+    l.session = session.clone()
+    let normal = if l.wire.v2 && has(setup, "configOptions") { with(setup, "configOptions", normalize_options(get(setup, "configOptions"))) } else { setup.clone() }
+    l.setup = normal.clone()
+    l.options = items(get(normal, "configOptions"))
+    l.modes = mode_state(normal)
+    l.mode_unwritten = true
+}
+
+/// How a session is set up.
+pub struct Activation {
+    pub cwd: str,
+    pub servers: std.json.Value,
+    pub extra_roots: Vec<str> = [],
+    pub meta: std.json.Value = .Null,
+    pub auth_method: str = "",
+    pub eager_auth: bool = false,
+}
+
+fn Link.setup_params(l: Link, a: Activation, session: str) -> std.json.Value {
+    let o = obj()
+    if !session.is_empty() { o.s("sessionId", session) }
+    o.s("cwd", a.cwd)
+    let caps = get(l.hello, "agentCapabilities")
+    let http = flag(get(caps, "mcpCapabilities"), "http")
+    let servers = [s.clone() for s in items(a.servers) if http || text(s, "type") != "http"]
+    o.v("mcpServers", list(move servers))
+    if !a.extra_roots.is_empty() && !get(get(caps, "sessionCapabilities"), "additionalDirectories").is_null() {
+        o.v("additionalDirectories", strings(a.extra_roots))
+    }
+    if !a.meta.is_null() { o.v("_meta", a.meta) }
+    o.done()
+}
+
+fn auth_required(e: AcpError) -> bool { e.code == -32000 }
+
+/// `authenticate` with the configured or the agent's own method, when it needs no terminal.
+fn Link.authenticate(mut l: Link, configured: str) -> Result<(), AcpError> needs { LinkEnv } {
+    let methods = items(get(l.hello, "authMethods"))
+    let chosen: Option<std.json.Value> = .None
+    for m in methods {
+        let id = text(m, "id")
+        if (!configured.is_empty() && id == configured) || (configured.is_empty() && (text(m, "type").is_empty() || text(m, "type") == "agent") && chosen.is_none()) { chosen = .Some(m.clone()) }
+    }
+    if !configured.is_empty() && has(l.hello, "authMethods") && chosen.is_none() {
+        return .Err(AcpError.transport("ACP agent did not advertise configured authentication method \"$configured\""))
+    }
+    if chosen is .Some(m) {
+        let kind = text(m, "type")
+        if !kind.is_empty() && kind != "agent" {
+            return .Err(AcpError.transport("ACP authentication method \"${text(m, "id")}\" requires $kind authentication, which cannot run inside a headless provider session"))
+        }
+    }
+    let id: str = match chosen { .Some(m) => text(m, "id"), .None => configured.clone() }
+    if id.is_empty() { return .Err(AcpError { code: -32000, message: "Authentication required" }) }
+    let o = obj()
+    o.s("methodId", id)
+    match l.call(if l.wire.v2 { "auth/login" } else { "authenticate" }, o.done(), STARTUP_MS) { .Ok(_) => .Ok(()), .Err(e) => .Err(e.clone()) }
+}
+
+fn Link.open_once(mut l: Link, a: Activation, resume: str) -> Result<(), AcpError> needs { LinkEnv } {
+    if resume.is_empty() {
+        return match l.call("session/new", l.setup_params(a, ""), STARTUP_MS) {
+            .Ok(v) => {
+                l.adopt(text(v, "sessionId"), v)
+                .Ok(())
+            }
+            .Err(e) => .Err(e.clone()),
+        }
+    }
+    let load = flag(get(l.hello, "agentCapabilities"), "loadSession")
+    if load { return l.load(a, resume) }
+    if !get(l.agent_capability("sessionCapabilities"), "resume").is_null() {
+        return match l.call("session/resume", l.setup_params(a, resume), STARTUP_MS) {
+            .Ok(v) => {
+                l.adopt(resume, v)
+                .Ok(())
+            }
+            .Err(e) => .Err(e.clone()),
+        }
+    }
+    .Err(AcpError { code: -32601, message: "ACP agent does not advertise session/load or session/resume support" })
+}
+
+/// Creates a session, or loads or resumes `resume`; signs in when the agent asks for it.
+pub fn Link.open(mut l: Link, a: Activation, resume: str) -> Result<(), AcpError> needs { LinkEnv } {
+    if a.eager_auth {
+        let o = obj()
+        o.s("methodId", a.auth_method)
+        if l.call(if l.wire.v2 { "auth/login" } else { "authenticate" }, o.done(), STARTUP_MS) is .Err(e) { return .Err(e.clone()) }
+    }
+    let first = l.open_once(a, resume)
+    let .Err(e) = first else { return .Ok(()) }
+    if !auth_required(e) { return .Err(e.clone()) }
+    if l.authenticate(a.auth_method) is .Err(refused) { return .Err(refused.clone()) }
+    l.open_once(a, resume)
+}
+
+/// `session/load`. An agent that replays the history and never answers counts as loaded once it
+/// has been quiet for two seconds.
+pub fn Link.load(mut l: Link, a: Activation, resume: str) -> Result<(), AcpError> needs { LinkEnv } {
+    let params = l.setup_params(a, resume)
+    let v2 = l.wire.v2
+    let replay_all = obj()
+    replay_all.s("type", "start")
+    let id = l.wire.request(if v2 { "session/resume" } else { "session/load" }, if v2 { with(params, "replayFrom", replay_all.done()) } else { params })
+    let deadline = now_ms() + STARTUP_MS
+    let heard: u64 = 0
+    l.session = resume.clone()
+    let answer: Option<Result<std.json.Value, AcpError>> = .None
+    loop {
+        let frames = l.step(25)
+        for f in frames {
+            if reply_to(f, id) is .Some(r) && answer.is_none() {
+                answer = .Some(r.clone())
+                continue
+            }
+            if f is .Notification { method, params: p } && method == "session/update" && text(p, "sessionId") == resume { heard = now_ms() }
+            l.inbox.push(f.clone())
+        }
+        if answer is .Some(r) {
+            return match r {
+                .Ok(v) => {
+                    l.adopt(resume, v)
+                    .Ok(())
+                }
+                .Err(e) => .Err(e.clone()),
+            }
+        }
+        if heard > 0 && now_ms() - heard >= LOAD_IDLE_MS {
+            let o = obj()
+            let modes = get(get(l.hello, "_meta"), "modeState")
+            if modes.is_object() { o.v("modes", modes) }
+            l.adopt(resume, o.done())
+            return .Ok(())
+        }
+        if l.wire.gone() is .Some(why) { return .Err(AcpError.transport(why)) }
+        if now_ms() >= deadline { return .Err(AcpError.transport("session/load timed out waiting for RPC response or replay idle gap")) }
+    }
+}
+
+/// `session/fork` of `source`, which becomes the session.
+pub fn Link.fork(mut l: Link, a: Activation, source: str, meta: std.json.Value) -> Result<(), AcpError> needs { LinkEnv } {
+    let params = l.setup_params(a, source)
+    if !meta.is_null() { params = with(params, "_meta", meta) }
+    match l.call("session/fork", params, STARTUP_MS) {
+        .Ok(v) => {
+            l.adopt(text(v, "sessionId"), v)
+            .Ok(())
+        }
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+/// Writes a config option, unless the session already has that value. A value the option does not
+/// offer is refused with invalid params unless `unlisted`.
+pub fn Link.set_option(mut l: Link, id: str, value: std.json.Value, unlisted: bool, resend: bool) -> Result<(), AcpError> needs { LinkEnv } {
+    let option = find_option(l.options, id)
+    if option is .Some(o) {
+        if text(o, "type") == "select" {
+            let .Some(wanted) = value.as_str() else { return .Err(AcpError { code: -32602, message: "Invalid value for session config option \"$id\": expected one of its choices" }) }
+            let allowed = choice_values(o)
+            if !unlisted && !allowed.contains(wanted.clone()) {
+                return .Err(AcpError { code: -32602, message: "Invalid value \"$wanted\" for session config option \"$id\": expected one of ${std.text.join(allowed, ", ")}" })
+            }
+        }
+        if !resend && encode(get(o, "currentValue")) == encode(value) { return .Ok(()) }
+    } else if !unlisted {
+        return .Err(AcpError { code: -32602, message: "Unknown session config option \"$id\"" })
+    }
+    let params = obj()
+    if value.as_bool() is .Some(_) { params.s("type", "boolean") } else if l.wire.v2 { params.s("type", "id") }
+    params.s("sessionId", l.session)
+    params.s("configId", id)
+    params.v("value", value)
+    match l.call("session/set_config_option", params.done(), WRITE_MS) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+/// `setMode`. `resend` sends the first write of a session even when the agent already reports it.
+pub fn Link.set_mode(mut l: Link, mode: str, resend: bool) -> Result<(), AcpError> needs { LinkEnv } {
+    let current: str = match l.modes { .Some(m) => m.current.clone(), .None => "" }
+    let config = l.options.find_index { o => text(o, "category") == "mode" && text(o, "type") == "select" }
+    let force = resend && l.mode_unwritten
+    if current == mode && !force { return .Ok(()) }
+    let done: Result<(), AcpError> = if config is .Some(i) {
+        l.set_option(text(l.options[i], "id"), jstr(mode), false, force)
+    } else {
+        let params = obj()
+        params.s("sessionId", l.session)
+        params.s("modeId", mode)
+        match l.call("session/set_mode", params.done(), WRITE_MS) { .Ok(_) => .Ok(()), .Err(e) => .Err(e.clone()) }
+    }
+    if done is .Ok(_) {
+        l.mode_unwritten = false
+        if l.modes is .Some(m) { l.modes = .Some(ModeState { current: mode.clone(), available: [Mode { id: x.id.clone(), name: x.name.clone() } for x in m.available] }) }
+    }
+    done
+}
+
+/// The legacy model API of older ACP 1 agents.
+pub fn Link.set_model(mut l: Link, model: str) -> Result<(), AcpError> needs { LinkEnv } {
+    let params = obj()
+    params.s("sessionId", l.session)
+    params.s("modelId", model)
+    match l.call("session/set_model", params.done(), WRITE_MS) {
+        .Ok(_) => {
+            let models = get(l.setup, "models")
+            if models.is_object() { l.setup = with(l.setup, "models", with(models, "currentModelId", jstr(model))) }
+            .Ok(())
+        }
+        .Err(e) => .Err(e.clone()),
+    }
+}
