@@ -170,10 +170,10 @@ const walk = async (name: string, id: string, cursor: string | null, query: stri
 if (args.time) {
   const measure = async (client: Client, run: (client: Client) => Promise<unknown>) => {
     const times: number[] = [];
-    for (let i = 0; i < 220; i++) {
+    for (let i = 0, began = now(); i < 220 && (i < 25 || now() - began < 2_500); i++) {
       const from = now();
       await run(client);
-      if (i >= 20) times.push(now() - from);
+      if (i >= 5) times.push(now() - from);
     }
     return times;
   };
