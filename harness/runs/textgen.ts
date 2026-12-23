@@ -19,6 +19,8 @@ const answers: Record<string, unknown> = {
   branch: "add-sign-in-page",
   subject: "add the sign-in page.",
   body: "A generated body.",
+  stops: [{ title: "The change", summary: "What it does.", attention: null, excerpts: [], files: [{ path: "src/module0.ts" }], notes: [], questions: [] }],
+  transcription: "Add a sign-in page.",
 };
 
 /** A Messages API that fills in whatever structured output is asked for and keeps those requests. */
@@ -97,11 +99,11 @@ const record = async (name: string) => {
   const providerInstances = Object.fromEntries(Object.entries(titled).map(([id, t]) => [id, { driver: t.driver, enabled: true, environment: t.environment, config: t.config }]));
   const server = await start(target(name), api.port, {
     env: forge.env,
-    settings: { textGenerationModelSelection: { instanceId: "claudeAgent", model: "claude-haiku-4-5" }, providerInstances },
+    settings: { textGenerationModelSelection: { instanceId: "claudeAgent", model: "claude-haiku-4-5" }, reviewGuidesEnabled: true, providerInstances },
   });
   const outcome: Record<string, unknown> = {};
   try {
-    const { rpc } = await session(server);
+    const { rpc, token } = await session(server);
     await reportActivity(rpc, server.project);
     const projectId = await createProject(rpc, server.project);
     const threadOf = async (threadId: string) => {
@@ -190,6 +192,24 @@ const record = async (name: string) => {
     refreshing.interrupt();
     const status = await rpc.call("vcs.refreshStatus", { cwd: dir });
     outcome.badge = status.pr && `#${status.pr.number} ${status.pr.state} ${status.pr.headRef}`;
+    const ref = { projectId: forgeProjectId, host: "github.com", repository: "bench/project", number: 1 };
+    const guide = await rpc.call("pullRequests.generateReviewGuide", ref).then(
+      () => until("the review guide", async () => {
+        const at = await rpc.call("pullRequests.reviewGuide", ref);
+        return at.guide || (at.run && at.run._tag !== "Running") ? at : undefined;
+      }, 60_000),
+    ).catch((e: Error) => ({ error: e.message.slice(0, 300) }));
+    outcome.reviewGuide = JSON.parse(JSON.stringify(guide, (key, value) => (/At$|Sha$|^id$|Id$/.test(key) ? undefined : value)));
+    const cleaned = await fetch(`${server.origin}/api/voice/post-process`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        transcript: "um add a sign in page",
+        draft: { text: "", selection: { start: 0, end: 0 } },
+        options: { speechPostProcessingPrompt: { mode: "default", customInstructions: "" }, speechCorrectionWord: "", speechCustomWords: [] },
+      }),
+    });
+    outcome.cleanup = `${cleaned.status} ${(await cleaned.text()).replace(/"traceId":"[^"]*"/, "").slice(0, 300)}`;
     // The agent's own tool: a draft with a label on a branch nothing pushed yet, then a private one,
     // which GitHub does not have.
     const create = async (input: object) => {
@@ -245,6 +265,7 @@ const record = async (name: string) => {
       .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<uuid>")
       .replace(/\bcch=[0-9a-f]+/g, "cch=<hash>")
       .replace(/cc_version=[^;]+/g, "cc_version=<v>")
+      .replace(/(t3-voice-cleanup|review-guide)-(<hex>|[A-Za-z0-9]+)/g, "$1-<id>")
       .replace(/(\\n|\b)[0-9a-f]{7,64}\b/g, "$1<hex>"),
   );
   return { outcome, requests: requests.sort() };
