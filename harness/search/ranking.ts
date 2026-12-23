@@ -127,6 +127,9 @@ try {
       const times: number[] = [];
       for (let round = 0; round < 3; round++) for (const q of queries) times.push((await search(side, tree, q)).ms);
       const after = rssOf(side.server.pid);
+      const slow: { ms: number; q: string }[] = [];
+      for (const [i, q] of queries.entries()) slow.push({ ms: times[i]!, q: `${q.query}${q.kind ? ` (${q.kind})` : ""}` });
+      if (args.verbose) console.log("  slowest", slow.toSorted((a, b) => b.ms - a.ms).slice(0, 8).map((s) => `${JSON.stringify(s.q)} ${s.ms.toFixed(0)}`).join(", "));
       const kids = descendants(side.server.pid).length;
       console.log(`${name}: first ${first.ms.toFixed(0)}ms  p50 ${quantile(times, 0.5).toFixed(1)}ms  p95 ${quantile(times, 0.95).toFixed(1)}ms  max ${quantile(times, 1).toFixed(1)}ms  rss ${before} -> ${after} MB (+${after - before})  children ${kids}`);
     }
