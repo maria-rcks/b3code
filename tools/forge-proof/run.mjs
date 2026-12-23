@@ -1,6 +1,8 @@
 // node run.mjs <host> <cases.json> <t3code checkout> [blood binary] [--only substring]
 // Runs every case through the TypeScript package and the Blood package against the same fake and
 // compares the requests each sent and the value each returned.
+// "setup" and "after" are shell scripts run in the case's folder with real git, before and after the
+// operation; what "after" prints is compared too. TypeScript checkouts need `serverGit` of ts/git.ts.
 import * as cp from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -69,8 +71,13 @@ const bloodRun = (input, extra, git) =>
 const canon = (value) => {
   if (Array.isArray(value)) return value.map(canon);
   if (value === null || typeof value !== "object") return value;
+  // A contract `Option` as it goes on the wire.
+  if (value._tag === "Some" && "value" in value) return canon(value.value);
+  if (value._tag === "None") return null;
   return Object.fromEntries(Object.keys(value).sort().filter((k) => value[k] !== null && value[k] !== undefined).map((k) => [k, canon(value[k])]));
 };
+const shell = (script, cwd, extra) =>
+  cp.execFileSync("/bin/sh", ["-ec", script], { cwd, env: env(extra, false), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 const scrub = (value, from) => JSON.parse(JSON.stringify(value).replaceAll(from, "<cwd>").replace(/\/tmp\/[\w./-]+/g, "<tmp>").replace(UUID, "<uuid>"));
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/g;
 // "unordered": the TypeScript sends some of the case's requests at once, so only their set is compared.
@@ -95,13 +102,14 @@ for (const c of cases) {
     const input = JSON.parse(JSON.stringify({ name: c.name, op: c.op, args: c.args ?? {}, settings: c.settings ?? {} }).replaceAll("$CWD", cwd));
     input.cwd = cwd;
     input.base = path.join(base, "t3");
+    if (c.setup) shell(c.setup, cwd, extra);
     fake.load(c.replies ?? []);
     let result;
     if (side === "ts") {
       if (!drivers.has(key)) drivers.set(key, tsDriver(extra, c.git));
       result = await drivers.get(key).run(input);
     } else result = await bloodRun(input, extra, c.git);
-    sides[side] = ordered(canon(scrub({ result, requests: fake.log() }, cwd)), c);
+    sides[side] = ordered(canon(scrub({ result, requests: fake.log(), ...(c.after ? { after: shell(c.after, cwd, extra) } : {}) }, cwd)), c);
   }
   if (!binary) {
     console.log(`${c.name}: ${JSON.stringify(sides.ts, null, 1)}`);

@@ -6,6 +6,7 @@ host=$1; checkout=$2; shift 2
 pkg=$(node -e 'const s=require("fs").readFileSync(process.argv[1],"utf8");console.log(s.match(new RegExp("\\b"+process.argv[2]+": \"([^\"]+)\""))[1])' "$here/run.mjs" "$host")
 cp "$here/ts/kit.ts" "$checkout/packages/$pkg/forge-proof-kit.ts"
 cp "$here/ts/serve.ts" "$checkout/packages/$pkg/forge-proof-serve.ts"
+cp "$here/ts/git.ts" "$checkout/packages/$pkg/forge-proof-git.ts"
 cp "$here/hosts/$host/driver.ts" "$checkout/packages/$pkg/forge-proof.ts"
 (cd "$here/../.." && blood build "proof_$host.main" -o "/tmp/forge-proof-$host") >&2
 node "$here/run.mjs" "$host" "$here/hosts/$host/cases.json" "$checkout" "/tmp/forge-proof-$host" "$@"
