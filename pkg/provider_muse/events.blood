@@ -1,0 +1,386 @@
+/// What each Muse notification means for the running turn, or for one that ended with work left.
+namespace provider_muse;
+
+/// A payload of these that does not decode is skipped; any other breaks the session.
+fn is_informational(method: str) -> bool {
+    match method {
+        "session/contextUsage" => true,
+        "session/tokenUsage" => true,
+        "session/todoListChanged" => true,
+        "turn/retryScheduled" => true,
+        "turn/modelRetryScheduled" => true,
+        "usage/changed" => true,
+        _ => false,
+    }
+}
+
+/// Reminder children and other runtime items can start while the model is still retrying.
+fn is_model_output(kind: str) -> bool { kind == "agentMessage" || kind == "reasoning" || kind == "toolCall" }
+
+fn Adapter.notification(mut a: Adapter, method: str, data: std.json.Value) {
+    if a.config.log_native && method != "item/delta" {
+        let o = obj()
+        o.s("provider", "muse")
+        o.s("method", method)
+        o.v("params", data)
+        a.act(.Native(o.done()))
+    }
+    try { a.handle(method, data)? } catch {
+        Invalid { detail } => {
+            if is_informational(method) {
+                a.act(.Warning("Skipped an unreadable Muse $method"))
+            } else {
+                a.fail_host(detail)
+            }
+        }
+    }
+}
+
+fn Adapter.handle(mut a: Adapter, method: str, params: std.json.Value) fails { Invalid } {
+    must(params.is_object())?
+    // Account-wide: carries no session id.
+    if method == "usage/changed" {
+        check_subscription_usage(params)?
+        a.usage = params.clone()
+        a.act(.UsageLimits(usage_to_limits(params)))
+        return
+    }
+    if (string_at(params, "sessionId") ?? "?") != a.native { return }
+    if method == "view/gap" { fail Invalid { detail: "Muse delivery gap requires session recovery" } }
+    if method == "session/contextUsage" {
+        a.context_usage(params)?
+        return
+    }
+    let item: std.json.Value = .Null
+    if method == "item/started" || method == "item/updated" || method == "item/completed" {
+        item = item_of(params)?
+        if a.outlived(item) { return }
+    }
+    // A child's approvals use its own run ids and can outlive turns, so turn routing does not apply.
+    if has(params, "subagentOrigin") && method.starts_with("approval/") {
+        a.request_event(method, params, .None)?
+        return
+    }
+    let turn_id = text(params, "turnId")
+    if method == "turn/started" && !turn_id.is_empty() { a.turn_started(turn_id) }
+    if a.hold_for_wake(method, params, item) { return }
+    let .Some(i) = a.at(a.active) else { return }
+    if !turn_id.is_empty() && !a.owns(i, turn_id) && !a.turns[i].compact { return }
+    match method {
+        "item/started" => a.item_event(i, method, item),
+        "item/updated" => a.item_event(i, method, item),
+        "item/completed" => a.item_event(i, method, item),
+        "item/delta" => a.item_delta(i, params)?,
+        "turn/completed" => a.turn_completed(i, params)?,
+        "session/tokenUsage" => a.token_usage(i, params)?,
+        "session/todoListChanged" => a.todo_list(i, params)?,
+        "turn/retryScheduled" => a.retry_scheduled(i, method, params)?,
+        "turn/modelRetryScheduled" => a.retry_scheduled(i, method, params)?,
+        _ => a.request_event(method, params, .Some(i))?,
+    }
+}
+
+/// An update to a child whose turn already ended.
+fn Adapter.outlived(mut a: Adapter, item: std.json.Value) -> bool {
+    let id = text(item, "itemId")
+    let found = a.observed.find_index { o => o.0 == id }
+    let .Some(n) = found else { return false }
+    let owner = a.observed[n].1
+    let .Some(i) = a.at(owner) else { return false }
+    if owner == a.active || text(item, "turnId") != a.turns[i].native { return false }
+    let previous = a.turns[i].items.lookup_str(id) ?? .Null
+    if previous.is_null() || (int_at(item, "revision") ?? 0) > (int_at(previous, "revision") ?? 0) {
+        a.turns[i].items.insert(id, item.clone())
+        a.publish_item(i, item, "")
+    }
+    true
+}
+
+/// Muse started a turn: ours, one that joins the running turn, or a report on background work.
+fn Adapter.turn_started(mut a: Adapter, id: str) {
+    if a.is_waiting(id) { return }
+    if a.at(a.active) is .Some(i) {
+        if a.turns[i].native == id || a.turns[i].compact || a.turns[i].joined.contains(id) { return }
+        a.turns[i].joined.push(id.clone())
+        return
+    }
+    if a.wake.is_some() { return }
+    a.wake = .Some(Wake { native: id.clone() })
+    let notification = background_notification(std.mem.take(mut a.reports))
+    let app_thread = get(a.thread, "appThreadId")
+    if app_thread.is_null() || !a.config.offer_continuations { return }
+    let o = obj()
+    o.v("threadId", app_thread)
+    o.v("providerThreadId", get(a.thread, "id"))
+    o.s("driver", "muse")
+    o.null("detail")
+    if !notification.is_null() { o.v("notification", notification) }
+    a.act(.Continuation { wake: id.clone(), request: o.done() })
+}
+
+/// Keeps a held turn's frames for the run that takes it.
+fn Adapter.hold_for_wake(mut a: Adapter, method: str, params: std.json.Value, item: std.json.Value) -> bool {
+    let compact = false
+    if a.at(a.active) is .Some(i) {
+        if a.is_waiting(a.turns[i].native) { return false }
+        compact = a.turns[i].compact
+    }
+    // Muse compacts the latest run, which can be the held one; its compaction item ends our turn.
+    if compact && text(item, "kind") == "compaction" { return false }
+    let turn_id = string_at(params, "turnId") ?? text(item, "turnId")
+    if turn_id.is_empty() || !a.is_waiting(turn_id) { return false }
+    if std.mem.take(mut a.wake) is .Some(w) {
+        let held = w
+        held.events.push((method.clone(), params.clone()))
+        a.wake = .Some(held)
+    }
+    true
+}
+
+fn Adapter.context_usage(mut a: Adapter, params: std.json.Value) fails { Invalid } {
+    check_context_usage(params)?
+    let active = a.at(a.active)
+    let turn = if active is .Some(i) { a.turns[i].record.clone() } else { a.last_turn.clone() }
+    let usage = get(turn, "tokenUsage")
+    let patch = obj()
+    patch.v("usedTokens", get(params, "usedTokens"))
+    if has(params, "windowTokens") { patch.v("maxTokens", get(params, "windowTokens")) }
+    patch.s("updatedAt", a.now)
+    usage = merged(usage, patch.done())
+    let change = obj()
+    change.v("contextUsage", usage)
+    a.update_thread(change.done())
+    if turn.is_null() { return }
+    let updated = with(turn, "tokenUsage", usage)
+    if active is .Some(i) { a.turns[i].record = updated.clone() } else { a.last_turn = updated.clone() }
+    a.emit("provider_turn.updated", "providerTurn", updated)
+}
+
+fn Adapter.item_event(mut a: Adapter, i: u64, method: str, item: std.json.Value) {
+    let id = text(item, "itemId")
+    let kind = text(item, "kind")
+    let owner = text(item, "turnId")
+    let compaction = a.turns[i].compact && kind == "compaction"
+    if !owner.is_empty() && !a.owns(i, owner) && !compaction { return }
+    let previous = a.turns[i].items.lookup_str(id) ?? .Null
+    if !previous.is_null() && (int_at(previous, "revision") ?? 0) >= (int_at(item, "revision") ?? 0) { return }
+    if method == "item/started" && is_model_output(kind) { a.settle_retries(i, "completed") }
+    a.turns[i].items.insert(id.clone(), item.clone())
+    // `retain` cannot be expanded on a nested place in 0.0.19.
+    let dirty = std.mem.take(mut a.turns[i].dirty)
+    dirty.retain { d => d != id }
+    a.turns[i].dirty = dirty
+    a.publish_item(i, item, "")
+    let status = text(item, "status")
+    if !compaction || status == "inProgress" { return }
+    let outcome = text(item, "outcome")
+    let ending = if status == "completed" && (outcome.is_empty() || outcome == "compacted") {
+        "completed"
+    } else if status == "cancelled" {
+        "cancelled"
+    } else {
+        "failed"
+    }
+    let why: Option<str> = if string_at(item, "failureReason") is .Some(w) { .Some(w) } else { string_at(item, "reason") }
+    a.finish(a.turns[i].serial, ending, why, false, .None)
+}
+
+fn summary_index(field: str) -> Option<u64> {
+    if !field.starts_with("summary.") { return .None }
+    let digits = trimmed(field[8..])
+    // `Number("")` is 0.
+    if digits.is_empty() { return .Some(0) }
+    let n = try { std.num.parse_u64(digits)? } catch { std.Malformed { .. } => 100, std.Overflow { .. } => 100 }
+    if n < 100 { .Some(n) } else { .None }
+}
+
+fn Adapter.item_delta(mut a: Adapter, i: u64, params: std.json.Value) fails { Invalid } {
+    check_delta(params)?
+    let id = text(params, "itemId")
+    let previous = a.turns[i].items.lookup_str(id) ?? .Null
+    if text(previous, "status") != "inProgress" { return }
+    let field = string_at(params, "field") ?? "text"
+    let delta = text(params, "delta")
+    let item: std.json.Value = .Null
+    if field == "text" {
+        item = with(previous, "text", jstr("${text(previous, "text")}$delta"))
+    } else if field == "output" || field == "visibleOutput" {
+        item = with(previous, "visibleOutput", jstr("${text(previous, "visibleOutput")}$delta"))
+    } else if summary_index(field) is .Some(n) {
+        let parts = items(get(previous, "summary"))
+        while parts.len() <= n { parts.push(jstr("")) }
+        parts[n] = jstr("${parts[n].as_str() ?? ""}$delta")
+        item = with(previous, "summary", list(move parts))
+    }
+    if item.is_null() { return }
+    a.turns[i].items.insert(id.clone(), item)
+    if !a.turns[i].dirty.contains(id) { a.turns[i].dirty.push(id) }
+    if a.turns[i].flush_ms == 0 { a.turns[i].flush_ms = a.now_ms + FLUSH_MS }
+}
+
+/// Streamed text is published at most this often.
+const FLUSH_MS: u64 = 50
+
+/// Publishes what streamed in since the last flush.
+fn Adapter.flush_due(mut a: Adapter) {
+    for i in 0..a.turns.len() {
+        if a.turns[i].flush_ms == 0 || a.turns[i].flush_ms > a.now_ms { continue }
+        a.turns[i].flush_ms = 0
+        if a.turns[i].serial != a.active { continue }
+        for id in std.mem.take(mut a.turns[i].dirty) {
+            let item = a.turns[i].items.lookup_str(id) ?? .Null
+            if !item.is_null() { a.publish_item(i, item, "") }
+        }
+    }
+}
+
+fn Adapter.has_subagents(a: Adapter, i: u64) -> bool {
+    for item in a.turns[i].items.values_view() {
+        if text(item, "kind") == "subagent" { return true }
+    }
+    false
+}
+
+fn Adapter.turn_completed(mut a: Adapter, i: u64, params: std.json.Value) fails { Invalid } {
+    if a.turns[i].compact { return }
+    check_turn_completed(params)?
+    // A joined Muse turn ending does not end this run; its own turn does.
+    if text(params, "turnId") != a.turns[i].native { return }
+    if has(params, "usage") {
+        let usage = get(params, "usage")
+        let earlier = get(a.turns[i].record, "turnTokenUsage")
+        let o = obj()
+        o.s("usageScope", "main_agent")
+        o.s("usageStatus", "complete")
+        o.b("hasSubagents", a.has_subagents(i))
+        o.v("inputTokens", if has(earlier, "inputTokens") { get(earlier, "inputTokens") } else { get(usage, "inputTokens") })
+        o.v("outputTokens", get(usage, "outputTokens"))
+        o.v("cachedInputTokens", cached_tokens(usage))
+        o.v("reasoningTokens", get(usage, "reasoningTokens"))
+        if has(usage, "cacheWriteTokens") { o.v("cacheCreationTokens", get(usage, "cacheWriteTokens")) }
+        a.turns[i].record = with(a.turns[i].record, "turnTokenUsage", o.done())
+    }
+    let terminal = text(params, "terminal")
+    let status = if terminal == "completed" {
+        "completed"
+    } else if terminal == "cancelled" {
+        if a.turns[i].interrupted { "interrupted" } else { "cancelled" }
+    } else {
+        "failed"
+    }
+    let error = get(params, "error")
+    let why: Option<str> = if string_at(error, "message") is .Some(m) { .Some(m) } else { string_at(params, "reason") }
+    a.finish(a.turns[i].serial, status, why, false, float_at(get(error, "quota"), "resetsAtMs"))
+}
+
+fn cached_tokens(usage: std.json.Value) -> std.json.Value {
+    if has(usage, "cacheReadTokens") { get(usage, "cacheReadTokens") } else { get(usage, "cachedTokens") }
+}
+
+fn plus(earlier: std.json.Value, key: str, more: std.json.Value) -> std.json.Value {
+    jnum((count_at(earlier, key) ?? 0) + (as_int(more) ?? 0).to_u64())
+}
+
+/// Adds one model request to the turn's totals.
+fn Adapter.token_usage(mut a: Adapter, i: u64, params: std.json.Value) fails { Invalid } {
+    check_token_usage(params)?
+    a.settle_retries(i, "completed")
+    let usage = get(params, "usage")
+    let earlier = get(a.turns[i].record, "turnTokenUsage")
+    let context = get(a.thread, "contextUsage")
+    if !context.is_null() {
+        let o = obj()
+        o.v("usedTokens", get(context, "usedTokens"))
+        o.v("inputTokens", get(usage, "inputTokens"))
+        o.v("outputTokens", get(usage, "outputTokens"))
+        o.v("cachedInputTokens", cached_tokens(usage))
+        o.v("reasoningOutputTokens", get(usage, "reasoningTokens"))
+        o.s("updatedAt", a.now)
+        a.turns[i].record = with(a.turns[i].record, "tokenUsage", merged(get(a.turns[i].record, "tokenUsage"), o.done()))
+    }
+    let o = obj()
+    o.s("usageScope", "main_agent")
+    o.s("usageStatus", "partial")
+    o.b("hasSubagents", a.has_subagents(i))
+    o.v("inputTokens", plus(earlier, "inputTokens", get(params, "promptTokens")))
+    o.v("outputTokens", plus(earlier, "outputTokens", get(usage, "outputTokens")))
+    o.v("cachedInputTokens", plus(earlier, "cachedInputTokens", cached_tokens(usage)))
+    if has(usage, "cacheWriteTokens") || has(earlier, "cacheCreationTokens") {
+        o.v("cacheCreationTokens", plus(earlier, "cacheCreationTokens", get(usage, "cacheWriteTokens")))
+    }
+    o.v("reasoningTokens", plus(earlier, "reasoningTokens", get(usage, "reasoningTokens")))
+    a.turns[i].record = with(a.turns[i].record, "turnTokenUsage", o.done())
+    a.emit("provider_turn.updated", "providerTurn", a.turns[i].record.clone())
+}
+
+fn Adapter.todo_list(mut a: Adapter, i: u64, params: std.json.Value) fails { Invalid } {
+    check_todo_list(params)?
+    let steps: Vec<std.json.Value> = []
+    let all_done = true
+    for item in items(get(params, "items")) {
+        let words = trimmed(text(item, "text"))
+        let status = text(item, "status")
+        if words.is_empty() || status == "cancelled" { continue }
+        let step = obj()
+        step.s("id", "${a.turns[i].native}:todo:${steps.len()}")
+        step.s("text", words)
+        step.s("status", if status == "completed" { "completed" } else if status == "inProgress" { "running" } else { "pending" })
+        if status != "completed" { all_done = false }
+        steps.push(step.done())
+    }
+    let shown = list(move steps)
+    let base = a.base(i, "todo")
+    if a.turns[i].plan.is_empty() {
+        let unique = a.ids.unique()
+        a.turns[i].plan = plan_id(text(a.turns[i].input, "threadId"), string_at(a.turns[i].input, "runId"), unique)
+    }
+    let plan = a.turns[i].plan.clone()
+    let p = obj()
+    p.s("id", plan)
+    p.v("threadId", a.turn_input(i, "threadId"))
+    p.v("runId", a.turn_input(i, "runId"))
+    p.s("nodeId", base.node)
+    p.s("kind", "todo_list")
+    p.s("status", if all_done { "completed" } else { "active" })
+    p.v("steps", shown)
+    a.emit("plan.updated", "plan", p.done())
+    a.emit_node(i, base, a.root(i), "todo_list", "completed", .Null, a.now.clone())
+    let o = a.item_head(i, base, .Null, .Null)
+    o.s("type", "todo_list")
+    o.s("status", "completed")
+    o.null("title")
+    o.s("completedAt", a.now)
+    o.s("planId", plan)
+    o.v("steps", shown)
+    a.emit("turn_item.updated", "turnItem", o.done())
+}
+
+fn Adapter.retry_scheduled(mut a: Adapter, i: u64, method: str, params: std.json.Value) fails { Invalid } {
+    check_retry(params)?
+    let attempt = count_at(params, "attempt") ?? 1
+    let kind = string_at(params, "errorKind")
+    let cause: str = if int_at(params, "httpStatus") is .Some(status) { "HTTP $status" } else { kind ?? "" }
+    // A chain's first retry opens a row; its later attempts update that row.
+    let row: Option<u64> = .None
+    if attempt > 1 {
+        for n in 0..a.turns[i].retries.len() {
+            if a.turns[i].retries[n].method == method { row = .Some(n) }
+        }
+    }
+    let most = count_at(params, "maxAttempts") ?? 1
+    // Muse counts the first request as attempt 1; T3 counts retries.
+    let info = obj()
+    info.n("attempt", attempt)
+    info.n("maxAttempts", if most > 1 { most - 1 } else { 1 })
+    info.n("retryDelayMs", (float_at(params, "retryDelayMs") ?? 0.0).to_u64())
+    let retry = Retry {
+        method: method.clone()
+        native: if row is .Some(n) { a.turns[i].retries[n].native.clone() } else { "retry:${text(get(get(params, "sourceRange"), "first"), "id")}" }
+        info: info.done()
+        cause: string_at(params, "reason") ?? if cause.is_empty() { "Model request failed" } else { "Model request failed ($cause)" }
+        code: kind
+        running: true
+    }
+    if row is .Some(n) { a.turns[i].retries[n] = retry.clone() } else { a.turns[i].retries.push(retry.clone()) }
+    a.emit_retry(i, retry, "running")
+}

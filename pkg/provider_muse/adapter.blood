@@ -1,0 +1,909 @@
+/// `makeMuseAdapterV2` as a state machine without a process. The host feeds it the orchestrator's
+/// calls, Muse's lines and the clock, then carries out the `Action`s it left: events to publish, lines
+/// to write, a `muse serve` to start or close, and answers to calls. Nothing here blocks or fails:
+/// a call is answered later by `Action.Done` or `Action.Failed` with the caller's number.
+namespace provider_muse;
+
+pub struct Config {
+    instance_id: str = "muse"
+    enabled: bool = true
+    /// The session's canonical working directory.
+    cwd: str = ""
+    request_timeout_ms: u64 = 30_000
+    startup_timeout_ms: u64 = 20_000
+    /// Someone schedules a turn for reports Muse starts on its own.
+    offer_continuations: bool = true
+    /// Pass every notification on as `Action.Native`, for the provider event log.
+    log_native: bool = false
+    /// The instance's `ServerProviderModel`s; keep it current with `Adapter.set_catalog`.
+    catalog: Vec<std.json.Value> = []
+}
+
+pub struct CallError {
+    /// The adapter error class, as `ProviderAdapterTurnStartError`.
+    tag: str
+    detail: str
+    /// `previous_turn_active`, or "".
+    reason: str
+}
+
+pub enum Action {
+    /// A `ProviderAdapterV2Event`.
+    Event(std.json.Value)
+    /// Start `muse` with these arguments in the session's directory. Whatever it writes comes back
+    /// through `receive` with this epoch.
+    Spawn { epoch: u64, args: Vec<str> }
+    /// Write this line to the host started last.
+    Send(str)
+    /// End the host of this epoch, then call `host_closed`.
+    Close { epoch: u64 }
+    Done { call: u64, value: std.json.Value }
+    Failed { call: u64, error: CallError }
+    /// The event stream is over: with an error, or "" after a requested stop.
+    StreamEnded(str)
+    /// A turn Muse started itself wants a run (`ProviderContinuationRequest`). Start it only while
+    /// `is_waiting(wake)`.
+    Continuation { wake: str, request: std.json.Value }
+    /// An account-wide `ProviderUsageLimitsReport`.
+    UsageLimits(std.json.Value)
+    Native(std.json.Value)
+    Warning(str)
+}
+
+struct Retry {
+    method: str
+    native: str
+    info: std.json.Value
+    cause: str
+    code: Option<str>
+    running: bool
+}
+
+struct Turn {
+    serial: u64
+    input: std.json.Value
+    record: std.json.Value
+    id: str
+    native: str
+    compact: bool
+    next_ordinal: u64
+    /// Muse turns that run inside this one.
+    joined: Vec<str> = []
+    items: Map<str, std.json.Value> = Map.new()
+    ordinals: Map<str, u64> = Map.new()
+    started: Map<str, str> = Map.new()
+    dirty: Vec<str> = []
+    settled_requests: Vec<str> = []
+    retries: Vec<Retry> = []
+    plan: str = ""
+    /// When streamed text is published, or 0.
+    flush_ms: u64 = 0
+    interrupted: bool = false
+    done: bool = false
+}
+
+struct Pending {
+    serial: u64
+    approval: bool
+    native: std.json.Value
+    id: str
+    request: std.json.Value
+    node: std.json.Value
+    item: std.json.Value
+    /// `{ decision }` or `{ answers }` once the user answered.
+    response: std.json.Value = .Null
+    shown: bool
+}
+
+/// The thread of a sub-agent. Muse cannot read a child session, so it holds the prompt and the result.
+struct Child {
+    session: str
+    thread: str
+    root: str
+    parent: str
+    created: str
+    status: str
+    result: str = ""
+}
+
+/// A turn Muse started between ours, held until a run takes it.
+struct Wake {
+    native: str
+    events: Vec<(str, std.json.Value)> = []
+}
+
+pub struct Adapter {
+    priv config: Config
+    priv ids: Ids
+    priv opened: std.json.Value = .Null
+    priv session: std.json.Value = .Null
+    priv thread: std.json.Value = .Null
+    /// Muse's session id, "" before one is chosen.
+    priv native: str = ""
+    priv has_mcp: bool = false
+    priv connection: Connection = Connection {}
+    priv epoch: u64 = 0
+    priv granted: Vec<str> = []
+    priv closed: bool = false
+    priv broken: bool = false
+    /// The host failed while idle, so the next registration may start another.
+    priv relaunchable: bool = false
+    priv turns: Vec<Turn> = []
+    priv serial: u64 = 0
+    /// The running turn's serial, or 0.
+    priv active: u64 = 0
+    priv last_turn: std.json.Value = .Null
+    priv usage: std.json.Value = .Null
+    priv ended: Map<str, str> = Map.new()
+    priv titles: Map<str, str> = Map.new()
+    priv pending: Vec<Pending> = []
+    priv finished_turns: Set<str> = Set.new()
+    /// Sub-agents and workflows still running, with the turn that started them.
+    priv observed: Vec<(str, u64)> = []
+    priv children: Map<str, Child> = Map.new()
+    priv reports: Vec<Report> = []
+    priv wake: Option<Wake> = .None
+    priv current: Option<Op> = .None
+    priv queue: std.VecDeque<Op> = std.VecDeque.new()
+    /// Answers to requests, which do not wait their turn.
+    priv loose: Vec<Op> = []
+    priv replies: Vec<Inbound> = []
+    priv now: str = ""
+    priv now_ms: u64 = 0
+    priv out: Vec<Action> = []
+}
+
+pub fn Adapter.new(move config: Config, move ids: Ids) -> Adapter { Adapter { config: move config, ids: move ids } }
+
+pub fn Adapter.set_catalog(mut a: Adapter, models: Vec<std.json.Value>) { a.config.catalog = models.clone() }
+
+/// Takes what the host has to do, in order.
+pub fn Adapter.actions(mut a: Adapter) -> Vec<Action> { std.mem.take(mut a.out) }
+
+/// Whether work goes on after the turn: a sub-agent, a workflow or a held turn. The host must stay.
+pub fn Adapter.has_background_work(a: Adapter) -> bool { !a.observed.is_empty() || a.wake.is_some() }
+
+pub fn Adapter.is_turn_active(a: Adapter) -> bool { a.active != 0 }
+
+/// The `OrchestrationV2ProviderSession` record.
+pub fn Adapter.session_record(a: Adapter) -> std.json.Value { a.session.clone() }
+
+pub fn Adapter.is_waiting(a: Adapter, wake: str) -> bool {
+    if a.wake is .Some(w) { w.native == wake } else { false }
+}
+
+/// Drops a held turn nobody will run.
+pub fn Adapter.forget_wake(mut a: Adapter, wake: str) {
+    if a.is_waiting(wake) { a.wake = .None }
+}
+
+fn Adapter.set_clock(mut a: Adapter, now_ms: u64) {
+    a.now_ms = now_ms
+    a.now = iso_from_millis(now_ms)
+}
+
+fn Adapter.instance(a: Adapter) -> str { a.config.instance_id.clone() }
+
+fn Adapter.act(mut a: Adapter, move action: Action) { a.out.push(action) }
+
+fn event_of(kind: str) -> Obj {
+    let o = obj()
+    o.s("type", kind)
+    o.s("driver", "muse")
+    o
+}
+
+fn Adapter.emit(mut a: Adapter, kind: str, field: str, value: std.json.Value) {
+    let o = event_of(kind)
+    o.v(field, value)
+    a.out.push(.Event(o.done()))
+}
+
+fn Adapter.emit_in(mut a: Adapter, thread: std.json.Value, kind: str, field: str, value: std.json.Value) {
+    let o = event_of(kind)
+    o.v("threadId", thread)
+    o.v(field, value)
+    a.out.push(.Event(o.done()))
+}
+
+fn native_ref(id: str) -> std.json.Value {
+    let o = obj()
+    o.s("driver", "muse")
+    o.s("nativeId", id)
+    o.s("strength", "strong")
+    o.done()
+}
+
+fn native_id(v: std.json.Value, key: str) -> str { text(get(v, key), "nativeId") }
+
+fn Adapter.at(a: Adapter, serial: u64) -> Option<u64> {
+    if serial == 0 { return .None }
+    a.turns.find_index { t => t.serial == serial }
+}
+
+// Session and thread records.
+
+fn Adapter.update_session(mut a: Adapter, status: str, last_error: Option<str>) {
+    let session = with(with(a.session, "status", jstr(status)), "updatedAt", jstr(a.now))
+    // `lastError` is the thread's banner, so it gets the failure row's bounded, redacted text.
+    let shown: std.json.Value = if last_error is .Some(e) { jstr(failure_message(e)) } else { .Null }
+    a.session = with(session, "lastError", shown)
+    a.emit("provider_session.updated", "providerSession", a.session.clone())
+}
+
+/// Shows what a slow start is doing; "" when it is over.
+fn Adapter.report_phase(mut a: Adapter, phase: str) {
+    if text(a.session, "startupPhase") == phase { return }
+    let session = without(a.session, "startupPhase")
+    if !phase.is_empty() { session = with(session, "startupPhase", jstr(phase)) }
+    a.session = with(session, "updatedAt", jstr(a.now))
+    a.emit("provider_session.updated", "providerSession", a.session.clone())
+}
+
+fn Adapter.update_thread(mut a: Adapter, patch: std.json.Value) {
+    if a.thread.is_null() { return }
+    a.thread = with(merged(a.thread, patch), "updatedAt", jstr(a.now))
+    a.emit("provider_thread.updated", "providerThread", a.thread.clone())
+}
+
+fn status_patch(status: str) -> std.json.Value {
+    let o = obj()
+    o.s("status", status)
+    o.done()
+}
+
+// Items.
+
+struct Base {
+    id: str
+    node: str
+    ordinal: u64
+    started: str
+}
+
+fn Adapter.item_identity(a: Adapter, i: u64, native: str) -> str {
+    "${a.config.instance_id}:${text(get(a.turns[i].input, "providerThread"), "id")}:${a.turns[i].native}:$native"
+}
+
+/// The item's ids, its place in the turn and when it was first seen.
+fn Adapter.base(mut a: Adapter, i: u64, native: str) -> Base {
+    if !a.turns[i].ordinals.contains_str(native) {
+        let next = a.turns[i].next_ordinal
+        a.turns[i].ordinals.insert(native.clone(), next)
+        a.turns[i].next_ordinal = next + 1
+    }
+    if !a.turns[i].started.contains_str(native) { a.turns[i].started.insert(native.clone(), a.now.clone()) }
+    let identity = a.item_identity(i, native)
+    Base {
+        id: turn_item_id(identity)
+        node: node_id(identity)
+        ordinal: a.turns[i].ordinals.lookup_str(native) ?? 0
+        started: a.turns[i].started.lookup_str(native) ?? ""
+    }
+}
+
+fn Adapter.turn_input(a: Adapter, i: u64, key: str) -> std.json.Value { get(a.turns[i].input, key) }
+
+fn Adapter.root(a: Adapter, i: u64) -> str { text(a.turns[i].input, "rootNodeId") }
+
+fn Adapter.provider_thread(a: Adapter, i: u64) -> str { text(get(a.turns[i].input, "providerThread"), "id") }
+
+fn set_completed(mut o: Obj, key: str, at: str) {
+    if at.is_empty() { o.null(key) } else { o.s(key, at) }
+}
+
+fn is_open(status: str) -> bool { status == "running" || status == "pending" }
+
+/// A turn item without its type-specific members.
+fn Adapter.item_head(a: Adapter, i: u64, base: Base, native: std.json.Value, parent: std.json.Value) -> Obj {
+    let o = obj()
+    o.s("id", base.id)
+    o.s("nodeId", base.node)
+    o.v("threadId", a.turn_input(i, "threadId"))
+    o.v("runId", a.turn_input(i, "runId"))
+    o.s("providerThreadId", a.provider_thread(i))
+    o.s("providerTurnId", a.turns[i].id)
+    o.v("nativeItemRef", native)
+    o.v("parentItemId", parent)
+    o.n("ordinal", base.ordinal)
+    o.s("startedAt", base.started)
+    o.s("updatedAt", a.now)
+    o
+}
+
+/// `completed` is "" while the item runs.
+fn Adapter.emit_node(mut a: Adapter, i: u64, base: Base, parent: str, kind: str, status: str, native: std.json.Value, completed: str) {
+    let o = obj()
+    o.s("id", base.node)
+    o.v("threadId", a.turn_input(i, "threadId"))
+    o.v("runId", a.turn_input(i, "runId"))
+    o.s("parentNodeId", parent)
+    o.s("rootNodeId", a.root(i))
+    o.s("kind", kind)
+    o.s("status", status)
+    o.b("countsForRun", false)
+    o.s("providerThreadId", a.provider_thread(i))
+    o.s("providerTurnId", a.turns[i].id)
+    o.v("nativeItemRef", native)
+    o.null("runtimeRequestId")
+    o.null("checkpointScopeId")
+    o.s("startedAt", base.started)
+    set_completed(mut o, "completedAt", completed)
+    a.emit("node.updated", "node", o.done())
+}
+
+fn has_native_row(item: std.json.Value) -> bool {
+    let tool = text(item, "tool")
+    let own = tool == "write_todos" || tool == "request_user_input" || tool == "workflow"
+    text(item, "kind") == "toolCall" && own && text(item, "status") != "failed"
+}
+
+fn status_of(item: std.json.Value) -> str {
+    let status = item_status(item)
+    let ready = text(item, "kind") == "subagent" && text(item, "controlStatus") == "resultReady"
+    if status == "running" && ready { "completed" } else { status }
+}
+
+fn is_background(item: std.json.Value) -> bool {
+    let kind = text(item, "kind")
+    kind == "subagent" || kind == "workflow"
+}
+
+/// The roster names a child by its turn item's native id, so readers can pair the two.
+fn background_task_id(item: std.json.Value) -> str {
+    let id = text(item, "itemId")
+    if text(item, "kind") != "subagent" { return id }
+    or_text(or_text(text(item, "childSessionId"), text(item, "subagentId")), id)
+}
+
+fn work_label(item: std.json.Value) -> Option<str> {
+    if string_at(item, "objective") is .Some(s) { return .Some(s) }
+    if string_at(item, "entryId") is .Some(s) { return .Some(s) }
+    string_at(item, "fallbackText")
+}
+
+fn Adapter.is_observed(a: Adapter, item: str) -> bool { a.observed.any { o => o.0 == item } }
+
+fn Adapter.sync_background(mut a: Adapter) {
+    let tasks: Vec<std.json.Value> = []
+    for o in a.observed {
+        let item: std.json.Value = .Null
+        if a.at(o.1) is .Some(i) { item = a.turns[i].items.lookup_str(o.0) ?? .Null }
+        let t = obj()
+        t.s("taskId", if item.is_null() { o.0.clone() } else { background_task_id(item) })
+        t.s("kind", if text(item, "kind") == "subagent" { "subagent" } else { "background_task" })
+        let about = work_label(item) ?? ""
+        if !about.is_empty() { t.s("description", about) }
+        tasks.push(t.done())
+    }
+    let patch = obj()
+    patch.v("pendingBackgroundTasks", list(move tasks))
+    a.update_thread(patch.done())
+}
+
+/// Keeps the roster of running children, and the report of those that end between turns.
+fn Adapter.track_background(mut a: Adapter, i: u64, item: std.json.Value, status: str) {
+    let id = text(item, "itemId")
+    let was_running = a.is_observed(id)
+    let running = status == "running"
+    if running {
+        if was_running {
+            for o in mut a.observed { if o.0 == id { o.1 = a.turns[i].serial } }
+        } else {
+            a.observed.push((id.clone(), a.turns[i].serial))
+        }
+    } else if was_running {
+        a.observed.retain { o => o.0 != id }
+        if a.active != a.turns[i].serial {
+            a.reports.push(Report {
+                kind: if text(item, "kind") == "subagent" { "subagent" } else { "background_task" }
+                label: work_label(item)
+                outcome: if status == "completed" || status == "cancelled" { status.clone() } else { "failed" }
+            })
+        }
+    }
+    // Muse reveals a sub-agent's ids over several revisions; relist it when its id moves.
+    let listed = false
+    for t in items(get(a.thread, "pendingBackgroundTasks")) {
+        if text(t, "taskId") == background_task_id(item) { listed = true }
+    }
+    if was_running != running || (running && !listed) { a.sync_background() }
+}
+
+/// Publishes an item as it now is. `terminal` overrides its status, for work cut off by the turn's end.
+fn Adapter.publish_item(mut a: Adapter, i: u64, item: std.json.Value, terminal: str) {
+    let kind = text(item, "kind")
+    // The skill-reminder child runs on every model step; it is housekeeping, not work.
+    if kind == "userMessage" || kind == "reminderChild" || has_native_row(item) { return }
+    let status: str = if terminal.is_empty() { status_of(item) } else { terminal.clone() }
+    if is_background(item) { a.track_background(i, item, status) }
+    let streaming = status == "running"
+    let native = text(item, "itemId")
+    let base = a.base(i, native)
+    if kind == "subagent" {
+        a.publish_subagent(i, item, base, status)
+        return
+    }
+    let completed: str = if streaming { "" } else { a.now.clone() }
+    let words = string_at(item, "text") ?? summary_text(item) ?? text(item, "fallbackText")
+    let o = a.item_head(i, base, native_ref(native), .Null)
+    set_completed(mut o, "completedAt", completed)
+    let node_kind = "tool_call"
+    if kind == "agentMessage" {
+        node_kind = "assistant_message"
+        let message = message_id(a.item_identity(i, native))
+        a.publish_message(i, base, message, words, streaming)
+        o.s("status", status)
+        o.v("title", jopt(string_at(item, "tool")))
+        o.s("type", "assistant_message")
+        o.s("messageId", message)
+        o.s("text", words)
+        o.b("streaming", streaming)
+    } else if kind == "reasoning" {
+        node_kind = "reasoning"
+        o.s("status", status)
+        o.v("title", jopt(string_at(item, "tool")))
+        o.s("type", "reasoning")
+        o.s("text", words)
+        o.b("streaming", streaming)
+    } else if kind == "compaction" {
+        o.s("status", status)
+        o.v("title", jopt(string_at(item, "tool")))
+        o.s("type", "compaction")
+        o.s("driver", "muse")
+        if words.is_empty() { o.maybe("summary", string_at(item, "reason")) } else { o.s("summary", words) }
+    }
+    a.emit_node(i, base, a.root(i), node_kind, status, native_ref(native), completed)
+    let record = o.done()
+    if !has(record, "type") { record = merged(record, tool_presentation(item, status)) }
+    a.emit("turn_item.updated", "turnItem", record)
+    if kind == "workflow" { a.publish_workflow_agents(i, item, base, status) }
+}
+
+fn Adapter.publish_message(mut a: Adapter, i: u64, base: Base, id: str, words: str, streaming: bool) {
+    let o = obj()
+    o.s("id", id)
+    o.v("threadId", a.turn_input(i, "threadId"))
+    o.v("runId", a.turn_input(i, "runId"))
+    o.s("nodeId", base.node)
+    o.s("role", "assistant")
+    o.s("text", words)
+    o.v("attachments", list([]))
+    o.b("streaming", streaming)
+    o.s("createdBy", "agent")
+    o.s("creationSource", "provider")
+    o.s("createdAt", base.started)
+    o.s("updatedAt", a.now)
+    a.emit("message.updated", "message", o.done())
+}
+
+// Sub-agents.
+
+struct Agent {
+    parent_node: str
+    parent_item: std.json.Value
+    child_thread: std.json.Value
+    native: std.json.Value
+    prompt: str
+    title: str
+    status: str
+    result: std.json.Value
+    completed: str
+}
+
+fn Adapter.publish_agent(mut a: Adapter, i: u64, base: Base, g: Agent) {
+    let s = obj()
+    s.s("id", base.node)
+    s.v("threadId", a.turn_input(i, "threadId"))
+    s.v("runId", a.turn_input(i, "runId"))
+    s.s("parentNodeId", g.parent_node)
+    s.s("origin", "provider_native")
+    s.s("createdBy", "agent")
+    s.s("driver", "muse")
+    s.s("providerInstanceId", a.config.instance_id)
+    s.s("providerThreadId", a.provider_thread(i))
+    s.v("childThreadId", g.child_thread)
+    s.v("nativeTaskRef", g.native)
+    s.s("prompt", g.prompt)
+    s.s("title", g.title)
+    s.null("model")
+    s.s("status", g.status)
+    s.v("result", g.result)
+    s.s("startedAt", base.started)
+    set_completed(mut s, "completedAt", g.completed)
+    s.s("updatedAt", a.now)
+    a.emit("subagent.updated", "subagent", s.done())
+    a.emit_node(i, base, g.parent_node, "subagent", g.status, g.native, g.completed)
+    let o = a.item_head(i, base, g.native, g.parent_item)
+    o.s("type", "subagent")
+    o.s("status", g.status)
+    o.s("title", g.title)
+    set_completed(mut o, "completedAt", g.completed)
+    o.s("subagentId", base.node)
+    o.s("origin", "provider_native")
+    o.s("driver", "muse")
+    o.s("providerInstanceId", a.config.instance_id)
+    o.v("childThreadId", g.child_thread)
+    o.s("prompt", g.prompt)
+    o.v("result", g.result)
+    a.emit("turn_item.updated", "turnItem", o.done())
+}
+
+/// `subagentThreadTitle`: the role or the prompt, at most 72 units.
+fn agent_title(parent_title: str, role: Option<str>, prompt: str, ordinal: u64) -> str {
+    let detail = non_empty(role) ?? trimmed(prompt)
+    if detail.is_empty() { return "$parent_title subagent $ordinal" }
+    if js_len(detail) <= 72 { detail } else { "${js_prefix(detail, 69)}..." }
+}
+
+/// When the agent under `key` first settled; "" while it is open. Later revisions keep the first time.
+fn Adapter.end_time(mut a: Adapter, key: str, settled: bool) -> str {
+    if !settled { return "" }
+    if a.ended.lookup_str(key) is .Some(at) { return at }
+    a.ended.insert(key.clone(), a.now.clone())
+    a.now.clone()
+}
+
+fn Adapter.publish_subagent(mut a: Adapter, i: u64, item: std.json.Value, base: Base, status: str) {
+    let id = text(item, "itemId")
+    let prompt = string_at(item, "objective") ?? text(item, "fallbackText")
+    let settled = !is_open(status)
+    let key = "subagent:$id"
+    let completed = a.end_time(key, settled)
+    if !settled { let _ = a.ended.remove(key) }
+    if !a.titles.contains_str(key) {
+        let parent_title = text(a.turn_input(i, "appThread"), "title")
+        a.titles.insert(key.clone(), agent_title(parent_title, string_at(item, "role"), prompt, a.children.len() + 1))
+    }
+    let title = a.titles.lookup_str(key) ?? ""
+    a.ensure_child(i, item, base.node, title, prompt, status)
+    let answer = get(item, "result")
+    let result: Option<str> = if string_at(answer, "text") is .Some(t) {
+        .Some(t)
+    } else if string_at(answer, "summary") is .Some(t) {
+        .Some(t)
+    } else if status == "failed" {
+        string_at(item, "failureReason")
+    } else {
+        .None
+    }
+    let child: std.json.Value = if a.children.get_view_str(id) is .Some(c) { jstr(c.thread) } else { .Null }
+    a.publish_agent(i, base, Agent {
+        parent_node: a.root(i)
+        parent_item: .Null
+        child_thread: child.clone()
+        native: native_ref(background_task_id(item))
+        prompt
+        title
+        status: status.clone()
+        result: jopt(result)
+        completed
+    })
+    if child.is_null() { return }
+    if (a.children.lookup_str(id) ?? no_child()).status != status { a.publish_child_root(id, status) }
+    let said = result ?? ""
+    if settled && !trimmed(said).is_empty() && (a.children.lookup_str(id) ?? no_child()).result != said {
+        let c = a.children.lookup_str(id) ?? no_child()
+        c.result = said.clone()
+        a.children.insert(id.clone(), c)
+        a.publish_child_message(id, false, said)
+    }
+}
+
+fn no_child() -> Child { Child { session: "", thread: "", root: "", parent: "", created: "", status: "" } }
+
+/// Opens the child's thread once Muse names its session.
+fn Adapter.ensure_child(mut a: Adapter, i: u64, item: std.json.Value, parent_node: str, title: str, prompt: str, status: str) {
+    let id = text(item, "itemId")
+    let session = text(item, "childSessionId")
+    if a.children.contains_str(id) || session.is_empty() { return }
+    let thread = subagent_thread_id(a.config.instance_id, session)
+    a.children.insert(id.clone(), Child {
+        session: session.clone()
+        thread: thread.clone()
+        root: node_id("${a.config.instance_id}:child:$session:thread-root")
+        parent: text(a.turns[i].input, "threadId")
+        created: a.now.clone()
+        status: status.clone()
+    })
+    a.emit("app_thread.created", "appThread", a.child_thread(i, thread, parent_node, title))
+    a.publish_child_root(id, status)
+    if !prompt.is_empty() { a.publish_child_message(id, true, prompt) }
+}
+
+/// `makeSubagentChildThread`: the parent's record with everything that is the parent's own reset.
+fn Adapter.child_thread(a: Adapter, i: u64, id: str, parent_node: str, title: str) -> std.json.Value {
+    let parent = a.turn_input(i, "appThread")
+    let lineage = obj()
+    lineage.v("parentThreadId", get(parent, "id"))
+    lineage.s("relationshipToParent", "subagent")
+    lineage.v("rootThreadId", get(get(parent, "lineage"), "rootThreadId"))
+    let forked = obj()
+    forked.s("type", "node")
+    forked.s("nodeId", parent_node)
+    let o = obj()
+    o.s("createdBy", "agent")
+    o.s("creationSource", "provider")
+    o.s("id", id)
+    o.s("title", title)
+    o.b("titleRenamed", false)
+    o.v("pullRequests", list([]))
+    o.s("providerInstanceId", a.config.instance_id)
+    o.v("modelSelection", a.turn_input(i, "modelSelection"))
+    o.v("lineage", lineage.done())
+    o.v("forkedFrom", forked.done())
+    o.s("createdAt", a.now)
+    o.s("updatedAt", a.now)
+    for key in [
+        "titleRegeneration", "linkedPullRequest", "activeProviderThreadId", "archivedAt", "settledOverride", "settledAt",
+        "snoozedUntil", "snoozedAt", "pinnedAt", "pinOrderKey", "autoSettleDisabledAt", "guestShare", "lastVisitedAt", "deletedAt",
+    ] { o.null(key) }
+    merged(without(without(parent, "delegatedFrom"), "historyOrigin"), o.done())
+}
+
+fn Adapter.publish_child_root(mut a: Adapter, item: str, status: str) {
+    let c = a.children.lookup_str(item) ?? no_child()
+    c.status = status.clone()
+    let o = obj()
+    o.s("id", c.root)
+    o.s("threadId", c.thread)
+    o.null("runId")
+    o.null("parentNodeId")
+    o.s("rootNodeId", c.root)
+    o.s("kind", "root_turn")
+    o.s("status", status)
+    o.b("countsForRun", false)
+    o.null("providerThreadId")
+    o.null("providerTurnId")
+    o.v("nativeItemRef", native_ref(c.session))
+    o.null("runtimeRequestId")
+    o.null("checkpointScopeId")
+    o.s("startedAt", c.created)
+    set_completed(mut o, "completedAt", if is_open(status) { "" } else { a.now.clone() })
+    a.children.insert(item.clone(), c)
+    a.emit("node.updated", "node", o.done())
+}
+
+/// The prompt (`from_parent`) or the result, as the child thread's message.
+fn Adapter.publish_child_message(mut a: Adapter, item: str, from_parent: bool, words: str) {
+    let c = a.children.lookup_str(item) ?? no_child()
+    let identity = "${a.config.instance_id}:child:${c.session}:${if from_parent { "prompt" } else { "result" }}"
+    let message = message_id(identity)
+    let m = obj()
+    m.s("createdBy", "agent")
+    m.s("creationSource", "provider")
+    m.s("id", message)
+    m.s("threadId", c.thread)
+    m.null("runId")
+    m.s("nodeId", c.root)
+    m.s("role", if from_parent { "user" } else { "assistant" })
+    if from_parent { m.s("senderThreadId", c.parent) }
+    m.s("text", words)
+    m.v("attachments", list([]))
+    m.b("streaming", false)
+    m.s("createdAt", a.now)
+    m.s("updatedAt", a.now)
+    a.emit("message.updated", "message", m.done())
+    let o = obj()
+    o.s("id", turn_item_id(identity))
+    o.s("threadId", c.thread)
+    o.null("runId")
+    o.s("nodeId", c.root)
+    o.null("providerThreadId")
+    o.null("providerTurnId")
+    o.v("nativeItemRef", native_ref(c.session))
+    o.null("parentItemId")
+    o.n("ordinal", if from_parent { 1 } else { 2 })
+    o.s("status", "completed")
+    o.null("title")
+    o.s("startedAt", a.now)
+    o.s("completedAt", a.now)
+    o.s("updatedAt", a.now)
+    o.s("messageId", message)
+    o.s("text", words)
+    if from_parent {
+        o.s("createdBy", "agent")
+        o.s("creationSource", "provider")
+        o.s("type", "user_message")
+        o.s("senderThreadId", c.parent)
+        o.s("inputIntent", "turn_start")
+        o.v("attachments", list([]))
+    } else {
+        o.s("type", "assistant_message")
+        o.b("streaming", false)
+    }
+    a.emit("turn_item.updated", "turnItem", o.done())
+}
+
+fn agent_status(child: std.json.Value, workflow_status: str) -> str {
+    let terminal = text(child, "terminal")
+    // A failed attempt carries `failureKind`, even when its terminal is `completed`.
+    if terminal == "completed" && !has(child, "failureKind") { return "completed" }
+    if terminal == "cancelled" { return "cancelled" }
+    if has(child, "terminal") { return "failed" }
+    if workflow_status != "running" { return workflow_status.clone() }
+    if text(child, "status") == "scheduled" { "pending" } else { "running" }
+}
+
+fn Adapter.publish_workflow_agents(mut a: Adapter, i: u64, item: std.json.Value, workflow: Base, workflow_status: str) {
+    let order: Vec<str> = []
+    let latest: Map<str, std.json.Value> = Map.new()
+    for child in items(get(item, "children")) {
+        let id = text(child, "childId")
+        if !latest.contains_str(id) { order.push(id.clone()) }
+        latest.insert(id, child.clone())
+    }
+    let owner = text(item, "itemId")
+    for n in 0..order.len() {
+        let id = order[n].clone()
+        let child = latest.lookup_str(id) ?? .Null
+        let base = a.base(i, "$owner:agent:$id")
+        let status = agent_status(child, workflow_status)
+        // Children are sent again on every change; keep each one's first end time and last label.
+        let key = "$owner:$id:${int_at(child, "attempt") ?? 0}"
+        let completed = a.end_time(key, !is_open(status))
+        if non_empty(string_at(child, "label")) is .Some(label) { a.titles.insert(key.clone(), label) }
+        let title = a.titles.lookup_str(key) ?? "Agent ${n + 1}"
+        let result: std.json.Value = if string_at(child, "failureReason") is .Some(why) {
+            jstr(why)
+        } else {
+            jopt(string_at(child, "failureKind"))
+        }
+        a.publish_agent(i, base, Agent {
+            parent_node: workflow.node.clone()
+            parent_item: jstr(workflow.id)
+            child_thread: .Null
+            native: native_ref(id)
+            prompt: title.clone()
+            title
+            status
+            result
+            completed
+        })
+    }
+}
+
+// Retries.
+
+fn Adapter.emit_retry(mut a: Adapter, i: u64, row: Retry, status: str) {
+    let base = a.base(i, row.native)
+    // Clients show only the message, so a waiting row carries its delay.
+    let message: str = if status == "running" {
+        "${row.cause}. Retrying in ${format_duration(count_at(row.info, "retryDelayMs") ?? 0)}."
+    } else {
+        row.cause.clone()
+    }
+    let title = match status {
+        "running" => "Provider retry",
+        "completed" => "Provider recovered",
+        _ => "Provider retry stopped",
+    }
+    let o = obj()
+    o.s("id", base.id)
+    o.v("threadId", a.turn_input(i, "threadId"))
+    o.v("runId", a.turn_input(i, "runId"))
+    o.s("nodeId", a.root(i))
+    o.s("providerThreadId", a.provider_thread(i))
+    o.s("providerTurnId", a.turns[i].id)
+    o.null("nativeItemRef")
+    o.null("parentItemId")
+    o.n("ordinal", base.ordinal)
+    o.s("status", status)
+    o.s("title", title)
+    o.s("startedAt", base.started)
+    set_completed(mut o, "completedAt", if status == "running" { "" } else { a.now.clone() })
+    o.s("updatedAt", a.now)
+    o.s("type", "error")
+    o.v("failure", failure_record(Failure { class: "provider_error", message, code: row.code.clone(), retryable: .Some(true) }))
+    o.v("retry", row.info)
+    a.emit("turn_item.updated", "turnItem", o.done())
+}
+
+/// Muse never says a retry worked: model output or the turn's end closes the open rows.
+fn Adapter.settle_retries(mut a: Adapter, i: u64, status: str) {
+    for n in 0..a.turns[i].retries.len() {
+        if !a.turns[i].retries[n].running { continue }
+        a.turns[i].retries[n].running = false
+        let row = a.turns[i].retries[n].clone()
+        a.emit_retry(i, row, status)
+    }
+}
+
+// The turn's end.
+
+/// Ends the running turn: settles what it left open and reports the terminal once.
+fn Adapter.finish(mut a: Adapter, serial: u64, status: str, detail: Option<str>, is_broken: bool, quota: Option<f64>) {
+    let .Some(i) = a.at(serial) else { return }
+    let native = a.turns[i].native.clone()
+    if a.active != serial || a.finished_turns.contains(native) { return }
+    a.finished_turns.insert(native.clone())
+    let ids: Vec<str> = []
+    for id in a.turns[i].items.keys_view() { ids.push(id.clone()) }
+    for id in ids {
+        let item = a.turns[i].items.lookup_str(id) ?? .Null
+        let open = text(item, "status") == "inProgress"
+        // Sub-agents and workflows may outlive a turn that ended well.
+        if open && is_background(item) && status == "completed" && !is_broken { continue }
+        if open || a.turns[i].dirty.contains(id) { a.publish_item(i, item, if open { status } else { "" }) }
+    }
+    a.turns[i].dirty.clear()
+    a.settle_retries(i, if status == "completed" { "completed" } else { "interrupted" })
+    for serial_of in a.pending_serials() {
+        let .Some(p) = a.pending_at(serial_of) else { continue }
+        if !get(a.pending[p].request, "providerTurnId").is_null() { a.resolve_pending(serial_of, "cancelled") }
+    }
+    a.turns[i].record = with(with(a.turns[i].record, "status", jstr(status)), "completedAt", jstr(a.now))
+    a.last_turn = a.turns[i].record.clone()
+    a.emit_in(a.turn_input(i, "threadId"), "provider_turn.updated", "providerTurn", a.last_turn.clone())
+    let patch = status_patch(if is_broken { "error" } else { "idle" })
+    if !a.turns[i].compact && status == "completed" { patch = with(patch, "nativeConversationHeadRef", native_ref(native)) }
+    a.update_thread(patch)
+    a.update_session(if is_broken { "error" } else { "ready" }, detail)
+    a.active = 0
+    a.turns[i].done = true
+    let failure: std.json.Value = .Null
+    let ordinal: Option<u64> = .None
+    if status == "failed" {
+        let words = detail ?? ""
+        let limited = !is_broken && (quota.is_some() || is_usage_limit_failure(words))
+        failure = failure_record(Failure {
+            class: if is_broken { "transport_error" } else if limited { "usage_limit" } else { "provider_error" }
+            message: if detail.is_some() { words.clone() } else { "Muse turn failed." }
+            reset_at: if limited { usage_limit_reset_at(a.usage, a.now_ms, quota, words) } else { .None }
+        })
+        let key = "failure:$native"
+        let base = a.base(i, key)
+        ordinal = .Some(base.ordinal)
+        let o = a.item_head(i, base, native_ref(key), .Null)
+        o.s("type", "error")
+        o.s("status", "failed")
+        if limited { o.s("title", "Usage limit reached") } else { o.null("title") }
+        o.s("completedAt", a.now)
+        o.v("failure", failure)
+        a.emit("turn_item.updated", "turnItem", o.done())
+    }
+    let o = event_of("turn.terminal")
+    o.v("providerThreadId", get(a.last_turn, "providerThreadId"))
+    o.v("providerTurnId", get(a.last_turn, "id"))
+    o.v("runOrdinal", a.turn_input(i, "runOrdinal"))
+    o.s("status", status)
+    o.v("failure", failure)
+    if ordinal is .Some(n) { o.n("failureItemOrdinal", n) }
+    o.s("threadDisposition", if is_broken { "broken" } else { "reusable" })
+    a.act(.Event(o.done()))
+}
+
+/// Ends every child still running, for a host that is gone.
+fn Adapter.settle_observed(mut a: Adapter, status: str) {
+    let left = a.observed.clone()
+    for o in left {
+        let .Some(i) = a.at(o.1) else { continue }
+        let item = a.turns[i].items.lookup_str(o.0) ?? .Null
+        if !item.is_null() { a.publish_item(i, item, status) }
+    }
+    a.observed.clear()
+    if get(a.thread, "pendingBackgroundTasks").len() > 0 { a.sync_background() }
+    for serial in a.pending_serials() { a.resolve_pending(serial, "cancelled") }
+}
+
+/// The host can no longer be trusted. A failure while idle can be repaired by the next registration;
+/// one during a turn ends the event stream.
+fn Adapter.fail_host(mut a: Adapter, detail: str) {
+    if a.closed || a.broken { return }
+    let failed = a.epoch
+    a.epoch += 1
+    let turn = a.active
+    a.broken = true
+    a.relaunchable = turn == 0
+    a.wake = .None
+    if turn != 0 {
+        a.finish(turn, "failed", .Some(detail.clone()), true, .None)
+    } else {
+        a.update_thread(status_patch("error"))
+        a.update_session("error", .Some(detail.clone()))
+    }
+    a.settle_observed("failed")
+    if turn != 0 { a.act(.StreamEnded(detail.clone())) }
+    a.act(.Close { epoch: failed })
+    a.replies.append_move(a.connection.fail_all("connection reached EOF"))
+}
