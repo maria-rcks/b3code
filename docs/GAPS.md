@@ -543,10 +543,10 @@ Expo account or Simlock gateway.
 - **Known wire differences.** Codex status has no `auth.canLogout` (Codex sign-out is not ported), an invalid
   settings patch dies with other wording than TypeScript's schema error, and Replay (dev) accepts an unknown model
   where TypeScript fails to open the session.
-- **Workspace snapshots.** `refreshProviders` with a `cwd` scans Claude's skills and commands and Codex's skills.
-  Missing: scans for the other drivers and managed Codex, per-folder models and options, `providerCatalogsOnDemand`
-  (catalog digests), rescans a session asks for itself, the git-root scan directory, and dropping the entry from
-  other clients' config stream for those that asked for `workspaceSnapshotsOnDemand`.
+- **Workspace snapshots.** `refreshProviders` with a `cwd` scans Claude, Codex and Pi the same as TypeScript over real
+  folder trees (`harness/workspace-scan.ts`). Missing: OpenCode, Antigravity, Cursor, fx and managed Codex scans,
+  per-folder models and options, `providerCatalogsOnDemand`, rescans a session asks for itself, the git-root scan
+  directory of a deleted worktree, and dropping the entry from other on-demand clients' config stream.
 - **Document text** (`pkg/document_text`) covers docx, pptx, xlsx and ipynb, on claim only (not at upload, guest shares
   or MCP attachment tools), in-process with no 15 s limit. Missing: rtf in code pages other than 1252 and UTF-8, epub tables with column spans and image descriptions; image descriptions;
   heading levels from custom styles; `_xHHHH_` escapes;
