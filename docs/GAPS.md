@@ -420,7 +420,7 @@ Gaps in what is ported:
 
 ## provider_acp_registry
 
-`tools/acp-registry-proof/run.ts` runs the same calls through both servers and compares answers, files, stored rows and sign-in states: groups `catalog`, `status`, `sessions` and `account`. While `server.main` does not build, copy `tools/acp-registry-proof/registry.blood` over `pkg/server/registry.blood` in a scratch copy and build that (6.6 GB, 140 s).
+`tools/acp-registry-proof/run.ts` runs the same calls through both servers and compares answers, files, stored rows and sign-in states: groups `catalog`, `status`, `sessions` and `account`.
 
 - **Turns** are `provider_acp`'s. `agents.blood`, `forms.blood` and `subagents.blood` hold the per-agent rules its flavor needs, `Coordinator` takes what running sessions report (`publish_commands`, `publish_configuration`, `open_url_auth`), and `Catalog.resolve` gives the launch. Nothing calls these yet.
 - **A client of its own.** `AgentLink` speaks ACP 1 and 2 for work outside turns, because `effect_acp` was not on main. Answers are read leniently where the TypeScript client checks them against the schema.
@@ -429,7 +429,7 @@ Gaps in what is ported:
 - **Session closing** before a sign-in or provider change asks `orch_run.Engine` and waits at most 10 s.
 - **Terminal answers.** `provider.auth.respond` returns once the text is queued, so a write that fails shows as the sign-in's failure, not as the call's.
 - **Refreshing models** (`refreshModels`) does not drop the remembered probe: `providers.Drivers` has no such call.
-- **Text generation.** `write_text` sends one hidden prompt and returns the reply. The prompts and the reading of replies belong to `text_generation`, so nothing calls it yet.
+- **Text generation** goes through `text_generation_agents.Runners.Acp`, which the server does not list yet.
 - **`cause`** is left out of errors.
 - **Archives are read more strictly than `tar` and `unzip` do.** A tar entry with an absolute path, a link that leaves the folder, a device or a sparse file refuses the whole archive; the TypeScript server refuses unsafe names only. Zip archives over 1 GB and encrypted or non-deflate entries are refused. ZIP archives are read into memory, tar archives stream.
 - **`.tar.bz2`** runs `tar`, as the TypeScript server does for every format: Blood has no bzip2 decoder.
