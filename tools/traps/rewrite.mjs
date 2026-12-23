@@ -1,9 +1,10 @@
-// Puts `safe` in place of what `check.mjs` leaves open: cuts of text, parts of lists, bytes and unsigned differences.
+// Puts `within` in place of what `check.mjs` leaves open: cuts of text, parts of lists, bytes and unsigned differences.
 //   node tools/traps/check.mjs --json > /tmp/open.json; node tools/traps/rewrite.mjs /tmp/open.json [pkg/forge ...]
 // Then add the `Dep`s it names, build, and read the diff.
 import * as fs from "node:fs";
 
-import { parseFile, visit } from "./blood.mjs";
+import { parseFile } from "./blood.mjs";
+import { visit } from "./prove.mjs";
 
 const [, , from, ...only] = process.argv;
 const open = JSON.parse(fs.readFileSync(from, "utf8").split("\n")[0]);
@@ -11,9 +12,9 @@ const text = new Set((process.env.TEXT_LINES ? fs.readFileSync(process.env.TEXT_
 const want = new Map();
 for (const s of open) {
   const o = s.origin;
-  if (!o?.fix || (only.length && !only.some((p) => o.file.startsWith(p)))) continue;
+  if (!o?.fix || o.file.startsWith("pkg/within/") || (only.length && !only.some((p) => o.file.startsWith(p)))) continue;
   if (!want.has(o.file)) want.set(o.file, new Map());
-  want.get(o.file).set(`${o.at} ${o.fix}`, o);
+  want.get(o.file).set(`${o.at} ${o.end} ${o.fix}`, o);
 }
 const packages = new Set();
 let count = 0;
@@ -43,11 +44,11 @@ for (const [file, sites] of want) {
     edits.set(`${start} ${end}`, { start, end, build });
     count++;
   };
-  const has = (at, ...kinds) => kinds.find((k) => sites.has(`${at} ${k}`));
+  const has = (n, ...kinds) => kinds.find((k) => sites.has(`${n.at} ${n.end} ${k}`));
   const parsed = parseFile(src);
   for (const fn of parsed.fns) visit(fn.body, (n) => {
     if (n.e === "index" && n.i.e === "range") {
-      let kind = has(n.at, "cut", "part", "cut ?");
+      let kind = has(n, "cut", "part", "cut ?");
       if (!kind) return true;
       if (kind === "cut ?") kind = text.has(`${file}:${line(n.open)}`) || text.size === 0 ? "cut" : "part";
       const close = n.end - 1;
@@ -60,29 +61,33 @@ for (const [file, sites] of want) {
         const b = get(dots + (incl ? 3 : 2), close).trim();
         const to = b ? (incl ? `${b} + 1` : b) : undefined;
         const tail = owned ? (kind === "cut" ? ".to_owned()" : ".clone()") : "";
-        if (kind === "cut" && (to === undefined || to === `${base}.len()`)) return `safe.rest(${base}, ${a})${tail}`;
-        return `safe.${kind}(${base}, ${a}, ${to ?? `${base}.len()`})${tail}`;
+        if (kind === "cut" && (to === undefined || to === `${base}.len()`)) return `within.rest(${base}, ${a})${tail}`;
+        return `within.${kind}(${base}, ${a}, ${to ?? `${base}.len()`})${tail}`;
       });
-    } else if (n.e === "index" && has(n.at, "octet", "byte")) {
-      const kind = has(n.at, "octet", "byte");
-      add(n.at, n.end, (get) => `safe.${kind}(${get(n.at, n.open).trim()}, ${get(n.open + 1, n.end - 1).trim()})`);
-    } else if (n.e === "call" && n.f.e === "field" && n.f.v === "byte" && has(n.at, "octet", "byte")) {
-      const kind = has(n.at, "octet", "byte");
+    } else if (n.e === "index" && has(n, "octet", "byte", "word", "nth")) {
+      const kind = has(n, "octet", "byte", "word", "nth");
+      if (kind === "word" && src.startsWith(".clone()", n.end)) {
+        add(n.at, n.end + 8, (get) => `within.word(${get(n.at, n.open).trim()}, ${get(n.open + 1, n.end - 1).trim()}).to_owned()`);
+        return true;
+      }
+      add(n.at, n.end, (get) => `within.${kind}(${get(n.at, n.open).trim()}, ${get(n.open + 1, n.end - 1).trim()})`);
+    } else if (n.e === "call" && n.f.e === "field" && n.f.v === "byte" && has(n, "octet", "byte")) {
+      const kind = has(n, "octet", "byte");
       const paren = src.indexOf("(", n.f.end);
-      add(n.at, n.end, (get) => `safe.${kind}(${get(n.at, n.f.dot).trim()}, ${get(paren + 1, n.end - 1).trim()})`);
-    } else if (n.e === "bin" && n.op === "-" && has(n.at, "less u64", "less u32", "less ?")) {
-      const kind = has(n.at, "less u64", "less u32", "less ?");
+      add(n.at, n.end, (get) => `within.${kind}(${get(n.at, n.f.dot).trim()}, ${get(paren + 1, n.end - 1).trim()})`);
+    } else if (n.e === "bin" && n.op === "-" && has(n, "less u64", "less u32", "less ?")) {
+      const kind = has(n, "less u64", "less u32", "less ?");
       if (kind === "less ?") return true;
       // `a + b - c` shares its start with `a + b`; only the difference is meant.
       const name = kind === "less u32" ? "less32" : "less";
       const [start, end] = n.paren ? n.inner : [n.at, n.end];
-      add(start, end, (get) => `safe.${name}(${get(start, n.opAt).trim()}, ${get(n.opAt + 1, end).trim()})`);
-    } else if (n.e === "assign" && n.op === "-=" && has(n.at, "less u64", "less u32")) {
-      const name = has(n.at, "less u32") ? "less32" : "less";
+      add(start, end, (get) => `within.${name}(${get(start, n.opAt).trim()}, ${get(n.opAt + 1, end).trim()})`);
+    } else if (n.e === "assign" && n.op === "-=" && has(n, "less u64", "less u32")) {
+      const name = has(n, "less u32") ? "less32" : "less";
       const op = split(n.at, n.end, "-=");
       add(n.at, n.end, (get) => {
         const to = get(n.at, op).trim();
-        return `${to} = safe.${name}(${to}, ${get(op + 2, n.end).trim()})`;
+        return `${to} = within.${name}(${to}, ${get(op + 2, n.end).trim()})`;
       });
     }
     return true;

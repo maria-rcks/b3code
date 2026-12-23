@@ -60,7 +60,7 @@ export class World {
     this.summaries = new Map();
     this.demands = new Map();
     this.called = new Set();
-    this.serial = 0;
+    this.shrinks = new Map();
   }
   add(file, parsed) {
     for (const t of parsed.types) {
@@ -80,6 +80,15 @@ export class World {
       const name = c.name.split(".").pop();
       this.consts.set(`${c.ns}.${name}`, { ...c, file });
     }
+    const pkg = file.split("/").slice(0, 2).join("/");
+    if (!this.shrinks.has(pkg)) this.shrinks.set(pkg, new Set());
+    const less = this.shrinks.get(pkg);
+    for (const f of parsed.fns) visit(f.body, (n) => {
+      if (n.e === "assign" && n.op === "=" && n.to.e === "field") less.add(n.to.v);
+      if (n.e === "mut" && n.x.e === "field") less.add(n.x.v);
+      if (n.e === "call" && n.f.e === "field" && n.f.x.e === "field" && /^(pop|try_pop|remove|try_remove|swap_remove|truncate|clear|retain|drop_front|consume|drain_with|dedup|dedup_by|take)$/.test(n.f.v)) less.add(n.f.x.v);
+      return true;
+    });
     for (const f of parsed.fns) {
       const plain = f.name.startsWith(`${f.ns}.`) ? f.name.slice(f.ns.length + 1) : f.name;
       const id = f.owner ? `${f.ns}.${f.owner.split(":")[0]}#${plain}@${file}` : `${f.ns}.${plain}`;
@@ -88,6 +97,11 @@ export class World {
       if (!f.owner) this.fns.set(id, fn);
       else if (f.owner.split(":").length === 1 && !f.body) this.fns.set(`${f.ns}.${f.owner}.${plain}`, { ...fn, op: true });
     }
+  }
+  /** Whether lists in fields called `name` are only ever added to in the package of `file`. */
+  grows(file, name) {
+    const pkg = file.split("/").slice(0, 2).join("/");
+    return !this.shrinks.get(pkg)?.has(name);
   }
   fieldsOf(t, ns) {
     if (!t?.n) return undefined;
@@ -490,6 +504,14 @@ export class Walk {
           return this.fits(st, v, f.slice(3)) ? v : A(this.named(`${show(v)}.${f}()`, T(f.slice(3))));
         }
         const full = x.f.e === "field" ? dotted(x.f) : undefined;
+        if (full === "within.less" || full === "within.less32") {
+          const [a, b] = x.args.map((y) => this.sum(st, y));
+          if (this.prove(st, plus(a, b, -1), 3)) return plus(a, b, -1);
+          const at = `max(${show(plus(a, b, -1))}, 0)`;
+          this.pairs.set(at, [true, plus(a, b, -1), K(0)]);
+          this.mins.set(at, 0);
+          return A(at);
+        }
         if (full === "std.num.min" || full === "std.num.max" || (["min", "max"].includes(f) && x.args.length === 1 && !full?.startsWith("std."))) {
           const [a, b] = x.args.length === 2 ? x.args : [x.f.x, x.args[0]];
           const l = this.sum(st, a);
@@ -995,8 +1017,9 @@ export class Walk {
     const f = this.callee(st, x);
     const args = this.args(f, x);
     for (const p of made.list ?? []) {
-      const arg = args[p.of];
+      let arg = args[p.of];
       if (!arg) continue;
+      if (p.path) arg = { e: "field", x: arg, v: p.path, line: x.line, at: x.at };
       if (p.when !== undefined) {
         if (!args[p.when] || !this.prove(st, plus(this.len(st, arg), this.sum(st, args[p.when]), -1), 3)) continue;
         if (p.kind === "cut" && !this.isCut(st, arg, this.sum(st, args[p.when]))) continue;
@@ -1123,7 +1146,7 @@ export class Walk {
   }
   site(st, x, kind, goals, text, origin, fix) {
     if (st.gone) return;
-    origin ??= { file: this.fn.file, at: x.at, kind, fix };
+    origin ??= { file: this.fn.file, at: x.at, end: x.end, kind, fix };
     let open = goals.filter((g) => g !== undefined && !(g.cut ? this.isCut(st, g.cut, g.at) : this.prove(st, g)));
     if (open.length && this.quiet === 0) open = this.pass(st, open, x, origin);
     if (this.quiet === 0) this.report({ line: x.line, at: x.at, kind, proved: open.length === 0, origin, open: open.map((g) => (g.cut ? `${show(g.at)} is a cut of ${this.key(st, g.cut)}` : `${show(g)} >= 0`)), text });
@@ -1628,6 +1651,16 @@ export class Walk {
     return s;
   }
 
+  /** `c.turns[t]`: records of a table nothing is ever taken out of, at a place that is a name or a field. */
+  handle(st, x) {
+    const base = this.bare(x.x);
+    if (base.e !== "field" || !this.w.grows(this.fn.file, base.v)) return false;
+    const of = this.type(st, base)?.a?.[0];
+    if (!of || this.numeric(of) || isText(of) || short(of) === "bool") return false;
+    const i = this.bare(x.i);
+    if (i.e !== "path" && i.e !== "field" && !(i.e === "call" && this.callee(st, i))) return false;
+    return !this.outside(this.sum(st, i));
+  }
   index(st, x, place) {
     this.value(st, x.x, place);
     const t = this.type(st, x.x);
@@ -1647,8 +1680,18 @@ export class Walk {
       this.site(st, x, "index", [plus(K(-1), new Map())], "a map");
       return;
     }
-    const u8 = short(this.type(st, x)) === "u8";
-    this.site(st, x, "index", [plus(plus(n, this.sum(st, x.i), -1), K(-1))], undefined, undefined, u8 && !place && (short(t) === "Vec" || isText(t)) ? (isText(t) ? "byte" : "octet") : undefined);
+    const of = this.type(st, x);
+    const u8 = short(of) === "u8";
+    const other = !place && short(t) === "Vec" && !u8 ? (isText(of) ? "word" : this.numeric(of) || ["bool", "f32", "f64"].includes(short(of)) ? "nth" : undefined) : undefined;
+    if (this.handle(st, x)) {
+      const goal = plus(plus(n, this.sum(st, x.i), -1), K(-1));
+      if (!this.prove(st, goal)) {
+        if (this.quiet === 0) this.report({ line: x.line, at: x.at, kind: "handle", proved: true, open: [] });
+        this.learn(st, goal);
+        return;
+      }
+    }
+    this.site(st, x, "index", [plus(plus(n, this.sum(st, x.i), -1), K(-1))], undefined, undefined, u8 && !place && (short(t) === "Vec" || isText(t)) ? (isText(t) ? "byte" : "octet") : other);
   }
 
   call(st, x) {
@@ -1990,6 +2033,16 @@ export class Walk {
     if (outs.length === 0 || outs.length > 40) return;
     const texts = this.params.map((p, i) => ({ ...p, i })).filter((p) => isText(p.type) || isBytes(p.type));
     const nums = this.params.map((p, i) => ({ ...p, i })).filter((p) => UNSIGNED.has(short(p.type)));
+    // Lists in a parameter's fields that the function reads.
+    const used = new Set();
+    visit(fn.body, (n) => {
+      if (n.e === "field" && n.x.e === "path") used.add(`${n.x.v}.${n.v}`);
+      return true;
+    });
+    this.params.forEach((p, i) => {
+      if (isText(p.type) || isBytes(p.type) || !p.type) return;
+      for (const [f, t] of this.w.fieldsOf(inner(p.type), this.ns) ?? []) if (used.has(`${p.name}.${f}`) && isBytes(t)) texts.push({ id: `${p.id}.${f}`, i, path: f, type: t });
+    });
     if (texts.length === 0) return;
     const about = (pick, type) => {
       if (!UNSIGNED.has(short(type))) return undefined;
@@ -2009,7 +2062,8 @@ export class Walk {
           if (extra) this.learn(s, extra);
           return this.prove(s, plus(plus(n, v, -1), K(-less)), 4);
         };
-        if (values.every(([s, v]) => below(1, s, v))) list.push({ kind: "len", of: t.i, less: 1 });
+        if (values.every(([s, v]) => below(1, s, v))) list.push({ kind: "len", of: t.i, path: t.path, less: 1 });
+        else if (t.path) continue;
         else if (values.every(([s, v]) => below(0, s, v))) list.push({ kind: "len", of: t.i });
         else for (const from of nums) if (values.every(([s, v]) => below(0, s, v, plus(n, A(from.id), -1)))) list.push({ kind: "len", of: t.i, when: from.i });
         if (isText(t.type)) {
