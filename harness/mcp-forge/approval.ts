@@ -34,7 +34,7 @@ const startForge = async () => {
     child.stdin.write(`${line}\n`);
     return next();
   };
-  return { ...info, setup: ask, stop: () => child.kill("SIGKILL") };
+  return { ...info, setup: ask, log: async () => JSON.parse(await ask("log")) as string[], stop: () => child.kill("SIGKILL") };
 };
 
 const settle = (text: string) =>
@@ -113,9 +113,9 @@ const observe = async (name: string) => {
      * One turn that calls the tool. `answer` gets each card T3 raised itself and says what to do with
      * it; the CLI's own permission cards are accepted.
      */
-    const turn = async (threadId: string, word: string, answer: (card: any, request: any, index: number) => Promise<void>) => {
+    const turn = async (threadId: string, word: string, answer: (card: any, request: any, index: number) => Promise<void>, more: object = {}) => {
       const before = rows("runs", threadId).length;
-      const input = { title: `Change ${word}`, body: "A body." };
+      const input = { title: `Change ${word}`, body: "A body.", ...more };
       await dispatch(rpc, threadId, randomUUID(), `[[tool:mcp__t3-code__pull_request_create:${Buffer.from(JSON.stringify(input)).toString("base64url")}]]`);
       const cards: unknown[] = [];
       const answered = new Set<string>();
@@ -206,6 +206,24 @@ const observe = async (name: string) => {
       branch("full");
       return turn(full, "full", decide(full, "decline"));
     });
+
+    // What else a new pull request takes. `writes` is what the fake GitHub was asked to change.
+    for (const [label, more] of [
+      ["new: labels", { labels: ["bug"] }],
+      ["new: draft", { draft: true }],
+      ["new: private", { private: true }],
+      ["new: base and head", { base: "main", head: "feat-new-base-and-head" }],
+    ] as const) {
+      await scenario(label, async () => {
+        const full = await newThread("full-access");
+        const word = label.replace(/[^a-z]+/g, "-");
+        branch(word);
+        await forge.log();
+        const out = await turn(full, word, decide(full, "decline"), more);
+        const writes = (await forge.log()).filter((line) => /^(POST|PUT|PATCH|DELETE) (?!.*git-)|Label|Draft|Create/.test(line));
+        return { ...out, writes };
+      });
+    }
 
     // ---- the thread's own credential, by hand --------------------------------------------------
     const tokenOf = () => {

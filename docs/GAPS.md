@@ -474,9 +474,9 @@ both servers against a fake GitHub.
 - **Turns** run on `provider_acp` with `flavor.blood`'s per-agent rules; see that section for what no agent has yet. A
   local or registry agent was only run as the scripted `harness/acp/agent.mjs` and the 12 recorded registry scenarios.
 - **A client of its own.** `AgentLink` speaks ACP 1 and 2 for work outside turns, because `effect_acp` was not on main. Answers are read leniently where the TypeScript client checks them against the schema.
-- **The first status check is inline.** TypeScript publishes "Checking ..." and probes in the background, so for the first
-  second or two after boot it refuses `server.importAcpRegistrySession` as unsupported while this server already imports.
-  That is the one row of `server.*AcpRegistry*` parity that can differ, and it passes once TypeScript has probed.
+- **A local agent's first probe finishes sooner** than TypeScript's, so in a parity run that gets to
+  `server.importAcpRegistrySession` within seconds of boot TypeScript still refuses it as unsupported and this server
+  already imports. Both agree once TypeScript has probed (`--only 'server.*AcpRegistry*,subscribeServerConfig'` passes).
 - **Version 1 sign-out** sends `logout`. The TypeScript server sends version 2's `auth/logout` to every agent: `AcpSessionRuntime.ts` builds the request before `initialize` has told the version.
 - **Import** reads the history with `AgentLink`, not through `orch_threads.NativeHistory`, which needs the adapter. It writes under no thread lock: a rename in the milliseconds between reading the thread and marking it imported is lost.
 - **Session closing** before a sign-in or provider change asks `orch_run.Engine` and waits at most 10 s.

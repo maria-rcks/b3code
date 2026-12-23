@@ -1,0 +1,558 @@
+/// `delegate_task` to a linked environment (`RemoteDelegation.ts`). The task's child is an ordinary
+/// thread there, launched through the link; the parent here records the task like a local one, without
+/// a child thread, and a follower completes it when the thread there ends, so the parent wakes as it
+/// would for a local child.
+///
+/// Covers [[Followers]], [[Followers.Live]], [[RemoteNeeds]], [[remote_delegate]], [[remote_cancel]],
+/// [[follow_up]], [[Remote.Loops]].
+namespace mcp
+
+/// Each forwarded wait is one piece; the follower goes on waiting until the thread there ends.
+const FOLLOW_WAIT_MS: u64 = 20_000
+/// A linked environment that stops answering is retried, backing off to this.
+const FOLLOW_MAX_BACKOFF_MS: u64 = 300_000
+const FOLLOW_SCAN_LOOP: str = "mcp.follow-scan"
+const FOLLOW_LOOP_NAME: str = "mcp.follow"
+
+/// One follower runs per open task.
+pub shareable service Followers {
+    /// `false` when the task is followed already.
+    fn claim(task_id: str) -> bool
+    fn release(task_id: str)
+}
+
+priv fn no_followed() -> std.sync.Shared<std.sync.Mutex<Set<str>>> { std.sync.Shared.new_mutex<Set<str>>(Set.new()) }
+
+pub layer Followers.Live: Followers {
+    let followed: std.sync.Shared<std.sync.Mutex<Set<str>>> = no_followed()
+    fn claim(task_id: str) -> bool { std.sync.Shared.with_mutex(followed, { mut s => s.insert(task_id.clone()) }) }
+    fn release(task_id: str) { std.sync.Shared.with_mutex(followed, { mut s => let _ = s.remove(task_id.clone()) }) }
+}
+
+pub bundle RemoteNeeds = { LinkedNeeds, orch_model.Orchestrator, core.Identity, core.Spawner, store.Store, Followers, std.sys.Fs, std.sys.Random }
+
+priv fn remote_json(text: str) -> std.json.Value {
+    match (try std.json.Value.parse(text)) { .Ok(v) => v.clone(), .Err(_) => .Null }
+}
+
+priv fn member_of(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) { .Some(x) => x.to_owned(), .None => .Null }
+}
+
+priv fn word(v: std.json.Value, key: str) -> str { member_of(v, key).as_str() ?? "" }
+
+priv fn entries(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    match v.get_view(key) { .Some(.List { items }) => [items[i].clone() for i in 0..items.len()], _ => [] }
+}
+
+priv fn flag_of(v: std.json.Value, key: str) -> bool { member_of(v, key).as_bool() == .Some(true) }
+
+priv fn there(s: Scope, tool: str, environment_id: str, args: str) -> std.json.Value needs { LinkedNeeds } fails { Refused } {
+    let text = match (try forward_tool(s, tool, environment_id, remote_json(args))) { .Ok(t) => t.clone(), .Err(e) => fail refuse_with(e.code, e.message) }
+    remote_json(text)
+}
+
+// ---- delegating --------------------------------------------------------------------------------
+
+/// The peer's project with this thread's repository, or the one the caller named.
+priv fn remote_project(s: Scope, environment_id: str, parent_project: str, requested: Option<str>) -> str needs { DelegationNeeds, RemoteNeeds } fails { Refused } {
+    if requested is .Some(id) { return id.clone() }
+    let root: str = match (try orch_model.Records.project(parent_project)) { .Ok(.Some(p)) => p.workspace_root.clone(), _ => "" }
+    let identity: Option<contracts.RepositoryIdentity> = if root.is_empty() { .None } else { projects.Identities.resolve(root, false) }
+    let key: str = match identity { .Some(i) => i.canonical_key.clone(), .None => "" }
+    if key.is_empty() { fail refuse_with("target_required", "Pass target.projectId: this thread's project has no repository to match there.") }
+    let ids: Vec<str> = []
+    let named: Vec<str> = []
+    let cursor: u64 = 0
+    loop {
+        let listed = there(s, "t3_project_list", environment_id, "{\"cursor\":$cursor,\"limit\":100}")?
+        for p in entries(listed, "projects") {
+            if word(member_of(p, "repositoryIdentity"), "canonicalKey") != key { continue }
+            ids.push(word(p, "id"))
+            named.push("${word(p, "title")} (${word(p, "id")})")
+        }
+        let .Some(next) = member_of(listed, "nextCursor").as_u64() else { break }
+        cursor = next
+    }
+    if ids.len() == 1 { return ids[0].clone() }
+    fail refuse_with("invalid_request", if ids.is_empty() {
+        "No project there has this repository ($key). Pass target.projectId; t3_project_list with this environmentId lists them. To bring the repository there, use t3_project_clone and then t3_project_create with this environmentId."
+    } else {
+        "Several projects there have this repository: ${std.text.join(named, ", ")}. Pass target.projectId."
+    })
+}
+
+/// The instance there of the driver the caller named, preferring the one this thread runs on.
+priv fn remote_instance(s: Scope, environment_id: str, driver: str, asked: Option<str>, inherited: str) -> str needs { LinkedNeeds } fails { Refused } {
+    let offered = entries(there(s, "orchestrator_capabilities", environment_id, "{}")?, "providers")
+    if asked is .Some(id) {
+        for p in offered {
+            if word(p, "providerInstanceId") == id && word(p, "driverKind") != driver {
+                fail invalid_request("Provider instance $id there uses driver ${word(p, "driverKind")}, not $driver.")
+            }
+        }
+        return id.clone()
+    }
+    let chosen: str = ""
+    for p in offered {
+        if word(p, "driverKind") != driver || !flag_of(p, "canRunChildTask") { continue }
+        if chosen.is_empty() || word(p, "providerInstanceId") == inherited { chosen = word(p, "providerInstanceId") }
+    }
+    if chosen.is_empty() { fail refuse_with("provider_unavailable", "No instance of driver $driver there can run a child task. orchestrator_capabilities with this environmentId lists its providers.") }
+    chosen
+}
+
+priv fn remote_link(environment_id: str) -> Option<contracts.PeerLink> needs { peer.Links } {
+    match (try peer.Links.get(environment_id)) { .Ok(l) => l.clone(), .Err(_) => .None }
+}
+
+/// Starts the task there and records it here; answers its id.
+pub fn remote_delegate(s: Scope, input: contracts.OrchestratorMcpDelegateTaskInput, target: contracts.OrchestratorMcpTarget, environment_id: str) -> str needs { DelegationNeeds, RemoteNeeds } fails { Refused } {
+    links_must_be_on(s)?
+    let .Some(caller_thread) = s.thread else { fail refuse_with("thread_credential_required", "This tool acts as the calling T3 thread, so it needs an agent running inside T3 Code. This MCP client signed in from outside a thread.") }
+    let own: str = caller_thread.thread_id.clone()
+    let parent = match (try orch_model.Records.thread(own, [.Runs], orch_model.Filter { run_statuses: .Some(ACTIVE_RUNS) })) { .Ok(p) => p.clone(), .Err(_) => fail refuse_with("thread_not_found", "The calling thread was not found.") }
+    let inactive = refuse_with("parent_not_active", "Delegated tasks require an active run owned by this MCP provider session.")
+    let .Some(run) = latest_active_run(parent.runs) else { fail inactive }
+    let .Some(node) = run.root_node_id else { fail inactive }
+    if run.provider_instance_id.value != caller_thread.provider_instance_id { fail inactive }
+    // A worktree there would branch from a commit this checkout has and the other may not.
+    if input.isolation is .Some(.Worktree) { fail invalid_request("A task in a linked environment runs in that project's checkout; isolation \"worktree\" is not supported there. Omit isolation, or use t3_thread_launch with environmentId and a worktree workspaceStrategy.") }
+    // The provider and model inherit as they do for a task here. Another provider there has no model to
+    // inherit, so the caller names one.
+    let inherited = parent.thread.model_selection.clone()
+    let asked_instance: Option<str> = match target.provider_instance_id { .Some(i) => .Some(i.value.clone()), .None => .None }
+    let instance: str = match target.driver_kind {
+        .None => asked_instance ?? inherited.instance_id.value.clone()
+        .Some(d) => remote_instance(s, environment_id, d.value, asked_instance, inherited.instance_id.value)?
+    }
+    let same_instance = instance == inherited.instance_id.value
+    let model: str = match target.model { .Some(m) => m.clone(), .None => if same_instance { inherited.model.clone() } else { "" } }
+    if model.is_empty() { fail refuse_with("target_required", "Pass target.model from orchestrator_capabilities with this environmentId.") }
+    let options: Option<Vec<contracts.ProviderOptionSelection>> = match target.options {
+        .Some(.Array(picked)) => .Some(picked.clone())
+        .None => if !same_instance || model != inherited.model { .None } else if inherited.options.is_none() { .None } else {
+            // Only full access may pick an agent's own mode there, and the other side cannot see that this
+            // thread already runs in one. Below that the task starts in the agent's default.
+            let trusted = parent.thread.runtime_mode is .FullAccess && remote_link(environment_id) is .Some(l) && auth.access_name(l.access) == "full-access"
+            let held = options_in(inherited)
+            if trusted { .Some(held) } else {
+                let descriptors = provider_descriptors(find_provider(provider_snapshots(), instance))
+                .Some([o.clone() for o in held if !is_mode_pick(o, descriptors)])
+            }
+        }
+    }
+    // Modes asked for are checked against this thread. Omitted ones are left to the other side.
+    let modes: str = ""
+    if input.runtime_mode is .Some(m) && contracts.encode(m) != "\"inherit\"" {
+        let .Ok(asked) = try contracts.decode<contracts.RuntimeMode>(contracts.encode(m)) else { fail unavailable_now() }
+        match resolve_runtime_mode(parent.thread.runtime_mode, .Some(asked)) { .Ok(x) => modes.push(",\"runtimeMode\":\"${runtime_name(x)}\""), .Err(o) => fail Refused { outcome: o.clone() } }
+    }
+    if input.interaction_mode is .Some(m) && contracts.encode(m) != "\"inherit\"" {
+        let .Ok(asked) = try contracts.decode<contracts.ProviderInteractionMode>(contracts.encode(m)) else { fail unavailable_now() }
+        match resolve_interaction_mode(parent.thread.interaction_mode, .Some(asked)) { .Ok(x) => modes.push(",\"interactionMode\":\"${interaction_name(x)}\""), .Err(o) => fail Refused { outcome: o.clone() } }
+    }
+    let project_id = remote_project(s, environment_id, parent.thread.project_id.value, match target.project_id { .Some(p) => .Some(p.value.clone()), .None => .None })?
+    // One key for the launch there and the record here, so a retry finds both.
+    let key = request_key(input.client_request_id)
+    let prompt: str = task_prompt(input)
+    let title: str = first_line_title(input.title) ?? parent.thread.title.clone()
+    let picked: str = match options { .Some(o) => ",\"options\":[${std.text.join([contracts.encode(x) for x in o], ",")}]", .None => "" }
+    let launch: str = "{\"projectId\":${std.json.encode(project_id)},\"title\":${std.json.encode(title.clone())},\"modelSelection\":{\"instanceId\":${std.json.encode(instance)},\"model\":${std.json.encode(model)}$picked}$modes,\"message\":${std.json.encode(prompt.clone())},\"clientRequestId\":${std.json.encode("delegate:$own:$key")},\"delegatedFrom\":{\"environmentId\":${std.json.encode(s.environment_id.clone())},\"threadId\":${std.json.encode(own.clone())},\"title\":${std.json.encode(parent.thread.title.clone())}}}"
+    let launched = there(s, "t3_thread_launch", environment_id, launch)?
+    let child: str = word(launched, "threadId")
+    let label: str = match remote_link(environment_id) { .Some(l) => l.label.clone(), .None => environment_id.clone() }
+    let child_run: str = match member_of(launched, "runId").as_str() { .Some(r) => ",\"runId\":${std.json.encode(r.clone())}", .None => "" }
+    let remote: str = "{\"environmentId\":${std.json.encode(environment_id.clone())},\"threadId\":${std.json.encode(child.clone())},\"label\":${std.json.encode(label)},\"title\":${std.json.encode(title)}$child_run}"
+    let wake: str = if input.mode is .Some(.Wait) { "settled_only" } else { "always" }
+    let shown_title: str = match first_line_title(input.title) { .Some(t) => ",\"title\":${std.json.encode(t)}", .None => "" }
+    // The driver runs there; this side only labels the task with it.
+    let record: str = "{\"type\":\"delegated_task.remote.request\",\"commandId\":${std.json.encode("command:mcp:${url_word(s.request_namespace)}:remote-delegate:${url_word(key)}")},\"parentThreadId\":${std.json.encode(own.clone())},\"parentRunId\":${std.json.encode(run.id.value.clone())},\"parentNodeId\":${std.json.encode(node.value.clone())},\"task\":${std.json.encode(prompt)}$shown_title,\"driver\":\"remote\",\"modelSelection\":${std.json.encode(member_of(launched, "modelSelection"))},\"remoteChild\":$remote,\"completionWake\":\"$wake\"}"
+    let events = match (try dispatch_json(record)) {
+        .Ok(e) => e.clone()
+        .Err(_) => {
+            // Nothing here follows a thread the task was never recorded for, so stop it there.
+            let _ = try forward_tool(s, "t3_thread_interrupt", environment_id, remote_json("{\"threadId\":${std.json.encode(child)},\"stop\":true,\"clientRequestId\":${std.json.encode("stop:$child")}}"))
+            fail refuse_with("orchestration_error", "Unable to record the delegated task.")
+        }
+    }
+    let task_id: str = ""
+    for e in events { if task_id.is_empty() && e.event is .SubagentUpdated(x) { task_id = x.payload.id.value.clone() } }
+    // A replayed request recorded the task the first time.
+    if task_id.is_empty() {
+        let p = service_records(own, [.Subagents], orch_model.Filter {})?
+        for t in p.subagents { if t.remote_child is .Some(r) && r.thread_id.value == child { task_id = t.id.value.clone() } }
+    }
+    if task_id.is_empty() { fail refuse_with("orchestration_error", "The delegated task was not recorded.") }
+    follow_task(own, task_id)
+    task_id
+}
+
+priv fn url_word(s: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+priv fn is_mode_pick(o: contracts.ProviderOptionSelection, descriptors: Vec<contracts.ProviderOptionDescriptor>) -> bool {
+    if o.id == SESSION_MODE_OPTION { return true }
+    for d in descriptors {
+        let role = match d { .Select(x) => x.role is .Some(.Mode), .Boolean(b) => b.role }
+        if role && descriptor_id(d) == o.id { return true }
+    }
+    false
+}
+
+priv fn dispatch_json(json: str) -> Vec<contracts.OrchestrationV2StoredEvent> needs { orch_model.Orchestrator } fails { Refused } {
+    let .Ok(command) = try contracts.decode<contracts.OrchestrationV2ServerCommand>(std.bytes.of_str(json).view_of()) else { fail unavailable_now() }
+    match (try orch_model.Orchestrator.dispatch(command)) { .Ok(d) => d.events.clone(), .Err(e) => fail refuse_with("orchestration_error", e.message) }
+}
+
+/// A `t3_thread_send` there that started or queued a run on the thread of one of this thread's tasks
+/// that has its result is a new task, as a follow-up to a finished child here is. Its id goes on the
+/// answer; any other send is returned as it came.
+pub fn follow_up(s: Scope, environment_id: str, args: std.json.Value, sent: str) -> str needs { RemoteNeeds } {
+    let answer = remote_json(sent)
+    let delivery = word(answer, "delivery")
+    let .Some(t) = s.thread else { return sent.clone() }
+    if delivery != "started" && delivery != "queued" { return sent.clone() }
+    let own: str = t.thread_id.clone()
+    let read = try orch_model.Records.thread(own, [.Runs, .Subagents], orch_model.Filter {})
+    let .Ok(parent) = read else { return sent.clone() }
+    let child = word(answer, "threadId")
+    let finished: Option<contracts.OrchestrationV2Subagent> = .None
+    for x in parent.subagents {
+        if finished.is_none() && x.result.is_some() && x.remote_child is .Some(r) && r.environment_id.value == environment_id && r.thread_id.value == child { finished = .Some(x.clone()) }
+    }
+    let .Some(done) = finished else { return sent.clone() }
+    let .Some(model) = done.model else { return sent.clone() }
+    // Bound as a follow-up here is: a background caller's foreground run may have ended.
+    let owner: Option<contracts.OrchestrationV2Run> = match latest_active_run(parent.runs) { .Some(r) => .Some(r.clone()), .None => parent.runs.get_cloned(if parent.runs.is_empty() { 0 } else { parent.runs.len() - 1 }) }
+    let .Some(run) = owner else { return sent.clone() }
+    let .Some(node) = run.root_node_id else { return sent.clone() }
+    let .Some(previous) = done.remote_child else { return sent.clone() }
+    let title: str = match done.title { .Some(x) => ",\"title\":${std.json.encode(x.clone())}", .None => "" }
+    let child_run: str = match member_of(answer, "runId").as_str() { .Some(r) => ",\"runId\":${std.json.encode(r.clone())}", .None => "" }
+    let record: str = "{\"type\":\"delegated_task.remote.request\",\"commandId\":${std.json.encode("command:remote-followup:${url_word(own)}:${url_word(environment_id)}:${url_word(word(answer, "messageId"))}")},\"parentThreadId\":${std.json.encode(own.clone())},\"parentRunId\":${std.json.encode(run.id.value.clone())},\"parentNodeId\":${std.json.encode(node.value.clone())},\"task\":${std.json.encode(work_text(args, "message") ?? "")}$title,\"driver\":${std.json.encode(done.driver.value.clone())},\"modelSelection\":{\"instanceId\":${std.json.encode(done.provider_instance_id.value.clone())},\"model\":${std.json.encode(model.clone())}},\"remoteChild\":{\"environmentId\":${std.json.encode(environment_id.clone())},\"threadId\":${std.json.encode(child.clone())},\"label\":${std.json.encode(previous.label.clone())}$child_run},\"completionWake\":\"always\"}"
+    let recorded = try dispatch_json(record)
+    let .Ok(events) = recorded else { return sent.clone() }
+    let task_id: str = ""
+    for e in events { if task_id.is_empty() && e.event is .SubagentUpdated(x) { task_id = x.payload.id.value.clone() } }
+    if task_id.is_empty() || !sent.ends_with("}") { return sent.clone() }
+    follow_task(own, task_id)
+    // The answer's fields go in the schema's order, the task id before the status.
+    let at: u64 = sent.find(",\"status\":") ?? sent.len() - 1
+    "${sent[0..at]},\"taskId\":${std.json.encode(task_id)}${sent[at..sent.len()]}"
+}
+
+// ---- following ---------------------------------------------------------------------------------
+
+/// Follows the task on a thread of its own, at most once.
+pub fn follow_task(parent_id: str, task_id: str) needs { Followers, core.Spawner } {
+    if Followers.claim(task_id) { core.Spawner.start(FOLLOW_LOOP_NAME, "$parent_id\n$task_id") }
+}
+
+priv struct Followed {
+    thread: contracts.OrchestrationV2AppThread,
+    task: contracts.OrchestrationV2Subagent,
+}
+
+priv fn read_followed(parent_id: str, task_id: str) -> Option<Followed> needs { orch_model.Records } {
+    let read = try orch_model.Records.thread(parent_id, [.Subagents], orch_model.Filter {})
+    let .Ok(p) = read else { return .None }
+    for t in p.subagents { if t.id.value == task_id { return .Some(Followed { thread: p.thread.clone(), task: t.clone() }) } }
+    .None
+}
+
+/// How this environment reaches a task's thread there: as the parent thread, under one namespace per
+/// parent, so a stop sent again after a restart or a dropped route is recorded there once.
+priv fn follow_scope(thread: contracts.OrchestrationV2AppThread, remote: contracts.OrchestrationV2RemoteTaskChild) -> Scope needs { core.Identity } {
+    Scope {
+        environment_id: core.Identity.environment_id()
+        request_namespace: "remote-task:${thread.id.value}"
+        thread: .Some(ThreadCaller { thread_id: thread.id.value.clone(), provider_session_id: "remote-task:${remote.thread_id.value}", provider_instance_id: thread.provider_instance_id.value.clone(), subagent: false })
+        client: .None
+        background_wait: false
+        linked_environments: true
+        agent_feedback: "off"
+        workflows: false
+        forge: false
+    }
+}
+
+/// Stops the task's own thread there as its Stop button does, or only its run while that is queued
+/// behind others.
+priv fn stop_there(s: Scope, remote: contracts.OrchestrationV2RemoteTaskChild, key: str, reason: Option<str>) needs { LinkedNeeds } fails { peer.CallFailure } {
+    let child: str = remote.thread_id.value.clone()
+    let only: str = ""
+    if remote.run_id is .Some(run) {
+        let asked = try forward_call(s, "t3_thread_read", remote.environment_id.value, remote_json("{\"threadId\":${std.json.encode(child.clone())},\"limit\":1,\"runLimit\":50}"))
+        if asked is .Ok(text) {
+            for r in entries(remote_json(text), "recentRuns") { if word(r, "runId") == run.value && word(r, "status") == "queued" { only = run.value.clone() } }
+        }
+    }
+    let args: str = "{\"threadId\":${std.json.encode(child.clone())},\"clientRequestId\":${std.json.encode("$key:$child")}"
+    args.push(if only.is_empty() { ",\"stop\":true" } else { ",\"runId\":${std.json.encode(only)}" })
+    if reason is .Some(r) { args.push(",\"reason\":${std.json.encode(r)}") }
+    args.push("}")
+    let _ = forward_call(s, "t3_thread_interrupt", remote.environment_id.value, remote_json(args))?
+}
+
+priv struct Ending {
+    status: str,
+    result: str,
+    /// "ran-out", "stopped" or "" when something may be left to stop there.
+    stopped_there: str,
+    stop_count: Option<i64> = .None,
+    executed_model: Option<str> = .None,
+}
+
+/// Completes the task here. Each attempt is its own command, so a failed one never blocks the next; a
+/// report refused because the task already has its result is done.
+priv fn complete_task(parent_id: str, task_id: str, end: Ending) -> bool needs { orch_model.Records, orch_model.Orchestrator, std.sys.Random } {
+    let stopped: str = if end.stopped_there.is_empty() { "" } else { ",\"stoppedThere\":\"${end.stopped_there}\"" }
+    let count: str = match end.stop_count { .Some(n) => ",\"stopCount\":$n", .None => "" }
+    let ran: str = match end.executed_model { .Some(m) => ",\"executedModel\":${std.json.encode(m.clone())}", .None => "" }
+    let json: str = "{\"type\":\"delegated_task.remote.complete\",\"commandId\":${std.json.encode("command:remote-task-complete:$task_id:${core.uuid()}")},\"parentThreadId\":${std.json.encode(parent_id.clone())},\"taskId\":${std.json.encode(task_id.clone())},\"status\":\"${end.status}\",\"result\":${std.json.encode(end.result.clone())}$stopped$count$ran}"
+    if (try dispatch_json(json)).is_ok() { return true }
+    read_followed(parent_id, task_id) is .Some(f) && f.task.result.is_some()
+}
+
+priv fn terminal_status(status: str) -> str {
+    match status { "completed" => "completed", "failed" => "failed", "interrupted" => "interrupted", _ => "cancelled" }
+}
+
+priv fn is_terminal(status: str) -> bool {
+    status == "completed" || status == "failed" || status == "cancelled" || status == "interrupted" || status == "rolled_back"
+}
+
+priv struct LastReply { text: Option<str> = .None, executed_model: Option<str> = .None }
+
+/// The last reply `run_id` ("" for any) gave on the task's thread there, read whole however long it
+/// is. A failed run prefers its error over an earlier reply. Led by a note when its provider reported
+/// running another model than it asked for.
+priv fn last_reply(s: Scope, remote: contracts.OrchestrationV2RemoteTaskChild, run_id: str, failed: bool) -> LastReply needs { LinkedNeeds } fails { peer.CallFailure } {
+    let environment: str = remote.environment_id.value.clone()
+    let child: str = std.json.encode(remote.thread_id.value.clone())
+    let view: str = if failed { "activity" } else { "messages" }
+    let reply: std.json.Value = .Null
+    let error: std.json.Value = .Null
+    let run: std.json.Value = .Null
+    // Position 0 is the message that started the thread, which no run's reply can precede.
+    let after: u64 = 0
+    loop {
+        let page = remote_json(forward_call(s, "t3_thread_read", environment, remote_json("{\"threadId\":$child,\"view\":\"$view\",\"limit\":100,\"runLimit\":50,\"maxCharsPerItem\":20000,\"afterPosition\":$after}"))?)
+        if run.is_null() { for r in entries(page, "recentRuns") { if word(r, "runId") == run_id { run = r.clone() } } }
+        for item in entries(page, "items") {
+            if !run_id.is_empty() && word(item, "runId") != run_id { continue }
+            if word(item, "type") == "assistant_message" { reply = item.clone() }
+            if failed && word(item, "type") == "error" { error = item.clone() }
+        }
+        let .Some(next) = member_of(page, "nextPosition").as_u64() else { break }
+        if !flag_of(page, "hasMore") { break }
+        after = next
+    }
+    if !error.is_null() { reply = error }
+    let executed: Option<str> = match member_of(run, "executedModel").as_str() { .Some(m) => .Some(m.clone()), .None => .None }
+    if reply.is_null() { return LastReply { executed_model: executed } }
+    let text: str = word(reply, "text")
+    let more: Option<u64> = if flag_of(reply, "textTruncated") { member_of(reply, "nextTextOffset").as_u64() } else { .None }
+    while more is .Some(offset) {
+        let rest = remote_json(forward_call(s, "t3_thread_read", environment, remote_json("{\"threadId\":$child,\"itemId\":${std.json.encode(word(reply, "itemId"))},\"textOffset\":$offset,\"maxCharsPerItem\":20000}"))?)
+        let items = entries(rest, "items")
+        if items.is_empty() { break }
+        text.push(word(items[0], "text"))
+        more = if flag_of(items[0], "textTruncated") { member_of(items[0], "nextTextOffset").as_u64() } else { .None }
+    }
+    if executed is .Some(ran) && !run.is_null() && ran != word(run, "model") {
+        text = "Requested model ${word(run, "model")}; the provider reported running $ran.\n\n$text"
+    }
+    LastReply { text: .Some(text), executed_model: executed }
+}
+
+const NO_REPLY: str = "(The thread in the linked environment ended without a reply.)"
+
+/// Whether the task is done here after its run was reported ended there. A cancel or Stop that landed
+/// while the reply was read keeps its result and still owes a stop there.
+priv fn settled(parent_id: str, task_id: str) -> bool needs { orch_model.Records } {
+    read_followed(parent_id, task_id) is .Some(f) && f.task.remote_child is .Some(r) && r.stopped_there == .Some(true)
+}
+
+/// One wait on the task's thread there; true once nothing is left to follow.
+priv fn follow_once(parent_id: str, task_id: str) -> bool needs { RemoteNeeds } fails { peer.CallFailure } {
+    let .Some(found) = read_followed(parent_id, task_id) else { return true }
+    let task = found.task.clone()
+    let .Some(remote) = task.remote_child else { return true }
+    let s = follow_scope(found.thread, remote)
+    // Ended here, maybe while this follower backed off or before a restart: it still has to be stopped
+    // there. So does one its parent here was stopped after, for what followed there.
+    if task.result is .Some(result) {
+        let owed = remote.stopped_there == .Some(false) || ((task.status is .Cancelled || task.status is .Interrupted) && remote.stopped_there != .Some(true))
+        if !owed { return true }
+        let count: str = match remote.stop_count { .Some(n) => "stop-$n", .None => "stop" }
+        let key: str = match remote.run_id { .Some(r) => "$count:${r.value}", .None => count }
+        match (try stop_there(s, remote, key, .None)) {
+            .Ok(_) => {}
+            // Its thread there now runs above what this side may touch; no retry changes that.
+            .Err(e) => if e.code != "runtime_mode_escalation_denied" && e.code != "interaction_mode_escalation_denied" { fail e.clone() }
+        }
+        let status: str = terminal_status(contracts.encode(task.status).replace("\"", ""))
+        let _ = complete_task(parent_id, task_id, Ending { status, result: result.clone(), stopped_there: "stopped", stop_count: remote.stop_count })
+        return settled(parent_id, task_id)
+    }
+    let child: str = std.json.encode(remote.thread_id.value.clone())
+    let on_run: str = match remote.run_id { .Some(r) => ",\"runId\":${std.json.encode(r.value.clone())}", .None => "" }
+    let waited = remote_json(forward_call(s, "t3_thread_wait", remote.environment_id.value, remote_json("{\"threadId\":$child$on_run,\"timeoutMs\":$FOLLOW_WAIT_MS,\"untilDelegatedWorkSettled\":true}"))?)
+    if flag_of(waited, "timedOut") { return false }
+    // A task recorded without its run waits on the thread's latest; a thread there with none has
+    // nothing left to wait for.
+    let run_id: str = word(waited, "runId")
+    if run_id.is_empty() {
+        let reply = last_reply(s, remote, "", false)?
+        let status: str = if reply.text is .None { "failed" } else { "completed" }
+        let _ = complete_task(parent_id, task_id, Ending { status, result: reply.text.clone() ?? "The thread in the linked environment has no run to follow.", stopped_there: "ran-out" })
+        return settled(parent_id, task_id)
+    }
+    let status: str = word(waited, "status")
+    if !is_terminal(status) { return false }
+    // A later run's answer there may be another open follow-up's, or its restart. Then this task's
+    // answer is the run waited on.
+    let later = member_of(waited, "resultRun")
+    let result_id: str = word(later, "runId")
+    let shared = !later.is_null() && result_id != run_id && other_task_there(parent_id, task_id, remote)
+    let (answer_run, answer_status) = if !later.is_null() && !shared { (result_id, word(later, "status")) } else { (run_id, status) }
+    let reply = last_reply(s, remote, answer_run, answer_status == "failed")?
+    let _ = complete_task(parent_id, task_id, Ending { status: terminal_status(answer_status), result: reply.text.clone() ?? NO_REPLY, stopped_there: "ran-out", executed_model: reply.executed_model.clone() })
+    settled(parent_id, task_id)
+}
+
+priv fn other_task_there(parent_id: str, task_id: str, remote: contracts.OrchestrationV2RemoteTaskChild) -> bool needs { orch_model.Records } {
+    let read = try orch_model.Records.thread(parent_id, [.Subagents], orch_model.Filter {})
+    let .Ok(p) = read else { return false }
+    let recorded: Option<i64> = .None
+    for t in p.subagents { if t.id.value == task_id && t.started_at is .Some(at) { recorded = .Some(at.epoch_ms) } }
+    for other in p.subagents {
+        if other.id.value == task_id { continue }
+        if !(other.remote_child is .Some(r) && r.environment_id == remote.environment_id && r.thread_id == remote.thread_id) { continue }
+        // One that settled before this was recorded ran before it there.
+        if recorded is .None || other.completed_at is .None { return true }
+        if other.completed_at is .Some(done) && recorded is .Some(mine) && done.epoch_ms > mine { return true }
+    }
+    false
+}
+
+/// Refusals that following again cannot change: the link was revoked, expired or forgotten, or the
+/// thread or run there is gone. Anything else is worth retrying.
+priv fn final_reason(parent_id: str, task_id: str, f: peer.CallFailure) -> Option<str> needs { orch_model.Records, peer.Links } {
+    if f.code == "capability_denied" || f.code == "thread_not_found" || f.code == "run_not_found" { return .Some(f.message.clone()) }
+    if f.code != "invalid_request" { return .None }
+    let .Some(found) = read_followed(parent_id, task_id) else { return .None }
+    let .Some(remote) = found.task.remote_child else { return .Some(f.message.clone()) }
+    match (try peer.Links.get(remote.environment_id.value)) { .Ok(.None) => .Some(f.message.clone()), _ => .None }
+}
+
+/// Waits for the task's run there to end and completes the task here, or stops it there if it ended
+/// here first.
+priv fn follow(parent_id: str, task_id: str) needs { RemoteNeeds } {
+    let pause: u64 = 2_000
+    while !std.tasks.scope_cancelled() && !core.Spawner.stopping() {
+        match (try follow_once(parent_id, task_id)) {
+            .Ok(done) => {
+                if done { return }
+                pause = 2_000
+                continue
+            }
+            .Err(e) => {
+                if final_reason(parent_id, task_id, e) is .Some(why) {
+                    // Gone there, or no link to reach it by: nothing left to stop there.
+                    let count: Option<i64> = match read_followed(parent_id, task_id) { .Some(f) => match f.task.remote_child { .Some(r) => match r.stop_count { .Some(n) => .Some(n), .None => .None }, .None => .None }, .None => .None }
+                    let _ = complete_task(parent_id, task_id, Ending { status: "failed", result: why, stopped_there: "stopped", stop_count: count })
+                    return
+                }
+            }
+        }
+        let slept: u64 = 0
+        while slept < pause && !std.tasks.scope_cancelled() && !core.Spawner.stopping() {
+            std.sys.Clock.sleep(std.time.millis(100))
+            slept += 100
+        }
+        pause = std.num.min(pause * 2, FOLLOW_MAX_BACKOFF_MS)
+    }
+}
+
+/// Stops the task's thread there, then completes it here as cancelled. A task that already has its
+/// result keeps it; its thread there is still stopped.
+pub fn remote_cancel(s: Scope, task: contracts.OrchestrationV2Subagent, client_request_id: Option<str>, reason: Option<str>) -> Outcome needs { RemoteNeeds } fails { Refused } {
+    let task_id: str = task.id.value.clone()
+    let parent_id: str = task.thread_id.value.clone()
+    let .Some(found) = read_followed(parent_id, task_id) else { fail refuse_with("task_not_found", "Delegated task $task_id is not remote.") }
+    let .Some(remote) = found.task.remote_child else { fail refuse_with("task_not_found", "Delegated task $task_id is not remote.") }
+    let from = follow_scope(found.thread, remote)
+    // A later cancel stops what started there since; a retry of this one, nothing new.
+    let key: str = "cancel:${url_word(s.request_namespace)}:${request_key(client_request_id)}"
+    let count: Option<i64> = remote.stop_count
+    if found.task.result is .Some(result) {
+        let status: str = terminal_status(contracts.encode(found.task.status).replace("\"", ""))
+        // Best effort: the result stands whether or not the stop gets there.
+        if (try stop_there(from, remote, key, reason)).is_ok() {
+            let _ = complete_task(parent_id, task_id, Ending { status: status.clone(), result: result.clone(), stopped_there: "stopped", stop_count: count })
+        }
+        return .Value { json: "{\"taskId\":${std.json.encode(task_id)},\"status\":\"$status\"}" }
+    }
+    // A link that is gone or a machine that is down still cancels the task here; its follower keeps
+    // trying to stop it there.
+    let unstopped: Option<str> = match (try stop_there(from, remote, key, reason)) { .Ok(_) => .None, .Err(e) => .Some(e.message.clone()) }
+    let cancelled: str = match reason { .Some(r) => "Cancelled: $r", .None => "Cancelled." }
+    let result: str = match unstopped { .Some(why) => "$cancelled It could not be stopped in ${remote.label} and may still run there: $why", .None => cancelled }
+    if !complete_task(parent_id, task_id, Ending { status: "cancelled", result, stopped_there: if unstopped is .None { "stopped" } else { "" }, stop_count: count }) {
+        fail refuse_with("orchestration_error", "Unable to record the cancellation.")
+    }
+    follow_task(parent_id, task_id)
+    .Value { json: "{\"taskId\":${std.json.encode(task_id)},\"status\":\"cancel_requested\"}" }
+}
+
+/// The status of the task's run there, "" when it cannot be read: an unreachable machine reads as no
+/// news.
+pub fn remote_run_status(task: contracts.OrchestrationV2Subagent) -> str needs { LinkedNeeds, core.Identity } {
+    let .Some(remote) = task.remote_child else { return "" }
+    let .Some(run) = remote.run_id else { return "" }
+    let read = try orch_model.Records.find_thread(task.thread_id.value)
+    let .Ok(.Some(thread)) = read else { return "" }
+    let asked = try forward_call(follow_scope(thread, remote), "t3_thread_read", remote.environment_id.value, remote_json("{\"threadId\":${std.json.encode(remote.thread_id.value.clone())},\"limit\":1,\"runLimit\":50}"))
+    let .Ok(text) = asked else { return "" }
+    for r in entries(remote_json(text), "recentRuns") { if word(r, "runId") == run.value { return word(r, "status") } }
+    ""
+}
+
+// ---- after a restart or a stop -------------------------------------------------------------------
+
+priv fn open_tasks(mut d: db.Db) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = db.query(mut d, "SELECT thread_id, subagent_id FROM orchestration_v2_projection_subagents WHERE origin = 'app_owned' AND child_thread_id IS NULL AND json_type(payload_json, '$$.remoteChild') = 'object' AND (json_extract(payload_json, '$$.result') IS NULL OR json_extract(payload_json, '$$.remoteChild.stoppedThere') = 0)", [])?
+    [(rows.text(i, 0), rows.text(i, 1)) for i in 0..rows.len()]
+}
+
+/// Starts a follower for every task that needs one: after a restart, and for a Stop here that owes a
+/// thread there a stop.
+pub layer Remote.Loops: core.Loops needs { core.Loops, RemoteNeeds } {
+    fn list(mut out: Vec<core.Loop>) {
+        out.push(core.Loop { name: FOLLOW_SCAN_LOOP, every_ms: 2_000, first_ms: 1_000 })
+        out.push(core.Loop { name: FOLLOW_LOOP_NAME, on_demand: true })
+        core.Loops.list(mut out)
+    }
+    fn run(name: str, arg: str) {
+        match name {
+            "mcp.follow-scan" => {
+                let read = try store.read { mut d => open_tasks(mut d)? }
+                if read is .Ok(open) { for t in open { follow_task(t.0, t.1) } }
+            }
+            "mcp.follow" => {
+                let parts = arg.split("\n")
+                if parts.len() == 2 {
+                    follow(parts[0], parts[1])
+                    Followers.release(parts[1])
+                }
+            }
+            _ => core.Loops.run(name, arg)
+        }
+    }
+}

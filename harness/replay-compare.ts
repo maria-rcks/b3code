@@ -1,11 +1,13 @@
 // Every Replay (dev) scenario on both servers, followed through `subscribeThread`, then the turn items
 // and entities they projected compared value by value.
 //   harness/run.sh <vm> 'T3_BLOOD=<binary> node replay-compare.ts'
+// REUSE_TS=1 keeps an earlier TypeScript recording of the same scenarios.
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 
 const record = (name: string) => {
   const out = `/tmp/replay-${name}.json`;
+  if (name === "ts-src" && process.env.REUSE_TS && fs.existsSync(out)) return JSON.parse(fs.readFileSync(out, "utf8"));
   execFileSync(process.execPath, ["replay-golden.ts", name, out], { stdio: ["ignore", "inherit", "inherit"] });
   return JSON.parse(fs.readFileSync(out, "utf8"));
 };
