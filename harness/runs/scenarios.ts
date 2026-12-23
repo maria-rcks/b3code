@@ -241,6 +241,31 @@ const scenarios: Record<string, (w: World) => Promise<string>> = {
     if (ms > 9_000) throw new Error(`it took ${ms} ms to stop`);
     return w.afterRestart(t, a);
   },
+  /** SIGTERM with a socket open, a turn running and a shell with a background job. */
+  async stop(w) {
+    const t = await w.thread();
+    await w.send(t, "[[slow:200:50]]");
+    await w.streaming(t, "para3");
+    const at = { threadId: t, terminalId: "term-1" };
+    await w.rpc.call("terminal.open", { ...at, cwd: w.server.project, cols: 80, rows: 24 });
+    await w.rpc.call("terminal.write", { ...at, data: "sleep 4711 & sleep 4712\r" });
+    const line = (pid: number) => { try { return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replaceAll("\0", " ").trim(); } catch { return ""; } };
+    const born = (pid: number) => { try { return fs.readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").at(-1)!.split(" ")[19]; } catch { return ""; } };
+    await w.until("the shell's jobs run", () => descendants(w.server.pid).filter((p) => /sleep 471/.test(line(p))).length === 2);
+    const kids = descendants(w.server.pid).map((pid) => ({ pid, line: line(pid).slice(0, 80), born: born(pid) }));
+    const alive = (pid: number) => fs.existsSync(`/proc/${pid}`) && !/\) Z /.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8"));
+    const from = Date.now();
+    process.kill(w.server.pid, "SIGTERM");
+    // The desktop app sends SIGKILL after five seconds (launcherWatch.ts).
+    while (alive(w.server.pid) && Date.now() - from < 20_000) await sleep(10);
+    const ms = Date.now() - from;
+    if (alive(w.server.pid)) throw new Error("it still runs 20 s after SIGTERM");
+    await sleep(300);
+    const left = kids.filter((k) => alive(k.pid) && born(k.pid) === k.born);
+    if (left.length > 0) throw new Error(`stopped in ${ms} ms, but left ${JSON.stringify(left)}`);
+    if (ms > 5_000) throw new Error(`it took ${ms} ms to stop`);
+    return `stopped in ${ms} ms, ${kids.length} children gone`;
+  },
   async restartQueued(w) {
     const t = await w.thread();
     const a = await w.send(t, "[[slow:100:50]]");
