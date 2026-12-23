@@ -176,7 +176,7 @@ clock compared as they are, and ran live against Muse Code 1.5.4 (`pkg/provider_
 contract round trip is `providerThread.contextUsage.updatedAt`: the TypeScript adapter sets it, the schema drops it. Missing:
 
 - **A conversation through the whole server is not proven.** `Muse.Adapters` is in the `Sessions` chain (pkg/server/runs.blood) and
-  the server builds and boots with it, but `orchestration.dispatchCommand` is not ported yet, so no message can reach it. The live
+  the server builds and boots with it, and `orchestration.dispatchCommand` is in, but nobody has sent it a message that way yet. The live
   check drives `Adapters.run` through a `SessionHost` of its own.
 - **T3's MCP tools.** The adapter passes `{ endpoint, authorizationHeader }` on to Muse, but `Host.Server.mcp_session` answers null:
   `orch_model.OpenSession` does not carry the credentials orch_run will issue.
@@ -766,3 +766,7 @@ made-up credentials, the TypeScript token helper and `proper-lockfile`. No real 
 ## orch_core: effect worker
 - `delegated-tasks.stop` has no 30 s bound: a handler is a thread, and Blood cannot end one from outside. A stop that hangs keeps its thread's lane until it returns. It would take a deadline inside the handler.
 - The claim counters and queue-wait histogram (`orchestrationEffectClaimsTotal`, `orchestrationEffectQueueWait`) are not recorded.
+
+## orch_threads: orchestration.dispatchCommand
+- Client command analytics (`recordClientCommandAnalytics`) are not recorded.
+- When claiming a file fails on a file system error, TypeScript shows the innermost system error; this server shows "Attachment 'x' cannot be sent: ...".
