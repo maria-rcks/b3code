@@ -236,3 +236,18 @@ method is registered for any of it, so clients get the "not available" defect:
 - **Linux and macOS only.** Windows rules (`.cmd` refusal, `PATHEXT`, `%TEMP%`, npm's flat prefix) are not ported; the Blood server has no Windows build.
 - **musl.** The machine counts as glibc when its loader exists, because this binary needs it. The TypeScript server asks Node.
 - **Managed policy.** `server.prepareAcpRegistryAgent` does not check whether an administrator disallows the driver: `policy` is not ported.
+
+## device
+
+- **No simulators or emulators.** The whole host layer (`LocalDeviceHost`, `SshDeviceHost`, `EasDeviceHost`,
+  `SimlockDeviceHost`, `DeviceService`, `DeviceHubOperations`, `DeviceActions`, the agent-device shim and toolchain,
+  about 9,000 lines) is not ported. The state says support is off with no available platform, turning it on answers
+  `DeviceHostUnavailableError`, and `testHost`, `easAccount` and `simlockIdentity` fail saying so.
+- **Device hub proxy** (`/api/device-hub/*`, HTTP and WebSocket) is not registered: there is no hub to proxy to.
+
+## html_render
+
+- `html_render` and `html_preview` are not ported; the MCP server answers that it does not run them. `publish` needs the
+  bootstrap injection (`shared/htmlRender`), local image inlining and `recordHtmlRender`; `preview` and page height
+  measurement need headless Chrome.
+- The preview theme is kept (`html_render.Themes.current`) for that port; nothing reads it yet.
