@@ -71,13 +71,18 @@ for (const name of process.argv.slice(2)) {
   reset();
   await measure("full status, clean", "vcs.refreshStatus", { cwd: repo });
   await measure("list refs", "vcs.listRefs", { cwd: repo });
-  // What watching costs when nothing happens.
+  // What watching costs when nothing happens, against the same server before it watched.
+  await new Promise((r) => setTimeout(r, 3000));
+  const quiet = sample(server.pid);
+  await new Promise((r) => setTimeout(r, 30_000));
+  const quieted = sample(server.pid);
+  out["idle without a subscriber, 30 s"] = `server ${quieted.cpuMs - quiet.cpuMs} ms CPU`;
   await rpc.subscribe("subscribeVcsStatus", { cwd: repo }, () => true);
   await new Promise((r) => setTimeout(r, 3000));
   const before = sample(server.pid);
-  await new Promise((r) => setTimeout(r, 10_000));
+  await new Promise((r) => setTimeout(r, 30_000));
   const after = sample(server.pid);
-  out["idle with one status subscriber, 10 s"] = `server ${after.cpuMs - before.cpuMs} ms CPU, git ${after.childCpuMs - before.childCpuMs} ms CPU, RSS ${after.rssMB.toFixed(0)} MB`;
+  out["idle with one status subscriber, 30 s"] = `server ${after.cpuMs - before.cpuMs} ms CPU, git ${after.childCpuMs - before.childCpuMs} ms CPU, RSS ${after.rssMB.toFixed(0)} MB`;
   await server.stop();
   removeRoot(server);
 }
