@@ -1,17 +1,155 @@
-/// The commands on a thread's queue. Starting the next run is start_queued.blood's.
+/// The commands on a thread's queue: resume it, send one message now, reorder, cancel and edit. Starting
+/// the next run is decide_queue_start.blood's; promoting a message to a steer is decide_queue_promote.blood's.
 ///
-/// Covers [[decide_queue]], [[cancel_queued_run]].
+/// Covers [[decide_queue]], [[cancel_queued_run]], [[instance_disabled]].
 namespace orch_core
 
 priv fn decide_queue(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2ServerCommand) needs { Decides } fails { Refusal, db.SqlError } {
     match c {
         .PreparedRunRelease(_) | .PreparedRunProgress(_) | .PreparedRunFail(_) | .PreparedRunRetry(_) => decide_prepared(mut d, mut p, c)?
+        .QueuedMessagePromoteToSteer(x) => promote_to_steer(mut d, mut p, x)?
+        .QueueResume(x) => resume_queue(mut d, mut p, x.thread_id.value, .None)?
+        .QueuedRunStart(x) => resume_queue(mut d, mut p, x.thread_id.value, .Some(x.run_id.value.clone()))?
+        .QueuedRunReorder(x) => reorder_queue(mut d, mut p, x)?
+        .QueuedRunCancel(x) => cancel_queued_run(mut d, mut p, x.thread_id.value, x.run_id.value, false)?
+        .QueuedRunEdit(x) => edit_queued(mut d, mut p, x)?
         _ => fail unported(p)
     }
 }
-priv fn requeue_unread_steers(mut _d: db.Db, mut _p: Plan, _thread_id: str) needs { Decides } fails { Refusal, db.SqlError } {}
-priv fn start_next_queued(mut _d: db.Db, mut _p: Plan, _x: StartNext) needs { Decides } fails { Refusal, db.SqlError } {}
+
+/// `instanceDisabledForProject`: the project's switch, else the machine's for an instance its settings
+/// name. An instance without settings is not turned off.
+pub fn instance_disabled(project_id: str, instance_id: str) -> bool needs { orch_model.Instances, orch_model.DecisionSettings } {
+    let own = orch_model.DecisionSettings.setting("projectSettingsOverrides")
+    for key in [project_id.clone(), "providerInstances", instance_id.clone(), "enabled"] { own = match own { .Some(json) => json_member(json, key), .None => .None } }
+    match own { .Some("true") => return false, .Some("false") => return true, _ => {} }
+    let .Some(all) = orch_model.DecisionSettings.setting("providerInstances") else { return false }
+    if json_member(all, instance_id).is_none() { return false }
+    match orch_model.Instances.get(instance_id) { .Some(i) => !i.enabled, .None => true }
+}
+
+/// Lets the queue run again; `selected` is the message to send first. Starting it is a step of its own.
+priv fn resume_queue(mut d: db.Db, mut p: Plan, id: str, selected: Option<str>) needs { Decides } fails { Refusal, db.SqlError } {
+    let all = thread_records(mut d, p, id, [.Runs], orch_model.Filter { run_statuses: .Some(["queued", "preparing", "starting", "running", "waiting"]), include_latest_executed_run: true })?
+    if all.thread.archived_at.is_some() || all.thread.deleted_at.is_some() { fail p.refuse("Thread $id is not active.") }
+    let queued: Vec<contracts.OrchestrationV2Run> = [r.clone() for r in all.runs if r.status is .Queued]
+    let sent: Vec<str> = [r.user_message_id.value.clone() for r in queued]
+    all.messages = thread_records(mut d, p, id, [.Messages], orch_model.Filter { message_ids: .Some(sent), message_roles: .Some(["user"]) })?.messages.clone()
+    let next: Option<contracts.OrchestrationV2Run> = delivery_order(all.runs, all.messages).get_cloned(0)
+    if selected is .Some(want) {
+        next = find_run(queued, want)
+        let by_hand: bool = false
+        if next is .Some(r) && find_message(all.messages, r.user_message_id.value) is .Some(m) { by_hand = !is_automatic_message(m) }
+        if !by_hand || all.runs.any({ r => is_active_run(r) }) { fail p.refuse("A queued user message can only be sent now while the thread is stopped.") }
+    }
+    let instance: str = match next { .Some(r) => queued_selection(all.thread, all.messages, r).instance_id.value.clone(), .None => all.thread.provider_instance_id.value.clone() }
+    // A start by hand only honors a usage limit on the latest executed run.
+    if latest_executed_run(all.runs) is .Some(last) && last.status is .Failed && last.provider_instance_id.value == instance {
+        let failure = thread_records(mut d, p, id, [.TurnItems, .ProviderSessions], orch_model.Filter { turn_item_types: .Some(["error"]), turn_item_statuses: .Some(["failed"]), turn_item_run_id: .Some(last.id.value.clone()) })?
+        failure.runs = all.runs.clone()
+        if usage_limit_holds_queue(failure, instance, .None) { fail p.refuse("Continue the limited thread before resuming its queue.") }
+    }
+    if selected.is_some() && instance_disabled(all.thread.project_id.value, instance) { fail p.refuse("Provider instance $instance is disabled for this project. Choose another provider or enable it before sending this message.") }
+    // A later run can finish while an older worktree setup still blocks the queue.
+    if all.thread.worktree_path.is_none() {
+        let ended = thread_records(mut d, p, id, [.Runs], orch_model.Filter { run_statuses: .Some(["failed", "interrupted"]) })?
+        if worktree_setup_pending(ended.thread, ended.runs) { fail p.refuse("Retry worktree setup or choose a workspace before resuming the queue.") }
+    }
+    let at = p.now
+    for r in queued { p.run_updated(queue_scope(r, at), contracts.OrchestrationV2Run { queue_held: .Some(false), ..r.clone() }) }
+    if queued.is_empty() { p.thread_changed(Scope { thread_id: all.thread.id.clone(), occurred_at: at }, .ThreadMetadataUpdated, all.thread) }
+}
+
+/// A completion or a notice: nobody typed it, so nobody moves, edits or promotes it.
+priv fn is_automatic_message(m: contracts.OrchestrationV2ConversationMessage) -> bool { m.delegated_completion.is_some() || m.notification.is_some() }
+
+priv fn reorder_queue(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandQueuedRunReorder) needs { Decides } fails { Refusal, db.SqlError } {
+    let all = thread_records(mut d, p, c.thread_id.value, [.Runs, .Messages], orch_model.Filter { message_roles: .Some(["user"]) })?
+    let queued = delivery_order(all.runs, all.messages)
+    let .Some(moving) = find_run(queued, c.run_id.value) else { fail p.refuse("Run ${c.run_id.value} is not queued.") }
+    if find_message(all.messages, moving.user_message_id.value) is .Some(m) && is_automatic_message(m) { fail p.refuse("Automatic completion deliveries cannot be reordered.") }
+    let order: Vec<contracts.OrchestrationV2Run> = [r.clone() for r in queued if is_completion_run(all.messages, r)]
+    if c.before_run_id is .Some(b) && find_run(order, b.value).is_some() { fail p.refuse("Queued messages cannot be reordered ahead of automatic completion delivery.") }
+    let placed: bool = false
+    for r in queued {
+        if r.id == moving.id || is_completion_run(all.messages, r) { continue }
+        if c.before_run_id == .Some(r.id.clone()) {
+            order.push(moving.clone())
+            placed = true
+        }
+        order.push(r.clone())
+    }
+    if !placed {
+        if c.before_run_id is .Some(b) { fail p.refuse("Queue target ${b.value} is not queued.") }
+        order.push(moving.clone())
+    }
+    let at = p.now
+    for i in 0..order.len() {
+        let place = i.to_i64() + 1
+        if order[i].queue_position != .Some(.Some(place)) { p.run_updated(run_scope(order[i], at), contracts.OrchestrationV2Run { queue_position: .Some(.Some(place)), ..order[i].clone() }) }
+    }
+}
 
 /// `dispatchQueuedRunCancel`. Settling a thread cancels its automatic wakes with it; `cohort` is its
-/// `"cohort"` argument.
-priv fn cancel_queued_run(mut _d: db.Db, mut p: Plan, _thread_id: str, _run_id: str, _cohort: bool) needs { Decides } fails { Refusal, db.SqlError } { fail unported(p) }
+/// `"cohort"` argument: the wake's siblings go too, so a late result cannot unsettle the thread.
+priv fn cancel_queued_run(mut d: db.Db, mut p: Plan, thread_id: str, run_id: str, cohort: bool) needs { Decides } fails { Refusal, db.SqlError } {
+    let all = thread_records(mut d, p, thread_id, [.Runs, .Messages, .Nodes, .Attempts, .Subagents], orch_model.Filter { message_roles: .Some(["user"]), message_run_ids: .Some([run_id.clone()]), omit_settled_leaf_nodes: true })?
+    let .Some(run) = find_run(all.runs, run_id) else { fail p.refuse("Run $run_id is not queued.") }
+    if !(run.status is .Queued) { fail p.refuse("Run $run_id is not queued.") }
+    let message = find_message(all.messages, run.user_message_id.value)
+    if message is .Some(m) && m.delegated_completion is .Some(done) {
+        let ids: Vec<str> = [t.value.clone() for t in done.task_ids]
+        dispose_cohort(mut p, all, Disposal { parent_run_id: done.parent_run_id.value.clone(), disposition: .Disposed, cancel_queued_delivery: false, interrupted_wake_task_ids: if cohort { .None } else { .Some(ids) } })
+    }
+    cancel_queued_events(mut p, all, run)
+    // The guest sees that their message was dropped rather than waits for an answer.
+    if message is .Some(m) && m.context is .Some(x) && x.guest is .Some(guest) && guest_model.after_cancelled_send(all.thread, guest, p.now.epoch_ms) is .Some(thread) {
+        let at = p.now
+        p.thread_changed(Scope { thread_id: thread.id.clone(), provider_instance_id: .Some(thread.provider_instance_id.clone()), occurred_at: at }, .ThreadGuestShareUpdated, thread)
+    }
+}
+
+priv fn attachment_id_of(a: contracts.ChatAttachment) -> str { match a { .Image(x) => x.id.clone(), .File(x) => x.id.clone(), .ChatUnknownAttachment(x) => x.id.clone() } }
+
+priv fn edit_queued(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandQueuedRunEdit) needs { Decides } fails { Refusal, db.SqlError } {
+    if contracts.trim_js(c.text).is_empty() { fail p.refuse("Queued run ${c.run_id.value} cannot be edited to an empty message.") }
+    let all = thread_records(mut d, p, c.thread_id.value, [.Runs, .Messages, .TurnItems], orch_model.Filter { turn_item_types: .Some(["user_message"]), message_roles: .Some(["user"]) })?
+    let .Some(run) = find_run(all.runs, c.run_id.value) else { fail p.refuse("Run ${c.run_id.value} is not queued.") }
+    if !(run.status is .Queued) { fail p.refuse("Run ${c.run_id.value} is not queued.") }
+    let .Some(message) = find_message(all.messages, run.user_message_id.value) else { fail p.refuse("Queued run ${run.id.value} has no user message.") }
+    if is_automatic_message(message) { fail p.refuse("Automatic completion deliveries cannot be edited.") }
+    // What the agent reads and what is shown of a guest's message must stay the guest's words.
+    if message.context is .Some(x) && x.guest.is_some() { fail p.refuse("A guest's message cannot be edited. Cancel it instead.") }
+    let selection = c.model_selection ?? queued_selection(all.thread, all.messages, run)
+    let attachments = c.attachments ?? message.attachments
+    ensure_goal_supported(p, c.text, attachments.len(), selection.instance_id.value)?
+    // The schema was checked when the message was sent; only the new text can no longer be asked for one.
+    if run.output_schema.is_some() && (is_maintenance(c.text, attachments.len()) || parse_goal(c.text, attachments.len()).is_some()) { fail p.refuse("A command cannot be asked for a result. Ask for it in a message.") }
+
+    let at = p.now
+    let edited = run.clone()
+    if c.model_selection is .Some(s) {
+        edited.model_selection = s.clone()
+        edited.provider_instance_id = s.instance_id.clone()
+    }
+    let unparks = run.steer_when_ready_run_id.is_some() && (is_slash_command(c.text, attachments.len()) || may_not_park_steer(p))
+    if unparks { edited.steer_when_ready_run_id = .None }
+    if c.model_selection.is_some() || unparks { p.run_updated(run_scope(edited, at), edited) }
+    // A client cannot claim a guest wrote something.
+    let context: Option<contracts.OrchestrationMessageContext> = match c.context { .Some(x) => .Some(contracts.OrchestrationMessageContext { guest: .None, ..x.clone() }), .None => message.context.clone() }
+    p.message_updated(run_scope(run, at), contracts.OrchestrationV2ConversationMessage {
+        follows_thread_selection: message.follows_thread_selection && c.model_selection.is_none(), text: c.text.clone(), attachments: attachments.clone(), context: context.clone(), updated_at: at, ..message.clone()
+    })
+    for x in all.turn_items {
+        let .UserMessage(item) = x else { continue }
+        if item.message_id != message.id { continue }
+        let shown: Option<contracts.OrchestrationMessageContext> = if c.context.is_some() { context.clone() } else { item.context.clone() }
+        p.turn_item_updated(run_scope(run, at), .UserMessage(contracts.OrchestrationV2TurnItemUserMessage { text: c.text.clone(), attachments: if c.attachments is .Some(a) { a.clone() } else { item.attachments.clone() }, context: shown, updated_at: at, ..item.clone() }))
+        break
+    }
+    // Deleting a thread only cleans up files the thread still references.
+    let kept: Vec<str> = [attachment_id_of(a) for a in attachments]
+    let dropped: Vec<str> = []
+    for a in message.attachments { if !kept.contains(attachment_id_of(a)) { dropped.push(attachment_id_of(a)) } }
+    if !dropped.is_empty() { p.own_effect("attachment.cleanup", c.thread_id.value, .AttachmentCleanup(contracts.OrchestrationEffectRequestV2AttachmentCleanup { attachment_ids: dropped, skip_referenced: .Some(true) })) }
+}

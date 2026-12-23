@@ -1,0 +1,365 @@
+/// Starts the next queued run once nothing runs on the thread (`startNextQueuedRunOnce`). First the wakes
+/// that became pointless while they waited leave the queue. Then the next run starts, the queue is held
+/// for a person, or it waits without a hold. A start that fails for good fails its run, so the messages
+/// behind it are not stuck. One pass is one plan.
+///
+/// Covers [[start_next_queued]], [[resume_queued_runs]].
+namespace orch_core
+
+const START_STEP: str = "command:system:start-queued:"
+
+/// Its owner checked the thread; most events that end here have nothing to start.
+priv fn can_start_queued(mut d: db.Db, thread_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    !db.query(mut d, "SELECT 1 FROM orchestration_v2_projection_threads AS thread WHERE thread.thread_id = ?1 AND thread.archived_at IS NULL AND thread.deleted_at IS NULL AND EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND status = 'queued' AND json_extract(payload_json, '$$.queueHeld') IS NOT 1) AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND status IN ('preparing', 'starting', 'running', 'waiting'))", [db.text(thread_id)])?.is_empty()
+}
+
+priv fn start_next_queued(mut d: db.Db, mut p: Plan, x: StartNext) needs { Decides } fails { Refusal, db.SqlError } {
+    if !can_start_queued(mut d, x.thread_id)? { return }
+    let recent = orch_model.RecentRuns { omit_older_completed_runs: true }
+    for id in [x.failed_run_id.clone(), x.ended_run_id.clone(), x.queued_run_id.clone()] { if id is .Some(r) { recent.keep_run_ids.push(r.clone()) } }
+    let all = command_projection(mut d, p, x.thread_id, .Some(recent.clone()))?
+    // A thread waiting to move, moving or moved starts nothing more here.
+    if all.thread.archived_at.is_some() || all.thread.deleted_at.is_some() || all.thread.handoff is .Some(.Pending(_)) | .Some(.Departing(_)) | .Some(.Departed(_)) || all.runs.any({ r => is_active_run(r) }) { return }
+
+    for r in all.runs {
+        if !(r.status is .Queued) { continue }
+        let .Some(m) = find_message(all.messages, r.user_message_id.value) else { continue }
+        // A child thread that cannot be read must not fail the parent's unrelated next run.
+        if asks_nothing(mut d, p, all, m)? { cancel_queued_events(mut p, all, r) }
+    }
+    if !p.events.is_empty() { all = command_projection(mut d, p, x.thread_id, .Some(recent.clone()))? }
+
+    let next: Option<contracts.OrchestrationV2Run> = match x.queued_run_id {
+        .Some(id) => match find_run(all.runs, id) { .Some(r) => if r.status is .Queued { .Some(r) } else { .None }, .None => .None }
+        .None => next_queued(all.runs, all.messages)
+    }
+    while next is .Some(r) && is_stale_watch_wake(all, r) {
+        cancel_queued_events(mut p, all, r)
+        all = command_projection(mut d, p, x.thread_id, .Some(recent.clone()))?
+        next = next_queued(all.runs, all.messages)
+    }
+    let .Some(run) = next else { return }
+    // A wake that outlived some of its pull requests tells only the current ones.
+    if current_watch_wake(all, run) is .Some(wake) {
+        let now = p.now
+        p.message_updated(run_scope(run, now), contracts.OrchestrationV2ConversationMessage { updated_at: now, ..wake.clone() })
+        all = command_projection(mut d, p, x.thread_id, .Some(recent))?
+    }
+    // What is decided so far stands even when the start fails.
+    let events = p.events.len()
+    match (try start_run(mut d, mut p, x, all, run)) {
+        .Ok(_) => {}
+        .Err(.Database(e)) => fail e.clone()
+        .Err(.Refused(r)) => {
+            p.events.truncate(events)
+            p.effects.clear()
+            p.after.clear()
+            fail_queued_start(mut d, mut p, x, r)?
+        }
+    }
+}
+
+/// A wake for a question that was answered meanwhile. Unknown counts as no.
+priv fn asks_nothing(mut d: db.Db, p: Plan, all: contracts.OrchestrationV2ThreadProjection, m: contracts.OrchestrationV2ConversationMessage) -> bool needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    try { is_stale_question_wake(mut d, p, all, m.id.value, m.notification)? } catch {
+        Refusal { .. } => false
+        db.SqlError { code, message } => fail db.SqlError { code, message }
+    }
+}
+
+priv fn start_run(mut d: db.Db, mut p: Plan, x: StartNext, all: contracts.OrchestrationV2ThreadProjection, run: contracts.OrchestrationV2Run) needs { Decides } fails { Trouble } {
+    try { start_or_hold(mut d, mut p, x, all, run)? } catch {
+        Refusal { error, recorded } => fail .Refused(Refusal { error, recorded })
+        db.SqlError { code, message } => fail .Database(db.SqlError { code, message })
+    }
+}
+
+/// `failQueuedRunStart`.
+priv fn fail_queued_start(mut d: db.Db, mut p: Plan, x: StartNext, why: Refusal) needs { Decides } fails { Refusal, db.SqlError } {
+    let all = thread_records(mut d, p, x.thread_id, [.Runs, .Nodes, .Attempts, .ProviderThreads, .TurnItems, .Messages], orch_model.Filter { turn_item_types: .Some(["user_message"]), message_roles: .Some(["user"]) })?
+    for e in p.events { apply_to_projection(mut all, e) }
+    let found: Option<contracts.OrchestrationV2Run> = match x.queued_run_id { .Some(id) => find_run(all.runs, id), .None => next_queued(all.runs, all.messages) }
+    let .Some(run) = found else { return }
+    if !(run.status is .Queued) { return }
+    let at = p.now
+    let root = find_node(all.nodes, run.root_node_id)
+    let on = Scope { node_id: match root { .Some(n) => .Some(n.id.clone()), .None => .None }, ..run_scope(run, at) }
+    // A steer that fell back to the queue keeps its item, hidden while it waits. It goes out again before
+    // the failure, so a client whose snapshot left it out can show the prompt beside the error.
+    for i in all.turn_items { if i is .UserMessage(m) && m.run_id == .Some(run.id.clone()) { p.turn_item_updated(on, .UserMessage(contracts.OrchestrationV2TurnItemUserMessage { status: .Failed, completed_at: .Some(at), updated_at: at, ..m.clone() })) } }
+    if root is .Some(n) {
+        if find_attempt(all.attempts, run.active_attempt_id) is .Some(a) { p.run_attempt_updated(on, contracts.OrchestrationV2RunAttempt { status: .Failed, completed_at: .Some(at), ..a.clone() }) }
+        p.node_updated(on, contracts.OrchestrationV2ExecutionNode { status: .Failed, completed_at: .Some(at), ..n.clone() })
+        if find_provider_thread(all.provider_threads, run.provider_thread_id) is .Some(t) {
+            // The provider cannot read the conversation it would be handed: another try fails the same way.
+            let unreadable_context = why.error.cause_tag == "CommandPolicyCapabilityUnsupportedError"
+            // The cause stays in the log: it can hold private configuration.
+            let failure = contracts.OrchestrationV2ProviderFailure {
+                class: if unreadable_context { .ValidationError } else { .Unknown }, message: "Provider turn failed.", code: .Some(if unreadable_context { "context_handoff_unsupported" } else { "queued_start_failed" }), retryable: .None,
+            }
+            p.turn_item_updated(on, .Error(run_error(run, t, "queued-start-failure:${run.id.value}", next_item_ordinal(mut d, all)?, "Queued provider could not start", failure, at)))
+        }
+    }
+    p.run_updated(on, contracts.OrchestrationV2Run { status: .Failed, queue_position: .Some(.None), completed_at: .Some(at), ..run.clone() })
+}
+
+// ---- holding -----------------------------------------------------------------------------------
+
+/// Holds every queued run for a person but the ones in `free`.
+priv fn hold_queue(mut p: Plan, runs: Vec<contracts.OrchestrationV2Run>, free: Vec<contracts.OrchestrationV2Run>) needs { std.sys.Random } {
+    let at = p.now
+    for r in runs { if r.status is .Queued && find_run(free, r.id.value).is_none() { p.run_updated(queue_scope(r, at), contracts.OrchestrationV2Run { queue_held: .Some(true), ..r.clone() }) } }
+}
+
+priv fn start_or_hold(mut d: db.Db, mut p: Plan, x: StartNext, all: contracts.OrchestrationV2ThreadProjection, stored: contracts.OrchestrationV2Run) needs { Decides } fails { Refusal, db.SqlError } {
+    let selection = queued_selection(all.thread, all.messages, stored)
+    let run = contracts.OrchestrationV2Run { model_selection: selection.clone(), provider_instance_id: selection.instance_id.clone(), ..stored.clone() }
+    let instance = run.provider_instance_id.value
+    // A limited provider would fail and use up every waiting message.
+    if usage_limit_holds_queue(all, instance, if x.user_started { .None } else { .Some(p.now) }) { return }
+    // Waits without a hold: lowering the thread's mode starts the queue again.
+    if orch_model.DecisionSettings.ceiling() is .Some(top) && runtime_rank(all.thread.runtime_mode) > runtime_rank(top.runtime_mode) { return }
+
+    let last = latest_executed_run(all.runs)
+    let ended = x.ended_run_id.clone()
+    let failed = x.failed_run_id.clone()
+    if x.latest_run_ended {
+        ended = .None
+        if last is .Some(l) {
+            ended = .Some(l.id.value.clone())
+            if l.status is .Failed { failed = .Some(l.id.value.clone()) }
+        }
+    }
+    let worktree_missing: bool = false
+    let provider_failed: bool = false
+    if last is .Some(l) {
+        // Its worktree was never made: queued work would run in the project checkout.
+        worktree_missing = ended == .Some(l.id.value.clone()) && l.started_at.is_none() && l.workspace_preparation is .Some(.Worktree(_)) && all.thread.worktree_path.is_none()
+        if failed == .Some(l.id.value.clone()) && root_failure(l, all.turn_items) is .Some(f) { provider_failed = !(f.class is .ValidationError) && l.provider_instance_id == run.provider_instance_id }
+    }
+    let off = instance_disabled(all.thread.project_id.value, instance)
+    if !worktree_missing && !off && !provider_failed {
+        start_now(mut d, mut p, x, all, run, ended)?
+        return
+    }
+    let free: Vec<contracts.OrchestrationV2Run> = []
+    if !worktree_missing && !off {
+        // A buffered wake prompts nothing: it replays output the CLI already produced.
+        for r in delivery_order(all.runs, all.messages) { if !is_held_run(r) && find_message(all.messages, r.user_message_id.value) is .Some(m) && is_buffered_notification(m) { free.push(r.clone()) } }
+    }
+    hold_queue(mut p, all.runs, free)
+    // With the rest held, another pass starts the first of them.
+    if !free.is_empty() { p.after.push(.StartNextQueued(StartNext { thread_id: x.thread_id.clone() })) }
+}
+
+// ---- starting ----------------------------------------------------------------------------------
+
+/// Whether a run numbered after `run` already showed its prompt. Then the queued one moves behind it, to
+/// keep the order of the transcript and of checkpoints. A cancelled queued message showed none.
+priv fn was_overtaken(mut d: db.Db, p: Plan, all: contracts.OrchestrationV2ThreadProjection, run: contracts.OrchestrationV2Run) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    let newer: Vec<Option<str>> = []
+    for r in all.runs { if !(r.status is .Queued) && r.ordinal > run.ordinal { newer.push(.Some(r.id.value.clone())) } }
+    if newer.is_empty() { return false }
+    !thread_records(mut d, p, all.thread.id.value, [.TurnItems], orch_model.Filter { turn_item_types: .Some(["user_message", "notification"]), turn_item_run_ids: .Some(newer) })?.turn_items.is_empty()
+}
+
+/// The provider conversation the run goes on, a new one when none of the thread's fits. A run queued
+/// before a fresh one started is bound to the conversation that run left behind.
+priv fn conversation_for(all: contracts.OrchestrationV2ThreadProjection, run: contracts.OrchestrationV2Run, m: contracts.OrchestrationV2ConversationMessage, reserved: contracts.OrchestrationV2ProviderThread, active: Option<contracts.OrchestrationV2ProviderThread>, driver: str, now: contracts.DateTime) -> contracts.OrchestrationV2ProviderThread {
+    let fresh = run.fresh_context == .Some(true)
+    let to = run.provider_instance_id
+    let own = reserved.provider_instance_id == to
+    let boundary = context_boundary(all.runs, all.turn_items)
+    let found: Option<contracts.OrchestrationV2ProviderThread> = .Some(reserved.clone())
+    if fresh {
+        // The reserved row belongs to the instance the run was queued on, which may have changed.
+        if !own || reserved.first_run_ordinal.is_some() || reserved.native_thread_ref.is_some() { found = .None }
+    } else if follows_current(m) || !own || predates_boundary(reserved, boundary) {
+        found = if active is .Some(a) && a.provider_instance_id == to && !predates_boundary(a, boundary) { .Some(a.clone()) } else { root_threads_for(all, to.value).get_cloned(0) }
+    }
+    if found is .Some(t) { return t.clone() }
+    // The queue reserved `pending:<run>` for this run; another run may have taken it. An edit that moved the
+    // run to another instance of one driver must not replace that row.
+    let native: str = if fresh { "pending:${run.id.value}:fresh" } else if own { "pending:${run.id.value}" } else { "pending:${run.id.value}:${to.value}" }
+    new_provider_thread(orch_model.provider_thread_id(driver, .None, native), driver, to, .None, all.thread.id, .None, now)
+}
+
+/// What the conversation is told of the turns another provider ran, and of history from before the
+/// import.
+priv struct Told { handoff: Option<contracts.OrchestrationV2ContextHandoff> = .None, imported: Option<contracts.OrchestrationV2ContextHandoff> = .None, covered: Vec<contracts.OrchestrationV2Run> = [], source: Option<contracts.OrchestrationV2Run> = .None, base: Option<contracts.OrchestrationV2Run> = .None }
+
+priv fn hand_context(mut d: db.Db, p: Plan, all: contracts.OrchestrationV2ThreadProjection, run: contracts.OrchestrationV2Run, on: contracts.OrchestrationV2ProviderThread, boundary: i64, resumes: bool, caps: contracts.OrchestrationV2ProviderCapabilities) -> Told needs { Decides } fails { Refusal, db.SqlError } {
+    let id = all.thread.id
+    let fresh = run.fresh_context == .Some(true)
+    let whole = on.native_thread_ref.is_none() && !resumes
+    let completed = all.runs.any({ r => r.status is .Completed })
+    let old: Vec<contracts.OrchestrationV2TurnItem> = if all.thread.history_origin is .Some(.V1Import) && boundary == 0 { handoff_items(mut d, p, id.value, .Some([.None]))? } else { [] }
+    let to = HandoffTo { thread_id: id.clone(), run_id: run.id.clone(), provider_thread_id: on.id.clone(), instance_id: run.provider_instance_id.clone() }
+    let out = Told {}
+    for r in all.runs { if is_handoff_source(r) { out.source = .Some(r.clone()) } }
+    if !fresh && !resumes && out.source is .Some(last) && last.provider_instance_id != run.provider_instance_id {
+        let seen = last_delivered_run(all, on.id.value)
+        let from: i64 = match seen { .Some(s) => s.ordinal, .None => 0 }
+        out.covered = [r.clone() for r in all.runs if is_handoff_source(r) && r.ordinal >= boundary && r.ordinal > from && r.ordinal <= last.ordinal]
+        if !whole { out.base = seen }
+    }
+    if out.source is .Some(last) && !out.covered.is_empty() {
+        ensure_context_handoff(p, run.provider_instance_id.value, caps, !whole)?
+        let threads: Vec<contracts.ProviderThreadId> = []
+        let ids: Vec<Option<str>> = []
+        for r in out.covered {
+            if r.provider_thread_id is .Some(t) && !threads.contains(t) { threads.push(t.clone()) }
+            ids.push(.Some(r.id.value.clone()))
+        }
+        let items: Vec<contracts.OrchestrationV2TurnItem> = if whole && boundary == 0 { inherited_items(mut d, p, all.thread)? } else { [] }
+        if whole && completed { items.append_cloned(old) }
+        items.append_cloned(handoff_items(mut d, p, id.value, .Some(ids))?)
+        out.handoff = .Some(prepare_provider_handoff(p, to, HandoffFrom {
+            transfer_id: .Some(contracts.ContextTransferId { value: orch_model.new_context_transfer_id(id.value, id.value, "provider_handoff") }), provider_thread_ids: threads, instance_id: last.provider_instance_id.value.clone(),
+            covered: contracts.OrchestrationV2ContextHandoffCoveredRunOrdinals { from_: out.covered[0].ordinal, to: out.covered[out.covered.len() - 1].ordinal }, items, runs: all.runs.clone(),
+        }, !whole))
+    }
+    if !completed && whole && !old.is_empty() { out.imported = .Some(prepare_legacy_import(p, to, old)) }
+    out
+}
+
+/// Whether a person started the queue. Resume can clear the hold before the stopped run ends; its Stop
+/// still makes what follows a start by hand.
+priv fn queue_delivery(mut d: db.Db, p: Plan, run: contracts.OrchestrationV2Run, ended: Option<str>) -> Delivery needs { std.sys.Fs, std.sys.Clock } fails { Refusal, db.SqlError } {
+    let .Some(id) = ended else { return .ExplicitQueue }
+    if is_held_run(run) { return .ExplicitQueue }
+    let stops = thread_records(mut d, p, run.thread_id.value, [.TurnItems], orch_model.Filter { turn_item_types: .Some(["run_interrupt_request"]), turn_item_statuses: .Some(["completed"]), turn_item_run_ids: .Some([.Some(id.clone())]) })?
+    if stops.turn_items.is_empty() { .AutomaticQueue } else { .ExplicitQueue }
+}
+
+priv fn start_now(mut d: db.Db, mut p: Plan, x: StartNext, first: contracts.OrchestrationV2ThreadProjection, queued: contracts.OrchestrationV2Run, ended: Option<str>) needs { Decides } fails { Refusal, db.SqlError } {
+    let all = first.clone()
+    let now = p.now
+    let run = queued.clone()
+    let instance = run.provider_instance_id.value
+    if was_overtaken(mut d, p, all, run)? { run.ordinal = next_run_ordinal(all.runs) }
+    if run.root_node_id.is_none() || run.active_attempt_id.is_none() || run.provider_thread_id.is_none() { fail p.refuse("Queued run ${run.id.value} is missing execution identity.") }
+    let missing = p.refuse("Queued run ${run.id.value} is missing projection state.")
+    let .Some(root) = find_node(all.nodes, run.root_node_id) else { fail missing }
+    let .Some(attempt) = find_attempt(all.attempts, run.active_attempt_id) else { fail missing }
+    let .Some(message) = find_message(all.messages, run.user_message_id.value) else { fail missing }
+    let .Some(reserved) = find_provider_thread(all.provider_threads, run.provider_thread_id) else { fail missing }
+    let own_scope: Option<contracts.OrchestrationV2CheckpointScope> = .None
+    for s in all.checkpoint_scopes { if root.checkpoint_scope_id == .Some(s.id.clone()) { own_scope = .Some(s.clone()) } }
+    if root.checkpoint_scope_id.is_some() && own_scope.is_none() { fail missing }
+    // A scheduled delivery starts on the thread's current pick, so /goal must suit that provider.
+    ensure_goal_supported(p, message.text, message.attachments.len(), instance)?
+    let at = adapter_instance(p, instance, .AsDispatch)?
+
+    let fresh = run.fresh_context == .Some(true)
+    // A scheduled fresh run is a side conversation, so it must not drop the fork's context.
+    let superseded: Option<contracts.OrchestrationV2ContextTransfer> = if fresh && message.scheduled_task_id.is_none() { pending_fork_transfer(all) } else { .None }
+    let active = dispatch_thread(all, message.notification.is_some(), message.delegated_completion, fresh)
+    let boundary = if fresh { run.ordinal } else { context_boundary(all.runs, all.turn_items) }
+    let on = conversation_for(all, run, message, reserved, active, at.driver, now)
+    run.provider_thread_id = .Some(on.id.clone())
+
+    let reselects = !same_selection(all.thread.model_selection, run.model_selection)
+    // The picker may already have moved ahead of the native conversation.
+    let leaves = follows_current(message) && active is .Some(a) && a.provider_instance_id != run.provider_instance_id
+    // Another provider is handed what ran since it last saw the thread, so a switch reads the whole history.
+    if leaves || (reselects && all.thread.model_selection.instance_id != run.provider_instance_id) { all = command_projection(mut d, p, x.thread_id, .None)? }
+    let plan: Option<SwitchPlan> = .None
+    if reselects || leaves {
+        let from = all.thread.clone()
+        if leaves && active is .Some(a) { from.model_selection.instance_id = a.provider_instance_id.clone() }
+        plan = .Some(plan_switch(p, from, all.provider_sessions, find_provider_thread(all.provider_threads, all.thread.active_provider_thread_id), run.model_selection)?)
+    }
+    let restarts = plan is .Some(s) && s.step is .RestartAndResume
+    let closing: Vec<contracts.OrchestrationV2ProviderSession> = if plan is .Some(s) { s.release.clone() } else { [] }
+    if fresh { for s in sessions_released_by_fresh(all, active) { if !closing.any({ c => c.id == s.id }) { closing.push(s.clone()) } } }
+    let idle: Vec<contracts.OrchestrationV2ProviderSession> = [s.clone() for s in closing if !p.probes.busy_sessions.contains(s.id.value)]
+    // Nobody waits on a queued start to refuse it. A handoff runs in its own session, so a busy one stays
+    // up; a restart resumes the busy session's native thread, so it waits instead.
+    if idle.len() < closing.len() && !fresh && restarts {
+        hold_queue(mut p, all.runs, [])
+        return
+    }
+    let resumes = !fresh && restarts && plan is .Some(s) && s.instance_changed && active is .Some(a) && a.native_thread_ref.is_some()
+    let caps = adapter_capabilities(p, at, .AsDispatch)?
+    let told = hand_context(mut d, p, all, run, on, boundary, resumes, caps)?
+    let handed: Option<contracts.OrchestrationV2ContextHandoff> = if told.handoff.is_some() { told.handoff.clone() } else { told.imported.clone() }
+
+    // The thread may have moved between worktree and checkout while this message waited.
+    let cwd: str = if own_scope is .Some(s) && all.thread.worktree_path == .Some(s.cwd.clone()) { s.cwd.clone() } else { thread_cwd(mut d, p, all.thread)? }
+    let scope = root_scope(run, cwd, now)
+    let same_place = own_scope is .Some(s) && s.cwd == cwd
+    if own_scope is .Some(s) && same_place { scope = s.clone() }
+
+    let replaced = plan is .Some(q) && q.release.any({ s => on.provider_session_id == .Some(s.id.clone()) })
+    let session: Option<contracts.ProviderSessionId> = if resumes || replaced { .None } else { on.provider_session_id.clone() }
+    if session.is_none() { session = .Some(contracts.ProviderSessionId { value: session_id_for(instance, caps, x.thread_id) }) }
+    let serving = contracts.OrchestrationV2ProviderThread {
+        provider_session_id: session, first_run_ordinal: .Some(on.first_run_ordinal ?? run.ordinal), last_run_ordinal: .Some(run.ordinal), updated_at: now,
+        handoff_ids: with_handoff_id(with_handoff_id(on.handoff_ids, handoff_id_of(told.handoff)), handoff_id_of(told.imported)), ..on.clone()
+    }
+    if resumes && active is .Some(a) {
+        serving.status = a.status
+        serving.native_thread_ref = a.native_thread_ref.clone()
+        serving.native_conversation_head_ref = a.native_conversation_head_ref.clone()
+        serving.native_metadata = a.native_metadata.clone()
+    }
+    if !(serving.status is .Error) { serving.status = .NotLoaded }
+
+    let work = wake_work_started_at(all, message, run.restart_continuation_of_run_id.is_some(), queue_delivery(mut d, p, run, ended)?)
+    let starting = contracts.OrchestrationV2Run { status: .Starting, queue_position: .Some(.None), started_at: .None, context_handoff_id: handoff_id_of(handed), ..run.clone() }
+    if work.is_some() { starting.work_started_at = work }
+
+    // ---- the events, in the order the timeline and the projections expect them
+    let in_run = run_scope(run, now)
+    let of_run = Scope { node_id: .None, ..in_run.clone() }
+    let of_thread = Scope { thread_id: all.thread.id.clone(), provider_instance_id: .Some(run.provider_instance_id.clone()), occurred_at: now }
+    if reselects {
+        let kept = run.provider_instance_id == all.thread.provider_instance_id
+        p.thread_changed(of_thread, if kept { .ThreadModelSelectionUpdated } else { .ThreadProviderSwitched }, contracts.OrchestrationV2AppThread { provider_instance_id: run.provider_instance_id.clone(), model_selection: run.model_selection.clone(), updated_at: now, ..all.thread.clone() })
+    }
+    if told.handoff is .Some(h) && told.source is .Some(last) && h.transfer_id is .Some(.Some(transfer)) {
+        p.context_transfer_created(of_run, provider_handoff_transfer(all, transfer, h, last, told.base, run.provider_instance_id, message.created_by, now))
+        p.context_handoff_updated(of_run, h)
+    }
+    if told.imported is .Some(h) { p.context_handoff_updated(of_run, h) }
+    if superseded is .Some(t) { supersede_fork_transfer(mut p, t, run.id, run.provider_instance_id) }
+    if handed is .Some(h) { p.turn_item_updated(in_run, handoff_item(run, h, told.covered, if told.handoff.is_some() { "Provider handoff" } else { "Imported context" }, run.ordinal * 100 - 1, now)) }
+    let reason: str = if fresh { FRESH_DETACH_REASON } else { "Provider or model selection changed." }
+    for s in idle { session_detached(mut p, all.thread.id, s, .Some(reason.clone())) }
+    if !same_place || reserved.id != on.id || attempt.provider_instance_id != run.provider_instance_id {
+        p.checkpoint_scope_created(in_run, contracts.OrchestrationV2CheckpointScope { provider_thread_id: .Some(on.id.clone()), ..scope.clone() })
+        p.node_updated(in_run, contracts.OrchestrationV2ExecutionNode { provider_thread_id: .Some(on.id.clone()), checkpoint_scope_id: .Some(scope.id.clone()), ..root.clone() })
+        p.run_attempt_updated(in_run, contracts.OrchestrationV2RunAttempt { provider_instance_id: run.provider_instance_id.clone(), provider_thread_id: on.id.clone(), ..attempt.clone() })
+    }
+    p.provider_thread_updated(of_thread, serving)
+    let tasks = notice_tasks(mut d, p, message, all.subagents)?
+    p.turn_item_updated(in_run, prompt_event_item(queued_prompt(all, run, message, on.id, handed.is_some(), now), message, tasks))
+    p.run_updated(in_run, starting)
+
+    let command: str = "$START_STEP${run.id.value}"
+    for s in idle {
+        let hands = resumes && active is .Some(a) && a.provider_session_id == .Some(s.id.clone())
+        p.effects.push(orch_model.PendingEffect { id: "effect:$command:provider-session.detach:${s.id.value}", command_id: command.clone(), thread_id: x.thread_id.clone(), request: .ProviderSessionDetach(contracts.OrchestrationEffectRequestV2ProviderSessionDetach {
+            provider_session_id: s.id.clone(), detail: .Some(reason.clone()), handoff_provider_thread: if hands { active.clone() } else { .None }, handoff_run_id: if hands { .Some(run.id.clone()) } else { .None },
+        }) })
+    }
+    // A restart can return this run to the queue after its earlier start was cancelled, so the id is new.
+    p.effects.push(orch_model.PendingEffect { id: "effect:$command:provider-turn.start:${run.id.value}:${orch_model.new_event_id(x.thread_id, .Some(command.clone()))}", command_id: command.clone(), thread_id: x.thread_id.clone(), request: .ProviderTurnStart(contracts.OrchestrationEffectRequestV2ProviderTurnStart { run_id: run.id.clone() }) })
+}
+
+priv fn handoff_id_of(h: Option<contracts.OrchestrationV2ContextHandoff>) -> Option<contracts.ContextHandoffId> { match h { .Some(x) => .Some(x.id.clone()), .None => .None } }
+
+/// The prompt's row. Older servers stored one when the message was queued; it keeps its id and place.
+priv fn queued_prompt(all: contracts.OrchestrationV2ThreadProjection, run: contracts.OrchestrationV2Run, m: contracts.OrchestrationV2ConversationMessage, on: contracts.ProviderThreadId, handed: bool, now: contracts.DateTime) -> contracts.OrchestrationV2TurnItemUserMessage {
+    let out = user_item(contracts.OrchestrationV2ConversationMessage { run_id: .Some(run.id.clone()), node_id: run.root_node_id.clone(), ..m.clone() }, on, .None, run.ordinal * 100, .QueuedTurn, now)
+    for x in all.turn_items {
+        if x is .UserMessage(old) && old.run_id == .Some(run.id.clone()) && old.message_id == run.user_message_id {
+            out = contracts.OrchestrationV2TurnItemUserMessage { provider_thread_id: .Some(on.clone()), input_intent: .QueuedTurn, status: .Completed, started_at: .Some(now), completed_at: .Some(now), updated_at: now, ..old.clone() }
+            break
+        }
+    }
+    if run.fresh_context == .Some(true) { out.fresh_context = .Some(true) }
+    if !handed && model_switch_since(all, run.model_selection, .None) is .Some(s) { out.model_switch = .Some(s.clone()) }
+    out
+}

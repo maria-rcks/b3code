@@ -1,0 +1,92 @@
+/// Steers a run ended without reading go back into the queue, and what a new process does with the queues
+/// it finds.
+///
+/// Covers [[requeue_unread_steers]], [[resume_queued_runs]], [[requeue_after_restart]].
+namespace orch_core
+
+/// A steer its run ended without reading, and its place among the waiting messages.
+priv struct Unread { item_ordinal: i64, run: contracts.OrchestrationV2Run, message: contracts.OrchestrationV2ConversationMessage, steer: Option<contracts.OrchestrationEffectRequestV2ProviderTurnSteer>, after: i64 }
+
+/// A steer still pending after its run ended was never read: the provider marks one it read completed,
+/// and Stop cancels one it dropped. It runs next, in its place among waiting messages. A run completes
+/// before its turn-end capture, and steers advance once that commits.
+priv fn requeue_unread_steers(mut d: db.Db, mut p: Plan, thread_id: str) needs { Decides } fails { Refusal, db.SqlError } {
+    let waiting = thread_records(mut d, p, thread_id, [.TurnItems], orch_model.Filter { turn_item_types: .Some(["user_message"]), turn_item_statuses: .Some(["pending"]) })?
+    let unread: Vec<contracts.OrchestrationV2TurnItemUserMessage> = []
+    for x in waiting.turn_items { if x is .UserMessage(m) && m.input_intent is .Steer | .PromotedQueuedToSteer { unread.push(m.clone()) } }
+    if unread.is_empty() { return }
+    let ids: Vec<str> = [m.message_id.value.clone() for m in unread]
+    let all = thread_records(mut d, p, thread_id, [.Runs, .Messages], orch_model.Filter { message_ids: .Some(ids) })?
+    let placed: Vec<Unread> = []
+    for item in unread {
+        let .Some(run_id) = item.run_id else { continue }
+        let .Some(run) = find_run(all.runs, run_id.value) else { continue }
+        let .Some(message) = find_message(all.messages, item.message_id.value) else { continue }
+        if message.run_id != item.run_id || is_active_run(run) || awaits_capture(mut d, run)? { continue }
+        if stop_reached_run(mut d, thread_id, run_id.value)? {
+            drop_steer(mut p, run, item, message.text)
+            continue
+        }
+        // The first steer recorded which runs were queued before the message was sent; a promoted one also
+        // stays behind only the runs queued before its own.
+        let steer: Option<contracts.OrchestrationEffectRequestV2ProviderTurnSteer> = if first_steer(mut d, thread_id, item.message_id.value)? is .Some(e) && e.request is .ProviderTurnSteer(s) { .Some(s.clone()) } else { .None }
+        let after = next_run_ordinal(all.runs) - 1
+        if steer is .Some(s) && s.steer_follow_up_after_run_ordinal is .Some(o) { after = o }
+        for r in all.runs { if r.user_message_id == message.id { after = std.num.min(after, r.ordinal - 1) } }
+        placed.push(Unread { item_ordinal: item.ordinal, run, message, steer, after: std.num.max(0, after) })
+    }
+    // Each one starts the queue once it commits, so earlier places go first.
+    placed.sort_by { a, b => match a.after.cmp(b.after) { .Equal => a.item_ordinal.cmp(b.item_ordinal), o => o } }
+    for u in placed { p.inline.push(.MessageDispatch(follow_up(u))) }
+}
+
+priv fn follow_up(u: Unread) -> contracts.OrchestrationV2CommandMessageDispatch {
+    let m = u.message
+    let own: contracts.ModelSelection = if u.steer is .Some(s) && s.model_selection is .Some(x) { x.clone() } else { u.run.model_selection.clone() }
+    contracts.OrchestrationV2CommandMessageDispatch {
+        command_id: contracts.CommandId { value: "command:unread-steer:${u.run.id.value}:${m.id.value}" }, thread_id: m.thread_id.clone(), message_id: m.id.clone(),
+        steer_follow_up_of_run_id: .Some(u.run.id.clone()), steer_follow_up_after_run_ordinal: .Some(u.after), model_selection: if m.follows_thread_selection { .None } else { .Some(own) },
+        text: m.text.clone(), context: m.context.clone(), attachments: m.attachments.clone(), delegated_completion: m.delegated_completion.clone(), notification: m.notification.clone(),
+        dispatch_mode: .QueueAfterActive(contracts.OrchestrationV2CommandMessageDispatchDispatchModeQueueAfterActive {}), created_by: m.created_by, creation_source: m.creation_source,
+        scheduled_task_id: m.scheduled_task_id.clone(), sender_thread_id: m.sender_thread_id.clone(), linked_sender: m.linked_sender.clone(),
+    }
+}
+
+/// Stop drops a steer it reached; say so, as the adapter does for the ones it still held.
+priv fn drop_steer(mut p: Plan, run: contracts.OrchestrationV2Run, item: contracts.OrchestrationV2TurnItemUserMessage, text: str) needs { std.sys.Random } {
+    let at = p.now
+    let on = Scope { node_id: item.node_id.clone(), ..run_scope(run, at) }
+    p.turn_item_updated(on, .UserMessage(contracts.OrchestrationV2TurnItemUserMessage { status: .Cancelled, completed_at: .Some(at), updated_at: at, ..item.clone() }))
+    p.turn_item_updated(on, .SystemNotice(contracts.OrchestrationV2TurnItemSystemNotice {
+        id: contracts.TurnItemId { value: orch_model.run_signal_turn_item_id(run.id.value, "unread-steer:${item.message_id.value}") }, thread_id: run.thread_id.clone(), run_id: .Some(run.id.clone()), node_id: item.node_id.clone(),
+        provider_thread_id: item.provider_thread_id.clone(), provider_turn_id: item.provider_turn_id.clone(), native_item_ref: .None, parent_item_id: .None, ordinal: item.ordinal, status: .Completed, title: .Some("Steer delivery not confirmed"),
+        started_at: .Some(at), completed_at: .Some(at), updated_at: at, message: "The agent did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: \"$text\"",
+    }))
+}
+
+// ---- after a restart ---------------------------------------------------------------------------
+
+priv fn threads_of(sql: str) -> Vec<str> needs { store.Store, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let rows = store.read { mut d => db.query(mut d, sql, [])? }?
+    [rows.text(i, 0) for i in 0..rows.len()]
+}
+
+/// `resumeQueuedRuns`: starts the queues of threads where nothing runs. Call it once recovery settled
+/// what the last process left running. Answers how many threads had something to start.
+pub fn resume_queued_runs() -> u64 needs { Lane, orch_model.LiveSessions, store.Store, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let resumed: u64 = 0
+    for id in threads_of("SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL AND thread_id IN (SELECT thread_id FROM orchestration_v2_projection_runs WHERE status = 'queued' AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS active WHERE active.thread_id = orchestration_v2_projection_runs.thread_id AND active.status IN ('preparing', 'starting', 'running', 'waiting'))) ORDER BY updated_at ASC, thread_id ASC")? {
+        let ready = store.read { mut d => can_start_queued(mut d, id)? }?
+        if !ready { continue }
+        // One thread that cannot start must not keep the others waiting.
+        if (try run_reaction(.StartNextQueued(StartNext { thread_id: id.clone() }))) is .Ok(_) { resumed += 1 }
+    }
+    resumed
+}
+
+/// Recovery leaves a steer the provider had not read pending, and no run update follows it.
+pub fn requeue_after_restart() needs { Lane, orch_model.LiveSessions, store.Store, std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    for id in threads_of("SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND thread_id IN (SELECT item.thread_id FROM orchestration_v2_projection_turn_items AS item JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id WHERE item.type = 'user_message' AND item.status = 'pending' AND run.status IN ('completed', 'interrupted', 'failed', 'cancelled') AND CASE WHEN json_valid(item.payload_json) THEN json_extract(item.payload_json, '$$.inputIntent') IN ('steer', 'promoted_queued_to_steer') ELSE 0 END) ORDER BY updated_at ASC, thread_id ASC")? {
+        let _ = try run_reaction(.RequeueUnreadSteers { thread_id: id.clone() })
+    }
+}

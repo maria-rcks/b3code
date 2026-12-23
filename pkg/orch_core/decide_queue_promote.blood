@@ -1,0 +1,87 @@
+/// `queued-message.promote-to-steer`: a waiting message goes into the turn that runs now, is parked until
+/// that turn can take it, or moves first in the queue when it needs a turn of its own.
+///
+/// Covers [[promote_to_steer]].
+namespace orch_core
+
+const PROMOTE_ROWS: Vec<orch_model.Field> = [.Runs, .Nodes, .Attempts, .Messages, .ProviderThreads, .ProviderTurns, .ProviderSessions, .TurnItems, .RuntimeRequests, .Subagents]
+
+priv fn promote_to_steer(mut d: db.Db, mut p: Plan, c: contracts.OrchestrationV2CommandQueuedMessagePromoteToSteer) needs { Decides } fails { Refusal, db.SqlError } {
+    // User messages measure a restart's model switch. Steering reads root and live nodes only.
+    let all = thread_records(mut d, p, c.thread_id.value, PROMOTE_ROWS, orch_model.Filter { turn_item_types: .Some(["user_message"]), message_roles: .Some(["user"]), omit_settled_leaf_nodes: true })?
+    if all.thread.archived_at.is_some() || all.thread.deleted_at.is_some() { fail p.refuse("Thread ${c.thread_id.value} is not active.") }
+    let .Some(run) = find_run(all.runs, c.queued_run_id.value) else { fail p.refuse("Queued run ${c.queued_run_id.value} is not queued.") }
+    if !(run.status is .Queued) { fail p.refuse("Queued run ${c.queued_run_id.value} is not queued.") }
+    let found = find_message(all.messages, run.user_message_id.value)
+    if find_node(all.nodes, run.root_node_id).is_none() || find_attempt(all.attempts, run.active_attempt_id).is_none() || found.is_none() { fail p.refuse("Queued run ${run.id.value} is missing message or execution state.") }
+    let .Some(m) = found else { return }
+    if is_automatic_message(m) { fail p.refuse("Automatic completion deliveries cannot be promoted to Steer.") }
+
+    // A scheduled delivery steers on the thread's current pick, so /goal must suit that provider.
+    let selection = queued_selection(all.thread, all.messages, run)
+    let instance = selection.instance_id.value
+    let goal = parse_goal(m.text, m.attachments.len())
+    if goal.is_some() && goal_driver(p, instance)?.is_none() { goal = .None }
+    let target = find_run(all.runs, c.target_run_id.value)
+    let running: Option<contracts.OrchestrationV2ConversationMessage> = match target { .Some(t) => find_message(all.messages, t.user_message_id.value), .None => .None }
+    // A compacting turn cannot take input, so steering skips the compaction instead.
+    if target is .Some(t) && running is .Some(r) && is_compaction(r.text, r.attachments.len()) {
+        if goal.is_some() { ensure_goal_supported(p, m.text, m.attachments.len(), instance)? }
+        let stops = is_live_run(t) && !stop_reached_run(mut d, c.thread_id.value, t.id.value)?
+        move_first(mut d, mut p, all, run, if stops { .Some(t.id.value.clone()) } else { .None }, "Skipped compaction to send a queued message")?
+        return
+    }
+    // Skipping compaction starts the message as its own turn; steering would join the current one.
+    if run.fresh_context == .Some(true) { fail p.refuse("A message that starts a fresh session can't steer the current turn.") }
+    // Steering joins a turn that was not asked for this message's result, so it would be lost.
+    if run.output_schema.is_some() { fail p.refuse("A message that asks for a result can't steer the current turn.") }
+    // A steered command replaces the turn's task, so promoting one only moves it first. A message the
+    // agent would decline and queue again runs next like a command.
+    let command = goal.is_some() || is_slash_command(m.text, m.attachments.len())
+    let own_turn: bool = false
+    if !command && target is .Some(t) && is_live_run(t) && t.provider_thread_id is .Some(on) && orch_model.Instances.get(t.provider_instance_id.value) is .Some(at) { own_turn = orch_model.Adapters.needs_own_turn(at, m.text, on.value) }
+    if command || own_turn {
+        if goal.is_some() { ensure_goal_supported(p, m.text, m.attachments.len(), instance)? }
+        let stopped: Option<str> = .None
+        if goal is .Some(g) && target is .Some(t) && is_live_run(t) {
+            let status: Option<contracts.OrchestrationV2ProviderGoalStatus> = if find_provider_thread(all.provider_threads, t.provider_thread_id) is .Some(on) && on.goal is .Some(now) { .Some(now.status) } else { .None }
+            let maintains = running is .Some(r) && is_maintenance_message(r)
+            if goal_stops_active_run(g, status) && !maintains && !stop_reached_run(mut d, c.thread_id.value, t.id.value)? { stopped = .Some(t.id.value.clone()) }
+        }
+        if stopped.is_none() && is_first_message(all, run) { fail p.refuse(if command { "Commands can't be sent into a running turn; it will run next." } else { "Skills can't join a running turn; this message will run when the turn ends." }) }
+        move_first(mut d, mut p, all, run, stopped, "Stopped to apply /goal")?
+        return
+    }
+    if target is .Some(t) && !takes_steers_yet(all, t) && !stop_reached_run(mut d, c.thread_id.value, t.id.value)? {
+        if may_not_park_steer(p) { fail p.refuse("The current turn is not running yet. Try again once it is.") }
+        ensure_steering_message(p, m.text, m.attachments.len())?
+        let at = adapter_instance(p, t.provider_instance_id.value, .AsDispatch)?
+        let _ = steering_execution(p, t.provider_instance_id.value, adapter_capabilities(p, at, .AsDispatch)?, false)?
+        let now = p.now
+        p.run_updated(run_scope(run, now), contracts.OrchestrationV2Run { steer_when_ready_run_id: .Some(t.id.clone()), ..run.clone() })
+        return
+    }
+    cancel_queued_events(mut p, all, run)
+    steer_into_run(mut d, mut p, all, SteerMessage { message: m, target_run_id: c.target_run_id.value.clone(), model_selection: selection })?
+}
+
+/// A run that is about to run its turn: a steer has nothing to go into yet, or no longer.
+priv fn takes_steers_yet(all: contracts.OrchestrationV2ThreadProjection, r: contracts.OrchestrationV2Run) -> bool {
+    match r.status {
+        .Preparing | .Starting => false
+        .Running => running_turn(all.provider_turns, r.active_attempt_id).is_some()
+        _ => true
+    }
+}
+
+priv fn is_first_message(all: contracts.OrchestrationV2ThreadProjection, run: contracts.OrchestrationV2Run) -> bool {
+    for r in delivery_order(all.runs, all.messages) { if !is_completion_run(all.messages, r) { return r.id == run.id } }
+    false
+}
+
+/// Puts the run ahead of the other messages and stops `stopped`, the run in its way.
+priv fn move_first(mut d: db.Db, mut p: Plan, all: contracts.OrchestrationV2ThreadProjection, run: contracts.OrchestrationV2Run, stopped: Option<str>, reason: str) needs { Decides } fails { db.SqlError } {
+    let at = p.now
+    p.run_updated(run_scope(run, at), contracts.OrchestrationV2Run { queue_position: .Some(.Some(1)), ..run.clone() })
+    stop_run_for_queued(mut d, mut p, all, run.id.value, stopped, reason)?
+}
