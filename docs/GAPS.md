@@ -609,17 +609,26 @@ Expo account or Simlock gateway.
 
 ## provider_acp, provider_kiro, provider_fx
 
-Proved by the recorded replay scenarios (17 Kiro, 11 fx, 12 registry) giving the TypeScript adapter's events, and by
-`harness/runs/acp.ts` through `server.main` with a scripted agent (status, skills, reply, approval, stop, resume after a
-restart, crash). No real Kiro, fx or registry agent was run. Missing from the shared adapter:
+Proved by the recorded replay scenarios (17 Kiro, 11 fx, 12 registry), by `provider_acp/after_tests.blood` (the end of
+a prompt, frame by frame) and by `harness/runs/acp.ts` through `server.main` with scripted agents, which the
+TypeScript server passes too except where the script says. No real Kiro, fx or registry agent was run.
+`pkg/provider_acp/testdata/adapter_cases.tsv` lists every case of the TypeScript adapter tests with its proof or why
+there is none; most ported behavior has no case of its own yet. Missing:
 
-- **Work after the prompt ends**: background work, the deferred finalize and post-settle hold, continuation and wake
-  turns (`HasBackgroundWork` always answers no), and agents that report their own working state (claude-acp).
-- **Per-agent extensions**: Mistral Vibe's `_session/retrying` rows, Copilot's subagent finishing and foreground work,
-  Kimi's prompt outcome, subagents that outlive their parent, and `promptInactivityTimeout`.
-- **MCP over ACP** (`mcpOverAcpBridge`) and recovering MCP tool results from T3's own server.
-- **Steering a prompt** (fx) emits no `steer.updated` events.
-- **Attachments** have no extracted text path, and a session adopted late by `session/load` is not handled.
+- **Claude over ACP** (`followAgentWorkState`): native child sessions, their state reports and the runs that follow them.
+- **Work carried between runs**: subagents of a finished turn are not handed to the next one, a steering interrupt does
+  not keep them, and parked Antigravity swarm workers are not adopted (`detached_children_at_work` is not called).
+- **Grok's background task ids and monitors**: no flavor here has them.
+- **Hard teardown failures** (`durably poisons start and resume` and its siblings).
+- **Stop** does not end an MCP-over-ACP call in flight, and one that arrives while Antigravity waits for its MCP
+  servers still sends the prompt.
+- **Recovered tool results** cover `send_to_user` and `html_render`, the two the MCP server keeps.
+- **MCP over ACP** goes through one `acp-mcp-bridge` process per connection. The TypeScript server answers the scripted
+  agent's `mcp/message` with -32603; why was not found, so that step runs on this server only.
+- **Updates that cannot be read** are not tracked for the edit policy, a `session/load` that answers after the open is
+  not adopted, and a native steer carries no `appContext`.
+- **A turn the agent starts** carries no background-work notification saying what woke it.
+- **Attachments** have no extracted text path.
 - **Native protocol logs** and usage history are not written. Windows launchers are not ported.
 - **fx status** probes its backends one after another, and its update ownership does not know macOS older than 24,
   where TypeScript offers no update.
@@ -1086,11 +1095,8 @@ and a whole setup compared with the running TypeScript server (`testdata/walk.ts
 account were never used: `testdata/bin/agy` stands in for them. There are no Antigravity replay fixtures in the
 TypeScript testkit to run. What is missing:
 
-- **Turns** run on `provider_acp` (`acp.blood`). `AntigravityAdapterV2.test.ts` has not been ported scenario for scenario.
-  What its turns still lack: work that goes on after the prompt ends (background commands, daemons, swarm workers, the
-  post-settle hold, `t3_background_wait`), live subagent transcripts, recovering T3 tool results agy omits (and with it
-  `html_render` pages from a summary), steering a running prompt at a safe boundary (`SteerBoundary` is ported but not
-  called), goals, embedded-resource attachments, and the instance's default model.
+- **Turns** run on `provider_acp` (`acp.blood`). Its cases are in `pkg/provider_acp/testdata/adapter_cases.tsv`. Still
+  missing: parked swarm workers in a later turn, and the instance's default model.
 - **Usage history** (`Drivers/antigravityUsageReader.ts`) is not read for the usage page.
 - **Refreshing models by hand** (`server.refreshProviders` with `refreshModels`) checks the status only. Models are read
   after sign-in and after an installation.
