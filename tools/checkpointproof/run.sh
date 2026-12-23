@@ -9,7 +9,7 @@ work=$(mktemp -d "${PROOF_TMP:-${TMPDIR:-/tmp}}/checkpointproof-XXXXXX")
 trap 'rm -rf "$work"' EXIT
 ln -s "$t3code/apps/server/src" "$work/src"
 ln -s "$t3code/apps/server/node_modules" "$work/node_modules"
-cp "$here"/{kit,compare,scenarios,turns}.ts "$work"/ 2>/dev/null
+cp "$here"/{kit,compare,scenarios,turns,speed}.ts "$work"/ 2>/dev/null
 mkdir "$work/tmp"
 failed=0
 for name in "${@:-compare scenarios turns}"; do for one in $name; do
