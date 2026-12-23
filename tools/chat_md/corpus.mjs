@@ -77,8 +77,37 @@ else {
   };
   const token = () => (rnd() < 0.5 ? pick(words) : pick(chars));
   const many = (k, f) => Array.from({ length: k }, f).join("");
+  // Documents around one plugin's business each, with random text where it does not matter.
+  const some = (...l) => pick(l);
+  const bit = () => some("", "a", "b c", "*x*", "**y** z", "`k`", "é中", "[l](m)", "![i](j.png)", "http://a.b", token(), cut(pick(pool)).slice(0, 30).toWellFormed());
+  const ws = () => some("", "", " ", "  ", "   ", "    ", "     ", "\t", " \t", "\t\t", "      ");
+  const mark = () => some("- ", "* ", "1. ", "3. ", "10) ", "> ", ">", "-\t", "> > ", "- - ", "+   ", "- [ ] ", "[^a]: ");
+  const lines = (k, f) => many(1 + int(k), () => f() + some("\n", "\n", "\n", "\n\n", "\r\n", "\r", "  \n", "\\\n"));
+  const ruler = (t) => { const q = some("", "`"); return `${some("", "", " ", "   ", "    ")}${q}${t ? `★ Insight${some(" ", "\t", "  ", "")}` : ""}${"─".repeat(some(2, 3, 5, 9))}${some(q, q, q, "`", "")}${some("", "", " ", "\t", "x")}`; };
+  const url = () => some("http://", "https://", "HTTP://", "www.", "http://a.b") + some("a.b", "a.b/c_", "中.b", "x.y/(z", "q.w?e=r&amp;", "a_b.c", "") + some("", "。", "，", "）、", "！http://c.d，", "؟", "〜", "_", "~", "**", ".）") + bit();
+  const attrs = () => `{${many(int(5), () => some("path=\"/tmp/a b.ts\" ", "path='C:\\a\\.b' ", "path=x/y#1?.md ", "path=\"file:///a%20b.md\" ", "path=\"//s/h/c\" ", "path=\"a:b/c\" ", "line_range_start=\"4\" ", "line_range_start=0x1F ", "line_range_start=-1 ", "line_range_start=\"1e2\" ", "prompt=\"Do &amp; it\" ", "prompt=\" \" ", ".c ", "#d ", ".e", "7=8 ", "k ", "skill_name=\"artifact-template-x\" ", "skill_directory=\"/a/b\" ", "skill_directory=\"\\\\\\\\h\\\\s\" ", "display_name=\" X \" ", "artifact_kind=\"email\" ", "gallery_kind=\"imagegen\" ", token()))}${some("}", "}", "}", "")}`;
+  const card = () => `::artifact-template${some("", "", "[l *m*]")}{skill_name="artifact-template-x" skill_directory="${some("/a/b", "C:/x", "//h/s", "rel")}" display_name="${some("X y", "&lt;z&gt;", " ")}" artifact_kind="${some("site", "slack", "nope")}"${some("", ' gallery_kind="product-design"', ' gallery_kind="x"')}}${ws()}`;
+  const features = [
+    () => lines(3, bit) + lines(6, () => some(ruler(true), ruler(false), ws() + bit(), mark() + bit(), "```", ruler(true), ruler(false))),
+    () => lines(5, () => `${some("> ", ">", "> ", "- > ")}${some("[!NOTE]", "[!tip]", "[!Warning] x", "[!CAUTION]\\", "[!NO]", bit())}${some("", "", bit())}`),
+    () => lines(3, () => bit() + some(":codex-file-citation", ":codex-followup", ":codex-followup[Do *it*]", ":codex-followup[# a]", "[z:codex-file-citation", ":codex-followup[- [x] - -]") + attrs() + some("", "]", "](u)") + bit()),
+    () => lines(4, () => some(bit(), card(), mark() + card(), "::artifact-template" + attrs())),
+    () => lines(7, () => ws() + some("", mark(), mark() + ws()) + ws() + bit()),
+    () => lines(3, () => some("", mark(), "| ", "# ") + bit() + some("", "**", "*", "~~", "_", "[") + url() + some("", "**", "*", "~~", "_", "]") + bit()),
+    () => lines(5, () => some(bit(), "![a](b.png)", "![a](b.png) ![c][a]", "[![a](b)](c)", "**cap**:", "![a](b.png)  ", " ![x](y) t")) + some("", "\n[a]: z\n"),
+    () => lines(5, () => `${some("- ", "1. ", "* ", "> - ", "-\t", "  2) ")}${some("     ", "\t\t", "      ", "    \t")}${bit()}${some("", "\n\n       ", "\n      ")}${bit()} ${some("", "[t][a]", "[a]")}`) + some("", "\n[a]: z\n"),
+    () => lines(4, () => some("| a | b |", "|:-|-|", "a|b", "|-|:-:|", `| ${bit()} | ${bit()} |`, "| `x\\|y` \\| |", bit(), "|", "> |-|-|")),
+    () => lines(4, () => some(bit(), `[^${some("a", "b", "A")}]${bit()}`, `[^a]: ${bit()}`, "[^b]:\n    " + bit(), "    " + bit(), `![^a]${bit()}`)),
+    () => lines(4, () => some("<a>", "</a>", "<a href='x'>", "<b>", "<script>", "</script>", "<!-- a", "-->", "<a/>", bit()) + bit() + some("", "<a>", "</a>", "<a>x</a>")),
+    () => `${some("", "\ufeff")}${lines(5, () => ws() + some("C:\\a\\.b\\*c*", "[x](C:\\a\\.b)", "D:/q\\_r", "[a]: \\\\h\\.s", "`C:\\x`", "[y](c:%5Cz)", "```js  title=\"x\" ", "# T", bit(), "[a]") + bit())}`,
+  ];
+  features.push(
+    () => some("", "\ufeff", "\n") + lines(5, () => some("<!-- c", "<!-- d -->", "<!-- e --> f", "-->", "#", "##  ", "", "# T #", "## Summary", "summary\n---", "Title\n===", "[a]: b\nT\n===", ws() + "# " + bit(), "> # q", "1 0 2", bit())),
+    () => some("C:\\", "\\\\h\\", "a/", "<", "/x", "") + many(3, () => some("&amp;", "\\*", "\\.", "&#32;", " ", "(", ")", ">", "%20", "\\", "\n", "é", token())),
+  );
   const make = () => {
-    const r = rnd();
+    const r = rnd() * 1.6;
+    if (r > 1) return pick(features)();
     if (r < 0.25) return many(1 + int(24), token);
     if (r < 0.4) return many(1 + int(8), () => many(int(4), () => pick(["> ", ">", "- ", "* ", "1. ", "2. ", " ", "  ", "    ", "\t", "[^a]: ", "#", "```", "|"])) + many(int(6), token) + pick(["\n", "\n", "\n", "\n\n", "\r\n", "  \n", ""]));
     if (r < 0.6) return many(1 + int(4), () => cut(pick(pool)) + pick(["", "", " ", "\n", "\n\n"]));

@@ -20,7 +20,7 @@ const codex = await import(`${shared}/src/codexMarkdownDirectives.ts`);
 const user = [p.CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS, p.CHAT_USER_MARKDOWN_REMARK_PLUGINS];
 const chat = (lists, insights) => {
   const u = unified().use(remarkParse).use(insights ? [p.remarkAssistantInsights] : []);
-  for (const l of lists) u.use(l);
+  for (const l of lists) u.use(process.env.NOPATHS ? l.filter((x) => x.name !== "remarkLinkAbsoluteFilePaths") : l);
   return u.use(remarkRehype, { allowDangerousHtml: true }).freeze();
 };
 // The same syntax without the plugins that change the tree.
@@ -80,14 +80,21 @@ export const records = (file) => {
   }
   return out;
 };
-if (corpusFile) {
+if (corpusFile && outFile === "-") {
+  // Only the time.
+  const docs = records(corpusFile);
+  for (let round = 0; round < 2; round++) for (const m of modesArg) {
+    const t = performance.now();
+    let n = 0;
+    for (const d of docs) { const u = processors[m]; try { n += u.runSync(u.parse(d), d).children.length; } catch {} }
+    console.log(`node ${m} round ${round}: ${(performance.now() - t).toFixed(0)} ms, ${n} blocks`);
+  }
+} else if (corpusFile) {
   const docs = records(corpusFile).slice(Number(from), Number(from) + Number(count));
   const parts = [];
-  const t = performance.now();
   for (const d of docs) for (const m of modesArg) {
     const s = run(m, d);
     parts.push(Buffer.from(`${Buffer.byteLength(s)}\n`), Buffer.from(s));
   }
-  if (process.env.TIME) console.error(`node: ${(performance.now() - t).toFixed(0)} ms`);
   writeFileSync(outFile, Buffer.concat(parts));
 }

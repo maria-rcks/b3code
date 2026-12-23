@@ -13,6 +13,13 @@ const groups = [
   ["bare addresses", "g", ["http://a.b/c(d)). www.e.f/&amp; g@h.i_ x/y@z.w", "[http://a.b", "www.a_b.c www.a.b_c http://.", "a.b@c.de~~x@y.zz~~"]],
   ["footnotes and tasks", "g", ["a[^1] b[^1] ![^1]\n\n[^1]: c\n\n    d", "- [ ] a\n- [x]\n  b\n- [x] \n- [ ] **c**"]],
   ["directives", "g", [":codex-followup[a *b*]{prompt=\"&lt;x\" .c #d}", ":codex-followup\tx", "::artifact-template{a=b}\n::artifact-template x"]],
+  ["insights and alerts", "i", ["★ Insight ─────\n- a **b**\n\n```\n─────\n```\n─────\nafter", "x\n`★ Insight ───`\na\n   ───", "> [!Tip]\n> a", "> [!note]\\\n> **b**"]],
+  ["addresses beside other scripts", "a", ["看 **http://a.b/c，然后** http://d.e_f~ ok", "http://a.b？http://c.d。_x_", "| http://a.b、c |\n|-|"]],
+  ["Windows paths", "a", ["C:\\me\\.t3\\*x* [a](D:\\b\\.c) `k` C: \\*d\\*", "[a](c:%5Cb&amp;c) [`k`][l]\n\n[l]: \\\\h\\.s"]],
+  ["images and breaks", "b", ["**cap**\n![a](b.png)\nmore", "a ![b](c) ![d](e)", "[![a](b)](c)\n  text\\\nx"]],
+  ["indented list text", "a", ["-      a [t][r]\n\n       b\n\n[r]: u", "1.\t\t*a*\n\t\tb", "-      :codex-followup[a]{prompt=b} -      c", "-\t\t\tx\n\n      ```\n      y"]],
+  ["typed indentation", "u", ["  a\n\tb\n> -  c\n>      d\n>  e", "- a  \n     *b\n    c*\n1.      d\n\n         e", ">  [!NOTE]\n>   x\n  &#10;y", "~a~ ~~b~~\n   `c` "]],
+  ["Codex directives", "a", [":codex-file-citation{path=\"/tmp/c#1.ts\" line_range_start=\"0x10\"} [:codex-file-citation{path=x}](y)", ":codex-followup[a *b*]{prompt=\"c\"} :codex-followup[d]{prompt=\" \"}", "::artifact-template{skill_name=\"artifact-template-x\" skill_directory=\"/a/b\" display_name=\" X \" artifact_kind=\"site\"}\n\n::artifact-template{a=\"\"}"]],
 ];
 const quote = (s) => `"${s.replace(/[\\"$\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202f\ufe00-\ufeff]/gu, (c) =>
   c === "\\" || c === '"' ? `\\${c}` : c === "$" ? "$$" : c === "\n" ? "\\n" : c === "\r" ? "\\r" : c === "\t" ? "\\t" : `\\u{${c.codePointAt(0).toString(16)}}`)}"`;
