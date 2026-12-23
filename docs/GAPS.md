@@ -504,12 +504,7 @@ Every operation of the two TypeScript trackers is ported. What differs:
 - Half of a surrogate pair becomes U+FFFD, since a `str` cannot hold it.
 - links.blood repeats three functions that belong to pkg/file_links. Delete it once that package is on main.
 
-  its call, that limit is not enforced: runtime mode ceiling on threads, webhook tasks, preview tunnel, T3 Connect,
-  updates, worktree layout commands, unavailable provider instances.
-
 ## chat_md
 
-- **File paths.** `remarkLinkAbsoluteFilePaths` and the "is this a file" question of `resolveCodexFileCitationLink` need
-  `absolute_file_path_matches` and `parse_markdown_file_link` from `file_links`. Until that package is on main, a bare
-  `/tmp/a.ts` in prose stays text, and a citation of a relative path that is no file by its looks lacks the leading `./`.
-- **Letter case.** Identifiers use the simple case mappings of `std`, so `[ẞ]` does not find `[SS]: /url`. `jstext` has the full ones.
+- paths.blood repeats `absolute_file_path_matches` and the yes or no of `parse_markdown_file_link`. Use those of pkg/file_links
+  and delete it once that package is on main. text.blood has JavaScript's letter case, which jstext will have too.

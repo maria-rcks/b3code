@@ -19,7 +19,9 @@ const groups = [
   ["images and breaks", "b", ["**cap**\n![a](b.png)\nmore", "a ![b](c) ![d](e)", "[![a](b)](c)\n  text\\\nx"]],
   ["indented list text", "a", ["-      a [t][r]\n\n       b\n\n[r]: u", "1.\t\t*a*\n\t\tb", "-      :codex-followup[a]{prompt=b} -      c", "-\t\t\tx\n\n      ```\n      y"]],
   ["typed indentation", "u", ["  a\n\tb\n> -  c\n>      d\n>  e", "- a  \n     *b\n    c*\n1.      d\n\n         e", ">  [!NOTE]\n>   x\n  &#10;y", "~a~ ~~b~~\n   `c` "]],
-  ["Codex directives", "a", [":codex-file-citation{path=\"/tmp/c#1.ts\" line_range_start=\"0x10\"} [:codex-file-citation{path=x}](y)", ":codex-followup[a *b*]{prompt=\"c\"} :codex-followup[d]{prompt=\" \"}", "::artifact-template{skill_name=\"artifact-template-x\" skill_directory=\"/a/b\" display_name=\" X \" artifact_kind=\"site\"}\n\n::artifact-template{a=\"\"}"]],
+  ["Codex directives", "a", [":codex-file-citation{path=\"/tmp/c#1.ts\" line_range_start=\"0x10\"} :codex-file-citation{path=\"a b/c#1.ts\"} /tmp/a.ts:4. (/x/y.b:1) /api/z [:codex-file-citation{path=x}](y)", ":codex-followup[a *b*]{prompt=\"c\"} :codex-followup[d]{prompt=\" \"}", "::artifact-template{skill_name=\"artifact-template-x\" skill_directory=\"/a/b\" display_name=\" X \" artifact_kind=\"site\"}\n\n::artifact-template{a=\"\"}"]],
+  ["file paths", "a", ["(/tmp/a.ts), /home/x/Makefile。y /api/b.ts /q/r.ts:0 /tmp/a#L0 /tmp/b.c?d#L4 [\"/etc/é.conf\"", "<a>/tmp/a.b</a> <a href='x'>/tmp/c.d</a> /tmp/e/...", ":codex-file-citation{path=\"a\\\\b.c\"} :codex-file-citation{path=\"x/.../y.z\"}"]],
+  ["letter case of labels", "a", ["[ẞ] [ŉ]\n\n[SS]: /a\n[ʼn]: /b", "[^ΑΣ] [^İß]\n\n[^ας]: a\n[^i̇ss]: b"]],
 ];
 const quote = (s) => `"${s.replace(/[\\"$\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202f\ufe00-\ufeff]/gu, (c) =>
   c === "\\" || c === '"' ? `\\${c}` : c === "$" ? "$$" : c === "\n" ? "\\n" : c === "\r" ? "\\r" : c === "\t" ? "\\t" : `\\u{${c.codePointAt(0).toString(16)}}`)}"`;

@@ -40,6 +40,25 @@ for (let cp = 0; cp <= 0x10ffff; cp++) {
   if (c !== last) runs.push(cp * 16 + c);
   last = c;
 }
+const togglesOf = (re) => {
+  const out = [];
+  let was = false;
+  for (let cp = 0; cp <= 0x10ffff; cp++) {
+    const is = !(cp >= 0xd800 && cp <= 0xdfff) && re.test(String.fromCodePoint(cp));
+    if (is !== was) out.push(cp);
+    was = is;
+  }
+  return out;
+};
+const letters = togglesOf(/[\p{L}\p{M}\p{N}]/u);
+const cased = togglesOf(/\p{Cased}/u);
+const ignorable = togglesOf(/\p{Case_Ignorable}/u);
+const uppers = [];
+for (let cp = 128; cp <= 0xffff; cp++) {
+  if (cp >= 0xd800 && cp <= 0xdfff) continue;
+  const up = [...String.fromCodePoint(cp).toUpperCase()].map((c) => c.codePointAt(0));
+  if (up.length > 1) uppers.push([cp, up[0], up[1], up[2] ?? 0]);
+}
 const wrap = (xs) => {
   const lines = [];
   let line = "   ";
@@ -65,6 +84,26 @@ namespace chat_md
 /// \`\\p{P}\` or \`\\p{S}\`, 4 for what the cjk-friendly extensions count as CJK, 8 for ideographic variation selectors.
 priv const CLASS_RUNS: [u32; ${runs.length}] = [
 ${wrap(runs)}
+]
+
+/// Where \`\\p{L}\\p{M}\\p{N}\` starts or stops holding, not holding at first.
+priv const LETTER_RUNS: [u32; ${letters.length}] = [
+${wrap(letters)}
+]
+
+/// The same for \`\\p{Cased}\`.
+priv const CASED_RUNS: [u32; ${cased.length}] = [
+${wrap(cased)}
+]
+
+/// The same for \`\\p{Case_Ignorable}\`.
+priv const IGNORABLE_RUNS: [u32; ${ignorable.length}] = [
+${wrap(ignorable)}
+]
+
+/// Characters whose upper case is several: the character, then three code points, the last maybe 0.
+priv const LONG_UPPERS: [u16; ${uppers.length * 4}] = [
+${wrap(uppers.flat())}
 ]
 
 /// The names of all character references in byte order, end to end.
