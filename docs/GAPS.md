@@ -201,6 +201,39 @@ OpenCode 2 instances are passed down the chain; `provider_opencode2` answers for
 - **Error text.** The cause of a failed resume inside `ensureThread` is one flat string instead of nested causes.
 - **Whitespace.** Trims cover the characters of JavaScript's `trim` that OpenCode output was seen to hold, not all of Unicode's.
 
+## provider_opencode2
+
+The OpenCode 2 adapter reproduces the TypeScript events, call answers and outbound requests of all 23 recorded scenarios and of
+108 of the 110 sessions its unit tests open. It ran live against OpenCode 2.6.7, killed server included
+(`pkg/provider_opencode2/live/run.sh`), and the short server stored the same five runs as the TypeScript server
+(`harness/opencode2.ts`). In the compared streams, clock values the recordings hold as 1970 are blanked and random ids are matched
+by order. Missing:
+
+- **It is not in the registry**, which is frozen (docs/STATUS.md has the line).
+- **`https://` servers.** `Conn` in wire.blood speaks plain HTTP on a nonblocking socket; an https address fails with a message that
+  says so. It takes TLS under `Conn` (`vendor/http/tls` has the streaming side).
+- **Status, updates and the model list in Settings.** `providers.Drivers` has no layer for OpenCode 2: `load_catalog`,
+  `read_usage_limits` and `Generation` answer its questions, but nothing builds the `ServerProvider` from them, watches the catalog
+  or reads per-folder models. OpenCode 1 and 2 are one driver, so `provider_opencode`'s layer is the place to call them.
+- **Text generation has no caller.** `generate_text` and `generate_json` run a prompt; the prompts and clean-up of titles, commit
+  messages and pull requests belong to `text_generation`.
+- **Continuation runs.** When OpenCode starts a turn by itself to report background work, `Host.offer_continuation` only logs it:
+  `orch_run` has no request for one. The request is complete.
+- **Results T3's own tools kept.** OpenCode's code mode hides what `send_to_user` and `html_render` returned; TypeScript takes them
+  back from its MCP server. `pkg/mcp` keeps none, so `Host.take_tool_result` and `take_html_render` answer null, and such a call
+  shows its input only.
+- **Replacing an outdated background service** (`OpenCode2Service.ts`), the servers ledger, and token usage read from OpenCode's own
+  database for the usage page are not ported. A server left by a crashed T3 is not found again.
+- **Two recorded cases are not played**: both cancel the caller while a steered message is being sent, and a call here cannot be
+  cancelled by its caller.
+- **Calls waiting at once.** One session thread serves everything. While a request waits, other operations and events are handled on
+  top of it, two deep; a third operation waits, and an outer request's answer is picked up after the inner one ends.
+- **Time limits TypeScript leaves out.** A request with none there ends after 10 minutes here, or 1 minute when it holds the
+  session's events.
+- **Replies are read by field.** Events are checked strictly as TypeScript's schemas do; of other replies only the used fields are.
+- **Skill names after a currency sign.** `$skill` handling knows the common currency signs, not all of `\p{Sc}`; `trim` removes ASCII
+  white space only.
+
 ## provider_muse
 
 The adapter reproduces the TypeScript events, call answers and outbound frames of all 8 recorded Muse transcripts, with ids and
