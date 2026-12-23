@@ -54,8 +54,7 @@ The adapter reproduces the TypeScript event stream for the 37 recorded Claude tr
 `ClaudeAdapterV2.test.ts` and 13 of the 14 of `ClaudeAgentSdkQueryRunner.test.ts`: `pkg/provider_claude/testdata/adapter_cases.tsv`
 names the test for each case, or why there is none. What differs:
 
-- MCP: T3's own elicitations (`findApprovalRequest`, `answerApprovalRequests`) are shown as any server's, with "Always allow this session", because `pkg/mcp` asks
-  none yet. An app tool that finishes between turns, before its continuation turn starts, keeps a plain row. `${NAME}` references read the server's environment, not the login shell's.
+- MCP: an app tool that finishes between turns, before its continuation turn starts, keeps a plain row. `${NAME}` references read the server's environment, not the login shell's.
 - While a transcript is waited for (at most 500 ms, only when an agent ended before its last lines were flushed) the session thread
   takes no operations. TypeScript holds the CLI's messages for as long, but answers other calls.
 - A turn can start Claude while `server.updateProvider` replaces it: `providers.Maintenance` keeps only two updates apart. Needs a lock that starting turns share.
@@ -84,8 +83,6 @@ fixtures. `pkg/codex_session/live/run.sh` drives a real, signed-out `codex` agai
   `thread/read` and `thread/resume` are compared as a set; what follows the very last input is not checked.
 - **A command the person stops** from the process list is reported as one that ended by itself, and wakes the agent:
   `terminal` and `processes` have no counterpart of `PortDiscovery.watchAgentCommandStops` to call `Core.command_stopped`.
-- **T3's own approval requests** over MCP (`showsApprovalRequests`) are not recognized, as `mcp.SessionDesk` has no way to ask for one, so
-  Codex's elicitation for a T3 tool shows as a plain MCP request.
 - **Codex versions.** A version T3 does not support is not refused at the handshake: nothing hands the adapter the manifest's rules.
 - **An MCP app that fails to show** keeps its stored page until the thread is deleted.
 - **Pictures a reply embeds** are found by scanning for Markdown links, not by parsing the Markdown.
@@ -524,12 +521,16 @@ Expo account or Simlock gateway.
 - **Tools.** All have handlers; [MCP.md](MCP.md) says which answers are compared and which differ.
 - **MCP events** (milestones, workflow events, webhooks with their pinned client) and
   `subscriptions/listen` are not ported and not advertised.
-- **`pull_request_create`** cannot ask a client to approve push hooks (see "vcs and git_actions").
+- **Asking a client** (`client_input.blood`) covers the one asker there is, `pull_request_create` in a
+  repository with push hooks. A 2025-06-18 client that takes forms gets that tool's answer as an event
+  stream even when nothing is asked, where TypeScript sends JSON. A question nobody answers ends the
+  call after a day.
 - **`t3_thread_launch`** does not move an outside client's default model to the fallback model when the
   default's usage is spent, and does not release claimed attachments when the launch is refused.
-- **`t3_thread_import`** refuses a handoff that carries a git bundle (`HandoffImport` is not ported).
-- **MCP Apps notes** (`updateModelContext`) are stored; no run sends them to a model until `orch_run`
-  calls `mcp.app_context`.
+- **Kept tool results** cover what a script's `send_to_user` and `html_render` calls answered, for
+  OpenCode 2. ACP agents that leave out or summarize a result are not given it back
+  (`recordToolResult` and screenshot recovery in `packages/provider-acp`): `provider_acp` would need the
+  claim and drain rules of its adapter.
 - **Gateway.** A sign-in needed mid-turn is only logged, not posted to the timeline. IPv4 and the
   pre-alpha TLS of `pkg/http` apply.
 - **Preview.** The bridge does not report live tabs (`focusHost`).
@@ -538,9 +539,11 @@ Expo account or Simlock gateway.
 - **Server icons** find the registrable domain from the common country-code shapes, not the public suffix
   list.
 - **`${NAME}` references** read the server's environment only, not the login shell's.
-- **Not ported around a call:** tool result capture for adapters, elicitation (`input_required`),
-  `T3-Mode-Limit`, `T3-Sender-Thread`, `T3-Link-Expires-At`.
+- **Not ported around a call:** elicitation from the user's own servers through the gateway beyond what
+  the providers show, `T3-Mode-Limit` on the gateway.
 - **Credential endpoint** uses the configured port, so `--port 0` gives agents the wrong address.
+- **`tools/mcp-home`** no longer builds (`forge.Settings` has no layer there). `harness/mcp-forge/run.ts`
+  compares the server itself with `T3_BLOOD`.
 
 ## workspace (files, listings, search)
 
@@ -947,15 +950,14 @@ challenge, and `std.sys.Random` for verifiers, states and secret names. Plain HT
 loopback and Tailscale addresses.
 
 `harness/runs/peer.ts` links a Blood server with a TypeScript one, both ways, and two Blood servers, and
-reads, hands off, pairs, answers the agent's cards and unlinks on each. Missing or different:
+reads, hands off, pairs, answers the agent's cards and unlinks on each. `runs/peer-tools.ts` compares the
+agent tools on a linked environment, and `runs/peer-renew.ts` a link's renewal. Missing or different:
 
-- **Calling tools on a linked environment** (`PeerForwarding.ts`, `RemoteDelegation.ts`): `delegate_task`,
-  `t3_thread_*` and `t3_project_*` with an `environmentId` still answer that this server does not call
-  linked environments. `peer.Peer.call` is the transport they need; it serves only the thread move today.
-- **A linked session is not renewed by use** and `T3-Link-Expires-At` is not sent, so a link to this
-  server ends after 30 days. Renewal belongs to `auth.McpSessions.verify`.
-- **Listing links** asks them one after another, so each one that is down adds up to 3 seconds; a fork in a
-  recursive function is refused by `blood build` 0.0.19 (`bad_callback`).
+- **A forwarded tool's answer** is passed on as the other side wrote it. TypeScript decodes it first and
+  answers "did not match this version" when it cannot.
+- **Following a task there** (`remote_tasks.blood`) holds one thread per open task and waits in pieces of
+  20 s. A Stop here that owes a thread there a stop is picked up by a scan every 2 s, not by an event.
+  It reads the thread's pages in order, without TypeScript's jump to the last page.
 - **An open linked thread holds a thread here**, and only 32 may be open at once. The TypeScript server
   has no such limit.
 - **A failed import** of a thread move can leave the branch the bundle created, at the sender's tip; the
