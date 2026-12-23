@@ -1,5 +1,5 @@
 // What the TypeScript server's Codex driver answers for one configuration, to compare with
-// `codex_host.live.main`. Run from a T3 Code checkout: node --experimental-import-meta-resolve probe.ts CHECKOUT check|skills|usage|launch CONFIG_JSON [CWD]
+// `codexproof.main`. Run from a T3 Code checkout: node --experimental-import-meta-resolve probe.ts CHECKOUT check|skills|usage|launch CONFIG_JSON [CWD]
 import * as NodePath from "node:path";
 import { pathToFileURL } from "node:url";
 
