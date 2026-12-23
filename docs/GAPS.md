@@ -674,3 +674,16 @@ Every operation of `packages/source-control-forgejo` is ported and compared (`to
   always runs `az`. Needed only once the server runs on Windows.
 - **Interrupted reads.** When one of several `az` reads of a work item, its candidates or a file's two sides fails,
   TypeScript kills the others; here they finish first, and the same error is returned.
+
+## forge_tanstack and forge_cursor
+
+- **Live pull request events (TanStack Source).** `changeRequestEvents` follows Source's `/events` stream so a change
+  shows at once. `forge.PullRequests` has no such method and `forge.Net` reads whole answers, so clients poll instead. It
+  takes a `forge.Net` request that hands over lines as they arrive, a method that publishes to a topic, and the frame
+  reader of `tanStackSourceEvents.ts`.
+- **Kept connections (Cursor Origin).** TypeScript holds TLS connections to `api.cursor.com` open and opens one while it
+  asks who is signed in. `forge.Net` opens one per request, which costs a handshake each time. It takes a pool in `forge.Net`.
+- **Interrupted reads.** When one of several requests sent at once fails, TypeScript cancels the others; here they run to
+  their end. The answer is the same.
+- **Sizes (TanStack Source).** An answer or asset past 64 MiB fails (an asset is cut, with `truncated` set), because it is
+  held in memory. TypeScript has no limit and streams assets.

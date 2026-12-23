@@ -1,7 +1,7 @@
 // `SourceControlHost` with the server's own git driver, for checkouts: `serverGit(settings)` in place of
 // `TestHost.layerWithRealGit`. Kept apart from kit.ts because it loads most of apps/server.
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeCrypto from "../../apps/server/node_modules/@effect/platform-node/dist/NodeCrypto.js";
+import * as NodeServices from "../../apps/server/node_modules/@effect/platform-node/dist/NodeServices.js";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as ServerConfig from "../../apps/server/src/config.ts";

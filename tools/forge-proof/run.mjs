@@ -89,6 +89,13 @@ const canon = (value) => {
 };
 const shell = (script, cwd, extra) =>
   cp.execFileSync("/bin/sh", ["-ec", script], { cwd, env: env(extra, false), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+// `retryAt` counts from when the answer arrived, which differs between the sides: compared as seconds
+// from the start of the case, to the nearest ten.
+const relative = (value, from) => {
+  if (Array.isArray(value)) return value.map((v) => relative(v, from));
+  if (value === null || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, k === "retryAt" && typeof v === "number" ? `+${Math.round((v - from) / 10_000) * 10}s` : relative(v, from)]));
+};
 const scrub = (value, from) => JSON.parse(JSON.stringify(value).replaceAll(from, "<cwd>").replace(/\/tmp\/[\w./-]+/g, "<tmp>").replace(UUID, "<uuid>"));
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/g;
 // "unordered": the TypeScript sends some of the case's requests at once, so only their set is compared.
@@ -119,12 +126,13 @@ for (const c of cases) {
     input.base = path.join(base, "t3");
     if (c.setup) shell(c.setup, cwd, extra);
     fake.load(c.replies ?? []);
+    const startedAt = Date.now();
     let result;
     if (side === "ts") {
       if (!drivers.has(key)) drivers.set(key, tsDriver(extra, c.git, c.bins));
       result = await drivers.get(key).run(input);
     } else result = await bloodRun(input, extra, c.git, c.bins);
-    sides[side] = compared(ordered(canon(scrub({ result, requests: heard(fake.log(), c), ...(c.after ? { after: shell(c.after, cwd, extra) } : {}) }, cwd)), c), c);
+    sides[side] = compared(ordered(canon(scrub({ result: relative(result, startedAt), requests: heard(fake.log(), c), ...(c.after ? { after: shell(c.after, cwd, extra) } : {}) }, cwd)), c), c);
   }
   if (!binary) {
     console.log(`${c.name}: ${JSON.stringify(sides.ts, null, 1)}`);

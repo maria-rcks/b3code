@@ -7,6 +7,7 @@ pkg=$(node -e 'const s=require("fs").readFileSync(process.argv[1],"utf8");consol
 cp "$here/ts/kit.ts" "$checkout/packages/$pkg/forge-proof-kit.ts"
 cp "$here/ts/serve.ts" "$checkout/packages/$pkg/forge-proof-serve.ts"
 cp "$here/ts/git.ts" "$checkout/packages/$pkg/forge-proof-git.ts"
+cp "$here/ts/host.ts" "$checkout/packages/$pkg/forge-proof-host.ts"
 cp "$here/hosts/$host/driver.ts" "$checkout/packages/$pkg/forge-proof.ts"
 # A package without the Node platform of its own borrows the testing package's.
 node_effect="$checkout/packages/$pkg/node_modules/@effect"
