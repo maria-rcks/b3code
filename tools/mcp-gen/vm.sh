@@ -3,6 +3,7 @@
 #   tools/mcp-gen/vm.sh <vm> '<command>'
 root=$(cd "$(dirname "$0")/../.." && pwd)
 # A push adds and overwrites but never removes, so files deleted here would linger there.
-boat ssh "$1" 'cd "$HOME/w/mcp" 2>/dev/null && find pkg tools vendor agentproc -name "*.blood" -delete' >/dev/null
-boat push "$1" "$root" --to /home/user/w/mcp >/dev/null || exit 1
-exec boat ssh "$1" "export PATH=\$HOME/.blood/bin:\$HOME/.local/share/vite-plus/bin:\$PATH; cd ~/w/mcp; $2"
+dir=$(basename "$root")
+boat ssh "$1" "cd \"\$HOME/w/$dir\" 2>/dev/null && find pkg tools vendor agentproc -name '*.blood' -delete" >/dev/null
+boat push "$1" "$root" --to "/home/user/w/$dir" >/dev/null || exit 1
+exec boat ssh "$1" "export PATH=\$HOME/.blood/bin:\$HOME/.local/share/vite-plus/bin:\$PATH; cd ~/w/$dir; $2"
