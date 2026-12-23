@@ -352,14 +352,15 @@ method is registered for any of it, so clients get the "not available" defect:
 - **Schema messages.** Invalid keybinding entries and undecodable patches report shorter texts than Effect's.
 
 ## policy
+
 - **Windows registry.** Group Policy values are read by ported code, but `Machine.Live` has no Win32 reader, so a Windows
   server refuses to start with "cannot load its registry reader". Needs `RegOpenKeyExW`, `RegEnumValueW` and
   `RegEnumKeyExW` behind `policy.Machine.registry`.
 - **macOS profile.** The `plutil` path is written and its answers are tested, never run on a Mac.
 - **IPv6.** A policy that approves `::1` returns it, and the server then refuses it as `pkg/http` binds IPv4 only.
 - **Enforcement points in packages that had not landed** are listed with their call in docs/POLICY.md. Until an owner makes
-  its call, that limit is not enforced: runtime mode ceiling on threads, webhook tasks, preview tunnel, T3 Connect,
-  updates, worktree layout commands, unavailable provider instances.
+  its call, that limit is not enforced: runtime mode ceiling on threads and MCP callers, preview tunnel, T3 Connect,
+  updates, telemetry, text generators under an allow-list, `t3 pair` and `t3 up`.
 
 ## forge_bitbucket
 

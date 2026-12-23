@@ -42,7 +42,7 @@ download software or reach the public network are only called without permission
 ## Managed policy
 
 ```sh
-harness/run.sh <vm> 'T3_BLOOD=~/t3-blood node policy.ts'   # both servers under 17 policies, about 25 s
+harness/run.sh <vm> 'T3_BLOOD=~/t3-blood node policy.ts'   # both servers under 20 policies, about 25 s
 ```
 
 Compares starts, exit codes, refusals, what clients are told, effective settings, refused writes, the

@@ -18,6 +18,8 @@ interface Scenario {
   readonly host?: string;
   readonly settings?: unknown;
   readonly writes?: ReadonlyArray<unknown>;
+  /** Saves scheduled tasks and calls hook URLs, and lists the providers. */
+  readonly work?: true;
   /** What the fake `tailscale serve status --json` prints; `{port}` is the server's. */
   readonly serve?: string;
 }
@@ -46,7 +48,7 @@ const writes = [
 const local = { clients: ["desktop", "local-browser"] };
 const route = (proxy: string) => JSON.stringify({ Web: { "box.tailnet.ts.net:443": { Handlers: { "/": { Proxy: proxy } } } } });
 
-const scenarios: ReadonlyArray<Scenario> = [
+const scenarios: Array<Scenario> = [
   { name: "no policy", policy: undefined, settings: mine, writes },
   { name: "locks and defaults", policy: { ...base, supportUrl: "https://it.example/t3", settings: { enableAgentBrowserAccess: lock(false), defaultAutoPull: fill(true), idleCompaction: fill("beforeCacheExpires") } }, settings: mine, writes },
   { name: "defaults on a fresh home", policy: { ...base, settings: { defaultAutoPull: fill(true), defaultRuntimeMode: fill("approval-required") } }, settings: {}, writes },
@@ -70,6 +72,12 @@ const scenarios: ReadonlyArray<Scenario> = [
   { name: "a credential", policy: { ...base, settings: { providerInstances: lock({ g: { driver: "antigravity", config: { apiKey: "corp-key" } } }) } } },
   { name: "an unknown driver", policy: { ...base, limits: { providers: { allowedDrivers: ["nope"] } } } },
 ];
+
+scenarios.push(
+  { name: "work without a policy", policy: undefined, work: true },
+  { name: "work with webhooks off and a ceiling", policy: { ...base, limits: { webhookTasks: false, maxRuntimeMode: "auto-accept-edits" } }, work: true },
+  { name: "work with one provider allowed", policy: { ...base, limits: { providers: { allowedDrivers: ["opencode"] } } }, work: true },
+);
 
 const REFUSAL = /(T3 Code cannot use the managed policy[^\n]*?fixes this\.|Example Corp's policy does not allow[^\n]*)/;
 
@@ -143,6 +151,33 @@ const observe = async (server: Target, scenario: Scenario) => {
     seen.file = scenario.settings === undefined ? null : JSON.parse(fs.readFileSync(at("base/userdata/settings.json"), "utf8"));
     // Set once a load sees a project, and the TypeScript server adds one for its folder while it starts.
     if (seen.file !== null) delete (seen.file as Record<string, unknown>).projectSettingsFolded;
+    if (scenario.work) {
+      const task = (extra: object) => ({
+        title: "T", prompt: "p", enabled: true, schedule: { type: "interval", everyMs: 3_600_000 }, projectId: "p", workspaceStrategy: { type: "root" },
+        modelSelection: { instanceId: "claudeAgent", model: "claude-haiku-4-5" }, runtimeMode: "approval-required", interactionMode: "default", ...extra,
+      });
+      const hook = { type: "webhook", signature: null };
+      const saved = await ask("scheduledTasks.upsert", task({ enabled: false, schedule: hook }));
+      const answers = [
+        saved,
+        await ask("scheduledTasks.upsert", task({ schedule: hook })),
+        await ask("scheduledTasks.upsert", task({ runtimeMode: "full-access" })),
+        await ask("scheduledTasks.setEnabled", { id: saved.task?.id ?? "nope", enabled: true }),
+        await ask("server.prepareAcpRegistryAgent", { agentId: "no such agent" }),
+      ];
+      const url = saved.task?.webhook?.path as string | undefined;
+      const hooks = [];
+      for (const hookPath of [url, "/api/hooks/nope/token", "/api/hooks/wf-nope/token"]) {
+        if (hookPath === undefined) continue;
+        const response = await fetch(`${origin}${hookPath}`, { method: "POST", body: "{}" });
+        hooks.push([response.status, response.headers.get("x-t3-hook-outcome"), (await response.text()).replace(/delivery:[0-9a-f-]+/, "<delivery>")]);
+      }
+      const drop = (value: any): any => Array.isArray(value) ? value.map(drop) : value !== null && typeof value === "object" ? Object.fromEntries(Object.entries(value).filter(([key]) => !["id", "path", "taskId", "createdAt", "updatedAt", "nextRunAt"].includes(key)).map(([key, item]) => [key, drop(item)])) : value;
+      seen.tasks = drop(answers);
+      seen.hooks = hooks;
+      // Whether a driver is there depends on what each server ships; who the policy shuts out does not.
+      seen.shutOut = config.providers.filter((provider: any) => provider.unavailableReason?.includes("policy")).map((provider: any) => [provider.instanceId, provider.availability, provider.unavailableReason]).sort();
+    }
     seen.runtime = JSON.parse(fs.readFileSync(at("base/userdata/server-runtime.json"), "utf8")).managedPolicy;
     rpc.close();
   }
