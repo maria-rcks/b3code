@@ -1,0 +1,478 @@
+/// What happens around the end of a prompt: a turn held while the agent still works, the turns it
+/// starts by itself, silent prompts, held steers, and what its own extensions report.
+///
+/// Covers [[Agent]].
+namespace provider_acp;
+
+/// How long a settled turn waits for the agent to say more.
+const SETTLE_MS: u64 = 3_000
+/// And for a reply that is still streaming.
+const OPEN_REPLY_MS: u64 = 120_000
+const LOOK_EVERY_MS: u64 = 1_000
+/// A pump this late means the host slept, not the agent.
+const SLEPT_MS: u64 = 90_000
+const WAKE_FRAMES: u64 = 512
+
+fn running(status: str) -> bool { status == "running" || status == "pending" }
+
+fn ingests(kind: str) -> bool { among(kind, ["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan", "plan_update"]) }
+
+// ---- the settled turn ---------------------------------------------------------------------------
+
+fn Agent.tool_running(a: Agent, t: Turn, outliving_only: bool) -> bool needs { Flavor } {
+    for id in t.tools.keys_view() {
+        let .Some(call) = t.tools.lookup(id.clone()) else { continue }
+        if tool_status(text(call, "status")) != "running" { continue }
+        if !outliving_only || Flavor.outlives_prompt(call) { return true }
+    }
+    false
+}
+
+fn child_running(t: Turn) -> bool { t.children.any({ c => running(text(c.task, "status")) }) }
+
+/// Whether something still holds a turn whose prompt answered.
+fn Agent.holds(a: Agent, t: Turn) -> bool needs { Flavor } {
+    if !a.pending.is_empty() || !t.outliving.is_empty() || a.foreground_idle == .Some(false) { return true }
+    if a.tool_running(t, true) { return true }
+    !Flavor.children_idle_on_completion() && child_running(t)
+}
+
+/// Only commands the hold may give up on keep the turn open.
+fn Agent.only_commands(a: Agent, t: Turn) -> bool needs { Flavor } {
+    if !a.pending.is_empty() || !t.outliving.is_empty() { return false }
+    let found = false
+    for id in t.tools.keys_view() {
+        let .Some(call) = t.tools.lookup(id.clone()) else { continue }
+        if tool_status(text(call, "status")) != "running" || !Flavor.outlives_prompt(call) { continue }
+        if !Flavor.is_command(call) { return false }
+        found = true
+    }
+    found
+}
+
+fn Agent.reconcile(mut a: Agent, mut t: Turn) needs { Flavor } {
+    let tasks = [c.native_task_id.clone() for c in t.children if running(text(c.task, "status"))]
+    if tasks.is_empty() {
+        t.outliving = []
+        return
+    }
+    if Flavor.children_at_work(t.native_session, tasks) is .Some(still) { t.outliving = still.clone() }
+}
+
+/// Keeps a completed turn open when the agent still has something to say for it.
+fn Agent.defers(mut a: Agent, mut t: Turn) -> bool needs { AcpHost } {
+    if !Flavor.after_prompt(a.link.hello).defers { return false }
+    a.reconcile(mut t)
+    if !a.holds(t) && !Flavor.pending_reply(t.native_session) { return false }
+    // What the agent says next is a new message.
+    a.close_streams(mut t)
+    t.settled = true
+    t.finalize_at = 0
+    t.progress_at = now_ms()
+    true
+}
+
+/// The timers of the running turn.
+fn Agent.tick(mut a: Agent) needs { AcpHost } {
+    let now = now_ms()
+    let slept = a.pumped_at != 0 && now - a.pumped_at > SLEPT_MS
+    a.pumped_at = now
+    if a.turns.is_empty() {
+        if a.offered && Host.continuation_dropped(a.config.provider_session_id) { a.drop_wake() }
+        return
+    }
+    if a.turns[0].finalized { return }
+    if slept { a.turns[0].progress_at = now }
+    let after = Flavor.after_prompt(a.link.hello)
+    let .Ok(t) = try a.turns.pop() else { return }
+    let turn = t
+    if now >= turn.look_at && !turn.children.is_empty() {
+        turn.look_at = now + LOOK_EVERY_MS
+        for i in 0..turn.children.len() { if running(text(turn.children[i].task, "status")) { a.read_transcript(mut turn, i, false) } }
+        if turn.settled { a.reconcile(mut turn) }
+    }
+    if turn.settled && turn.prompt_id == 0 {
+        if a.holds(turn) {
+            turn.finalize_at = 0
+            if after.command_hold_ms > 0 && now - turn.progress_at >= after.command_hold_ms && a.only_commands(turn) { a.finish_turn(mut turn, "completed", .Null) }
+        } else if turn.finalize_at == 0 {
+            turn.finalize_at = now + (if turn.reply_open { OPEN_REPLY_MS } else { SETTLE_MS })
+        } else if now >= turn.finalize_at {
+            if !turn.reply_open && Flavor.pending_reply(turn.native_session) {
+                turn.reply_open = true
+                turn.finalize_at = 0
+            } else {
+                a.finish_turn(mut turn, "completed", .Null)
+            }
+        }
+    } else if after.inactivity_ms > 0 && turn.prompt_id != 0 && now - turn.progress_at >= after.inactivity_ms {
+        if !a.pending.is_empty() || a.tool_running(turn, false) || child_running(turn) {
+            turn.progress_at = now
+        } else {
+            a.retire(mut turn, after.inactivity_ms)
+        }
+    }
+    a.turns.push(move turn)
+}
+
+/// A prompt the agent left open without a word: the turn fails and the process is replaced.
+fn Agent.retire(mut a: Agent, mut t: Turn, after_ms: u64) needs { AcpHost } {
+    let minutes = std.num.max((after_ms + 30_000) / 60_000, 1)
+    let harness = Flavor.harness()
+    let name: str = if harness.is_empty() { a.driver.clone() } else { harness }
+    let failure: std.json.Value = match Flavor.hidden_failure("end_turn") {
+        .Some(found) => found.clone(),
+        .None => provider_failure("$name sent nothing for $minutes ${if minutes == 1 { "minute" } else { "minutes" }}, so T3 Code stopped the turn and restarted the agent. Send a message to continue.", "provider_error", .None),
+    }
+    a.cancel_requests()
+    a.terminalize_tools(mut t, "failed", false)
+    a.finish_turn(mut t, "failed", failure)
+    a.stop_process()
+    a.ended_quietly = true
+}
+
+/// What an update means for the turn's timers.
+fn Agent.active_update(mut a: Agent, session: str, kind: str, update: std.json.Value) needs { Flavor, std.sys.Clock } {
+    if a.turns.is_empty() { return }
+    if session != a.link.session && a.turns[0].child_of_session(session).is_none() { return }
+    a.turns[0].progress_at = now_ms()
+    if !a.turns[0].settled { return }
+    a.turns[0].finalize_at = 0
+    if !Flavor.after_prompt(a.link.hello).ends_with_usage { return }
+    if kind == "usage_update" {
+        a.turns[0].reply_open = false
+    } else if session == a.link.session && ingests(kind) && !a.turns[0].tools.contains(text(update, "toolCallId")) {
+        a.turns[0].reply_open = true
+    }
+}
+
+// ---- turns the agent starts ---------------------------------------------------------------------
+
+fn Agent.begin_route(mut a: Agent, input: std.json.Value, continuation: bool) {
+    a.route = .Some((text(input, "threadId"), text(get(input, "providerThread"), "id")))
+    // A user turn that starts before an offered one leaves its frames for it.
+    if !continuation && !(a.offered && !a.wake.is_empty()) { a.wake = [] }
+    if continuation || a.wake.is_empty() { a.offered = false }
+    a.detached = []
+}
+
+/// The turn an offer asked for: what was held is taken in, and no prompt is sent.
+fn Agent.continue_turn(mut a: Agent) needs { AcpHost } {
+    a.turns[0].settled = true
+    let frames = std.mem.take(mut a.wake)
+    for f in frames { a.handle(f.clone()) }
+    if a.turns.is_empty() || a.turns[0].finalized { return }
+    let after = Flavor.after_prompt(a.link.hello)
+    let working = a.foreground_idle == .Some(false) || !a.pending.is_empty()
+    if a.foreground_idle == .Some(true) && a.pending.is_empty() || !after.defers && !working { a.finalize("completed", .Null) }
+}
+
+fn Agent.offer(mut a: Agent) needs { AcpHost } {
+    if a.offered { return }
+    let .Some(route) = a.route else { return }
+    a.offered = Host.offer_continuation(a.config.provider_session_id, route.0, route.1)
+}
+
+/// The offered turn will not come: its frames go, and its questions are refused.
+fn Agent.drop_wake(mut a: Agent) needs { AcpHost } {
+    let frames = std.mem.take(mut a.wake)
+    a.offered = false
+    for f in frames { if f is .Request { id, method, params } { a.serve(id, method, params) } }
+}
+
+/// Keeps output that arrives with no turn open, and asks for a turn to show it in.
+fn Agent.hold_for_wake(mut a: Agent, frame: Frame, params: std.json.Value) -> bool needs { AcpHost } {
+    if !a.turns.is_empty() || a.route.is_none() || text(params, "sessionId") != a.link.session || !Flavor.after_prompt(a.link.hello).continues { return false }
+    let update = get(Flavor.normalize_update(params), "update")
+    let kind = text(update, "sessionUpdate")
+    // The end of a held reply is kept with it.
+    if kind == "usage_update" && !a.wake.is_empty() && a.wake.len() < WAKE_FRAMES { a.wake.push(frame.clone()) }
+    if !ingests(kind) || a.detached_running(update) { return false }
+    let words: str = if kind == "agent_message_chunk" { display_text(get(update, "content")) ?? "" } else { "" }
+    if kind == "agent_message_chunk" && trimmed(words).is_empty() { return true }
+    if a.wake.len() < WAKE_FRAMES { a.wake.push(frame.clone()) }
+    let status = text(update, "status")
+    if kind == "agent_message_chunk" || status == "completed" || status == "failed" { a.offer() }
+    true
+}
+
+fn Agent.hold_request(mut a: Agent, frame: Frame, method: str, params: std.json.Value) -> bool needs { AcpHost } {
+    if !a.turns.is_empty() || a.route.is_none() || text(params, "sessionId") != a.link.session { return false }
+    if !among(method, ["session/request_permission", "elicitation/create", "session/elicitation"]) || !Flavor.after_prompt(a.link.hello).wakes_on_request { return false }
+    a.wake.push(frame.clone())
+    a.offer()
+    // No turn can show it, so it is answered now.
+    if !a.offered { a.drop_wake() }
+    true
+}
+
+fn Agent.detached_running(a: Agent, update: std.json.Value) -> bool {
+    if a.detached.is_empty() { return false }
+    let .Some(call) = a.detached[0].tools.lookup(text(update, "toolCallId")) else { return false }
+    running(tool_status(text(call, "status")))
+}
+
+/// A command a finished turn left running reports on its own row.
+fn Agent.detached_update(mut a: Agent, session: str, update: std.json.Value) -> bool needs { AcpHost } {
+    if session != a.link.session || !a.detached_running(update) { return false }
+    let .Ok(t) = try a.detached.pop() else { return false }
+    let turn = t
+    a.turn_update(mut turn, session, update)
+    a.detached = [move turn]
+    let status = text(update, "status")
+    if (status == "completed" || status == "failed") && Flavor.after_prompt(a.link.hello).continues { a.offer() }
+    true
+}
+
+/// Whether idle cleanup has to leave the session alone.
+pub fn Agent.has_background_work(a: Agent) -> bool needs { Flavor } {
+    if a.offered || !a.wake.is_empty() { return true }
+    !a.detached.is_empty() && (a.tool_running(a.detached[0], true) || child_running(a.detached[0]))
+}
+
+// ---- extensions ---------------------------------------------------------------------------------
+
+fn Agent.extension(mut a: Agent, asked: Extension) needs { AcpHost } {
+    match asked {
+        .Compacted { session } => a.compacted(session),
+        .Retrying { session, failure } => a.retrying(session, failure),
+        .ChildFinished { session, child, failed, result } => if session == a.link.session { a.child_finished(child, failed, result) },
+        .Foreground { session, idle } => if session == a.link.session {
+            a.foreground_idle = .Some(idle)
+            if a.turns.is_empty() || a.turns[0].finalized { return }
+            if !idle {
+                a.turns[0].working = true
+            } else if a.turns[0].working {
+                // Copilot holds `session/prompt` while an attached shell runs.
+                a.finalize("completed", .Null)
+            }
+        },
+    }
+}
+
+fn retry_of(state: std.json.Value) -> std.json.Value {
+    let o = obj()
+    o.v("attempt", get(state, "attempt"))
+    o.null("maxAttempts")
+    o.null("retryDelayMs")
+    o.done()
+}
+
+fn Agent.retrying(mut a: Agent, session: str, failure: std.json.Value) needs { AcpHost } {
+    if a.turns.is_empty() || a.turns[0].finalized || a.turns[0].interrupted || a.turns[0].native_session != session { return }
+    let .Ok(t) = try a.turns.pop() else { return }
+    let turn = t
+    let attempt = (get(turn.retry, "attempt").as_i64() ?? 0) + 1
+    let o = obj()
+    o.v("failure", failure)
+    o.n("attempt", attempt.to_u64())
+    o.s("startedAt", if turn.retry.is_null() { stamp() } else { text(turn.retry, "startedAt") })
+    turn.retry = o.done()
+    turn.progress_at = now_ms()
+    a.retry_item(mut turn, "running")
+    a.turns.push(move turn)
+}
+
+/// The row that says the agent is trying again, at the place its failure would take.
+fn Agent.retry_item(mut a: Agent, mut t: Turn, status: str) needs { std.sys.Clock } {
+    let item = "terminal-failure:${t.provider_turn_id}"
+    let now = stamp()
+    let title = match status { "completed" => "Provider recovered", "running" => "Provider retry", _ => "Provider retry stopped" }
+    let ordinal = ordinal_of(mut t, item)
+    let o = item_base(t, orch_model.native_item_id("turn-item", a.driver, item), input_text(t, "rootNodeId"), .Null, ordinal, status, jstr(title), text(t.retry, "startedAt"), if status == "running" { "" } else { now.clone() }, now)
+    o.s("type", "error")
+    o.v("failure", get(t.retry, "failure"))
+    o.v("retry", retry_of(t.retry))
+    a.record("turn_item.updated", "turnItem", o.done())
+}
+
+fn Agent.child_finished(mut a: Agent, child: str, failed: bool, result: Option<str>) needs { AcpHost } {
+    let held = a.turns.is_empty()
+    if held && a.detached.is_empty() { return }
+    let popped = if held { try a.detached.pop() } else { try a.turns.pop() }
+    let .Ok(t) = move popped else { return }
+    let turn = t
+    if turn.child_at(child, child) is .Some(i) {
+        let task = turn.children[i].task.clone()
+        if running(text(task, "status")) {
+            a.emit_child(mut turn, Subagent { native_task_id: turn.children[i].native_task_id.clone(), child_session_id: .Some(child.clone()), prompt: text(task, "prompt"), title: string_at(task, "title"), model: string_at(task, "model"), status: if failed { "failed" } else { "completed" }, result: result.clone() })
+            turn.finalize_at = 0
+            if held && Flavor.after_prompt(a.link.hello).continues { a.offer() }
+        }
+    }
+    if held { a.detached = [move turn] } else { a.turns.push(move turn) }
+}
+
+/// `goal` of the provider thread when the message sets a `/goal` the session runs itself.
+fn Agent.goal_of(a: Agent, session: str, message: std.json.Value) -> Option<std.json.Value> needs { Flavor } {
+    if !Flavor.goals_by_command() || get(message, "attachments").len() > 0 { return .None }
+    let .Some(names) = a.commands.lookup(session.clone()) else { return .None }
+    if !names.contains("goal") { return .None }
+    let words = trimmed(text(message, "text"))
+    if !words.starts_with("/goal ") && !words.starts_with("/goal\n") { return .None }
+    let objective = trimmed(words[6..].clone())
+    if objective.is_empty() || among(std.text.ascii_lower_str(objective), ["show", "clear", "pause", "resume", "edit"]) { return .None }
+    let o = obj()
+    o.s("objective", objective)
+    o.s("status", "active")
+    .Some(o.done())
+}
+
+// ---- steers held for the reply to end -----------------------------------------------------------
+
+fn facts(t: Turn, update: std.json.Value) -> BoundaryFacts {
+    BoundaryFacts {
+        previous_prompt_settled: t.prompt_id == 0
+        has_pending_steers: !t.held.is_empty()
+        has_assistant_reply: t.streams[ASSISTANT].next > 0 || t.streams[ASSISTANT].open
+        ingests_output: ingests(text(update, "sessionUpdate"))
+        has_completed_pre_steer_reply: t.replied
+        is_known_tool_call: t.tools.contains(text(update, "toolCallId"))
+    }
+}
+
+fn Agent.send_steer(mut a: Agent, blocks: std.json.Value) needs { AcpHost } {
+    let session = a.turns[0].native_session.clone()
+    // The steer prompt now stands for the turn.
+    a.turns[0].prompt_id = a.prompt_request(session, [b.clone() for b in items(blocks)], Flavor.steer_meta())
+    a.turns[0].settled = false
+    a.turns[0].progress_at = now_ms()
+}
+
+fn Agent.queue_steer(mut a: Agent, blocks: std.json.Value) needs { AcpHost } {
+    let action = Flavor.steer_boundary("queued", .Null, facts(a.turns[0], .Null))
+    if action == "defer" {
+        a.turns[0].held.push(blocks.clone())
+        return
+    }
+    if action == "finalize_prior_reply" { a.close_replies() }
+    a.send_steer(blocks)
+}
+
+fn Agent.close_replies(mut a: Agent) needs { std.sys.Clock } {
+    let .Ok(t) = try a.turns.pop() else { return }
+    let turn = t
+    a.close_streams(mut turn)
+    a.turns.push(move turn)
+}
+
+fn Agent.release_steers(mut a: Agent) needs { AcpHost } {
+    if a.turns.is_empty() || a.turns[0].held.is_empty() { return }
+    a.close_replies()
+    a.turns[0].replied = false
+    let held = std.mem.take(mut a.turns[0].held)
+    for blocks in held { a.send_steer(blocks) }
+}
+
+fn Agent.boundary_update(mut a: Agent, notification: std.json.Value, session: str, update: std.json.Value) needs { AcpHost } {
+    if a.turns.is_empty() || a.turns[0].finalized || session != a.link.session { return }
+    let action = Flavor.steer_boundary("update", notification, facts(a.turns[0], update))
+    if action == "mark_reply_complete" {
+        a.close_replies()
+        a.turns[0].replied = true
+    } else if action == "release_deferred" {
+        a.release_steers()
+    }
+}
+
+fn Agent.boundary_request(mut a: Agent, method: str, params: std.json.Value) needs { AcpHost } {
+    if a.turns.is_empty() || a.turns[0].finalized || text(params, "sessionId") != a.link.session { return }
+    let event = if method == "session/request_permission" { "permission" } else if method == "elicitation/create" || method == "session/elicitation" { "question" } else { return }
+    let call = with(obj().done(), "toolCallId", jstr(text(get(params, "toolCall"), "toolCallId")))
+    if Flavor.steer_boundary(event, .Null, facts(a.turns[0], call)) == "release_deferred" { a.release_steers() }
+}
+
+// ---- subagent transcripts -----------------------------------------------------------------------
+
+fn child_order(mut t: Turn, at: u64, item: str) -> i64 {
+    if t.children[at].ordinals.lookup(item.clone()) is .Some(n) { return n }
+    let n = t.children[at].next_ordinal
+    t.children[at].next_ordinal += 1
+    t.children[at].ordinals.insert(item.clone(), n)
+    n
+}
+
+fn launch_of(c: Child) -> std.json.Value {
+    let o = obj()
+    o.s("nativeTaskId", c.native_task_id)
+    o.v("title", get(c.task, "title"))
+    o.v("prompt", get(c.task, "prompt"))
+    o.done()
+}
+
+/// Writes the rows of a subagent's own records that are new or changed since the last reading.
+fn Agent.read_transcript(mut a: Agent, mut t: Turn, at: u64, finalize: bool) needs { Flavor, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if at >= t.children.len() || t.children[at].done { return }
+    let q = launch_of(t.children[at])
+    q = with(q, "childSessionId", if t.children[at].session.is_empty() { .Null } else { jstr(t.children[at].session) })
+    q = with(q, "finalize", jbool(finalize))
+    let siblings: Vec<std.json.Value> = []
+    for i in 0..t.children.len() { if i != at { siblings.push(launch_of(t.children[i])) } }
+    q = with(q, "siblings", list(move siblings))
+    let .Some(read) = Flavor.transcript(t.native_session, q) else { return }
+    if string_at(read, "model") is .Some(model) && text(t.children[at].task, "model") != model {
+        t.children[at].task = with(with(t.children[at].task, "model", jstr(model)), "updatedAt", jstr(stamp()))
+        a.record("subagent.updated", "subagent", t.children[at].task)
+    }
+    let task = t.children[at].native_task_id.clone()
+    for entry in items(get(read, "entries")) {
+        let entry_id = text(entry, "itemId")
+        let key = "$task:$entry_id"
+        let now_is = encode(entry)
+        if t.rows.lookup(key.clone()) == .Some(now_is.clone()) { continue }
+        t.rows.insert(key.clone(), now_is)
+        a.transcript_row(mut t, at, "${t.native_session}:$task:transcript:$entry_id", entry)
+    }
+}
+
+fn Agent.transcript_row(mut a: Agent, mut t: Turn, at: u64, item: str, entry: std.json.Value) needs { Flavor, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let kind = text(entry, "kind")
+    let now = stamp()
+    let written: str = string_at(entry, "createdAt") ?? now.clone()
+    let ordinal = child_order(mut t, at, item)
+    let thread = t.children[at].thread_id.clone()
+    let root = t.children[at].root_node.clone()
+    let provider_thread = get(t.children[at].task, "providerThreadId")
+    if kind == "assistant_message" || kind == "user_message" {
+        let words = text(entry, "text")
+        let role = if kind == "user_message" { "user" } else { "assistant" }
+        if role == "assistant" { t.children[at].text = words.clone() }
+        let made = artifacts(a, item, thread, root, provider_thread, role, words, ordinal, written, if role == "user" { input_text(t, "threadId") } else { "" })
+        a.record("message.updated", "message", made.0)
+        a.record("turn_item.updated", "turnItem", made.1)
+        return
+    }
+    if kind == "tool" {
+        let call = Flavor.normalize_tool(get(entry, "toolCall"))
+        let status: str = string_at(entry, "projectedStatus") ?? tool_status(text(call, "status"))
+        a.child_tool(mut t, at, item, ordinal, call, status)
+        return
+    }
+    let failed = kind == "error"
+    let status: str = if failed { "failed" } else { text(entry, "status") }
+    let title: std.json.Value = if failed { .Null } else { jstr(string_at(entry, "title") ?? "Thinking") }
+    let o = obj()
+    o.s("id", a.item_id(item))
+    o.s("threadId", thread)
+    o.null("runId")
+    o.s("nodeId", root)
+    o.v("providerThreadId", provider_thread)
+    o.null("providerTurnId")
+    o.v("nativeItemRef", native_ref(a, item, true))
+    o.null("parentItemId")
+    o.n("ordinal", ordinal.to_u64())
+    o.s("status", status)
+    o.v("title", title)
+    o.s("startedAt", written)
+    opt_str(mut o, "completedAt", if status == "running" { "" } else { now.clone() })
+    o.s("updatedAt", now)
+    if failed {
+        o.s("type", "error")
+        o.v("failure", provider_failure(text(entry, "message"), "provider_error", .None))
+    } else {
+        o.s("type", "reasoning")
+        o.s("text", text(entry, "text"))
+        o.b("streaming", status == "running")
+    }
+    a.record("turn_item.updated", "turnItem", o.done())
+}

@@ -966,7 +966,7 @@ export class Emitter {
     const attempt = (v: V) =>
       v.token !== undefined
         ? []
-        : [`            try { ${done(v)} } catch { contracts.DecodeError { .. } => { at = start } }`];
+        : [`            try { ${done(v)} } catch { contracts.DecodeError { at: e_at, expected: e_want } => { at = contracts.note(mut why, start, e_at, e_want) } }`];
     const fail = `        fail contracts.DecodeError { at: start, expected: ${lit(d.say ?? t.name)} }`;
     // Legacy shapes are rewritten first; their rewrite answers `.None` when it does not apply.
     for (const a of aliases) {
@@ -1028,7 +1028,7 @@ export class Emitter {
       const exclusive = test !== undefined && others.every((o) => o === v || (testOf(o) !== undefined && testOf(o) !== test));
       const single = rest.length === 1 || (exclusive && !(test === kindTest.struct && tagged.length) && test !== kindTest.str && test !== kindTest.int);
       if (single && test) read.push(`        if ${test} { ${done(v)} }`);
-      else read.push(`        try { ${done(v)} } catch { contracts.DecodeError { .. } => { at = start } }`);
+      else read.push(`        try { ${done(v)} } catch { contracts.DecodeError { at: e_at, expected: e_want } => { at = contracts.note(mut why, start, e_at, e_want) } }`);
     });
     for (const j of texts) {
       const target = variants.find((v) => v.token === undefined && signature(v.ir) === signature(j.inner)) ?? rest[0]!;
@@ -1042,6 +1042,10 @@ export class Emitter {
       } else if (sameUnion) {
         read.push(`        if contracts.is_str(s, start) {`, "            let text: str = contracts.rd(s, mut at)?", `            return .${target.name}(${this.sub("text", target.ir, `${t.name} ${target.name}`)})`, "        }");
       }
+    }
+    if (read.some((l) => l.includes("contracts.note("))) {
+      read.splice(2, 0, "        let why: Option<contracts.DecodeError> = .None");
+      read.push("        if why is .Some(w) { fail w.clone() }");
     }
     read.push(fail);
     let body = read.join("\n");

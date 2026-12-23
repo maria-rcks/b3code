@@ -1,14 +1,18 @@
-/// The model catalog, downloads and voice settings (`SpeechService.ts`) without the native engine.
+/// The voice service (`SpeechService.ts`): the model catalog and its files, the voice settings, and
+/// transcription through [[Engine]]. Without the engine program local transcription is reported
+/// unavailable; model files still work, because both servers share the folder.
 ///
-/// The TypeScript server transcribes locally with transcribe.cpp, a C++ library it loads through
-/// koffi in a child copy of itself. That is not linked here, so the status says local transcription is
-/// unavailable and preparing, transcribing and streaming fail with the contract's
-/// `speech_unavailable`. Model files still work, because both servers share the folder.
+/// The engine exits after each run, so no model stays loaded: the status never says `loaded`, and
+/// the unload timeout is kept as a setting with nothing to unload. Live streaming needs a process
+/// that takes audio as it arrives, which the program is not.
 ///
 /// Covers [[Error]], [[Source]], [[Source.Live]], [[Speech]], [[Speech.Live]], [[Speech.Loops]], [[DOWNLOAD_LOOP]], [[Live]].
 namespace speech
 
-const UNAVAILABLE: str = "local voice transcription is not available on this server; cloud transcription is"
+const UNAVAILABLE: str = "local voice transcription needs the transcribe-cli program, which was not found; cloud transcription works"
+const PREPARE_TIMEOUT_MS: u64 = 120_000
+const SILERO_LIMIT_MS: u64 = 15_000
+const SILERO_RETRY_MS: i64 = 600_000
 pub const DOWNLOAD_LOOP: str = "speech.download"
 /// Requests that may wait for one download. Each holds an HTTP worker, of which there are eight.
 const MAX_WAITING: u64 = 4
@@ -16,6 +20,7 @@ const MAX_WAITING: u64 = 4
 @derive(Eq, Show)
 pub enum Error {
     Unavailable,
+    InvalidAudio,
     Busy,
     ModelNotFound,
     Operation { operation: str, detail: str },
@@ -75,16 +80,28 @@ priv fn shelf_at() -> Shelf needs { Source, core.Config, std.sys.Fs } {
     s
 }
 
+/// What is going on here, for the status poll.
+priv struct Local {
+    transcribing: u64 = 0,
+    busy: bool = false,
+    /// The model the graphics device failed on; `auto` means the CPU for it from then on.
+    auto_cpu: str = "",
+    silero_after_ms: i64 = 0,
+}
+
+priv fn idle() -> std.sync.Shared<std.sync.Mutex<Local>> { std.sync.Shared.new_mutex<Local>(Local {}) }
+priv fn load_abilities() -> Vec<Ability> { abilities() }
+
 pub layer Speech.Live: Speech
-    needs { Source, Voice, Board, core.Config, core.Spawner, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.Log } {
+    needs { Source, Voice, Board, Engine, core.Config, core.Spawner, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.Log } {
     let catalog: Catalog = load_catalog()
     let shelf: Shelf = shelf_at()
+    let able: Vec<Ability> = load_abilities()
     let waiting: std.sync.Shared<std.sync.Mutex<u64>> = no_waiting()
+    let local: std.sync.Shared<std.sync.Mutex<Local>> = idle()
 
     fn status() -> contracts.EnvironmentSpeechStatus fails { Error } {
-        // A settings file that cannot be read is reported here as it is on the TypeScript server.
-        let _ = Voice.read() catch { e => fail setting_failed("status", e) }
-        unavailable()
+        current_status(catalog, shelf, local, "status")?
     }
 
     fn models(benchmarks: bool) -> Vec<contracts.EnvironmentSpeechModel> fails { Error } { list_models(catalog, shelf, benchmarks)? }
@@ -112,15 +129,15 @@ pub layer Speech.Live: Speech
     fn cancel_download(id: str) { if Board.cancel(id) is .Some(n) { let _ = wait_for(n) } }
 
     fn select(id: str) fails { Error } {
-        if !Board.claim(.Some(id.clone())) { fail .Busy }
-        defer Board.release()
+        claim(local, .Some(id.clone()))?
+        defer release(local)
         if !shelf.is_ready(catalog.file(id)?) { fail .ModelNotFound }
         Voice.write(.Model { id: id.clone() }) catch { e => fail setting_failed("model selection", e) }
     }
 
     fn remove(id: str) fails { Error } {
-        if !Board.claim(.None) { fail .Busy }
-        defer Board.release()
+        claim(local, .None)?
+        defer release(local)
         let prefs = Voice.read() catch { e => fail setting_failed("model removal", e) }
         let file = catalog.file(id)?
         shelf.remove(file) catch { e => fail file_failed("model removal", e) }
@@ -134,9 +151,9 @@ pub layer Speech.Live: Speech
 
     fn link(source: str) fails { Error } {
         let prefs = Voice.read() catch { e => fail setting_failed("model linking", e) }
-        if !Board.claim(.None) { fail .Busy }
+        claim(local, .None)?
         let found = try shelf.link(catalog.files, source)
-        Board.release()
+        release(local)
         let linked = match found { .Ok(ids) => ids.clone(), .Err(e) => fail file_failed("model linking", e) }
         if linked.is_empty() { fail .ModelNotFound }
         if !shelf.is_ready(catalog.file(selected(catalog, prefs.model_id))?) {
@@ -144,22 +161,212 @@ pub layer Speech.Live: Speech
         }
     }
 
-    fn prepare() fails { Error } { fail .Unavailable }
-    /// Nothing is ever loaded, so there is nothing to wait for either.
-    fn unload() fails { Error } {}
-    fn transcribe(_recording: Recording) -> str fails { Error } { fail .Unavailable }
+    /// Runs the model once over a second of silence, which checks that it loads and leaves its file
+    /// in the system's cache.
+    fn prepare() fails { Error } {
+        let prefs = Voice.read() catch { e => fail setting_failed("model preparation", e) }
+        let id = selected(catalog, prefs.model_id)
+        claim(local, .Some(id.clone()))?
+        defer release(local)
+        if !Engine.available() { fail .Unavailable }
+        let path = shelf.installed(catalog.file(id)?) ?? fail .ModelNotFound
+        let wanted = placement_for(local, prefs, id, "model preparation")?
+        let silence: Vec<f32> = [0.0 for _ in 0..16_000]
+        let ran = try Engine.run(Job { model: path.clone(), placement: wanted, pieces: [silence.clone()], timeout_ms: PREPARE_TIMEOUT_MS })
+        if ran is .Ok(heard) && heard[0].error.is_none() { return }
+        if !can_retry(prefs.acceleration, wanted) { fail .Operation { operation: "model preparation", detail: engine_said(ran) } }
+        let again = try Engine.run(Job { model: path.clone(), placement: .Cpu, pieces: [silence.clone()], timeout_ms: PREPARE_TIMEOUT_MS })
+        if !(again is .Ok(heard) && heard[0].error.is_none()) { fail .Operation { operation: "model preparation", detail: engine_said(again) } }
+    }
+
+    /// Nothing stays loaded, so only the refusal while a model is in use is left.
+    fn unload() fails { Error } {
+        claim(local, .Some(""))?
+        release(local)
+    }
+
+    fn transcribe(recording: Recording) -> str fails { Error } {
+        let prefs = Voice.read() catch { e => fail setting_failed("transcription", e) }
+        let id = selected(catalog, prefs.model_id)
+        claim(local, .Some(id.clone()))?
+        defer release(local)
+        if !Engine.available() { fail .Unavailable }
+        if !check_pcm(recording.pcm) { fail .InvalidAudio }
+        std.sync.Shared.with_mutex(local) { mut l => l.transcribing += 1 }
+        let got = try run_recording(catalog, shelf, able, local, prefs, id, recording)
+        std.sync.Shared.with_mutex(local) { mut l => l.transcribing -= 1 }
+        match move got {
+            .Ok(text) => text.clone()
+            .Err(e) => fail e.clone()
+        }
+    }
 
     fn set_acceleration(value: contracts.SpeechAcceleration) -> contracts.EnvironmentSpeechStatus fails { Error } {
         Voice.write(.Acceleration { value: value.clone() }) catch { e => fail setting_failed("acceleration update", e) }
-        unavailable()
+        current_status(catalog, shelf, local, "acceleration update")?
     }
     fn set_unload_timeout(value: contracts.SpeechModelUnloadTimeout) -> contracts.EnvironmentSpeechStatus fails { Error } {
         Voice.write(.UnloadTimeout { value }) catch { e => fail setting_failed("model unload timeout update", e) }
-        unavailable()
+        current_status(catalog, shelf, local, "model unload timeout update")?
     }
 }
 
-priv fn unavailable() -> contracts.EnvironmentSpeechStatus { .False(contracts.EnvironmentSpeechStatusFalse { reason: UNAVAILABLE }) }
+priv fn engine_said(got: Result<Vec<Heard>, EngineError>) -> str {
+    match got {
+        .Ok(heard) => if heard.is_empty() { "no answer" } else { heard[0].error.clone() ?? "no answer" }
+        .Err(e) => e.detail.clone()
+    }
+}
+
+/// Takes the one slot for work on a model. `blocker` as in [[Board.claim]].
+priv fn claim(local: std.sync.Shared<std.sync.Mutex<Local>>, blocker: Option<str>) needs { Board } fails { Error } {
+    if !Board.claim(blocker) { fail .Busy }
+    std.sync.Shared.with_mutex(local) { mut l => l.busy = true }
+}
+
+priv fn release(local: std.sync.Shared<std.sync.Mutex<Local>>) needs { Board } {
+    std.sync.Shared.with_mutex(local) { mut l => l.busy = false }
+    Board.release()
+}
+
+priv fn auto_cpu(local: std.sync.Shared<std.sync.Mutex<Local>>, id: str, acceleration: contracts.SpeechAcceleration) -> bool {
+    std.sync.Shared.with_mutex(local) { mut l =>
+        if l.auto_cpu != id || !(acceleration is .Auto) { l.auto_cpu = "" }
+        l.auto_cpu == id
+    }
+}
+
+priv fn placement_for(local: std.sync.Shared<std.sync.Mutex<Local>>, prefs: Prefs, id: str, operation: str) -> Placement needs { Engine } fails { Error } {
+    if auto_cpu(local, id, prefs.acceleration) { return .Cpu }
+    let devices = if prefs.acceleration is .Str(_) { Engine.devices() } else { [] }
+    placement_of(prefs.acceleration, devices) ?? fail .Operation { operation: operation.clone(), detail: "the selected speech GPU is unavailable" }
+}
+
+/// `auto` may land on a graphics device the engine cannot actually run; the CPU recovers that.
+priv fn can_retry(acceleration: contracts.SpeechAcceleration, tried: Placement) -> bool needs { Engine } {
+    acceleration is .Auto && !(tried is .Cpu) && !Engine.devices().is_empty()
+}
+
+priv fn current_status(c: Catalog, shelf: Shelf, local: std.sync.Shared<std.sync.Mutex<Local>>, operation: str) -> contracts.EnvironmentSpeechStatus
+    needs { Voice, Board, Engine, std.sys.Fs } fails { Error } {
+    // A settings file that cannot be read is reported here as it is on the TypeScript server.
+    let prefs = Voice.read() catch { e => fail setting_failed(operation, e) }
+    if !Engine.available() { return .False(contracts.EnvironmentSpeechStatusFalse { reason: UNAVAILABLE }) }
+    let id = selected(c, prefs.model_id)
+    let cpu_forced = auto_cpu(local, id, prefs.acceleration)
+    let (transcribing, busy): (u64, bool) = std.sync.Shared.with_mutex(local) { mut l => (l.transcribing, l.busy) }
+    let devices = Engine.devices()
+    let cpu = prefs.acceleration is .Cpu || (prefs.acceleration is .Auto && (devices.is_empty() || cpu_forced))
+    for i in 0..c.models.len() {
+        let m = c.models[i].clone()
+        if m.id != id { continue }
+        return .Rewrite(contracts.EnvironmentSpeechStatusRewrite {
+            state: if transcribing > 0 { .Transcribing } else if shelf.is_ready(c.files[i]) { .Ready } else { .MissingModel },
+            model_id: id.clone(),
+            model: m.name.clone(),
+            size: m.size,
+            // Clients open the live socket when either of these is true.
+            supports_streaming: false,
+            supports_buffered_streaming: .Some(false),
+            supports_model_linking: .Some(true),
+            supports_translation: m.supports_translation,
+            languages: .Some(m.languages.clone()),
+            supports_language_detection: .Some(m.supports_language_detection),
+            acceleration: prefs.acceleration.clone(),
+            benchmark_tier: if cpu { .Cpu } else { .Accelerated },
+            model_unload_timeout: prefs.unload_timeout,
+            model_load_state: .Some(if busy { .Busy } else { .Unloaded }),
+            gpu_devices: [contracts.SpeechGpuDevice { id: d.id.clone(), name: d.name.clone() } for d in devices],
+        })
+    }
+    fail .ModelNotFound
+}
+
+priv fn silero_file() -> ModelFile {
+    ModelFile {
+        id: "handy-computer/silero-vad-v6.2-gguf",
+        filename: VAD_FILE,
+        revision: "97bbd75179f535e4708bccdf61e9278b8b60dfc7",
+        size: 1_241_056,
+        sha256: "0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6",
+    }
+}
+
+/// The voice detector, fetched on first use. After a failed fetch it is left alone for ten minutes.
+priv fn silence_model(shelf: Shelf, local: std.sync.Shared<std.sync.Mutex<Local>>) -> Option<Vad>
+    needs { Board, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.Log } {
+    let now = core.now_ms()
+    let after = std.sync.Shared.with_mutex(local) { mut l => l.silero_after_ms }
+    if now < after { return .None }
+    let file = silero_file()
+    let path: Option<str> = match shelf.installed(file) {
+        .Some(path) => .Some(path.clone())
+        // A model download fetches it too; two writers would fight over the partial file.
+        .None => if Board.transfer().is_some() { .None } else {
+            let limited = Shelf { dir: shelf.dir.clone(), home: shelf.home.clone(), host: shelf.host.clone(), limit_ms: SILERO_LIMIT_MS }
+            let stop = std.tasks.CancelSource.new()
+            let got = provide { http.DnsLookup, http.tls.Live } { try limited.fetch(silero_file(), stop.token()) }
+            std.tasks.CancelSource.close(move stop)
+            if got is .Ok(_) { .Some(shelf.path(file)) } else { .None }
+        }
+    }
+    let vad: Option<Vad> = match path {
+        .None => .None
+        .Some(p) => match (try std.sys.Fs.read(p)) { .Ok(bytes) => Vad.load(bytes), .Err(_) => .None }
+    }
+    if vad.is_none() {
+        std.sync.Shared.with_mutex(local) { mut l => l.silero_after_ms = now + SILERO_RETRY_MS }
+        std.Log.warn("Silero unavailable; using raw audio with bounded ASR processing.", [])
+    }
+    vad
+}
+
+priv fn run_recording(c: Catalog, shelf: Shelf, able: Vec<Ability>, local: std.sync.Shared<std.sync.Mutex<Local>>, prefs: Prefs, id: str, recording: Recording) -> str
+    needs { Board, Engine, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.Log } fails { Error } {
+    let options = recording.options.clone()
+    let file = c.file(id)?
+    let model = model_of(c, id)?
+    let language = effective_language(model.languages, model.supports_language_detection, options.speech_language)
+    let translate = options.speech_translate_to_english && model.supports_translation && language != "en"
+    let path = shelf.installed(file) ?? fail .ModelNotFound
+    let ability = ability_of(able, id)
+    let wanted = placement_for(local, prefs, id, "model preparation")?
+    let pcm = samples_of(recording.pcm)
+    let listen = options.speech_silence_filtering || !ability.long_form
+    let probs: Vec<f32> = if listen {
+        match silence_model(shelf, local) { .Some(vad) => vad.probs(pcm), .None => [] }
+    } else { [] }
+    let pieces = chunks(pcm, probs, Cut { filter: options.speech_silence_filtering, long_form: ability.long_form, max_audio_ms: ability.max_audio_ms })
+    let dictionary = normalize_words(options.speech_custom_words)
+    let known = recognition_words(options.speech_hints.clone(), [w.term.clone() for w in dictionary])
+    // The capability covers plain transcription, not translation.
+    let vocabulary: Vec<str> = if ability.vocabulary && !translate { known.clone() } else { [] }
+    let guided = !vocabulary.is_empty()
+    let request = Request {
+        model: path.clone(), placement: wanted, language: engine_language(ability.languages, language),
+        translate, vocabulary,
+    }
+    let texts: Vec<str> = if pieces.is_empty() { [] } else {
+        match (try hear(again(request, wanted), [p.clone() for p in pieces])) {
+            .Ok(texts) => texts.clone()
+            .Err(e) => {
+                if !can_retry(prefs.acceleration, wanted) { fail .Operation { operation: "inference", detail: e.detail.clone() } }
+                std.sync.Shared.with_mutex(local) { mut l => l.auto_cpu = id.clone() }
+                hear(again(request, .Cpu), [p.clone() for p in pieces]) catch { e => fail .Operation { operation: "inference", detail: e.detail.clone() } }
+            }
+        }
+    }
+    write_up(texts, options, guided, if translate { .Some("en") } else if language == "auto" { .None } else { .Some(language.clone()) })
+}
+
+priv fn again(r: Request, placement: Placement) -> Request {
+    Request { model: r.model.clone(), placement, language: r.language.clone(), translate: r.translate, vocabulary: r.vocabulary.clone() }
+}
+
+priv fn model_of(c: Catalog, id: str) -> contracts.EnvironmentSpeechModel fails { Error } {
+    for m in c.models { if m.id == id { return m.clone() } }
+    fail .ModelNotFound
+}
 
 /// The chosen model, or the default when the catalog no longer has it.
 priv fn selected(c: Catalog, id: str) -> str {
@@ -215,6 +422,10 @@ priv fn run_transfer(c: Catalog, shelf: Shelf, id: str, stop: std.tasks.CancelTo
     needs { Board, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.Log } {
     let .Ok(file) = try c.file(id) else { return .Failed }
     let got = provide { http.DnsLookup, http.tls.Live } { try shelf.fetch(file, stop) }
+    // The voice detector comes along; without it recordings are only cut by length.
+    if got is .Ok(_) {
+        let _ = provide { http.DnsLookup, http.tls.Live } { try shelf.fetch(silero_file(), stop) }
+    }
     match got {
         .Ok(_) => .Done
         .Err(.Cancelled) => .Cancelled
@@ -236,18 +447,18 @@ pub layer Speech.Loops: core.Loops needs { core.Loops, Speech } {
     }
 }
 
-/// Cloud transcription works here; the local engine does not, and clients hide what is not named.
-pub layer Speech.Contrib: environment.Contrib needs { environment.Contrib } {
+/// Clients hide what is not named; local transcription is there when the engine program is.
+pub layer Speech.Contrib: environment.Contrib needs { environment.Contrib, Engine } {
     fn config(ask: environment.ConfigAsk, mut out: contracts.ServerConfig) { environment.Contrib.config(ask, mut out) }
     fn topics(ask: environment.ConfigAsk, mut out: Vec<str>) { environment.Contrib.topics(ask, mut out) }
     fn capabilities(mut out: contracts.ExecutionEnvironmentCapabilities) {
-        out.voice_transcription = .Some(false)
+        out.voice_transcription = .Some(Engine.available())
         out.cloud_voice_transcription = .Some(true)
         environment.Contrib.capabilities(mut out)
     }
 }
 
 pub bundle Live = {
-    Voice.Live, Upstream.Live, Board.Live, Cloud.Live,
+    Voice.Live, Upstream.Live, Board.Live, Cloud.Live, Engine.Live,
     Source.Live, Speech.Live, Cleanup.Live, Speech.Http, Speech.Loops, Speech.Contrib,
 }

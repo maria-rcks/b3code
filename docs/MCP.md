@@ -26,7 +26,7 @@ There is no `mcp_apps` package: MCP Apps live in `pkg/mcp` too (`app_*.blood`).
 
 ## Which tools run
 
-All 100 have a handler. Successful answers are compared on both real servers for 97:
+All 100 have a handler, and successful answers are compared on both real servers:
 
 | Compared by | Tools |
 |---|---|
@@ -34,16 +34,15 @@ All 100 have a handler. Successful answers are compared on both real servers for
 | `tools/mcp-probe/threads.ts` (an agent and clients) | threads, delegation, attachments, queue, questions, secrets, background wait, feedback, `send_to_user`, `t3_environment_link` |
 | `harness/mcp-forge/run.ts` (a fake GitHub) | pull requests, CI, issues, `tool_search`, `tool_call` |
 | `harness/runs/tools.ts` (a real Claude turn) | preview, worktree status and handoff, `html_render`; with `DEVICE=1`, the device tools over stand-in device tools |
+| `harness/runs/peer-tools.ts` (two linked servers) | `delegate_task`, `t3_thread_*` and `t3_project_*` on a linked environment, `t3_thread_handoff`, `t3_workflow_stop` of a running workflow |
+| `harness/mcp-forge/approval.ts` (Claude, `PROVIDER=codex`, and hand-written clients) | `pull_request_create` with push hooks, and opening a new pull request |
 
-The other three:
+## Approving push hooks
 
-- `html_preview` answers, but Blood's page logs `net::ERR_ACCESS_DENIED` for a resource (likely the
-  favicon) that TypeScript's browser does not ask for (`html_render`).
-- `t3_thread_handoff` needs a second, linked environment; only its refusals are compared.
-- `t3_workflow_stop` needs a running workflow of a provider; only its refusals are compared.
-
-`pull_request_create` is compared for a branch that already has a pull request. Opening a new one is
-not compared on both servers.
+`pull_request_create` below full access runs a repository's `pre-push` hooks only once the person
+approved them as they are (`client_input.blood`, `vcs/hooks.blood`). Claude and Codex show the question
+as an approval card, and for them only the answer in the app counts: a client that replies "accept" by
+itself, with a made-up state, or a second time gets nothing pushed.
 
 ## The catalog
 
@@ -67,6 +66,10 @@ T3_BLOOD=/tmp/t3-blood node tools/mcp-probe/threads.ts
 T3_BLOOD=/tmp/t3-blood node mcp-forge/run.ts                     # through harness/run.sh
 T3_BLOOD=/tmp/t3-blood node runs/tools.ts                        # through harness/run.sh; DEVICE=1 too
 T3_BLOOD=/tmp/t3-blood node reads/apps.ts                        # through harness/run.sh
+T3_BLOOD=/tmp/t3-blood node mcp-forge/approval.ts                # through harness/run.sh; PROVIDER=codex too
+T3_BLOOD=/tmp/t3-blood node runs/peer-tools.ts ts-src:ts-src blood:ts-src ts-src:blood blood:blood
+T3_BLOOD=/tmp/t3-blood node runs/peer-renew.ts ts-src:ts-src ts-src:blood blood:blood
+T3_BLOOD=/tmp/t3-blood node runs/app-notes.ts ts-src blood
 ```
 
 `parity.sh` gives 3445 answers the same and 6 different:

@@ -1,6 +1,7 @@
 // Orchestration: real turns on Claude (fake API) and the Replay (dev) agent, then every thread command.
 import { dispatch, launchThread, watchThread } from "../../lib/client.ts";
 import { sleep } from "../../lib/clock.ts";
+import { http } from "../../lib/rpc.ts";
 import type { Side } from "../core.ts";
 import type { Group } from "./index.ts";
 
@@ -88,6 +89,111 @@ export const threadGroups: Group[] = [
       await t.call("threadHandoff.adopt", { threadId });
       await t.call("guestShare.create", { threadId }, { ...shaped, label: "a thread" });
       await t.call("secrets.answerRequest", { threadId, turnItemId: "nope", answer: { type: "decline" } });
+    },
+  },
+  {
+    // What the capability flags promise, end to end: a client only offers these when they are advertised.
+    name: "capabilities",
+    async run(t) {
+      const rpc = await t.rpc();
+      const projectId = await t.projectId();
+      const launch = async (threadId: string, model: string) => {
+        await rpc.call("orchestration.launchThread", {
+          commandId: `cap-${threadId}`, threadId, projectId, title: threadId,
+          modelSelection: { instanceId: "devReplay", model }, runtimeMode: "full-access", interactionMode: "default",
+          workspaceStrategy: { type: "root" }, initialMessage: { messageId: `${threadId}-first`, text: "go", attachments: [] },
+          createdBy: "user", creationSource: "web",
+        });
+        return watchThread(rpc, threadId);
+      };
+      const projection = async (threadId: string): Promise<any> => {
+        const found: any = await rpc.call("orchestration.getThreadProjection", { threadId });
+        return found.projection ?? found;
+      };
+      const file = async (name: string) => {
+        const body = Buffer.from(`${name}\n`);
+        const made: any = await rpc.call("attachments.createUploadUrl", { type: "file", name, mimeType: "text/plain", sizeBytes: body.length });
+        await http(t.server.origin, "POST", made.relativeUrl, { body, headers: { "content-length": String(body.length) } });
+        return { type: "file", id: made.attachmentId, name, mimeType: "text/plain", sizeBytes: body.length };
+      };
+      const step = async (method: string, label: string, run: () => Promise<boolean>) => {
+        let ok = false;
+        try { ok = await run(); } catch (error) { console.error(`${method} ${label}: ${String((error as Error).message ?? error).slice(0, 300)}`); }
+        t.check(method, label, ok);
+      };
+
+      await step("cap.questionAttachments", "a question answered with a file", async () => {
+        const watch = await launch("cap-question", "question");
+        let asked: any;
+        for (let i = 0; i < 100 && !asked; i++) {
+          await sleep(100);
+          const p = await projection("cap-question");
+          const request = p.runtimeRequests.find((r: any) => r.status === "pending");
+          const item = p.turnItems.find((x: any) => x.questions);
+          if (request && item) asked = { request, question: item.questions[0] };
+        }
+        const answer = asked.question.options?.[0]?.label ?? "yes";
+        await rpc.call("orchestration.dispatchCommand", {
+          type: "runtime-request.respond", commandId: "cap-answer", threadId: "cap-question", requestId: asked.request.id,
+          answers: { [asked.question.id]: answer }, attachmentsByQuestionId: { [asked.question.id]: [await file("answer.txt")] },
+        });
+        await watch.runDone("cap-question-first", 30_000);
+        watch.interrupt();
+        const p = await projection("cap-question");
+        return JSON.stringify(p.turnItems).includes("answer.txt");
+      });
+
+      await step("cap.fileAttachments", "a message with a file", async () => {
+        const watch = await launch("cap-file", "showcase");
+        await watch.runDone("cap-file-first", 30_000);
+        await rpc.call("orchestration.dispatchCommand", {
+          type: "message.dispatch", commandId: "cap-file-send", threadId: "cap-file", messageId: "cap-file-second", text: "read it",
+          attachments: [await file("notes.txt")], createdBy: "user", creationSource: "web", dispatchMode: { type: "start_immediately" },
+        });
+        await watch.runDone("cap-file-second", 30_000);
+        watch.interrupt();
+        const p = await projection("cap-file");
+        return p.messages.some((m: any) => m.attachments?.some((a: any) => a.name === "notes.txt"));
+      });
+
+      await step("cap.sideChats", "a side chat fork is hidden from the list", async () => {
+        await rpc.call("orchestration.dispatchCommand", {
+          type: "thread.fork", commandId: "cap-side", createdBy: "user", creationSource: "web", sourceThreadId: "cap-file",
+          targetThreadId: "cap-side", sideChat: true, sourcePoint: { type: "latest_stable" },
+        });
+        return (await projection("cap-side")).thread.lineage.sideChat === true;
+      });
+
+      await step("cap.environmentIcon", "the chosen icon is kept", async () => {
+        await rpc.call("server.updateSettings", { patch: { environmentIcon: "laptop" } });
+        const settings: any = await rpc.call("server.getSettings", {});
+        return settings.environmentIcon === "laptop";
+      });
+
+      await t.call("threads.moveWorkspace", { threadId: "cap-file", target: { type: "scratch" } }, { as: "cap.threadWorkspaceMoves", shape: true, label: "to a scratch folder" });
+
+      await step("cap.localServerStop", "a server a thread's terminal started is stopped", async () => {
+        // Only a listener the server attributes to a thread may be stopped, so a terminal starts it.
+        const port = 4970 + (t.target.name === "blood" ? 1 : 0);
+        const terminal = { threadId: "cap-file", terminalId: "cap-terminal" };
+        await rpc.call("terminal.open", { ...terminal, cwd: t.project, cols: 80, rows: 24 });
+        await rpc.call("terminal.write", { ...terminal, data: `"${process.execPath}" -e "require('http').createServer((q,r)=>r.writeHead(200,{'content-type':'text/html'}).end('<p>')).listen(${port},'127.0.0.1')"\n` });
+        let found: any;
+        const request = rpc.request("subscribeDiscoveredLocalServers", { configuredUrls: [`http://localhost:${port}/`] }, (list: any) => {
+          found = list.servers.find((x: any) => x.port === port && x.pid) ?? found;
+        });
+        try {
+          for (let i = 0; i < 300 && !found; i++) await sleep(100);
+          await rpc.call("preview.stopLocalServer", { pid: found.pid, port });
+        } finally {
+          request.interrupt();
+        }
+        for (let i = 0; i < 50; i++) {
+          await sleep(100);
+          if (await fetch(`http://127.0.0.1:${port}/`).then(() => false, () => true)) return true;
+        }
+        return false;
+      });
     },
   },
   {

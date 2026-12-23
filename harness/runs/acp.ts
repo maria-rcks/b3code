@@ -22,7 +22,18 @@ const config = driver === "acpRegistry" ? { source: "local", commandPath: agent 
   : antigravity ? { authMethod: "gemini-api-key", apiKey: "test-key", binaryPath: process.env.AGY }
   : { enabled: true, binaryPath: agent };
 const environment = antigravity ? [{ name: "AGY_UNIQUE", value: "1", sensitive: false }, { name: "AGY_LOG", value: path.join(process.env.TMPDIR ?? "/tmp", `agy-${randomUUID()}.log`), sensitive: false }] : [];
-const settings = { providerInstances: { [driver]: { driver, enabled: true, environment, config } } };
+const settings: any = { providerInstances: { [driver]: { driver, enabled: true, environment, config } } };
+// Registry agents with behavior of their own, each the scripted agent under the name T3 knows it by.
+const bin = fs.mkdtempSync(path.join(process.env.TMPDIR ?? "/tmp", "acp-agents-"));
+if (driver === "acpRegistry") {
+  for (const id of ["hermes-acp", "vibe-acp", "copilot", "kimi", "mcp-acp"]) {
+    const copy = path.join(bin, id);
+    fs.copyFileSync(agent, copy);
+    fs.chmodSync(copy, 0o755);
+    const env = id === "kimi" ? [{ name: "KIMI_CODE_HOME", value: path.join(bin, "kimi-home"), sensitive: false }] : [];
+    settings.providerInstances[id] = { driver, enabled: true, environment: env, config: { source: "local", commandPath: copy } };
+  }
+}
 const modelSelection = { instanceId: driver, model: driver === "kiro" ? "auto" : driver === "antigravity" ? "antigravity-default" : "default" };
 const api = await startFakeApi();
 let server = await start(target(name), api.port, { settings });
@@ -40,9 +51,9 @@ const rows = (table: string, threadId: string): any[] => {
   }
 };
 const command = (type: string, fields: object) => rpc.call("orchestration.dispatchCommand", { type, commandId: randomUUID(), ...fields });
-const thread = async (runtimeMode: string) => {
+const thread = async (runtimeMode: string, instanceId = driver) => {
   const threadId = randomUUID();
-  await command("thread.create", { threadId, projectId, title: "acp", modelSelection, runtimeMode, interactionMode: "default", branch: null, worktreePath: null, createdBy: "user", creationSource: "web" });
+  await command("thread.create", { threadId, projectId, title: "acp", modelSelection: { ...modelSelection, instanceId }, runtimeMode, interactionMode: "default", branch: null, worktreePath: null, createdBy: "user", creationSource: "web" });
   return threadId;
 };
 const send = async (threadId: string, text: string) => {
@@ -150,6 +161,74 @@ await step("crash", async () => {
   expect("next", (await ended(t, next)).status, "completed");
   return `failed with ${JSON.stringify(failure?.failure?.message ?? failure?.message)}; the next turn started a new process`;
 });
+
+const runs = (threadId: string) => rows("runs", threadId).sort((a, b) => a.ordinal - b.ordinal).map((r) => r.status);
+/** A turn the agent starts by itself after the first one ended. */
+const woke = async (threadId: string, prompt: string, first: string, later: string) => {
+  await ended(threadId, await send(threadId, prompt));
+  await until("the agent's own turn ends", () => runs(threadId).length === 2 && runs(threadId).every((s) => TERMINAL_RUN.has(s))).catch((error) => {
+    throw new Error(`${error.message}; runs ${runs(threadId)}, replies ${JSON.stringify(replies(threadId))}, subagents ${rows("subagents", threadId).map((s) => s.status)}`);
+  });
+  expect("runs", runs(threadId), ["completed", "completed"]);
+  expect("replies", replies(threadId), [first, later]);
+};
+if (antigravity) {
+  await step("wake", async () => {
+    await woke(await thread("full-access"), "LATER", "started", "woke later");
+    return "the reply after the prompt got a turn of its own";
+  });
+  await step("background command", async () => {
+    const t = await thread("full-access");
+    const m = await send(t, "COMMAND");
+    await until("the reply is stored", () => replies(t).includes("command running"));
+    await sleep(4000);
+    expect("held", runs(t), ["running"]);
+    expect("run", (await ended(t, m)).status, "completed");
+    expect("replies", replies(t), ["command running", "command finished"]);
+    expect("command", rows("turn_items", t).filter((i) => i.type === "command_execution").map((i) => i.status), ["completed"]);
+    return "the turn stayed open until the command ended";
+  });
+}
+if (driver === "acpRegistry") {
+  await step("hermes wake", async () => {
+    await woke(await thread("full-access", "hermes-acp"), "LATER", "started", "woke later");
+    return "a background process's reply got a turn of its own";
+  });
+  await step("vibe retry", async () => {
+    const t = await thread("full-access", "vibe-acp");
+    expect("run", (await ended(t, await send(t, "RETRY"))).status, "completed");
+    const retry = () => rows("turn_items", t).filter((i) => i.type === "error").map((i) => [i.status, i.title, i.failure.class, i.failure.message, i.retry?.attempt]);
+    expect("retry row", retry(), [["completed", "Provider recovered", "usage_limit", "slow down", 1]]);
+    const u = await thread("full-access", "vibe-acp");
+    expect("run", (await ended(u, await send(u, "RETRY GIVEUP"))).status, "failed");
+    const failed = rows("turn_items", u).filter((i) => i.type === "error").map((i) => [i.status, i.failure.class, i.failure.message, i.retry?.attempt]);
+    expect("failure row", failed, [["failed", "usage_limit", "still limited", 1]]);
+    return "one row per retry window, recovered or failed";
+  });
+  await step("copilot agent", async () => {
+    const t = await thread("full-access", "copilot");
+    await woke(t, "DELEGATE", "delegated", "the agent is done");
+    expect("subagent", rows("subagents", t).map((s) => s.status), ["completed"]);
+    return "the background agent finished after the turn and its report got one";
+  });
+  // Blood only: the TypeScript server answers this scripted agent's `mcp/message` with -32603.
+  if (!name.startsWith("ts-")) await step("mcp over acp", async () => {
+    const t = await thread("full-access", "mcp-acp");
+    expect("run", (await ended(t, await send(t, "TOOLS"))).status, "completed");
+    expect("replies", replies(t), ["tools listed: true"]);
+    const tool = rows("turn_items", t).find((i) => i.type === "dynamic_tool");
+    expect("recovered output", [tool?.toolName, tool?.status, tool?.output != null], ["t3-code.send_to_user", "completed", true]);
+    return `T3's tools answered over ACP, and the row has the result: ${JSON.stringify(tool.output).slice(0, 80)}`;
+  });
+  await step("kimi outcome", async () => {
+    const t = await thread("full-access", "kimi");
+    expect("run", (await ended(t, await send(t, "LIMIT"))).status, "failed");
+    const failure = rows("turn_items", t).find((i) => i.type === "error")?.failure;
+    expect("failure", [failure?.class, failure?.message], ["usage_limit", "kimi limit"]);
+    return "the failure in Kimi's log failed the turn";
+  });
+}
+fs.rmSync(bin, { recursive: true, force: true });
 
 if (failed) console.log("--- server output\n" + server.output().slice(-6000));
 await server.stop();
