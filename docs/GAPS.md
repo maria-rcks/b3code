@@ -76,7 +76,6 @@ A native binary is not an npm package, so what "a release" is differs:
 ## agentproc
 
 - Linux only: exit readiness uses `pidfd_open` and the fcntl constants are Linux's. macOS needs `EVFILT_PROC` and its own values.
-- No agent scopes (`process/agentScope.ts`, a systemd scope per CLI with memory limits and OOM reports). Without them, as in the TS server on a host with no systemd user manager: after a server crash only the CLI and its group are stopped, not jobs that called `setsid`; and a job whose parent exits within a second, before the tree is read, is missed. Needs `systemd-run` around the launch and `systemctl stop` for the scope.
 - Descendants are found through `/proc/PID/task/TID/children`; a kernel built without `CONFIG_PROC_CHILDREN` has no such file, and only the process group is stopped there.
 - `provider_claude` does not yet pass `Spec.state_dir` or call `work`/`settle`, and no server calls `agentproc.claim` at startup, so records are written and reaped only once those callers are wired.
 
@@ -292,7 +291,6 @@ contract round trip is `providerThread.contextUsage.updatedAt`: the TypeScript a
 - **Updates.** `update_plan` says how the official launcher updates itself, but `server.updateProvider` has no runner. Installs
   owned by mise are not recognized: they get Meta's release channel instead of mise's answer, and no update command.
 - **A text generation request** (`generate_json`) cannot be cancelled before its 3 minutes.
-- **systemd scopes** (`AgentScope`): not used. `agentproc` stops the process group and the jobs it saw leave it.
 - **AppImage variables** (`stripAppImageRuntimeEnv`) are passed on to Muse.
 - **The provider event log** is off: `Config.log_native` emits the records, nobody writes them.
 - **Windows**: launcher shims under `cmd.exe` and verbatim workspace roots. `agentproc` is Linux only.
@@ -428,6 +426,24 @@ Gaps in what is ported:
   It needs `fetchMedia` from the forge packages.
 - **Native app icons** (macOS) resolve to 404.
 - **Project favicons** are looked up each time (no cache), and only the common HTML character references are decoded.
+
+## orch_run (sessions, turns, recovery)
+
+The turn scenarios of `harness/runs/scenarios.ts` store the same items as the TypeScript server for Claude, Codex, OpenCode, OpenCode 2,
+Pi, Muse and Replay. Not ported:
+
+- **`/logout`** as a message starts an ordinary turn; TypeScript signs the provider out and records a command. Needs the accounts of `providers`.
+- **A worktree that was deleted** is not checked out again when the next turn starts: the run fails with the missing folder's message
+  (`restoreMissingWorktree`). `pkg/folders/restore.blood` has the pieces.
+- **Composer context and citations** (`composerContextReferences.ts`, `assistantCitations.ts`): the prompt is the message's text, without the
+  records quotes and element picks refer to.
+- **Extra folders of a project** are not in the runtime policy, so agents hear of the main folder only.
+- **Retry stall**: a provider that keeps announcing a retry for 15 minutes is not ended; Claude's own watchdog covers Claude.
+- **Reset time from a usage hub** when a proxied CLI drops it (`usageLimitResets.resetAt`): such a run is not armed to go on.
+- **Images inside tool output** are stored as they come; TypeScript moves their bytes out (`toolOutputImageBytes.ts`).
+- **Unloading one idle thread** of a session several threads share: the session ends as a whole after two idle minutes.
+- **Run metrics** (`RunMetrics.ts`): no counters or queue-wait times.
+- After a crash of OpenCode's server the next message fails once, in TypeScript too; after a Codex crash both leave the cut reply `running`.
 
 ## orch_core
 
@@ -809,8 +825,7 @@ held long lines, settlement. Not ported:
 ## processes
 
 - **Agent scopes** run for terminals, OpenCode and Pi, and are tested against a real systemd user manager
-  (`scope_tests.blood`). Claude and Codex do not start in one, and nothing calls `AgentScope.oom_killed`, `kill` or
-  `clear` yet (TypeScript: `ProviderEventIngestor`, `ThreadManagementService`, `ProviderSessionManager`).
+  (`scope_tests.blood`). Every provider with a process starts in one but Cursor, which has no worker yet.
 - **Orphan reaping** is Linux only, as in TypeScript. Proven through the server: a CLI that survived `SIGKILL` of the
   server was stopped by the next start.
 
