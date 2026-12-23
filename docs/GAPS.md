@@ -2,20 +2,31 @@
 
 ## foundation (core, rpc, web, auth, environment, server)
 
-- **Auth routes.** Missing: `pairing-token`, pairing link and client revocation, T3 Connect devices, everything under
-  `/oauth/mcp`, `subscribeAuthAccess`, the reusable dev token and desktop bootstrap tokens. `Auth.revoke` exists and
-  closes a session's sockets, but only re-pairing a browser uses it.
-- **Client address.** `pkg/http` does not tell a handler who connected, so `client_ip_address` is known only from
-  `X-Forwarded-For`, and `--lan` (private networks only) cannot be enforced; the flag is refused as unknown.
 - **HTTP answers are not compressed**, which costs bandwidth on remote links, not correctness. The RPC socket is
   (`permessage-deflate`, `vendor/deflate`); the packages' own sockets (`web.Sockets`: device, preview, browser) do not offer it.
-- **IPv6.** `pkg/http` listens on IPv4 only; `--host ::1` is refused with a message.
-- **Defect texts** for undecodable payloads and invalid JSON are worded differently from Effect's.
-- **`serve` output.** `serve` prints the pairing URL but no QR code or app link. The flags are parsed into
-  `core.ServerInfo`; what each one does is the server's part.
-- **Startup.** No older-service check, legacy-owner check, expired-upload sweep, no-copy-on-write
-  mark. The lock file is not watched for being replaced.
-- **Machine kind and label** are detected on Linux only.
+- **IPv6.** `pkg/http` listens on IPv4 only; `--host ::1` is refused with a message, and `--lan` judges IPv4 peers.
+- **Defect texts** for undecodable payloads and invalid JSON are worded differently from Effect's. Effect also decodes a
+  payload before it checks the scope; only `server.getNpmRelease` does so here.
+- **macOS** label and machine kind come from `scutil`, `ioreg` and `sysctl`. The code is compiled for Linux here and
+  was never run on a Mac, and neither was the older-service check's `launchctl` side.
+- **Older-service and legacy-owner checks** are proven for the legacy owner (a live process refused, a reused id
+  accepted); no pre-lock service was installed to run the older-service check against.
+
+### Environment capabilities left off
+
+Every other flag of `ExecutionEnvironmentCapabilities` is set by the package that serves the feature, after a
+comparison with the TypeScript server (parity, the decision goldens, or `harness/runs`).
+
+| Flag | Why it is off | To turn it on |
+|---|---|---|
+| `pullRequestStackActions` | No comparison runs a stack action to success; `harness/pulls` only covers its refusals. | A fake forge with stacks. |
+| `issueTrackerAccounts` | `issueTrackers.connect` only reaches its error path: no Linear or Jira stand-in. | A fake tracker for parity. |
+| `mcpHostedApproval` | No comparison approves a sign-in over a T3 Connect address. | A step in `harness/connect.ts`. |
+| `fastWorktreeCheckout` | macOS only, and nothing was run on a Mac. | A Mac run of the vcs comparisons. |
+| `voiceTranscription` | No local speech engine; see speech. | See speech. |
+
+`serverBrowser` rests on `tools/server-browser/e2e.mjs` on two servers, and `localServerStop` is Linux only, where
+local servers are found.
 
 ## t3cli (the command line)
 
