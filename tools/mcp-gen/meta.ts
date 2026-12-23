@@ -95,6 +95,8 @@ const compile = (ast: any, at: string): any => {
     if (wire._tag === "Null" && ast._tag === "Undefined") return ["z"];
     if (ast._tag === "String") return ["s", 1, checksOf(ast, at)];
     if (ast._tag === "Unknown") return ["?"];
+    // `clampedPositiveInt` is the one number that decodes to another.
+    if (ast._tag === "Number" && wire._tag === "Number") return ["n", checksOf(ast, at), "clamp"];
     // Records of provider options may stand in for the array of selections.
     if (ast._tag === "Arrays" && wire._tag === "Objects")
       return ["t", ["o", [], ["?"], []], compile(decoded(ast), at), "options"];
