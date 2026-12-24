@@ -4,7 +4,7 @@ The server and the `t3` command of [T3 Code](https://github.com/pingdotgg/t3code
 
 ## Build it
 
-On x86-64 Linux, with Blood 0.0.19, clang and lld:
+On x86-64 Linux, with Blood 0.0.22, clang and lld:
 
 ```sh
 blood pkg fetch

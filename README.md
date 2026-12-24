@@ -24,7 +24,7 @@ Asked the same things, both servers gave the same answer to all 362 calls. In 89
 ## Build
 
 ```sh
-blood pkg fetch && blood build server.main -o t3     # Blood 0.0.19, clang and lld; takes 12 GB of memory
+blood pkg fetch && blood build server.main -o t3     # Blood 0.0.22, clang and lld; takes 12 GB of memory
 ./t3 serve --base-dir ~/b3-data --static-dir path/to/web/app path/to/project
 ```
 
