@@ -1,6 +1,6 @@
 # The app
 
-A native window for a b3 code or T3 Code server, drawn on the graphics card by Blood's own [`ui`](https://github.com/anomalyco/blood/tree/v0.0.22/pkg/ui). One program of 8.5 MB, without a browser inside. Linux only, and a first version.
+A native window for a b3 code or T3 Code server, drawn on the graphics card by Blood's own [`ui`](https://github.com/anomalyco/blood/tree/v0.0.22/pkg/ui). One program of 11 MB, without a browser inside. Linux only, and a first version.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="window-dark.png">
@@ -9,11 +9,11 @@ A native window for a b3 code or T3 Code server, drawn on the graphics card by B
 
 ## What it does
 
-It pairs with a link, follows projects and threads live, shows Markdown, code, tables and pictures, streams replies, sends, queues, changes and stops messages, answers approvals and an agent's questions, and connects again after the server restarts. Finished work is folded behind one line and opens to what each step printed, changed or thought. Text can be selected across messages and copied. The message field takes files and pasted pictures, has menus for files, skills and commands, and sets the model, its effort and what the agent may do.
+It pairs with a link, follows projects and threads live, shows Markdown, code, tables and pictures, streams replies, sends, queues, changes and stops messages, answers approvals and an agent's questions, and connects again after the server restarts. Finished work is folded behind one line and opens to what each step printed, changed or thought. Text can be selected across messages and copied. The message field takes files and pasted pictures, has menus for files, skills and commands, and sets the model, its effort and what the agent may do. A thread can be forked from any answer, taken back to before one of your messages, and merged into the one it came from. The sidebar pins, settles, snoozes, renames and finds threads, and the panel on the right shows the branch, what comes next with git, and the thread's relatives.
 
-It looks like T3 Code's web app: the same sizes, colors and fonts. What the window has no page for yet opens in that web app: settings, pull requests, the terminal, whole diffs, the file viewer, side chats, replying to a passage, and dictation.
+It looks like T3 Code's web app: the same sizes, colors and fonts. What the window has no page for yet opens in that web app: settings, projects, scripts, commits and pull requests, the terminal, whole diffs, the file viewer, side chats, replying to a passage, and dictation.
 
-Not yet: files dropped onto the window, as the toolkit gives none on Linux, several servers, and a screen reader's view. Choosing files needs `zenity` or `kdialog`, pasting a picture `xclip` or `wl-clipboard`.
+Not yet: files dropped onto the window, as the toolkit gives none on Linux, several servers, and a screen reader's view. Chinese, Japanese and Korean letters need Noto Sans CJK, Droid Sans Fallback or WenQuanYi. Choosing files needs `zenity` or `kdialog`, pasting a picture `xclip` or `wl-clipboard`.
 
 ## How fast it is
 
@@ -42,7 +42,7 @@ It needs Blood 0.0.22 and its sources, clang 19, [wgpu-native](https://github.co
 
 ```sh
 git clone --branch v0.0.22 https://github.com/anomalyco/blood
-app/build.sh path/to/blood        # makes app/out/b3-window
+app/build.sh path/to/blood        # makes app/out/b3-window and app/out/fonts, which belong together
 app/out/b3-window --pair '<the link that t3 serve or t3 pair prints>'
 ```
 
