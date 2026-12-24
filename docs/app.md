@@ -22,17 +22,17 @@ Ahead in 7 of 7 tests.
 
 | | b3 code | T3 Code | |
 |---|--:|--:|---|
-| start, until a short thread is on the screen | 320 ms | 3,664 ms | 11.4x better |
-| the same with a thread of 4,251 rows | 703 ms | 4,860 ms | 6.9x better |
-| memory, a short thread open | 139 MB | 703 MB | 5.1x better |
-| memory, the long thread open; the web app holds its last ten turns | 189 MB | 705 MB | 3.7x better |
-| memory, all of the long thread | 189 MB | 1,071 MB | 5.7x better |
-| one frame while scrolling the long thread, middle | 10.6 ms | 12.5 ms | 1.2x better |
-| one frame while scrolling, slowest twentieth | 13.2 ms | 35.2 ms | 2.7x better |
+| start, until a short thread is on the screen | 370 ms | 4,587 ms | 12.4x better |
+| the same with a thread of 4,250 rows | 785 ms | 5,459 ms | 7.0x better |
+| memory, a short thread open | 144 MB | 772 MB | 5.4x better |
+| memory, the long thread open; the web app holds its last ten turns | 195 MB | 774 MB | 4.0x better |
+| memory, all of the long thread | 195 MB | 1,124 MB | 5.8x better |
+| one frame while scrolling the long thread, middle | 14.8 ms | 21.2 ms | 1.4x better |
+| one frame while scrolling, slowest twentieth | 18.3 ms | 51.6 ms | 2.8x better |
 <!-- /numbers -->
 
 - **Against:** T3 Code's web app at commit `e381aa7c078`, in a window of Chrome 151. T3 Code's desktop app is the same web app in Electron, which was not measured.
-- **Fair or not:** the web app does much more, so part of every difference is what this window doesn't do yet.
+- **Fair or not:** the chat, the sidebar and the panel do and show the same. The web app also has the pages that this window opens in it, and part of every difference is that.
 - **The machine:** a virtual one with 8 cores and 16 GB, without a graphics card, so the processor drew both. On a computer with one, both draw faster.
 - **How:** both on the same b3 code server and the same threads, one after the other, medians of three or five [runs](results/app-2026-12-24.json). Starting counts until the thread's last rows are on the screen, with warm files, by comparing pixels. Memory is that of all processes together. The web app loads the last ten turns of a long thread, this window all of it.
 

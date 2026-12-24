@@ -29,10 +29,10 @@ A native window for Linux, in Blood too, instead of a browser or Electron. It lo
 <!-- app -->
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/app-dark.svg">
-  <img src="docs/app-light.svg" alt="Open the app: b3 code 320 ms, T3 Code 3.7 s. Open it on a very long thread: b3 code 703 ms, T3 Code 4.9 s. Memory: b3 code 139 MB, T3 Code 703 MB. Memory, all of a long thread: b3 code 189 MB, T3 Code 1071 MB. One frame of scrolling: b3 code 11 ms, T3 Code 12 ms. The slowest frames: b3 code 13 ms, T3 Code 35 ms." width="760">
+  <img src="docs/app-light.svg" alt="Open the app: b3 code 370 ms, T3 Code 4.6 s. Open it on a very long thread: b3 code 785 ms, T3 Code 5.5 s. Memory: b3 code 144 MB, T3 Code 772 MB. Memory, all of a long thread: b3 code 195 MB, T3 Code 1124 MB. One frame of scrolling: b3 code 15 ms, T3 Code 21 ms. The slowest frames: b3 code 18 ms, T3 Code 52 ms." width="760">
 </picture>
 
-Ahead in 7 of 7 tests. <!-- /app -->Measured against T3 Code's web app in Chrome, which does much more than this window. [All numbers, and how to build it](docs/app.md)
+Ahead in 7 of 7 tests. <!-- /app -->Measured against T3 Code's web app in Chrome, which still has more pages than this window. [All numbers, and how to build it](docs/app.md)
 
 ## How close to T3 Code
 
