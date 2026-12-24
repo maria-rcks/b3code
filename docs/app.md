@@ -1,0 +1,47 @@
+# The app
+
+A native window for a b3 code or T3 Code server, drawn on the graphics card by Blood's own [`ui`](https://github.com/anomalyco/blood/tree/v0.0.22/pkg/ui). One program of 8.5 MB, without a browser inside. Linux only, and a first version.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="window-dark.png">
+  <img src="window-light.png" alt="A thread with tool calls, a list, a table and code, beside the list of projects and threads" width="760">
+</picture>
+
+## What it does
+
+It pairs with a link, follows projects and threads live, shows Markdown, code, tables and tool calls, streams replies, sends, queues and stops messages, answers approvals, starts threads with a chosen model, and connects again after the server restarts.
+
+Not yet: diffs, files, terminal, browser, pull requests, settings, sign-in, search, attachments, answering an agent's questions, several servers, selecting chat text, links, and a screen reader's view. The web app has all of these.
+
+## How fast it is
+
+<!-- numbers -->
+Ahead in 7 of 7 tests.
+
+| | b3 code | T3 Code | |
+|---|--:|--:|---|
+| start, until a short thread is on the screen | 320 ms | 3,664 ms | 11.4x better |
+| the same with a thread of 4,251 rows | 703 ms | 4,860 ms | 6.9x better |
+| memory, a short thread open | 139 MB | 703 MB | 5.1x better |
+| memory, the long thread open; the web app holds its last ten turns | 189 MB | 705 MB | 3.7x better |
+| memory, all of the long thread | 189 MB | 1,071 MB | 5.7x better |
+| one frame while scrolling the long thread, middle | 10.6 ms | 12.5 ms | 1.2x better |
+| one frame while scrolling, slowest twentieth | 13.2 ms | 35.2 ms | 2.7x better |
+<!-- /numbers -->
+
+- **Against:** T3 Code's web app at commit `e381aa7c078`, in a window of Chrome 151. T3 Code's desktop app is the same web app in Electron, which was not measured.
+- **Fair or not:** the web app does much more, so part of every difference is what this window doesn't do yet.
+- **The machine:** a virtual one with 8 cores and 16 GB, without a graphics card, so the processor drew both. On a computer with one, both draw faster.
+- **How:** both on the same b3 code server and the same threads, one after the other, medians of three or five [runs](results/app-2026-12-24.json). Starting counts until the thread's last rows are on the screen, with warm files, by comparing pixels. Memory is that of all processes together. The web app loads the last ten turns of a long thread, this window all of it.
+
+## Build it
+
+It needs Blood 0.0.22 and its sources, clang 19, [wgpu-native](https://github.com/gfx-rs/wgpu-native) v29, and the development packages of Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig. [`app/build.sh`](../app/build.sh) says how they are found.
+
+```sh
+git clone --branch v0.0.22 https://github.com/anomalyco/blood
+app/build.sh path/to/blood        # makes app/out/b3-window
+app/out/b3-window --pair '<the link that t3 serve or t3 pair prints>'
+```
+
+`app/link` and `app/state` hold the protocol and the data and do no input or output, `app/wire` is the connection, `app/look` draws, `app/desktop` is the program.

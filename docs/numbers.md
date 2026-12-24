@@ -4,7 +4,7 @@ Ahead of T3 Code in 38 of 42 tests, behind in 4.
 
 Only the server is measured. The agent is the real `claude` command (2.1.356), and the model behind it is a stand-in that answers at once, so with a real model a turn takes as long as the model does, plus this.
 
-- **T3 Code** is the TypeScript server at commit `e381aa7c07`, built for release, on Node 24.22.1. **b3 code** is this repository, built with Blood 0.0.19.
+- **T3 Code** is the TypeScript server at commit `e381aa7c07`, built for release, on Node 24.22.1. **b3 code** is this repository at `4666338`, built with Blood 0.0.19.
 - **The machines:** 4 virtual ones with 16 cores of an AMD EPYC and 31 GB, Linux 7.0.0, 2026-12-24. A test that ran on more than one is shown from the machine where T3 Code did best against b3 code.
 - **How:** both servers in turn on the same machine, 3 rounds, medians. Tied means that the ranges of the rounds overlap. No run failed.
 - **Memory** is the server's own. The agents' processes come on top and are the same for both, about 35 MB for each quiet one.

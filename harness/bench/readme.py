@@ -79,7 +79,7 @@ open(ROOT + '/docs/numbers.md', 'w').write(f"""# The numbers
 
 Only the server is measured. The agent is the real `claude` command ({m['claude'].split()[0]}), and the model behind it is a stand-in that answers at once, so with a real model a turn takes as long as the model does, plus this.
 
-- **T3 Code** is the TypeScript server at commit `{m['checkout']}`, built for release, on Node {m['node'].lstrip('v')}. **b3 code** is this repository, built with Blood 0.0.22.
+- **T3 Code** is the TypeScript server at commit `{m['checkout']}`, built for release, on Node {m['node'].lstrip('v')}. **b3 code** is this repository at `4666338`, built with Blood 0.0.19.
 - **The machines:** {len(RUNS)} virtual ones with {m['cpus']} cores of an AMD EPYC and {m['memGB']:.0f} GB, Linux {m['kernel'].split('-')[0]}, {RUNS[0]['date'][:10]}. A test that ran on more than one is shown from the machine where T3 Code did best against b3 code.
 - **How:** both servers in turn on the same machine, {RUNS[0]['rounds']} rounds, medians. Tied means that the ranges of the rounds overlap. No run failed.
 - **Memory** is the server's own. The agents' processes come on top and are the same for both, about 35 MB for each quiet one.

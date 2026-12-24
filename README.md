@@ -17,6 +17,23 @@ Early work: do not rely on it. It has not been used with a real AI account yet, 
 
 Ahead of T3 Code in 38 of 42 tests, behind in 4. <!-- /numbers -->Only the server is measured: the model behind the agents is a stand-in that answers at once. b3 code is behind in threads of the operating system and in what it sends to a client that comes back. [All numbers](docs/numbers.md)
 
+## The app
+
+A native window for Linux, in Blood too, instead of a browser or Electron. A first version: it has threads, messages, models and approvals, and no diffs, files, terminal or settings yet.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/window-dark.png">
+  <img src="docs/window-light.png" alt="The window: projects and threads on the left, a thread with tool calls and Markdown, and the message field" width="760">
+</picture>
+
+<!-- app -->
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/app-dark.svg">
+  <img src="docs/app-light.svg" alt="Open the app: b3 code 320 ms, T3 Code 3.7 s. Open it on a very long thread: b3 code 703 ms, T3 Code 4.9 s. Memory: b3 code 139 MB, T3 Code 703 MB. Memory, all of a long thread: b3 code 189 MB, T3 Code 1071 MB. One frame of scrolling: b3 code 11 ms, T3 Code 12 ms. The slowest frames: b3 code 13 ms, T3 Code 35 ms." width="760">
+</picture>
+
+Ahead in 7 of 7 tests. <!-- /app -->Measured against T3 Code's web app in Chrome, which does much more than this window. [All numbers, and how to build it](docs/app.md)
+
 ## How close to T3 Code
 
 Asked the same things, both servers gave the same answer to all 362 calls. In 89 of them that answer was an error, so there a success is still unproven. [What is missing](docs/GAPS.md)
@@ -30,7 +47,7 @@ blood pkg fetch && blood build server.main -o t3     # Blood 0.0.22, clang and l
 
 Always give it a `--base-dir` of its own: without one it opens the data of your T3 Code. The guide says [where the web app comes from](docs/guide.md#the-web-app).
 
-[In detail](docs/guide.md) · [How it works](docs/ARCHITECTURE.md) · [What is missing](docs/GAPS.md)
+[In detail](docs/guide.md) · [The app](docs/app.md) · [How it works](docs/ARCHITECTURE.md) · [What is missing](docs/GAPS.md)
 
 ## License
 
