@@ -33,4 +33,6 @@ W
 cd "$work"
 [ -f package.lock ] && [ -z "$(find app -name package.blood -newer package.lock)" ] || blood pkg lock > /dev/null
 if [ $# -eq 0 ]; then set -- build desktop.main -o "$here/out/b3-window"; fi
+# The window loads its fonts from beside itself.
+mkdir -p "$here/out/fonts" && cp "$here"/desktop/fonts/*.ttf "$here/out/fonts/"
 exec blood "$@"

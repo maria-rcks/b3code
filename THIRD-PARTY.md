@@ -13,7 +13,9 @@ b3 code is a port of T3 Code and contains parts of it: its texts, SQL, scripts, 
 | [extend](https://github.com/justmoon/node-extend) | bundled in `pkg/provider_cursor/worker_js.blood` | MIT, Copyright (c) 2014 Stefan Thomas |
 | [parse5](https://github.com/inikulin/parse5) and [entities](https://github.com/fb55/entities) | `pkg/hast` behaves like the first and has the table of the second | MIT, Copyright (c) 2013-2019 Ivan Nikulin; [BSD 2-clause](licenses/entities-bsd-2-clause.txt), Copyright (c) Felix Böhm |
 | [Unicode](https://www.unicode.org) data | tables in `pkg/jstext`, `pkg/orch_output` and `vendor/bsqlite` | [Unicode License V3](licenses/unicode-v3.txt), Copyright © 1991-2026 Unicode, Inc. |
-| [Lucide](https://github.com/lucide-icons/lucide) | shapes of the icons in `app/look/icon.blood` | ISC, Copyright (c) Lucide Contributors |
+| [Lucide](https://github.com/lucide-icons/lucide) | strokes of the icons in `app/look/icon_data.blood` | ISC, Copyright (c) Lucide Contributors |
+| [Inter](https://github.com/rsms/inter) 4.0 | the window's letters, `app/desktop/fonts` | [SIL Open Font License 1.1](licenses/inter-ofl-1.1.txt), Copyright (c) 2016 The Inter Project Authors |
+| [Liberation Mono](https://github.com/liberationfonts/liberation-fonts) Bold | outlines of the letters on project badges, `app/look/mark_data.blood` | SIL Open Font License 1.1, Copyright (c) 2012 Red Hat, Inc. |
 | [Figtree](https://github.com/erikdkennedy/figtree) | letters of the logo | SIL Open Font License 1.1, Copyright 2022 The Figtree Project Authors |
 
 The MIT license, for all of the above that name it, is the text in [LICENSE](LICENSE) with their copyright line in place of ours.
