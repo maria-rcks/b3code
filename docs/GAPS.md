@@ -559,7 +559,7 @@ Expo account or Simlock gateway.
 - **Case folding is ASCII** in queries, constraints and browse prefixes; `localeCompare` order is reproduced for ASCII only.
 - **Windows and macOS** path rules (drive letters beyond WSL's `wslpath`, UNC, `/dev/fd`) are untested here.
 - **Writes** refuse anything that is not a regular file; the TypeScript server would block on a FIFO.
-- **Passive refresh** after a turn: `workspace.refresh(cwd, true)` is exported; orch-run has to call it.
+- **Passive refresh** after a turn: `workspace.refresh(cwd, true)` is there, but nothing calls it after a turn yet.
 
 ## provider_acp, provider_kiro, provider_fx
 
@@ -584,7 +584,7 @@ proof or why there is none. Missing:
 - **Maintenance.** `server.updateProvider` and version advisories cover codex, Claude, OpenCode and Pi. Missing: T3's
   managed Codex and Antigravity updates, the winget and Chocolatey rules (Windows), muse advisories, one shared
   `npm outdated` run for several packages, live progress lines and draining running turns before an update
-  (`ProviderInstallationGate`, needs orch-run).
+  (`ProviderInstallationGate`).
 - **Managed installs** of Codex and Antigravity are answered by `codex_account` and `provider_antigravity`, each tested
   against a local release server (`install_tests.blood`). Neither server takes a release host from the environment, so no
   install was driven through the built binary or compared with TypeScript.
