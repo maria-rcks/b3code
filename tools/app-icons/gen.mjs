@@ -12,7 +12,7 @@ const NAMES = {
   Plus: "plus", Branch: "git-branch", Publish: "cloud-upload", Changes: "file-diff", Close: "x", Working: "circle-dashed", Waiting: "circle-dot-dashed",
   Question: "message-circle-question-mark", Approval: "shield-question-mark", Failed: "circle-alert", Woke: "alarm-clock", Offline: "unplug", Undo: "undo-2",
   Find: "text-search", NewOnBranch: "message-square-plus", Pin: "pin", Unpin: "pin-off", Rename: "pencil", Refresh: "refresh-cw", Unread: "mail-open", Move: "folder",
-  Timer: "timer", Copy: "copy", Archive: "archive", Delete: "trash-2", Thread: "message-square", Hash: "hash", Bug: "bug", Link: "link", LinkTwo: "link-2", NoProject: "square-dashed",
+  Timer: "timer", Copy: "copy", Archive: "archive", Delete: "trash-2", Thread: "message-square", Hash: "hash", Bug: "bug", Link: "link", LinkTwo: "link-2", NoProject: "message-square-dashed", Restart: "rotate-ccw", Unguarded: "shield-off",
   Up: "arrow-up", ArrowDown: "arrow-down", Pull: "cloud-download", Commit: "git-commit-horizontal", Play: "play", FolderPlus: "folder-plus", FolderGit: "folder-git-2",
   Palette: "palette", Monitor: "monitor", Sun: "sun", Moon: "moon", FileSearch: "file-search", Code: "square-code", ExternalLink: "external-link",
   Lock: "lock", Open: "lock-open", Square: "square", Mic: "mic", Clip: "paperclip", More: "ellipsis", Wrap: "text-wrap", Reply: "reply", Fork: "git-fork",
