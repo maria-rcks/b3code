@@ -1,0 +1,253 @@
+/// A WebSocket that never blocks: `ws://` or `wss://`, with the server's shared-window compression.
+/// `http.WsConn` cannot be used here: it hides its descriptor, so a thread cannot wait for the server
+/// and for the window at once, and it refuses compression.
+///
+/// Covers [[Socket]], [[dial]].
+namespace wire
+
+@derive(Eq, Show)
+pub struct Broken { pub why: str }
+
+priv enum Pipe { Clear(std.os.Fd), Tls(tls.io.Stream), Shut }
+
+pub struct Socket {
+    priv pipe: Pipe
+    priv raw: i32
+    priv rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv sent: u64 = 0
+    /// Of a message that came in several frames.
+    priv part: Vec<u8> = []
+    priv squeezed: bool = false
+    priv inflater: deflate.Inflater
+}
+
+/// The largest message taken: a thread of many thousand entries is tens of megabytes.
+const MOST: u64 = 512 * 1_048_576
+const TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+
+priv fn broken(why: str) -> Broken { Broken { why: why.clone() } }
+
+/// Connects, upgrades to `target` and leaves the socket registered with `poll`.
+pub fn dial(url: http.Url, target: str, mut poll: std.sys.Poller, timeout_ms: u64) -> Socket needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Broken } {
+    let addrs: Vec<str> = http.HostLookup.resolve(url.host) catch { _ => fail broken("The server's address was not found.") }
+    let until = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let fd = connect(addrs, url.port, timeout_ms)?
+    let raw = fd.borrow().raw_fd()
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) { std.sys.Net.close_quiet(move fd); fail broken("The connection could not be set up.") }
+    if (try std.sys.Poll.register(mut poll, raw, TOKEN, std.sys.Interest.of(.Readable))) is .Err(_) { std.sys.Net.close_quiet(move fd); fail broken("The connection could not be set up.") }
+    let pipe: Pipe = if url.scheme is .Https { .Tls(secure(move fd, url.host, mut poll, until)?) } else { .Clear(move fd) }
+    let s = Socket { pipe: move pipe, raw, inflater: deflate.Inflater.new() }
+    let up = try upgrade(mut s, url, target, mut poll, until)
+    if up is .Err(e) {
+        Socket.shut(move s, mut poll)
+        fail e.clone()
+    }
+    s
+}
+
+priv fn connect(addrs: Vec<str>, port: u16, timeout_ms: u64) -> std.os.Fd needs { std.sys.Net } fails { Broken } {
+    let limit = std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: 0 }
+    for a in addrs {
+        let .Ok(ip) = try std.sys.Ipv4Addr.parse(a) else { continue }
+        match (try std.sys.Net.connect(std.sys.SocketAddr.v4(ip, port), .Some(limit))) { .Ok(fd) => return move fd, .Err(_) => {} }
+    }
+    fail broken("The server does not answer.")
+}
+
+priv fn wait(mut poll: std.sys.Poller, until: u64) needs { std.sys.Poll, std.sys.Clock } fails { Broken } {
+    let now = std.sys.Clock.now()
+    if now >= until { fail broken("The server took too long to answer.") }
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poll, mut events, .Some(until - now)) catch { _ => fail broken("Waiting for the server failed.") }
+}
+
+priv fn secure(move fd: std.os.Fd, host: str, mut poll: std.sys.Poller, until: u64) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Broken } {
+    let named = try tls.ServerName.parse(host)
+    let rooted = try tls.TrustStore.system()
+    let random = try std.sys.Random.bytes(32)
+    match (move named, move rooted, move random) {
+        (.Ok(name), .Ok(roots), .Ok(bytes)) => {
+            let seed = tls.array32(bytes.view_of())
+            let start = tls.io.Handshake.client_manual(tls.ClientConfig { server_name: name, roots, alpn: ["http/1.1"] }, move fd, seed, std.sys.Clock.wall())
+            loop (hs: tls.io.Handshake = move start) {
+                let step = tls.io.Handshake.advance(move hs) catch { _ => fail broken("A secure connection to the server failed.") }
+                match move step {
+                    .Open { stream } => return move stream
+                    .Waiting { hs: next } => {
+                        if (try wait(mut poll, until)) is .Err(e) {
+                            tls.io.Handshake.close(move next)
+                            fail e.clone()
+                        }
+                        continue(move next)
+                    }
+                }
+            }
+        }
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail broken("A secure connection could not be prepared.")
+        }
+    }
+}
+
+priv fn head_end(b: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i + 3 < b.len {
+        if b[i] == '\r' && b[i + 1] == '\n' && b[i + 2] == '\r' && b[i + 3] == '\n' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Takes the pipe out to work with it; [[put]] gives it back.
+priv fn take(mut s: Socket) -> Pipe { std.mem.replace(mut s.pipe, Pipe.Shut) }
+
+priv fn close_pipe(move p: Pipe) needs { std.sys.Net } {
+    match move p {
+        .Shut => {}
+        .Clear(fd) => std.sys.Net.close_quiet(move fd)
+        .Tls(stream) => tls.io.Stream.close(move stream)
+    }
+}
+
+priv fn put(mut s: Socket, move p: Pipe) needs { std.sys.Net } { close_pipe(std.mem.replace(mut s.pipe, move p)) }
+
+priv fn upgrade(mut s: Socket, url: http.Url, target: str, mut poll: std.sys.Poller, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Broken } {
+    let nonce: Vec<u8> = std.sys.Random.bytes(16) catch { _ => fail broken("The system has no randomness.") }
+    let key = std.enc.base64_str(nonce, .Standard)
+    // On this machine the bytes cost less than packing them.
+    let near = url.host == "127.0.0.1" || url.host == "localhost"
+    let offer: str = if near { "" } else { "Sec-WebSocket-Extensions: permessage-deflate\r\n" }
+    s.tx.push_str("GET $target HTTP/1.1\r\nHost: ${url.host}:${url.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n$offer\r\n")
+    loop {
+        s.flush()?
+        let end = head_end(s.rx.view_of())
+        if end is .Some(at) {
+            let head: str = std.text.from_utf8_lossy(s.rx.view_of()[0..at])
+            if !head.starts_with("HTTP/1.1 101") { fail broken("The server refused the connection: ${head.lines()[0]}") }
+            if !head.contains(http.websocket_accept_key(key)) { fail broken("The server's answer does not belong to this connection.") }
+            s.rx.consume(at + 4)
+            return
+        }
+        if !s.fill()? { fail broken("The server closed the connection.") }
+        if head_end(s.rx.view_of()) is .None { wait(mut poll, until)? }
+    }
+}
+
+/// Reads what is there. `false` once the server closed.
+pub fn Socket.fill(mut s: Socket) -> bool needs { std.sys.Net } fails { Broken } {
+    let pipe = take(mut s)
+    match move pipe {
+        .Shut => false
+        .Clear(fd) => {
+            let open = true
+            let failed = false
+            loop {
+                match (try std.sys.Net.recv_upto(fd, mut s.rx, 262_144)) {
+                    .Ok(n) => {
+                        if n == 0 { open = false }
+                        if n < 65_536 { break }
+                    }
+                    .Err(e) => { failed = !would_block(e); break }
+                }
+            }
+            put(mut s, .Clear(move fd))
+            if failed { fail broken("The connection was lost.") }
+            open
+        }
+        .Tls(stream) => {
+            let now: tls.io.Stream = move stream
+            let open = true
+            loop {
+                let (next, flow) = tls.io.Stream.read(move now, mut s.rx)
+                now = move next
+                match flow { .Moved { .. } => {}, .Blocked => break, .Ended | .Failed { .. } => { open = false; break } }
+            }
+            put(mut s, .Tls(move now))
+            open
+        }
+    }
+}
+
+priv fn would_block(e: std.sys.IoError) -> bool { e.kind is .WouldBlock || e.kind is .Other { code } && (code == std.os.EAGAIN || code == std.os.EINTR) }
+
+/// Sends what the socket takes; the rest goes with the next call.
+pub fn Socket.flush(mut s: Socket) needs { std.sys.Net } fails { Broken } {
+    let pipe = take(mut s)
+    match move pipe {
+        .Shut => {}
+        .Clear(fd) => {
+            let failed = false
+            while s.sent < s.tx.len() {
+                match (try std.sys.Net.send_from(fd, s.tx, s.sent)) {
+                    .Ok(n) => s.sent += n
+                    .Err(e) => { failed = !would_block(e); break }
+                }
+            }
+            put(mut s, .Clear(move fd))
+            if failed { fail broken("The connection was lost.") }
+        }
+        .Tls(stream) => {
+            let (next, flow) = if s.tx.len() > s.sent { tls.io.Stream.write(move stream, s.tx.view_of()[s.sent..s.tx.len()]) } else { tls.io.Stream.write(move stream, "") }
+            put(mut s, .Tls(move next))
+            match flow { .Moved { n } => s.sent += n, .Blocked => {}, .Ended | .Failed { .. } => fail broken("The connection was lost.") }
+        }
+    }
+    if s.sent == s.tx.len() { s.tx.clear(); s.sent = 0 }
+}
+
+/// Whether bytes wait for the socket to take them.
+pub fn Socket.waiting(s: Socket) -> bool {
+    if s.tx.len() > s.sent { return true }
+    match s.pipe { .Tls(stream) => stream.wants_write(), _ => false }
+}
+
+pub fn Socket.watch(s: Socket, mut poll: std.sys.Poller, writable: bool) needs { std.sys.Poll } {
+    let want = std.sys.Interest.of(.Readable)
+    if writable { want = want.with(.Writable) }
+    let _ = try std.sys.Poll.modify(mut poll, s.raw, TOKEN, want)
+}
+
+priv fn frame(mut s: Socket, opcode: u8, body: [u8]) needs { std.sys.Random } {
+    let mask: [u8; 4] = [7, 7, 7, 7]
+    if (try std.sys.Random.bytes(4)) is .Ok(r) { for i in 0..4u64 { mask[i] = r[i] } }
+    http.ws_encode_frame_into(mut s.tx, true, opcode, body, .Some(mask))
+}
+
+pub fn Socket.say(mut s: Socket, text: str) needs { std.sys.Random } { frame(mut s, http.WS_OPCODE_TEXT, std.bytes.of_str(text)) }
+
+/// The next whole message that has arrived, or nothing yet.
+pub fn Socket.next(mut s: Socket) -> Option<Vec<u8>> needs { std.sys.Random } fails { Broken } {
+    loop {
+        match http.ws_decode_frame(s.rx.view_of(), MOST, true) {
+            .Incomplete => return .None
+            .TooLarge { .. } => fail broken("The server sent more than this app can take.")
+            .Malformed => fail broken("The server sent something unreadable.")
+            .Frame { frame: f, consumed } => {
+                s.rx.consume(consumed)
+                match f.opcode {
+                    0 | 1 | 2 => {
+                        if f.opcode != 0 { s.squeezed = f.compressed }
+                        if s.part.is_empty() { s.part = f.payload } else { s.part.push_bytes(f.payload.view_of()) }
+                        if !f.fin { continue }
+                        let whole = std.mem.replace(mut s.part, [])
+                        if !s.squeezed { return .Some(move whole) }
+                        let text: Vec<u8> = []
+                        s.inflater.message(mut whole, MOST, mut text) catch { _ => fail broken("The server sent something unreadable.") }
+                        return .Some(move text)
+                    }
+                    8 => fail broken("The server closed the connection.")
+                    9 => frame(mut s, http.WS_OPCODE_PONG, f.payload.view_of())
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+pub fn Socket.shut(move s: Socket, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let _ = try std.sys.Poll.deregister(mut poll, s.raw)
+    let Socket { pipe, .. } = move s
+    close_pipe(move pipe)
+}
