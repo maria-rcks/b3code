@@ -18,6 +18,8 @@ const NAMES = {
   Terminal: "terminal", File: "file-plus", Globe: "globe", Wrench: "wrench", List: "list-todo", Agent: "bot", Alert: "circle-alert", Stop: "circle-stop", Shield: "shield", Thought: "brain", Eye: "eye", Talk: "message-circle", Hammer: "hammer",
   // Access.
   Shut: "shield-off", Pen: "pen-line", Checked: "shield-check", Raise: "chevron-up",
+  // `#full`: the shape is filled.
+  Star: "star", Starred: "star#full", Parent: "corner-left-up", Merge: "git-merge", Onward: "arrow-right",
 };
 
 if (process.argv[3] === "--names") {

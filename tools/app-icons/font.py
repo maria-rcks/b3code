@@ -31,9 +31,9 @@ def nodes(file):
     return json.loads(subprocess.run(["node", "-e", f"process.stdout.write(JSON.stringify({body}))"], capture_output=True, text=True, check=True).stdout)
 
 
-def outline(shapes, width):
+def outline(shapes, width, fill="none"):
     inner = "".join("<%s %s/>" % (tag, " ".join(f'{k}="{v}"' for k, v in p.items() if k != "key")) for tag, p in shapes)
-    svg = SVG.fromstring(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="{width}" stroke-linecap="round" stroke-linejoin="round">{inner}</svg>').topicosvg()
+    svg = SVG.fromstring(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="{fill}" stroke="#000" stroke-width="{width}" stroke-linecap="round" stroke-linejoin="round">{inner}</svg>').topicosvg()
     pen = TTGlyphPen(None)
     k = EM / 24
     to = TransformPen(Cu2QuPen(pen, 0.5, reverse_direction=True), (k, 0, 0, -k, 0, EM))
@@ -45,10 +45,11 @@ def outline(shapes, width):
 glyphs = {".notdef": TTGlyphPen(None).glyph()}
 cmap = {}
 for i, file in enumerate(names):
+    file, _, full = file.partition("#")
     shapes = nodes(file)
     for start, width in ((0xE000, 1.75), (0xE400, 2)) + (((0xE800, 4),) if file == "check" else ()):
         name = f"u{start + i:X}"
-        glyphs[name] = outline(shapes, width)
+        glyphs[name] = outline(shapes, width, "#000" if full else "none")
         cmap[start + i] = name
 fb = FontBuilder(EM, isTTF=True)
 fb.setupGlyphOrder(list(glyphs))
