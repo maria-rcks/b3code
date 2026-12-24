@@ -28,7 +28,8 @@ boat ssh "$vm" 'export PATH=~/.blood/bin:$PATH; cd ~/budget
   export BLOOD_OBJ_CACHE=0
   /usr/bin/time -f "%e %M" -o /tmp/budget.time timeout 530 blood build server.main -o /tmp/t3-budget >/tmp/budget.log 2>&1 || { tail -30 /tmp/budget.log; exit 1; }'
 largest=$(boat ssh "$vm" 'export PATH=~/.blood/bin:$PATH; cd ~/budget; ulimit -v 24000000
-  timeout 530 blood build server.main --symbols -o /tmp/t3-budget-sym >/tmp/budget.log 2>&1 || { tail -30 /tmp/budget.log; exit 1; }
+  # Names only: `--symbols` also writes debug types since 0.0.22, for a bigger and slower build.
+  BLOOD_KEEP_SYMS=1 timeout 530 blood build server.main -o /tmp/t3-budget-sym >/tmp/budget.log 2>&1 || { tail -30 /tmp/budget.log; exit 1; }
   nm -S --size-sort /tmp/t3-budget-sym | grep -i " t " | tail -1 | while read -r _ size _ name; do echo "$((16#$size)) $name"; done; rm -f /tmp/t3-budget-sym')
 read -r seconds kb bytes < <(boat ssh "$vm" 'echo "$(tail -1 /tmp/budget.time) $(stat -c %s /tmp/t3-budget)"')
 bad=0
