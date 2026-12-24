@@ -11,7 +11,7 @@ blood pkg fetch
 blood build server.main -o t3
 ```
 
-A clean build takes three to four minutes on 16 cores, and 12 GB of memory. The result is one program of 70 MB.
+A clean build takes three to six minutes on 16 cores, and up to 12 GB of memory. The result is one program of 70 MB.
 
 ## The web app
 
