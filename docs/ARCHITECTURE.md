@@ -154,8 +154,7 @@ T3_BLOOD=/tmp/t3-blood node harness/cli/compare.mjs usage --only 'auth pairing'
 | 8 HTTP workers | `web.Routes` handlers | yes |
 | 1 + loops | `core.Loops` | yes |
 
-Nothing is per connection. Idle threads are parked; the server holds about 24 MB at rest and
-32 MB with 300 subscribed sockets.
+Nothing is per connection. Idle threads are parked; docs/STATUS.md has what the server holds at rest and at work.
 
 **The bus** (`core.Bus`) carries everything from threads that work to clients that watch. Each RPC
 request owns a feed, a bounded queue the socket reactor drains as the client acknowledges chunks.
@@ -187,6 +186,21 @@ sleeps and looks undoes that. `harness/bench/idle.ts` measures it and `harness/b
 - A long-lived loop waits with `core.Spawner.pause(key, signals, ms)`, `false` at shutdown.
 - A thread with its own `Poller` waits with `core.wait_woken` and must be rung to stop (`core.ring_at_end`).
 - Threads that wait for each other's state use `core.Bell`: count, look, wait.
+
+**Memory.** With a hundred threads, what each of them keeps is most of the server. A parked thread holds the deepest
+stack it ever had, the free end of its own heap and a 72 KB queue of Blood's runtime.
+- A long wait goes through `core.Spawner.pause`, `rpc.Queue`, `rpc.Press`, an HTTP worker or a session's loop. After
+  two seconds in vain these call `agentproc.give_back`, which returns the dead stack and the heap's end
+  (`pkg/server/resting.blood`). A provider's loop asks for it with `orch_model.SessionHost.resting` right before it waits.
+- Blood ends idle pool threads only from the last one started down, so one long-lived thread started during a burst
+  keeps every idle one before it. Start what lives long at boot, and let what was started for a burst end.
+- `std.sync.Channel.new(n)` takes the room for `n` items at once. Use `0`, which grows, and compare `len()` with the limit.
+- Strings up to 56 bytes come from 16 KB slabs of the thread that made them. A few that live long keep a slab each, and
+  those another thread drops are found again only by chance. So drop what a job made when the job ends and on the same
+  thread, move a list to the next thread and do not copy it, and do not leave values of the last job in a buffer that is
+  kept, as the SQL engine did with its rows.
+- Read connections are lent last-in first-out, so only as many are warm as are needed at once. `store.Store.shed` drops
+  their caches 3 s after the last turn.
 
 **Loops.** `Loop { name, every_ms }` repeats and never overlaps itself; `every_ms: 0` runs once and
 may live as long as the server. Start one at run time with `core.Spawner.start("thing.session", id)`
