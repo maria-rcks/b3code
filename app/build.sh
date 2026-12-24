@@ -31,7 +31,6 @@ Workspace {
 }
 W
 cd "$work"
-# A package that asks for something new needs a new lock.
-if [ ! -f package.lock ] || [ -n "$(find app -name package.blood -newer package.lock)" ]; then rm -f package.lock; blood pkg lock > /dev/null; fi
+[ -f package.lock ] && [ -z "$(find app -name package.blood -newer package.lock)" ] || blood pkg lock > /dev/null
 if [ $# -eq 0 ]; then set -- build desktop.main -o "$here/out/b3-window"; fi
 exec blood "$@"
