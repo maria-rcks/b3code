@@ -9,9 +9,11 @@ A native window for a b3 code or T3 Code server, drawn on the graphics card by B
 
 ## What it does
 
-It pairs with a link, follows projects and threads live, shows Markdown, code, tables and tool calls, streams replies, sends, queues and stops messages, answers approvals, starts threads with a chosen model, and connects again after the server restarts.
+It pairs with a link, follows projects and threads live, shows Markdown, code, tables and pictures, streams replies, sends, queues, changes and stops messages, answers approvals and an agent's questions, and connects again after the server restarts. Finished work is folded behind one line and opens to what each step printed, changed or thought. Text can be selected across messages and copied. The message field takes files and pasted pictures, has menus for files, skills and commands, and sets the model, its effort and what the agent may do.
 
-Not yet: diffs, files, terminal, browser, pull requests, settings, sign-in, search, attachments, answering an agent's questions, several servers, selecting chat text, links, and a screen reader's view. The web app has all of these.
+It looks like T3 Code's web app: the same sizes, colors and fonts. What the window has no page for yet opens in that web app: settings, pull requests, the terminal, whole diffs, the file viewer, side chats, replying to a passage, and dictation.
+
+Not yet: files dropped onto the window, as the toolkit gives none on Linux, several servers, and a screen reader's view. Choosing files needs `zenity` or `kdialog`, pasting a picture `xclip` or `wl-clipboard`.
 
 ## How fast it is
 
