@@ -154,7 +154,7 @@ T3_BLOOD=/tmp/t3-blood node harness/cli/compare.mjs usage --only 'auth pairing'
 | 8 HTTP workers | `web.Routes` handlers | yes |
 | 1 + loops | `core.Loops` | yes |
 
-Nothing is per connection. Idle threads are parked; docs/STATUS.md has what the server holds at rest and at work.
+Nothing is per connection. Idle threads are parked; [numbers.md](numbers.md) has what the server holds at rest and at work.
 
 **The bus** (`core.Bus`) carries everything from threads that work to clients that watch. Each RPC
 request owns a feed, a bounded queue the socket reactor drains as the client acknowledges chunks.
