@@ -18,6 +18,8 @@ const NAMES = {
   Lock: "lock", Open: "lock-open", Square: "square", Mic: "mic", Clip: "paperclip", More: "ellipsis", Wrap: "text-wrap", Reply: "reply", Fork: "git-fork",
   // The timeline's rows.
   Terminal: "terminal", File: "file-plus", Globe: "globe", Wrench: "wrench", List: "list-todo", Agent: "bot", Alert: "circle-alert", Stop: "circle-stop", Shield: "shield", Thought: "brain", Eye: "eye", Talk: "message-circle", Hammer: "hammer",
+  // Access.
+  Shut: "shield-off", Pen: "pen-line", Checked: "shield-check", Raise: "chevron-up",
 };
 
 const TAU = Math.PI * 2;
