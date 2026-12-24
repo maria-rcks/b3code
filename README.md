@@ -19,7 +19,7 @@ Ahead of T3 Code in 38 of 42 tests, behind in 4. <!-- /numbers -->Only the serve
 
 ## The app
 
-A native window for Linux, in Blood too, instead of a browser or Electron. A first version: it has threads, messages, models and approvals, and no diffs, files, terminal or settings yet.
+A native window for Linux, in Blood too, instead of a browser or Electron. It looks like T3 Code and does what its chat does; settings, whole diffs and the terminal still open in the web app.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/window-dark.png">
