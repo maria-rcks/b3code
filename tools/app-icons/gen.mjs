@@ -17,7 +17,7 @@ const NAMES = {
   Palette: "palette", Monitor: "monitor", Sun: "sun", Moon: "moon", FileSearch: "file-search", Code: "square-code", ExternalLink: "external-link",
   Lock: "lock", Open: "lock-open", Square: "square", Mic: "mic", Clip: "paperclip", More: "ellipsis", Wrap: "text-wrap", Reply: "reply", Fork: "git-fork",
   // The timeline's rows.
-  Terminal: "terminal", File: "file-plus", Globe: "globe", Wrench: "wrench", List: "list-checks", Agent: "bot", Alert: "circle-alert", Stop: "circle-stop", Shield: "shield", Thought: "lightbulb",
+  Terminal: "terminal", File: "file-plus", Globe: "globe", Wrench: "wrench", List: "list-todo", Agent: "bot", Alert: "circle-alert", Stop: "circle-stop", Shield: "shield", Thought: "brain", Eye: "eye", Talk: "message-circle", Hammer: "hammer",
 };
 
 const TAU = Math.PI * 2;
