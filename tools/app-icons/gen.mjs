@@ -19,7 +19,7 @@ const NAMES = {
   // Access.
   Shut: "shield-off", Pen: "pen-line", Checked: "shield-check", Raise: "chevron-up",
   // `#full`: the shape is filled.
-  Star: "star", Starred: "star#full", Parent: "corner-left-up", Merge: "git-merge", Onward: "arrow-right",
+  Star: "star", Starred: "star#full", Parent: "corner-left-up", Merge: "git-merge", Onward: "arrow-right", Zap: "zap",
 };
 
 if (process.argv[3] === "--names") {
