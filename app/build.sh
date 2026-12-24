@@ -31,6 +31,6 @@ Workspace {
 }
 W
 cd "$work"
-[ -f package.lock ] || blood pkg lock > /dev/null
+[ -f package.lock ] && [ -z "$(find app -name package.blood -newer package.lock)" ] || blood pkg lock > /dev/null
 if [ $# -eq 0 ]; then set -- build desktop.main -o "$here/out/b3-window"; fi
 exec blood "$@"
