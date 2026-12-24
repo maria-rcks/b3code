@@ -1,4 +1,4 @@
-# b3-code in detail
+# b3 code in detail
 
 The server and the `t3` command of [T3 Code](https://github.com/pingdotgg/t3code), rewritten in [Blood](https://blood-lang.org). It follows T3 Code at commit `e381aa7c078`: the same protocol to the clients, the same `statev2.sqlite`, settings and secrets, and the same agents: Claude Code, Codex, Cursor, OpenCode, Pi, Antigravity, Kiro and others.
 
@@ -15,7 +15,7 @@ A clean build takes three to four minutes on 16 cores, and 12 GB of memory. The 
 
 ## The web app
 
-It is T3 Code's own and not part of this repository. Build it from the commit that b3-code follows:
+It is T3 Code's own and not part of this repository. Build it from the commit that b3 code follows:
 
 ```sh
 git clone https://github.com/pingdotgg/t3code && cd t3code
@@ -28,7 +28,7 @@ Give that folder to `--static-dir`, or put a copy next to the program and call i
 ## Run it
 
 ```sh
-./t3 serve --base-dir ~/b3-code-data --port 4900 path/to/project
+./t3 serve --base-dir ~/b3-data --port 4900 path/to/project
 ```
 
 It prints a link that pairs a browser. `./t3 --help` lists the other commands.

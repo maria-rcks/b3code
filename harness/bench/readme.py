@@ -2,7 +2,7 @@
 """harness/bench/readme.py RESULTS.json: writes docs/numbers.md, its pictures (races.py) and the README's sentences.
 
 RESULTS.json is a list of what bench.ts wrote with `--out`, one for each machine. A test that ran on several machines is
-shown from the one where T3 Code did best against b3-code. Tied means that the ranges of the rounds overlap."""
+shown from the one where T3 Code did best against b3 code. Tied means that the ranges of the rounds overlap."""
 import html
 import json
 import os
@@ -13,7 +13,7 @@ import races
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 RUNS = json.load(open(sys.argv[1]))
-US, THEM = 'b3-code', 'T3 Code'
+US, THEM = 'b3 code', 'T3 Code'
 # group: (key of bench.ts, name, unit). A unit that starts with + is better when it is more.
 TESTS = {
     'Start': [('startup.rpcMs', 'first start on an empty folder, until the first answer', 'ms'), ('startup.warmRpcMs', 'later starts', 'ms')],
@@ -39,7 +39,7 @@ TESTS = {
         ('working10.rssMB', 'memory, 10 agents', 'MB'), ('working20.rssMB', 'memory, 20 agents', 'MB'),
         ('rest.threads', 'OS threads, nothing open', ''), ('quiet20.threads', 'OS threads, 20 quiet threads', ''), ('working20.threads', 'OS threads, 20 agents', '')],
 }
-# The picture in the README. Less is better in all of them, and one is a test that b3-code loses.
+# The picture in the README. Less is better in all of them, and one is a test that b3 code loses.
 SHOWN = [('startup.rpcMs', 'Start the server'), ('newThread.firstWordMs', 'First word in a new thread'), ('newThread.apiToClientMs', "Pass on the model's words"), ('rpc.snapshot.p50Ms', 'Open a thread'),
          ('working20.turnMsP50', 'One turn, with 20 agents'), ('working20.serverCpuMsPerTurn', 'Processor time of that turn'), ('working20.rssMB', 'Memory with 20 agents'), ('working20.threads', 'OS threads with 20 agents')]
 
@@ -71,7 +71,7 @@ for group, tests in TESTS.items():
         words = 'tied' if verdict == 'tied' else f'{max(x, 1 / x):.{0 if max(x, 1 / x) >= 20 else 1}f}x {"better" if x > 1 else "worse"}'
         table.append(f'| {name} | {cells[0]} | {cells[1]} | {words} | {n} |')
 
-line = f"Ahead of T3 Code in {count['ahead']} of {sum(count.values())} tests, tied in {count['tied']}, behind in {count['behind']}."
+line = f"Ahead of T3 Code in {count['ahead']} of {sum(count.values())} tests{f", tied in {count['tied']}" if count['tied'] else ''}, behind in {count['behind']}."
 m = RUNS[0]['machine']
 open(ROOT + '/docs/numbers.md', 'w').write(f"""# The numbers
 
@@ -79,8 +79,8 @@ open(ROOT + '/docs/numbers.md', 'w').write(f"""# The numbers
 
 Only the server is measured. The agent is the real `claude` command ({m['claude'].split()[0]}), and the model behind it is a stand-in that answers at once, so with a real model a turn takes as long as the model does, plus this.
 
-- **T3 Code** is the TypeScript server at commit `{m['checkout']}`, built for release, on Node {m['node'].lstrip('v')}. **b3-code** is this repository, built with Blood 0.0.19.
-- **The machines:** {len(RUNS)} virtual ones with {m['cpus']} cores of an AMD EPYC and {m['memGB']:.0f} GB, Linux {m['kernel'].split('-')[0]}, {RUNS[0]['date'][:10]}. A test that ran on more than one is shown from the machine where T3 Code did best against b3-code.
+- **T3 Code** is the TypeScript server at commit `{m['checkout']}`, built for release, on Node {m['node'].lstrip('v')}. **b3 code** is this repository, built with Blood 0.0.19.
+- **The machines:** {len(RUNS)} virtual ones with {m['cpus']} cores of an AMD EPYC and {m['memGB']:.0f} GB, Linux {m['kernel'].split('-')[0]}, {RUNS[0]['date'][:10]}. A test that ran on more than one is shown from the machine where T3 Code did best against b3 code.
 - **How:** both servers in turn on the same machine, {RUNS[0]['rounds']} rounds, medians. Tied means that the ranges of the rounds overlap. No run failed.
 - **Memory** is the server's own. The agents' processes come on top and are the same for both, about 35 MB for each quiet one.
 {chr(10).join(table)}
@@ -100,7 +100,7 @@ node bench/bench.ts --servers ts-bundle,blood --rounds 3 --out result.json     #
 Then put the results in one list and run `python3 harness/bench/readme.py docs/results/2026-12-24.json`.
 """)
 tests = [(title, found[key][2], {US: found[key][0], THEM: found[key][1]}) for key, title in SHOWN]
-assert not count['behind'] or any(found[k][3] == 'behind' for k, _ in SHOWN), 'the picture has to show a test that b3-code loses'
+assert not count['behind'] or any(found[k][3] == 'behind' for k, _ in SHOWN), 'the picture has to show a test that b3 code loses'
 for mode, svg in races.races(US, tests).items(): open(f'{ROOT}/docs/numbers-{mode}.svg', 'w').write(svg)
 p = ROOT + '/README.md'
 s = open(p).read()

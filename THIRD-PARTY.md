@@ -1,6 +1,6 @@
 # Other people's work
 
-b3-code is a port of T3 Code and contains parts of it: its texts, SQL, scripts, prompts, tool descriptions and recorded test sessions.
+b3 code is a port of T3 Code and contains parts of it: its texts, SQL, scripts, prompts, tool descriptions and recorded test sessions.
 
 | What | Where | License |
 |---|---|---|
@@ -19,4 +19,4 @@ The MIT license, for all of the above that name it, is the text in [LICENSE](LIC
 
 Not part of this repository: `@cursor/sdk`, which the server installs from npm for Cursor threads, and [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp), which it builds for voice.
 
-T3 Code, T3 Connect and T3 Tools are names of T3 Tools, Inc. b3-code is unofficial.
+T3 Code, T3 Connect and T3 Tools are names of T3 Tools, Inc. b3 code is unofficial.
