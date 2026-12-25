@@ -169,9 +169,9 @@ priv fn read_open(fd: std.os.Fd, real: str, target: ReadTarget) -> contracts.Pro
     for b in view { if b == 0 { fail .Binary { resolved: real.clone() } } }
     // Invalid UTF-8 is refused: saved back with replacement characters it would corrupt the file.
     // A character the size limit split is dropped instead.
-    let .Some(whole) = utf8_valid_prefix(view, truncated) else { fail .Binary { resolved: real.clone() } }
+    let whole = if truncated { utf8_valid_prefix(view, true) ?? fail .Binary { resolved: real.clone() } } else { view.len() }
     let skip: u64 = if whole >= 3 && view[0] == 0xEF && view[1] == 0xBB && view[2] == 0xBF { 3 } else { 0 }
-    let contents: str = utf8_lossy(view[skip..whole])
+    let contents: str = bytes.to_str_range(skip, whole) ?? fail .Binary { resolved: real.clone() }
     contracts.ProjectReadFileResult {
         relative_path: target.relative.clone(),
         contents,
@@ -225,22 +225,17 @@ priv fn join_from(root: str, segments: Vec<str>, from: u64, to: u64) -> str {
     out
 }
 
-priv fn write_target(input: contracts.ProjectWriteFileInput) -> WriteTarget needs { std.sys.Fs } fails { FileError } {
+priv fn write_target(input: contracts.ProjectWriteFileInput, real_root: str) -> WriteTarget needs { std.sys.Fs } fails { FileError } {
     let .Some(target) = resolve_within_root(input.cwd, input.relative_path) else { fail .OutsideRoot }
-    // `..` in cwd resolves the way the relative path did, before any link is followed.
-    let real_root: str = match (try realpath(resolve_path(current_dir(), input.cwd))) {
-        .Ok(found) => found
-        .Err(_) => fail operation(target.absolute_path, input.cwd, .RealpathWorkspaceRoot)
-    }
     let segments: Vec<str> = []
     for segment in target.relative_path.split("/") { segments.push(segment.clone()) }
-    let real: Option<str> = .None
+    let ancestor = real_root.clone()
     let depth: u64 = segments.len()
     while depth > 0 {
         let candidate: str = join_from(real_root, segments, 0, depth)
         match (try realpath(candidate)) {
             .Ok(found) => {
-                real = .Some(join_from(found, segments, depth, segments.len()))
+                ancestor = found.clone()
                 break
             }
             .Err(e) => {
@@ -253,9 +248,20 @@ priv fn write_target(input: contracts.ProjectWriteFileInput) -> WriteTarget need
     }
     // The path as named is checked too: a `.git/config` link resolves away the `.git`.
     let named: str = join_from(real_root, segments, 0, segments.len())
-    let resolved: str = real ?? named.clone()
-    if !is_within(resolved, real_root) || guarded(resolved, resolved)? || guarded(named, resolved)? {
+    let resolved: str = join_from(ancestor, segments, depth, segments.len())
+    if !is_within(resolved, real_root) || guarded(resolved, resolved)? || (named != resolved && guarded(named, resolved)?) {
         fail .ResolvedOutside { real_root: real_root.clone(), resolved: resolved.clone() }
+    }
+    // Create only the missing parents, one at a time under a checked directory descriptor.
+    while depth + 1 < segments.len() {
+        let failure = operation(resolved, parent_of(resolved), .MakeDirectory)
+        let dir = std.sys.Fs.open(ancestor, .ReadNonBlockNoFollow) ?? fail failure
+        defer std.sys.Fs.close_quiet(move dir)
+        let pinned = "/proc/self/fd/${dir.borrow().raw_fd()}"
+        if (std.sys.Fs.read_link(pinned) ?? "") != ancestor { fail failure }
+        if (try std.sys.Fs.create_dir("$pinned/${segments[depth]}")) is .Err(e) && !(e.kind is .Exists) { fail failure }
+        ancestor = std.path.join(ancestor, segments[depth])
+        depth += 1
     }
     WriteTarget { relative: target.relative_path.clone(), real: resolved }
 }
@@ -277,17 +283,29 @@ priv fn starts_with_bom(path: str) -> bool needs { std.sys.Fs } {
 /// Opens `path` for writing without following a link at the last step, creating it if need be.
 /// Anything but a regular file is refused: a FIFO would hang the writer.
 priv fn open_for_write(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
-    let existing: Option<std.sys.Stat> = entry_at(path)?
+    // Pin the checked parent through the open, including creation of a new file.
+    let folder = parent_of(path)
+    let dir = std.sys.Fs.open(folder, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move dir)
+    let pinned = "/proc/self/fd/${dir.borrow().raw_fd()}"
+    if std.sys.Fs.read_link(pinned)? != folder { fail std.sys.io(.Invalid, path) }
+    let leaf = "$pinned/${base_name(path)}"
+    let existing: Option<std.sys.Stat> = entry_at(leaf)?
     if existing is .Some(found) {
         if !(found.kind is .File) { fail std.sys.io(.Invalid, path) }
-        return std.sys.Fs.open(path, .WriteOnlyNoFollow)?
+        return std.sys.Fs.open(leaf, .WriteOnlyNoFollow)?
     }
-    std.sys.Fs.open(path, .CreateNew)?
+    std.sys.Fs.open(leaf, .CreateNew)?
 }
 
 priv fn replace_contents(path: str, contents: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = open_for_write(path)?
     let written: Result<(), std.sys.IoError> = try {
+        // Check the open descriptor before truncating. Another hard link can name the same file outside the workspace.
+        let st = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is .File) || st.nlink != 1 || std.sys.Fs.read_link("/proc/self/fd/${fd.borrow().raw_fd()}")? != path {
+            fail std.sys.io(.Invalid, path)
+        }
         std.sys.Fs.truncate(fd, 0)?
         std.sys.Fs.write_all(fd, std.bytes.of_str(contents).view_of())?
     }
@@ -297,14 +315,14 @@ priv fn replace_contents(path: str, contents: str) needs { std.sys.Fs } fails { 
 
 /// Returns the path written and whether it was new, which the caller's index needs to know.
 pub fn write_file(input: contracts.ProjectWriteFileInput) -> (str, bool) needs { store.Store, core.Config, core.Bus, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { FileError } {
-    match (try assert_known_workspace(input.cwd)) { .Ok(_) => {}, .Err(_) => fail .Unknown }
-    let target = write_target(input)?
+    // Resolve the workspace once so a changed alias cannot redirect an authorized write.
+    let root = realpath(resolve_path(current_dir(), input.cwd)) ?? fail .Unknown
+    if !is_known_workspace(root) { fail .Unknown }
+    let target = write_target(input, root)?
     let replaces: bool = match (try std.sys.Fs.exists(target.real)) { .Ok(found) => found, .Err(_) => false }
     // Reading drops the mark, so an editor's save would otherwise strip it from the file.
     let keeps_bom: bool = replaces && !input.contents.starts_with(BOM) && starts_with_bom(target.real)
     let contents: str = if keeps_bom { "$BOM${input.contents}" } else { input.contents.clone() }
-    let folder: str = parent_of(target.real)
-    if (try std.sys.Fs.make_dir_all(folder)) is .Err(_) { fail operation(target.real, folder, .MakeDirectory) }
     if (try replace_contents(target.real, contents)) is .Err(_) { fail operation(target.real, target.real, .WriteFile) }
     (target.relative.clone(), !replaces)
 }
