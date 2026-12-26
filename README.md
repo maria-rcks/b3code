@@ -5,7 +5,7 @@
 
 The server of [T3 Code](https://github.com/pingdotgg/t3code), rewritten in [Blood](https://blood-lang.org), for Linux. T3 Code's web app runs on it unchanged, and it reads the same database and settings and starts the same agents.
 
-Early work: do not rely on it. It has not been used with a real AI account yet, and one unexpected fault stops the whole server. A known fault, whose fix is not published yet, can in rare cases overwrite 8 bytes in a file the server has open, its database included, so keep a backup of anything you give it. Unofficial: not made or endorsed by T3 Tools.
+Early work: do not rely on it. It has not been used with a real AI account yet, and one unexpected fault stops the whole server. Keep a backup of anything you give it. Older builds through `4d78547` could overwrite 8 bytes in an open file, including the database, when an agent session closed. Unofficial: not made or endorsed by T3 Tools.
 
 ## How much faster
 
