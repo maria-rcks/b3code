@@ -314,8 +314,11 @@ fn plan_recovery(mut d: db.Db, mut p: orch_core.Plan, stored: contracts.Orchestr
     }
 
     // ---- the runs that were cut ----------------------------------------------------------------
+    let cancelled_runs: Map<str, contracts.OrchestrationV2Run> = Map.new()
     for r in runs {
-        p.run_updated(run_and(r, .None, now), contracts.OrchestrationV2Run { status: .Cancelled, queue_position: .Some(.None), completed_at: .Some(now), ..r.clone() })
+        let cancelled = contracts.OrchestrationV2Run { status: .Cancelled, queue_position: .Some(.None), completed_at: .Some(now), ..r.clone() }
+        let _ = cancelled_runs.insert(r.id.value.clone(), cancelled.clone())
+        p.run_updated(run_and(r, .None, now), cancelled)
         let attempts: Set<str> = Set.new()
         for a in all.attempts {
             if a.run_id != r.id { continue }
@@ -352,9 +355,38 @@ fn plan_recovery(mut d: db.Db, mut p: orch_core.Plan, stored: contracts.Orchestr
         }))
     }
     // A wait inside a turn dies with it; the results of its tasks wake the continuation instead.
+    // A task that already finished while the parent was still live never had a wake planned, so plan
+    // its delivery against the now-cancelled parent run.
+    let delivered_runs: std.OrderedMap<str, contracts.OrchestrationV2Run> = std.OrderedMap.new()
+    let delivered_messages: std.OrderedMap<str, contracts.OrchestrationV2ConversationMessage> = std.OrderedMap.new()
+    let delivered_tasks: Map<str, contracts.OrchestrationV2Subagent> = Map.new()
     for t in all.subagents {
-        if !(t.origin is .AppOwned) || !(t.completion_wake is .Some(.SettledOnly)) || !orch_core.is_work_active(t.status) || !(t.run_id is .Some(id) && runs.any({ r => r.id == id })) { continue }
-        p.subagent_updated(orch_core.task_scope(t, now), contracts.OrchestrationV2Subagent { completion_wake: .Some(.Always), updated_at: now, ..t.clone() })
+        if !(t.origin is .AppOwned) { continue }
+        let .Some(id) = t.run_id else { continue }
+        let .Some(owner) = cancelled_runs.get_cloned(id.value) else { continue }
+        if orch_core.is_work_active(t.status) {
+            if !(t.completion_wake is .Some(.SettledOnly)) { continue }
+            p.subagent_updated(orch_core.task_scope(t, now), contracts.OrchestrationV2Subagent { completion_wake: .Some(.Always), updated_at: now, ..t.clone() })
+            continue
+        }
+        if !orch_core.is_terminal_task(t.status) || t.result.is_none() || (t.completion_wake is .Some(.Always)) { continue }
+        if orch_core.delivery_state(t) is .Some(.Claimed | .Delivered | .Acknowledged | .Disposed) { continue }
+        let updated = contracts.OrchestrationV2Subagent { completion_wake: .Some(.Always), updated_at: now, ..t.clone() }
+        let proj = recovery_delivery_records(mut d, all, owner, updated, cancelled_runs, delivered_messages, delivered_tasks)?
+        let plan = orch_core.plan_delivery(mut d, proj, .Some(owner), t, updated, now)?
+        p.subagent_updated(orch_core.task_scope(t, now), plan.task.clone())
+        let _ = delivered_tasks.insert(t.id.value.clone(), plan.task)
+        if plan.parent_run is .Some(next_run) {
+            let _ = cancelled_runs.insert(next_run.id.value.clone(), next_run.clone())
+            let _ = delivered_runs.insert(next_run.id.value.clone(), next_run)
+        }
+        if plan.message is .Some(next_msg) { let _ = delivered_messages.insert(next_msg.id.value.clone(), next_msg) }
+    }
+    for (_id, r) in delivered_runs.entries() { p.run_updated(run_and(r, .None, now), r) }
+    for (_id, m) in delivered_messages.entries() {
+        let instance = all.thread.provider_instance_id.clone()
+        if m.delegated_completion is .Some(dc) && delivered_runs.get_cloned(dc.parent_run_id.value) is .Some(r) { instance = r.provider_instance_id.clone() }
+        p.message_updated(orch_core.Scope { thread_id: thread_id.clone(), run_id: m.run_id.clone(), node_id: m.node_id.clone(), provider_instance_id: .Some(instance), occurred_at: now }, m)
     }
 
     // ---- work that outlived its run ------------------------------------------------------------
@@ -410,12 +442,47 @@ fn plan_recovery(mut d: db.Db, mut p: orch_core.Plan, stored: contracts.Orchestr
     let live = all.clone()
     live.provider_sessions = sessions_at_start(all, stopped)
     let .Some(run) = continuation_run(live, now) else { return out }
+    // A delegated completion wake already resumes this thread after recovery.
+    if !delivered_tasks.is_empty() && cancelled_runs.get_cloned(run.id.value) is .Some(woken) && woken.delegated_completion is .Some(c) && c.disposition is .Open && c.delivery.is_some() { return out }
     // An upgrade must not use up the crashes an unfinished turn is allowed.
     let losses_so_far: i64 = 1
     if run.restart_continuation_of_run_id is .Some(before) && !(run.status is .Completed | .Waiting) {
         if orch_core.effect(mut d, "effect:restart-continuation:${before.value}")? is .Some(e) && e.request is .ProviderRuntimeContinue(c) { losses_so_far += c.process_loss_count ?? 0 }
     }
     p.effect("effect:restart-continuation:${run.id.value}", thread_id.value, .ProviderRuntimeContinue(contracts.OrchestrationEffectRequestV2ProviderRuntimeContinue { source_run_id: run.id.clone(), process_loss_count: .Some(losses_so_far) }))
+    out
+}
+
+/// Projection rows `plan_delivery` needs for an open cohort, overlaid with this pass's updates.
+priv fn recovery_delivery_records(
+    mut d: db.Db,
+    base: contracts.OrchestrationV2ThreadProjection,
+    owner: contracts.OrchestrationV2Run,
+    task: contracts.OrchestrationV2Subagent,
+    cancelled_runs: Map<str, contracts.OrchestrationV2Run>,
+    rewritten_messages: std.OrderedMap<str, contracts.OrchestrationV2ConversationMessage>,
+    updated_tasks: Map<str, contracts.OrchestrationV2Subagent>,
+) -> contracts.OrchestrationV2ThreadProjection needs { std.sys.Fs, std.sys.Clock } fails { db.SqlError } {
+    let out = contracts.OrchestrationV2ThreadProjection {
+        runs: [], attempts: [], nodes: [], subagents: [], provider_sessions: [], provider_threads: [], provider_turns: [], runtime_requests: [], messages: [], turn_items: [],
+        ..base.clone()
+    }
+    let .Some(cohort) = owner.delegated_completion else { return out }
+    let .Some(v) = cohort.delivery else { return out }
+    let msg_id = v.message_id.value.clone()
+    if rewritten_messages.get_cloned(msg_id) is .Some(m) {
+        out.messages = [m]
+    } else if orch_core.records(mut d, base.thread.id.value, [.Messages], orch_model.Filter { message_ids: .Some([msg_id]), message_roles: .Some(["user"]) })? is .Some(read) {
+        out.messages = read.messages.clone()
+    }
+    let sent: Vec<str> = if !out.messages.is_empty() && out.messages[0].run_id is .Some(id) { [id.value.clone()] } else { [] }
+    let ids = orch_core.ids_of(v.task_ids)
+    if !ids.contains(task.id.value) { ids.push(task.id.value.clone()) }
+    if orch_core.records(mut d, base.thread.id.value, [.Runs, .Subagents], orch_model.Filter { run_ids: .Some(sent), subagent_ids: .Some(ids) })? is .Some(more) {
+        out.runs = [cancelled_runs.get_cloned(r.id.value) ?? r.clone() for r in more.runs]
+        out.subagents = [updated_tasks.get_cloned(s.id.value) ?? s.clone() for s in more.subagents]
+    }
+    if !out.subagents.any({ s => s.id == task.id }) { out.subagents.push(task.clone()) }
     out
 }
 
