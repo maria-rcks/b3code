@@ -403,7 +403,15 @@ Gaps in what is ported:
 
 The turn scenarios of `harness/runs/scenarios.ts` store the same items as the TypeScript server for Claude, Codex, OpenCode, OpenCode 2,
 Pi, Muse and Replay. `harness/lifecycle-cross.ts` compares whole sequences of commands and turns, `harness/replays/run.ts` the TypeScript
-repo's recorded fixtures through both servers. Left:
+repo's recorded fixtures through both servers.
+
+The offline tests in `pkg/orch_run/recovery_tests.blood` kill the test process before a delegated child answers,
+during checkpoint capture, and after a worker claims a wake. In the first case both threads are resumable and
+restart continuation is enabled. The child gets one continuation prompt. Its original prompt stays in history.
+Only the answer produced after restart wakes the parent. This test lets the parent finish its own continuation
+first. It does not check a result arriving during that turn or a live provider's state after a crash.
+
+Left:
 
 - **Linked environments and a loaded thread**: TypeScript unloads an idle thread of a shared session when linked environments appear or go
   (`unloadForLinkedEnvironments`), so its tools match; here they change with the thread's next load.
