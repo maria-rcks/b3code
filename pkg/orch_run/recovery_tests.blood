@@ -240,17 +240,84 @@ test "recovery batches siblings preserves pending wakes and handles legacy compa
         let dir = std.test.TempDir.with_prefix("rec")?
         defer std.test.TempDir.close_quiet(move dir)
         provide { store.Store.Open(dir.join("s.sqlite")?, 2), orch_model.Instances.Of(fake_instance("{}")), RecBase } {
-            seed_parent_live("", ",\"delegatedCompletion\":{\"disposition\":\"open\",\"nextGeneration\":2,\"delivery\":{\"generation\":1,\"messageId\":\"w0\",\"taskIds\":[\"k0\"]}}")?
-            seed_finished_child("k0", "c0", ",\"completionWake\":\"always\"", ",\"completionDelivery\":{\"state\":\"claimed\",\"observedByRunId\":null}", "zero answer")?
-            seed_finished_child("k1", "c1", ",\"completionWake\":\"settled_only\"", "", "one answer")?
-            let steered = r#"{"createdBy":"agent","creationSource":"server","id":"w0","threadId":"t","runId":"r1","nodeId":"n1","role":"user","text":"steered","attachments":[],"streaming":false,"delegatedCompletion":{"parentRunId":"r1","generation":1,"taskIds":["k0"]},"createdAt":"AT","updatedAt":"AT"}"#.replace("AT", REC_AT)
-            rec_put([rec_event("e-steered", "message.updated", "t", steered)?])?
+            seed_steered_siblings()?
             let _ = recover()
             assert rec_one("SELECT json_extract(payload_json, '$$.completionWake') || ' ' || completion_delivery_state FROM orchestration_v2_projection_subagents WHERE subagent_id = 'k1'") == "always pending"
             assert rec_one("SELECT json_extract(payload_json, '$$.delegatedCompletion.delivery.taskIds') FROM orchestration_v2_projection_runs WHERE run_id = 'r1'") == "[\"k0\"]"
             // Undelivered steered wake w0 is re-offered once, and no duplicate restart continuation is queued.
             assert rec_one("SELECT count(*) FROM orchestration_v2_projection_runs WHERE thread_id = 't' AND run_id <> 'r1'") == "1"
             assert rec_one("SELECT count(*) FROM orchestration_v2_effect_outbox WHERE effect_type = 'provider-runtime.continue'") == "0"
+        }
+    }
+}
+
+priv fn seed_steered_siblings() needs { orch_model.EventSink } fails { orch_model.SinkError, contracts.DecodeError } {
+    seed_parent_live("", ",\"delegatedCompletion\":{\"disposition\":\"open\",\"nextGeneration\":2,\"delivery\":{\"generation\":1,\"messageId\":\"w0\",\"taskIds\":[\"k0\"]}}")?
+    seed_finished_child("k0", "c0", ",\"completionWake\":\"always\"", ",\"completionDelivery\":{\"state\":\"claimed\",\"observedByRunId\":null}", "zero answer")?
+    seed_finished_child("k1", "c1", ",\"completionWake\":\"settled_only\"", "", "one answer")?
+    let steered = r#"{"createdBy":"agent","creationSource":"server","id":"w0","threadId":"t","runId":"r1","nodeId":"n1","role":"user","text":"steered","attachments":[],"streaming":false,"delegatedCompletion":{"parentRunId":"r1","generation":1,"taskIds":["k0"]},"createdAt":"AT","updatedAt":"AT"}"#.replace("AT", REC_AT)
+    rec_put([rec_event("e-steered", "message.updated", "t", steered)?])?
+}
+
+test "recovery delivers only the unread sibling across store reopens and late steer receipts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, agentproc.WakeSys, agentproc.HeapSys } {
+        for shutdown in [true, false] {
+            let dir = std.test.TempDir.with_prefix("rec")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let path = dir.join("s.sqlite")?
+            let read: contracts.OrchestrationV2ServerCommand = contracts.decode(r#"{"type":"delegated_task.completion-delivery.acknowledge","commandId":"read","parentThreadId":"t","taskId":"k0","observedByRunId":"r1"}"#)?
+            let late: contracts.OrchestrationV2ServerCommand = contracts.decode(r#"{"type":"notification.delivery.accept","commandId":"late","threadId":"t","messageId":"w0"}"#)?
+            let wakes = "SELECT count(*) FROM orchestration_v2_projection_runs WHERE thread_id = 't' AND run_id <> 'r1'"
+            let sibling = "SELECT completion_delivery_state FROM orchestration_v2_projection_subagents WHERE subagent_id = 'k1'"
+            provide { store.Store.Open(path, 2), orch_model.Instances.Of(fake_instance("{}")), RecBase } {
+                seed_steered_siblings()?
+                assert !orch_model.Orchestrator.dispatch(read)?.replayed
+                assert rec_one("SELECT json_extract(payload_json, '$$.delegatedCompletion.delivery.taskIds') FROM orchestration_v2_projection_runs WHERE run_id = 'r1'") == "[]"
+                // Skipping shutdown leaves the live parent for startup to reconcile.
+                if shutdown {
+                    prepare_for_shutdown()
+                    settle_shutdown()
+                }
+                assert rec_one(wakes) == "0"
+            }
+
+            provide { store.Store.Open(path, 4), orch_model.Instances.Of(fake_instance("recovered wake")), TurnBase, Recovery.Live } {
+                assert Recovery.runs_ended() == (if shutdown { 0 } else { 1 })
+                assert rec_one(wakes) == "1"
+                let run = rec_one("SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = 't' AND run_id <> 'r1'")
+                let input = "FROM orchestration_v2_projection_messages AS m JOIN orchestration_v2_projection_runs AS r ON m.message_id = json_extract(r.payload_json, '$$.userMessageId') WHERE r.run_id = '$run'"
+                assert rec_one("SELECT json_extract(m.payload_json, '$$.delegatedCompletion.generation') || ' ' || json_extract(m.payload_json, '$$.delegatedCompletion.taskIds') $input") == "2 [\"k1\"]"
+                assert !orch_model.Orchestrator.dispatch(late)?.replayed
+                assert rec_one(sibling) == "claimed"
+                continue_run("t", contracts.OrchestrationEffectRequestV2ProviderRuntimeContinue { source_run_id: contracts.RunId { value: "r1" }, process_loss_count: .Some(0) })?
+                assert rec_one(wakes) == "1"
+
+                // Run the wake through the scripted adapter. Leave settlement for the next boot.
+                let stop = std.sync.WaitFlag.new()
+                scope {
+                    let loops = fork { core.run_loops(stop) }
+                    let started = try start_run("t", run, true)
+                    if started is .Ok(_) {
+                        assert becomes("SELECT status FROM orchestration_v2_projection_runs WHERE run_id = '$run'", "completed") == "completed"
+                    }
+                    stop.notify_all()
+                    std.tasks.Task.join_ok(move loops)
+                    started?
+                }
+            }
+
+            provide { store.Store.Open(path, 2), orch_model.Instances.Of(fake_instance("{}")), RecBase, Recovery.Live } {
+                assert Recovery.runs_ended() == 0
+                let at = orch_core.Lane.latest()
+                assert orch_model.Orchestrator.dispatch(read)?.replayed
+                assert orch_model.Orchestrator.dispatch(late)?.replayed
+                orch_core.recover_delegated_tasks()
+                assert orch_core.Lane.latest() == at
+                assert rec_one("SELECT completion_delivery_state FROM orchestration_v2_projection_subagents WHERE subagent_id = 'k0'") == "acknowledged"
+                assert rec_one(sibling) == "delivered"
+                assert rec_one(wakes) == "1"
+                assert rec_one("SELECT count(*) FROM orchestration_v2_projection_provider_turns WHERE thread_id = 't' AND status = 'completed'") == "1"
+            }
         }
     }
 }
