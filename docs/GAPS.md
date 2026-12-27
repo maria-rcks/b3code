@@ -342,9 +342,14 @@ Rollback, settlement, fork, context handoff and provider switching, deletion, re
 native history import are in. `harness/lifecycle-cross.ts` runs them through `server.main` and the TypeScript server
 from the same database and repository and compares rows, files, refs and the prompts the model got.
 
+When Codex reports `invalid_encrypted_content` on an accepted turn, that turn fails. The next message
+can start a fresh native conversation with the visible history, even after a server restart. While the
+adapter reports background work, the server refuses to replace the conversation. An offline adapter
+test covers both a failed resume and a history rejection, including replay of the turn start. Recovery
+with a live Codex session remains unverified.
+
 Gaps there:
 
-- Turn start does not recover when Codex refuses a stored native history, as TypeScript's does.
 - A handoff's size budget takes no model window from the adapter (`getModelContextWindow`), and the prompt does not
   carry `inlineContextLength`.
 - A rewind on a provider instance that was turned off is accepted by both servers; no shipped provider refuses a rewind
