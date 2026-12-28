@@ -414,11 +414,20 @@ the parent finishes starts one new turn. The steering case also queues the next 
 checkpoint capture and checks that the checkpoint's run update releases it. These tests use a scripted
 provider and simulate the checkpoint update. They do not exercise live provider state or filesystem capture.
 
+When a new session resumes a native thread from a running shared Codex session, the outbox orders
+detach before the new turn. Detach asks for `awaitClosed`. A refused unload or a 10-second timeout
+fails the starting run. An ordinary idle unload does not wait for close.
+
+The offline adapter test in `pkg/provider_codex/conformance_tests.blood` checks that after `unsubscribed`,
+the handoff waits for the matching `thread/closed`. That also holds when an earlier idle unload started
+the close and the handoff gets `notSubscribed`. With no close pending, `notSubscribed` and `notLoaded`
+finish immediately. A refused unsubscribe returns a failure. The test stops at the adapter reply.
+It does not exercise the timeout, destination run or a live provider.
+
 Left:
 
 - **Linked environments and a loaded thread**: TypeScript unloads an idle thread of a shared session when linked environments appear or go
   (`unloadForLinkedEnvironments`), so its tools match; here they change with the thread's next load.
-- **A thread moved to another session** (`awaitClosed`) is unloaded without waiting for the provider to close it.
 - **After a restart** that ended Claude's background command, TypeScript shows one more, empty turn ("Background task completed."): the CLI's own notice
   arrives before the turn counts as begun there. Here the turn that tells of the restart takes it, so there is none. Left as it is.
 - **A session's `stopped` row** at shutdown is written with the reconcile command here; TypeScript's session manager writes it without one.
