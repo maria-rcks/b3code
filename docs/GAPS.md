@@ -421,8 +421,13 @@ fails the starting run. An ordinary idle unload does not wait for close.
 The offline adapter test in `pkg/provider_codex/conformance_tests.blood` checks that after `unsubscribed`,
 the handoff waits for the matching `thread/closed`. That also holds when an earlier idle unload started
 the close and the handoff gets `notSubscribed`. With no close pending, `notSubscribed` and `notLoaded`
-finish immediately. A refused unsubscribe returns a failure. The test stops at the adapter reply.
-It does not exercise the timeout, destination run or a live provider.
+finish immediately. A refused unsubscribe returns a failure.
+
+The test advances the adapter clock to 9,999 ms and then 10,000 ms without a close. The first unload
+fails once at 10 seconds, whether or not the unsubscribe has answered. A later matching close releases
+the second unload and lets a blocked resume retry. A late `notLoaded` clears the pending close without
+a second reply. This covers the adapter deadline. The orchestrator's separate wait, the destination
+turn and a live provider are outside this test.
 
 Left:
 
