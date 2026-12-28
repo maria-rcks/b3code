@@ -408,8 +408,11 @@ repo's recorded fixtures through both servers.
 The offline tests in `pkg/orch_run/recovery_tests.blood` kill the test process before a delegated child answers,
 during checkpoint capture, and after a worker claims a wake. In the first case both threads are resumable and
 restart continuation is enabled. The child gets one continuation prompt. Its original prompt stays in history.
-Only the answer produced after restart wakes the parent. This test lets the parent finish its own continuation
-first. It does not check a result arriving during that turn or a live provider's state after a crash.
+Only the answer produced after restart wakes the parent. When the parent is still running and the adapter
+supports active steering without interrupting tools, the result joins that turn. A result that arrives after
+the parent finishes starts one new turn. The steering case also queues the next user message during
+checkpoint capture and checks that the checkpoint's run update releases it. These tests use a scripted
+provider and simulate the checkpoint update. They do not exercise live provider state or filesystem capture.
 
 Left:
 
