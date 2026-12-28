@@ -1,4 +1,4 @@
-// node compare.mjs <deflate-compare binary> [messages.json] [folder of files]: sizes and time of one connection's messages against
+// node compare.mjs <deflate-compare binary> [messages.json|--reconnect] [folder of files]: sizes and time of one connection's messages against
 // zlib at its defaults, which is what `ws` uses, and both ways across: each side restores what the other wrote.
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -78,7 +78,51 @@ const messages = async (name, texts) => {
   );
 };
 
-if (source) {
+// A fresh compression window per client, as in harness/bench/scenarios.ts.
+// Synthetic shell, status and ten thread snapshots, with the same items in both views.
+if (source === "--reconnect") {
+  for (let sample = 0; sample < 24; sample++) {
+    let state = 90210 + sample;
+    const hex = () => (state = (Math.imul(state, 1664525) + 1013904223) >>> 0).toString(16).padStart(8, "0");
+    const id = () => [hex(), hex(), hex(), hex()].join("").replace(/(.{8})(.{4})(.{4})(.{4})/, "$1-$2-$3-$4-");
+    const frameText = (requestId, value) => JSON.stringify({ _tag: "Chunk", requestId: String(requestId), values: [value] });
+    const projectId = id(), snapshots = [], threads = [];
+    for (let n = 0; n < 10; n++) {
+      const threadId = id(), runId = id(), attemptId = id();
+      const createdAt = new Date(1700000000000 + sample * 50000 + n * 1777).toISOString();
+      const updatedAt = new Date(Date.parse(createdAt) + 321).toISOString();
+      const thread = {
+        id: threadId, projectId, title: "Say hello. bench-run-" + n,
+        modelSelection: { providerInstanceId: "claude", model: "synthetic" },
+        runtimeMode: "full-access", interactionMode: "default", createdAt, updatedAt,
+        archivedAt: null, branch: null, worktreePath: null, deletedAt: null,
+      };
+      threads.push(thread);
+      const runs = [{ id: runId, threadId, createdAt, updatedAt, status: "completed", latestAttemptId: attemptId }];
+      const attempts = [{ id: attemptId, threadId, runId, providerSessionId: id(), startedAt: createdAt, completedAt: updatedAt, status: "completed" }];
+      const messages = ["user", "assistant"].map((role, i) => ({
+        id: id(), threadId, runId, role, text: i ? "Hello!" : thread.title, streaming: false,
+        attachments: [], createdAt: i ? updatedAt : createdAt, updatedAt,
+      }));
+      const turnItems = Array.from({ length: 15 }, (_, ordinal) => ({
+        id: id(), threadId, runId, attemptId, ordinal, kind: ordinal % 2 ? "message" : "activity",
+        createdAt, updatedAt, providerItemId: id(), payload: messages[ordinal % 2],
+      }));
+      const visibleTurnItems = turnItems.map((item) => ({ threadId, origin: "local", item }));
+      const projection = { thread, runs, attempts, messages, activities: [], plans: [], turnItems, visibleTurnItems, updatedAt };
+      snapshots.push(
+        frameText(n + 3, { kind: "snapshot", snapshotSequence: 200, projection, historyCursor: null, hasMoreHistory: false, latestLocalTurnOrdinal: 1 }),
+        frameText(n + 3, { kind: "synchronized", sequence: 200 }),
+      );
+    }
+    await messages("reconnect-" + sample, [
+      frameText(1, { kind: "snapshot", snapshotSequence: 200, projects: [{ id: projectId, cwd: "/tmp/project" }], threads }),
+      frameText(1, { kind: "synchronized", sequence: 200 }),
+      frameText(2, { branch: "main", cwd: "/tmp/project", changes: [] }),
+      ...snapshots,
+    ]);
+  }
+} else if (source) {
   const all = JSON.parse(fs.readFileSync(source, "utf8"));
   for (const [name, texts] of Object.entries(all)) await messages(name, texts);
 }

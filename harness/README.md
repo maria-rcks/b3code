@@ -99,6 +99,24 @@ and `ts-bundle`. `ts-bundle#b` is the same server run again, and `noiseFloorPct`
 medians were apart: a difference inside it is not a result. A `#suffix` on any server name makes
 such a second copy.
 
+### Reconnect compression
+
+Use this script from the repository root for both release binaries. It compares each with Node's
+default raw zlib compressor. Each of 24 clients starts with an empty window and receives a shell,
+a status update and ten thread snapshots. Both decoders must recover the original messages.
+The script also checks parked streams with zlib after Blood drops its match tables between messages.
+
+```sh
+blood build tools/deflate-compare --release -o /tmp/deflate-compare
+node tools/deflate-compare/compare.mjs /tmp/deflate-compare --reconnect |
+  awk '/^reconnect-/ {raw += $4; zlib += $7; blood += $12; parked += $17} END {print raw, zlib, blood, parked}'
+```
+
+On Linux with Blood 0.0.22 and Node 24.22.2, the 5,632,584 input bytes compressed to 321,897 bytes
+at `cb22c77`, 311,947 with the distant match check (also 311,947 parked) and 319,821 with zlib.
+The 800 small updates stayed at 24,766 bytes in both Blood builds. These totals count compressed
+message payloads. The full server benchmark above also measures framing and connection setup.
+
 ### At rest
 
 `node bench/idle.ts --servers ts-bundle,blood` counts wakeups, CPU and memory without a client, with one, with 20 quiet
