@@ -426,8 +426,14 @@ finish immediately. A refused unsubscribe returns a failure.
 The test advances the adapter clock to 9,999 ms and then 10,000 ms without a close. The first unload
 fails once at 10 seconds, whether or not the unsubscribe has answered. A later matching close releases
 the second unload and lets a blocked resume retry. A late `notLoaded` clears the pending close without
-a second reply. This covers the adapter deadline. The orchestrator's separate wait, the destination
-turn and a live provider are outside this test.
+a second reply.
+
+The offline handoff test in `pkg/orch_run/turn_tests.blood` runs the outbox worker with a scripted
+destination. It withholds the source reply through the orchestrator's 10-second deadline. Both effects
+settle and the run fails without a destination turn. A reply to the expired ticket cannot release a
+fresh handoff. The retry starts one turn after its own reply. A shorter wait checks that an unclaimed
+handoff leaves the inbox on timeout while an ordinary idle unload stays queued. Neither test uses a
+live provider.
 
 Left:
 
