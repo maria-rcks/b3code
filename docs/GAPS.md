@@ -515,7 +515,11 @@ both servers against a fake GitHub.
   `server.importAcpRegistrySession` within seconds of boot TypeScript still refuses it as unsupported and this server
   already imports. Both agree once TypeScript has probed (`--only 'server.*AcpRegistry*,subscribeServerConfig'` passes).
 - **Version 1 sign-out** sends `logout`. The TypeScript server sends version 2's `auth/logout` to every agent: `AcpSessionRuntime.ts` builds the request before `initialize` has told the version.
-- **Import** reads the history with `AgentLink`, not through `orch_threads.NativeHistory`, which needs the adapter. It writes under no thread lock: a rename in the milliseconds between reading the thread and marking it imported is lost.
+- **Import** loads history with `AgentLink` outside the write transaction. The writer rechecks the session owner and
+  whether a run or import has already started the thread's history. It marks the current thread as imported in
+  the same transaction as the messages. The offline test in `pkg/provider_acp_registry/signin_tests.blood`
+  commits a rename between loading and writing, then checks that the rename survives and a second import
+  adds no events. It does not contact an agent.
 - **Session closing** before a sign-in or provider change asks `orch_run.Engine` and waits at most 10 s.
 - **Terminal answers.** `provider.auth.respond` returns once the text is queued, so a write that fails shows as the sign-in's failure, not as the call's.
 - **Refreshing models** (`refreshModels`) does not drop the remembered probe: `providers.Drivers` has no such call.
