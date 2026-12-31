@@ -1,5 +1,5 @@
 // Which run-time checks the compiler left in a server binary, by file, line and kind: what could still end the process.
-//   blood build server.main --symbols -o /tmp/s && node tools/traps/binary.mjs /tmp/s [--kind utf8] [--by package|line] [--path pkg/forge]
+//   blood build t3.main --symbols -o /tmp/s && node tools/traps/binary.mjs /tmp/s [--kind utf8] [--by package|line] [--path pkg/forge]
 import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as readline from "node:readline";

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tools/weave/budget.sh <vm> [commit]: does the server still build within its budget, and does it stop?
 #
-# Copies the commit (default HEAD) to the VM, builds server.main there cold under a
+# Copies the commit (default HEAD) to the VM, builds t3.main there cold under a
 # memory limit, names the largest function, and runs harness/runs/scenarios.ts `stop`: SIGTERM with an
 # memory limit, names the largest function, and runs harness/runs/scenarios.ts `stop`: SIGTERM with an
 # open socket, a running turn and an open terminal. Exits 1 when a number is over its limit, 2 when
@@ -26,10 +26,10 @@ boat ssh "$vm" 'export PATH=~/.blood/bin:$PATH; cd ~/budget
   ulimit -v 24000000
   # An empty store is not cold: compiled objects are also kept in ~/.cache/blood.
   export BLOOD_OBJ_CACHE=0
-  /usr/bin/time -f "%e %M" -o /tmp/budget.time timeout 530 blood build server.main -o /tmp/t3-budget >/tmp/budget.log 2>&1 || { tail -30 /tmp/budget.log; exit 1; }'
+  /usr/bin/time -f "%e %M" -o /tmp/budget.time timeout 530 blood build t3.main -o /tmp/t3-budget >/tmp/budget.log 2>&1 || { tail -30 /tmp/budget.log; exit 1; }'
 largest=$(boat ssh "$vm" 'export PATH=~/.blood/bin:$PATH; cd ~/budget; ulimit -v 24000000
   # Names only: `--symbols` also writes debug types since 0.0.22, for a bigger and slower build.
-  BLOOD_KEEP_SYMS=1 timeout 530 blood build server.main -o /tmp/t3-budget-sym >/tmp/budget.log 2>&1 || { tail -30 /tmp/budget.log; exit 1; }
+  BLOOD_KEEP_SYMS=1 timeout 530 blood build t3.main -o /tmp/t3-budget-sym >/tmp/budget.log 2>&1 || { tail -30 /tmp/budget.log; exit 1; }
   nm -S --size-sort /tmp/t3-budget-sym | grep -i " t " | tail -1 | while read -r _ size _ name; do echo "$((16#$size)) $name"; done; rm -f /tmp/t3-budget-sym')
 read -r seconds kb bytes < <(boat ssh "$vm" 'echo "$(tail -1 /tmp/budget.time) $(stat -c %s /tmp/t3-budget)"')
 bad=0

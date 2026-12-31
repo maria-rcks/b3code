@@ -339,7 +339,7 @@ Launch gaps:
 - A cancel does not interrupt the model call that names the branch; its result is dropped.
 
 Rollback, settlement, fork, context handoff and provider switching, deletion, resource cleanup, thread import and
-native history import are in. `harness/lifecycle-cross.ts` runs them through `server.main` and the TypeScript server
+native history import are in. `harness/lifecycle-cross.ts` runs them through `t3.main` and the TypeScript server
 from the same database and repository and compares rows, files, refs and the prompts the model got.
 
 When Codex reports `invalid_encrypted_content` on an accepted turn, that turn fails. The next message
@@ -604,7 +604,7 @@ Expo account or Simlock gateway.
 ## provider_acp, provider_kiro, provider_fx
 
 Proved by the recorded replay scenarios (17 Kiro, 11 fx, 12 registry), by `provider_acp/after_tests.blood` and the
-`rules_tests.blood` of the flavor packages, and through `server.main` by `harness/runs/acp.ts` (scripted agents) and
+`rules_tests.blood` of the flavor packages, and through `t3.main` by `harness/runs/acp.ts` (scripted agents) and
 `harness/runs/acp_mock.ts`, which drives the TypeScript tests' own mock agent and a scripted ACP 2 Claude agent
 through both servers and compares stored rows and what the agent was sent. No real Kiro, fx, Claude or registry agent
 was run. `pkg/provider_acp/testdata/adapter_cases.tsv` lists every case of the TypeScript adapter tests with its
@@ -801,7 +801,7 @@ held long lines, settlement. Not ported:
 - **macOS is unverified.** A shell's exit is watched with `kqueue` (`EVFILT_PROC`); busy terminals are found with `ps`.
   A throwaway entry over `terminal`, `processes` and `telemetry_host` compiles to `aarch64-apple-darwin` IR
   (`blood build --target macos-arm64 --emit ir`, `blood check` has no `--target`); it was never linked or run. The
-  whole `server.main` is refused for that target in `pkg/server/weave/world_workspace.blood`.
+  whole `t3.main` is refused for that target in `pkg/server/weave/world_workspace.blood`.
 - **Workspace lease:** an open waits for the worktree's lease, not for a restore of an overlapping folder.
 - **Canonical-mode watch:** `tcgetattr` on the PTY replaces `stty`.
 

@@ -4,14 +4,14 @@ The server and the `t3` command of [T3 Code](https://github.com/pingdotgg/t3code
 
 ## Build it
 
-On x86-64 Linux, with Blood 0.0.22, clang and lld:
+On x86-64 Linux, with Blood 0.0.28, clang and lld:
 
 ```sh
 blood pkg fetch
-blood build server.main -o t3
+blood build t3.main -o t3
 ```
 
-A clean build takes three to six minutes on 16 cores, and up to 12 GB of memory. The result is one program of 70 MB.
+A clean build takes three to six minutes on 16 cores, and up to 12 GB of memory. The result is one program of 64 MB.
 
 ## The web app
 

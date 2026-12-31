@@ -55,7 +55,7 @@ generator. Run it in a VM and copy the two generated files back.
 
 ## Proofs
 
-In the VM, with `server.main` built as `/tmp/t3-blood` and `mcp_probe.main` as `/tmp/mcp-probe`:
+In the VM, with `t3.main` built as `/tmp/t3-blood` and `mcp_probe.main` as `/tmp/mcp-probe`:
 
 ```sh
 tools/mcp-gen/parity.sh ~/t3code                                 # catalog and protocol bytes

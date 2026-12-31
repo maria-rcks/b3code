@@ -2,7 +2,7 @@
 # `serve --tailscale-serve` against a `tailscale` that is a script, and an HTTPS proxy on loopback in
 # place of the tailnet:
 #
-#   blood build server.main -o /tmp/t3-blood && tools/tailscale-e2e/run.sh /tmp/t3-blood
+#   blood build t3.main -o /tmp/t3-blood && tools/tailscale-e2e/run.sh /tmp/t3-blood
 #
 # Runs in its own mount namespace, where the throwaway certificate authority is trusted and the fake
 # MagicDNS name is this machine. Nothing outside it changes, and no Tailscale is contacted.

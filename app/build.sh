@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the native window: app/build.sh <Blood 0.0.22 sources> [blood arguments]
+# Builds the native window: app/build.sh <Blood 0.0.28 sources> [blood arguments]
 #
 # The window has a workspace of its own, made here from links, for two reasons: the server's
 # workspace needs no user interface, and Blood compiles a fetched package without inline assembly,
@@ -20,13 +20,19 @@ for d in app/link app/state app/wire app/look app/desktop pkg/contracts pkg/chat
     mkdir -p "$work/$d"
     rsync -a --delete "$repo/$d/" "$work/$d/"
 done
-[ -d "$work/pkg/ui" ] || for d in ui abi verify; do cp -r "$blood_src/pkg/$d" "$work/pkg/"; done
+# The folder can still hold those of another version.
+for d in ui abi verify gpu motion color svg syntax xml; do rsync -a --delete "$blood_src/pkg/$d/" "$work/pkg/$d/"; done
+# `ui` takes `color` from this workspace, so whatever else needs it has to come from here, too.
+for f in $(cd "$work" && grep -lE 'name: "(svg|syntax)", source: \.Blood' app/*/package.blood pkg/chat_md/package.blood); do
+    sed -i -E 's/(name: "(svg|syntax)"), source: \.Blood/\1/' "$work/$f"
+    touch -r "$repo/$f" "$work/$f"
+done
 cat > "$work/workspace.blood" <<'W'
 Workspace {
-    toolchain: "0.0.22"
+    toolchain: "0.0.28"
     members: [
         "app/*", "pkg/contracts", "pkg/chat_md", "pkg/hast", "pkg/jstext", "pkg/file_links", "pkg/within", "vendor/http", "vendor/deflate"
-        "pkg/abi", "pkg/verify", "pkg/ui", "pkg/ui/app", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens"
+        "pkg/abi", "pkg/verify", "pkg/gpu", "pkg/motion", "pkg/color", "pkg/svg", "pkg/syntax", "pkg/xml", "pkg/ui", "pkg/ui/app", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens"
     ]
 }
 W

@@ -30,5 +30,5 @@ PY
 cd "$copy"
 blood pkg lock >/dev/null
 blood pkg fetch >/dev/null
-/usr/bin/time -v blood build server.main -o "$out" 2>/tmp/device-build.time || { grep -v '^\s' /tmp/device-build.time | head -60; exit 1; }
+/usr/bin/time -v blood build t3.main -o "$out" 2>/tmp/device-build.time || { grep -v '^\s' /tmp/device-build.time | head -60; exit 1; }
 grep -E 'Elapsed|Maximum resident' /tmp/device-build.time

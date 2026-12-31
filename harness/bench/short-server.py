@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """short-server.py <checkout> threads|loops: rewrites that copy's pkg/server/turns.blood and package.blood so that
 `blood build server_turns.main` gives a server with the packages one kind of bench needs and no provider but
-Replay. For a copy on a VM only, while `server.main` does not fit in the compiler's memory:
+Replay. For a copy on a VM only, while `t3.main` does not fit in the compiler's memory:
 build the two commits you compare from the same list."""
 import re, sys
 
