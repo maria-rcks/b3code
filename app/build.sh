@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the native window: app/build.sh <Blood 0.0.28 sources> [blood arguments]
+# Builds the native window: app/build.sh <Blood 0.0.30 sources> [blood arguments]
 #
 # The window has a workspace of its own, made here from links, for two reasons: the server's
 # workspace needs no user interface, and Blood compiles a fetched package without inline assembly,
@@ -29,7 +29,7 @@ for f in $(cd "$work" && grep -lE 'name: "(svg|syntax)", source: \.Blood' app/*/
 done
 cat > "$work/workspace.blood" <<'W'
 Workspace {
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     members: [
         "app/*", "pkg/contracts", "pkg/chat_md", "pkg/hast", "pkg/jstext", "pkg/file_links", "pkg/within", "vendor/http", "vendor/deflate"
         "pkg/abi", "pkg/verify", "pkg/gpu", "pkg/motion", "pkg/color", "pkg/svg", "pkg/syntax", "pkg/xml", "pkg/ui", "pkg/ui/app", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens"

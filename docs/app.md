@@ -1,6 +1,6 @@
 # The app
 
-A native window for a b3 code or T3 Code server, drawn on the graphics card by Blood's own [`ui`](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/ui). One program of 11 MB, without a browser inside. Linux only, and a first version.
+A native window for a b3 code or T3 Code server, drawn on the graphics card by Blood's own [`ui`](https://github.com/anomalyco/blood/tree/v0.0.30/pkg/ui). One program of 11 MB, without a browser inside. Linux only, and a first version.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="window-dark.png">
@@ -38,10 +38,10 @@ Ahead in 7 of 7 tests.
 
 ## Build it
 
-It needs Blood 0.0.28 and its sources, clang 19, [wgpu-native](https://github.com/gfx-rs/wgpu-native) v29, and the development packages of Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig. [`app/build.sh`](../app/build.sh) says how they are found.
+It needs Blood 0.0.30 and its sources, clang 19, [wgpu-native](https://github.com/gfx-rs/wgpu-native) v29, and the development packages of Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig. [`app/build.sh`](../app/build.sh) says how they are found.
 
 ```sh
-git clone --branch v0.0.28 https://github.com/anomalyco/blood
+git clone --branch v0.0.30 https://github.com/anomalyco/blood
 app/build.sh path/to/blood        # makes app/out/b3-window and app/out/fonts, which belong together
 app/out/b3-window --pair '<the link that t3 serve or t3 pair prints>'
 ```
